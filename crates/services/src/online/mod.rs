@@ -57,12 +57,10 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 fn runtime(parts: JavaParts) -> JvmRuntime {
-    let bin = parts.home.join("bin");
-    JvmRuntime {
-        jvm_dll: bin.join("server").join("jvm.dll"),
-        classpath: vec![parts.shim, parts.apksig_jar, parts.compat_jar],
-        dll_dirs: vec![bin.clone(), bin.join("server")],
-    }
+    JvmRuntime::new(
+        &parts.home,
+        vec![parts.shim, parts.apksig_jar, parts.compat_jar],
+    )
 }
 
 impl Online {
@@ -290,5 +288,40 @@ impl App {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sumiya_exec::ExecConfig;
+
+    /// What the components leave on the disk is where the extension host looks for it, on
+    /// the system this runs on.
+    #[test]
+    fn the_host_finds_the_java_of_the_components() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("runtime");
+        let exec = Exec::new(ExecConfig::default()).unwrap();
+        let paths = Paths::single(dir.path());
+        let components = Components::new(
+            exec,
+            &paths,
+            Some(folder.clone()),
+            Trust::default(),
+            Vec::new(),
+        )
+        .unwrap();
+        for id in JAVA_PARTS {
+            for file in components.catalogue().part(id).unwrap().proof() {
+                let file = folder.join(file);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, "x").unwrap();
+            }
+        }
+        let found = runtime(components.java().unwrap());
+        assert!(found.jvm_dll.starts_with(&folder), "{found:?}");
+        assert!(found.is_present(), "{found:?}");
+        assert!(found.dll_dirs.iter().all(|d| d.is_dir()), "{found:?}");
     }
 }

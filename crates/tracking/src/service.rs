@@ -1351,8 +1351,11 @@ fn add_title(
         |r| r.get(0),
     )?;
     for name in title.titles.iter().take(40) {
-        tx.prepare_cached("INSERT OR IGNORE INTO manga_alias(manga,title) VALUES(?,?)")?
-            .execute(params![id, name])?;
+        // Not `OR IGNORE`, which would also rule in the trigger that feeds the search.
+        tx.prepare_cached(
+            "INSERT INTO manga_alias(manga,title) VALUES(?,?) ON CONFLICT DO NOTHING",
+        )?
+        .execute(params![id, name])?;
     }
     if let Some(author) = author {
         tx.execute(

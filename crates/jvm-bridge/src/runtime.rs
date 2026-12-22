@@ -26,20 +26,25 @@ pub struct JvmRuntime {
     pub dll_dirs: Vec<PathBuf>,
 }
 impl JvmRuntime {
+    /// `home` is the folder of the runtime, which each system lays out in its own way.
+    pub fn new(home: &Path, classpath: Vec<PathBuf>) -> Self {
+        let (folder, jvm) = if cfg!(windows) {
+            ("bin", "jvm.dll")
+        } else {
+            ("lib", "libjvm.so")
+        };
+        let libraries = home.join(folder);
+        let server = libraries.join("server");
+        Self {
+            jvm_dll: server.join(jvm),
+            classpath,
+            dll_dirs: vec![libraries, server],
+        }
+    }
     /// The layout `xtask setup` makes and the component keeps.
     pub fn in_folder(root: &Path) -> Self {
-        let (jvm, folders) = if cfg!(windows) {
-            ("jre/bin/server/jvm.dll", ["jre/bin", "jre/bin/server"])
-        } else {
-            ("jre/lib/server/libjvm.so", ["jre/lib", "jre/lib/server"])
-        };
-        Self {
-            jvm_dll: root.join(jvm),
-            classpath: ["shim", "apksig.jar", "compat.jar"]
-                .map(|n| root.join(n))
-                .into(),
-            dll_dirs: folders.map(|n| root.join(n)).into(),
-        }
+        let classpath = ["shim", "apksig.jar", "compat.jar"].map(|n| root.join(n));
+        Self::new(&root.join("jre"), classpath.into())
     }
     pub fn is_present(&self) -> bool {
         self.jvm_dll.is_file() && self.classpath.iter().all(|p| p.exists())

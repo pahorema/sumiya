@@ -1144,7 +1144,8 @@ impl<'a> Tables<'a> {
             )?;
         for (name, language) in info.aliases.iter().take(100) {
             self.run(
-                "INSERT OR IGNORE INTO manga_alias(manga,title,language) VALUES(?,?,?)",
+                // Not `OR IGNORE`, which would also rule in the trigger that feeds the search.
+                "INSERT INTO manga_alias(manga,title,language) VALUES(?,?,?) ON CONFLICT DO NOTHING",
                 params![id, name, language],
             )?;
         }

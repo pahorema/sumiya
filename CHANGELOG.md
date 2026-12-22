@@ -11,6 +11,12 @@
 - On Linux pages are enhanced, read and translated on any card with Vulkan: AMD, Intel, NVIDIA, Apple, Qualcomm, old ones included. On Windows DirectML
   already did this for every DirectX 12 card. TensorRT and CUDA are there for NVIDIA cards on both.
 
+### Fixed
+- Extensions update. Since 0.3.0 every update of an installed extension failed with an error of the database.
+- On Linux online sources start. The first files published for Linux looked for Java where Windows keeps it, and the page of the extensions never got past
+  the first step.
+- Alternative titles that come from sync or from a tracking service are found by the search.
+
 ## 0.3.2
 
 - The Discord status stays for as long as you read. In 0.3.1 Sumiya took a silent Discord for one that had been closed, and the status went away after a few seconds.

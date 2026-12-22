@@ -270,26 +270,34 @@ impl Extensions {
     ) -> Result<()> {
         let package = offer.package.as_str();
         self.0.db.write(|tx| {
-            // A trigger keeps the row this replaces as the version to go back to.
-            let changed = tx.execute(
-                "INSERT INTO install(package,repo,version,hash,classes,sources,name,version_name,lib,warning,installed)
-                 VALUES(?1,?2,?3,?4,?5,'[]',?6,?7,?8,?9,unixepoch())
-                 ON CONFLICT(package) DO UPDATE SET version=excluded.version,hash=excluded.hash,
-                    classes=excluded.classes,name=excluded.name,version_name=excluded.version_name,
-                    lib=excluded.lib,warning=excluded.warning,installed=excluded.installed
-                 WHERE repo=excluded.repo AND version<=excluded.version",
-                params![
-                    package,
-                    repo.get(),
-                    offer.version,
-                    hash.to_string(),
-                    classes,
-                    offer.name,
-                    offer.version_name,
-                    offer.library,
-                    offer.warning
-                ],
+            let row = params![
+                package,
+                repo.get(),
+                offer.version,
+                hash.to_string(),
+                classes,
+                offer.name,
+                offer.version_name,
+                offer.library,
+                offer.warning
+            ];
+            // A trigger keeps the row this replaces as the version to go back to. Two
+            // statements: `ON CONFLICT DO UPDATE` would also rule inside the triggers, where
+            // a file that is already known would become an error.
+            let mut changed = tx.execute(
+                "UPDATE install SET version=?3,hash=?4,classes=?5,name=?6,version_name=?7,lib=?8,
+                    warning=?9,installed=unixepoch()
+                 WHERE package=?1 AND repo=?2 AND version<=?3",
+                row,
             )?;
+            if changed == 0 {
+                changed = tx.execute(
+                    "INSERT INTO install(package,repo,version,hash,classes,sources,name,version_name,lib,warning,installed)
+                     SELECT ?1,?2,?3,?4,?5,'[]',?6,?7,?8,?9,unixepoch()
+                     WHERE NOT EXISTS(SELECT 1 FROM install WHERE package=?1)",
+                    row,
+                )?;
+            }
             ensure!(changed == 1, Conflict, "another window installed something else");
             sources::store(tx, package, loaded)?;
             tx.execute("DELETE FROM setting WHERE key=?", [skipped(&offer.package)])?;
@@ -675,4 +683,89 @@ fn weigh(folder: &Path, depth: u8) -> u64 {
             _ => 0,
         })
         .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Http;
+    use sumiya_core::Paths;
+    use sumiya_database::Database;
+    use sumiya_exec::{Exec, ExecConfig};
+    use sumiya_jvm::{Limits, Pool, PoolConfig};
+
+    fn offer(version: i64) -> Offer {
+        Offer {
+            package: "org.example.one".into(),
+            name: "One".into(),
+            version,
+            version_name: format!("1.4.{version}"),
+            library: "1.4".into(),
+            warning: 1,
+            apk: String::new(),
+            jar: None,
+            key: String::new(),
+        }
+    }
+
+    /// Everything of an installation that happens after the package was checked.
+    #[test]
+    fn a_new_version_takes_the_place_of_the_one_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let exec = Exec::new(ExecConfig::default()).unwrap();
+        let paths = Paths::single(dir.path());
+        fs::create_dir_all(paths.extensions()).unwrap();
+        let db = Database::open(&paths.database()).unwrap();
+        db.write(|tx| {
+            for id in [1, 2] {
+                tx.execute(
+                    "INSERT INTO repo(id,url,fingerprint,validators,catalog) VALUES(?1,'https://example.org/'||?1,'f','{}','{}')",
+                    [id],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let config = PoolConfig {
+            program: "none".into(),
+            args: Vec::new(),
+            homes: paths.jvm(),
+            cache: paths.cache(),
+            limits: Limits::default(),
+        };
+        let pool = Pool::new(&exec, None, config);
+        let http = Http::new(&exec, &db).unwrap();
+        let x = Extensions::new(&exec, &db, &paths, &pool, &http).unwrap();
+        let sources = [LoadedSource {
+            id: SourceId(7),
+            name: "One".into(),
+            language: "en".into(),
+            configurable: false,
+            latest: true,
+        }];
+        let install = |repo: i64, version: i64| {
+            let from = dir.path().join("classes.jar");
+            fs::write(&from, format!("version {version}")).unwrap();
+            let hash = x.keep_jar(&from, None).unwrap();
+            x.activate(RepoId(repo), &offer(version), hash, "one.One", &sources)
+        };
+        let now = || {
+            let one = x.installed().unwrap().remove(0);
+            (one.version, one.previous.map(|p| p.version))
+        };
+        install(1, 1).unwrap();
+        assert_eq!(now(), (1, None));
+        install(1, 2).unwrap();
+        assert_eq!(now(), (2, Some(1)));
+        // Again, as after a repair, and once more with a version to go back to.
+        install(1, 2).unwrap();
+        assert_eq!(now(), (2, Some(1)));
+        install(1, 3).unwrap();
+        assert_eq!(now(), (3, Some(2)));
+        for (repo, version) in [(1, 2), (2, 4)] {
+            let e = install(repo, version).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::Conflict, "{e:#}");
+        }
+        assert_eq!(now(), (3, Some(2)));
+    }
 }

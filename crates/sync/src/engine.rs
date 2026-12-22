@@ -784,6 +784,14 @@ mod tests {
         assert_eq!(
             number(
                 &b.db,
+                "SELECT count(*) FROM manga_fts WHERE manga_fts MATCH 'alias:altro'"
+            ),
+            1,
+            "found by its other title too"
+        );
+        assert_eq!(
+            number(
+                &b.db,
                 "SELECT count(*) FROM manga WHERE url='/c' AND NOT favorite"
             ),
             1
