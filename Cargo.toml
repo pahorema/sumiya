@@ -24,8 +24,10 @@ serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
 thiserror = "=2.0.21"
 sha2 = "=0.11.3"
-reqwest = { version = "=0.13.5", default-features = false, features = ["native-tls", "stream"] }
-tokio = { version = "=1.55.0", features = ["net","rt-multi-thread", "macros", "process", "time", "fs", "sync", "io-util"] }
+# Each crate adds the encryption for its system: that of Windows, or one of its own on
+# Linux, where every distribution has another version of OpenSSL.
+reqwest = { version = "=0.13.5", default-features = false, features = ["stream"] }
+tokio = { version = "=1.55.0", features = ["net","rt-multi-thread", "macros", "process", "signal", "time", "fs", "sync", "io-util"] }
 image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 zip = { version = "=9.10.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 tracing = "=0.1.45"
@@ -46,6 +48,8 @@ windows-registry = "=0.6.1"
 time = { version = "=0.3.55", features = ["local-offset"] }
 rune = { git = "https://github.com/anomalyco/rune", rev = "b1de20d20882d32aeaf7be6b646fb0d399c9e357", default-features = false }
 rune-kit-core = { git = "https://github.com/anomalyco/rune", rev = "b1de20d20882d32aeaf7be6b646fb0d399c9e357", default-features = false }
+rune-dbus = { git = "https://github.com/anomalyco/rune", rev = "b1de20d20882d32aeaf7be6b646fb0d399c9e357" }
+rustix = "=1.1.6"
 ort = { version = "=2.0.0-rc.15", default-features = false }
 
 sumiya-ai = { path = "crates/ai" }
@@ -63,13 +67,15 @@ sumiya-inference = { path = "crates/inference" }
 sumiya-jvm = { path = "crates/jvm-bridge" }
 sumiya-library = { path = "crates/library" }
 sumiya-metadata = { path = "crates/metadata" }
-sumiya-platform = { path = "crates/platform-windows" }
+sumiya-platform = { path = "crates/platform" }
 sumiya-reader = { path = "crates/reader" }
 sumiya-renderer = { path = "crates/renderer" }
 sumiya-services = { path = "crates/services" }
 sumiya-sync = { path = "crates/sync" }
 sumiya-tracking = { path = "crates/tracking" }
+sumiya-thumbnails = { path = "crates/thumbnails" }
 sumiya-ui = { path = "crates/ui" }
+sumiya-webview = { path = "crates/webview" }
 ext-repo = { path = "crates/ext-repo" }
 
 [profile.dev]

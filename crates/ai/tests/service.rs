@@ -48,8 +48,12 @@ fn service(app: &App, installed: bool) -> TextService {
         app.database().clone(),
         app.paths(),
         common::libraries(),
-    )
-    .unwrap();
+    );
+    // A build server has no card. What is said about the parts is the same.
+    let engine = match engine {
+        Err(_) if !installed => None,
+        engine => Some(engine.unwrap()),
+    };
     let place = if installed {
         common::runtime()
     } else {
@@ -63,7 +67,7 @@ fn service(app: &App, installed: bool) -> TextService {
         app.exec().clone(),
         app.database().clone(),
         app.paths(),
-        Some(engine),
+        engine,
         current,
         located(&place),
     );
@@ -72,6 +76,9 @@ fn service(app: &App, installed: bool) -> TextService {
 
 #[test]
 fn without_the_parts_there_is_a_clear_answer() {
+    if !common::has_font("YuGothB.ttc") {
+        return println!("no Japanese font to draw a page with");
+    }
     let folder = tempfile::tempdir().unwrap();
     let app = application(folder.path());
     let service = service(&app, false);

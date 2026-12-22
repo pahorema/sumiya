@@ -15,15 +15,26 @@ use sumiya_ui::{At, Reading, Route, Start};
 /// Flags of Rune's own tooling: they draw a screen to a file and exit.
 const HEADLESS: [&str; 5] = ["--snap", "--tree", "--script", "--video", "--trace"];
 
+/// Workers that nobody looks at.
+const HIDDEN: [&str; 3] = ["--jvm", "--webview", "--thumbnail"];
+
 fn main() -> ExitCode {
+    sumiya_platform::prepare();
     let args: Vec<String> = std::env::args_os()
         .skip(1)
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
     let result = match args.first().map(String::as_str) {
+        // A file manager asks for the cover of a comic. On Windows a library does this.
+        #[cfg(not(windows))]
+        Some("--thumbnail") => {
+            sumiya_thumbnails::thumbnail(&std::env::args_os().skip(2).collect::<Vec<_>>())
+        }
         // Hidden: the application starts itself again to keep extensions apart.
         Some("--jvm") => sumiya_services::jvm_worker(),
-        Some("--webview") => sumiya_services::webview_worker(),
+        // The window of a manual check of a site. Elsewhere it is a program of its own.
+        #[cfg(windows)]
+        Some("--webview") => sumiya_webview::run(),
         Some(command) if sumiya_cli::is_command(command) => return sumiya_cli::run(&args),
         _ => window(&args),
     };
@@ -39,8 +50,8 @@ fn main() -> ExitCode {
 
 /// Without a window yet, the only way to say that something went wrong.
 fn tell(e: &Error) {
-    let hidden = std::env::args()
-        .any(|a| a == "--jvm" || a == "--webview" || HEADLESS.contains(&a.as_str()));
+    let hidden =
+        std::env::args().any(|a| HIDDEN.contains(&a.as_str()) || HEADLESS.contains(&a.as_str()));
     if !hidden {
         sumiya_platform::alert(&format!("{}\n\n{e:#}", sumiya_i18n::error(e)));
     }
@@ -55,12 +66,18 @@ fn window(args: &[String]) -> Result<()> {
         return Ok(());
     }
     let root = sumiya_services::locate()?;
+    // Asked before an update moves the file away: on Linux the answer follows it.
+    let program = std::env::current_exe()?;
     if !headless {
         if let Err(e) = sumiya_platform::identify() {
             eprintln!("{e:#}");
         }
         // One process for each profile. A portable copy runs beside the installed one.
-        let profile = sumiya_core::digest(root.to_string_lossy().to_lowercase().as_bytes());
+        let mut folder = root.to_string_lossy().into_owned();
+        if cfg!(windows) {
+            folder = folder.to_lowercase();
+        }
+        let profile = sumiya_core::digest(folder.as_bytes());
         if !sumiya_ui::single_instance(&format!("{APP_ID}.{}", &profile[..12])) {
             return Ok(());
         }
@@ -68,9 +85,7 @@ fn window(args: &[String]) -> Result<()> {
     if !headless && let Some(applied) = sumiya_services::swap_pending()? {
         // The files are the new ones now, but this process still runs from the old.
         eprintln!("{} → {}", applied.from, applied.to);
-        std::process::Command::new(std::env::current_exe()?)
-            .args(args)
-            .spawn()?;
+        std::process::Command::new(program).args(args).spawn()?;
         return Ok(());
     }
     let paths = sumiya_services::profile(root)?;

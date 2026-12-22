@@ -157,7 +157,12 @@ fn files_that_arrive_late_or_broken() {
         a.sync.run(&ctl()).await.unwrap();
         assert_eq!(state(&a.db), state(&b.db));
         // The drive is not there at all.
-        let gone = Computer::new(&exec, r"Z:\non\esiste");
+        let nowhere = if cfg!(windows) {
+            r"Z:\non\esiste"
+        } else {
+            "/run/media/nobody/non/esiste"
+        };
+        let gone = Computer::new(&exec, nowhere);
         let e = gone.sync.run(&ctl()).await.unwrap_err();
         assert_eq!(e.message_key(), "error-sync-folder");
         assert!(

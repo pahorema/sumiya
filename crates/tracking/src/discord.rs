@@ -1,5 +1,5 @@
-//! "Reading…" in Discord, over the pipe its desktop client listens on. A failure here
-//! is never anyone's problem: Discord may be closed, missing or restarting.
+//! "Reading…" in Discord, over the pipe or the socket its desktop client listens on. A
+//! failure here is never anyone's problem: Discord may be closed, missing or restarting.
 use crate::service::SettingsSource;
 use serde::{Deserialize, Serialize};
 use std::{io, time::Duration};
@@ -7,7 +7,6 @@ use sumiya_core::{Event, Settings, Timestamp};
 use sumiya_exec::Exec;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::windows::named_pipe::{ClientOptions, NamedPipeClient},
     sync::watch,
     time::Instant,
 };
@@ -19,7 +18,6 @@ const ICON: &str =
     "https://raw.githubusercontent.com/pahorema/sumiya/main/crates/app/assets/sumiya-256.png";
 /// Reading is not among the activities Discord knows. Watching is the nearest.
 const WATCHING: u8 = 3;
-const PIPE: &str = r"\\.\pipe\discord-ipc-";
 /// Discord takes five changes every twenty seconds and drops the rest.
 const BETWEEN: Duration = Duration::from_secs(5);
 const RETRY: Duration = Duration::from_secs(30);
@@ -142,9 +140,10 @@ pub struct Presence {
 
 impl Presence {
     pub fn start(exec: &Exec, settings: SettingsSource) -> Self {
-        Self::on(exec, settings, PIPE.to_owned())
+        Self::on(exec, settings, line::places())
     }
-    fn on(exec: &Exec, settings: SettingsSource, pipe: String) -> Self {
+    /// `places` are where Discord may listen, each without the number it ends with.
+    fn on(exec: &Exec, settings: SettingsSource, places: Vec<String>) -> Self {
         let (tx, rx) = watch::channel(None);
         let (tell, link) = watch::channel(Link::Quiet);
         let bus = exec.clone();
@@ -156,7 +155,7 @@ impl Presence {
                 }
             };
             tokio::select! {
-                () = serve(rx, &settings, &pipe, &stop, tell) => {}
+                () = serve(rx, &settings, &places, &stop, tell) => {}
                 // `serve` takes the status away before it ends; this is for when
                 // Discord does not answer.
                 () = async { stop.cancelled().await; tokio::time::sleep(Duration::from_millis(800)).await } => {}
@@ -184,11 +183,11 @@ impl Presence {
 async fn serve(
     mut wanted: watch::Receiver<Option<Activity>>,
     settings: &SettingsSource,
-    pipe: &str,
+    places: &[String],
     stop: &sumiya_core::CancellationToken,
     tell: impl Fn(Link),
 ) {
-    let mut line: Option<NamedPipeClient> = None;
+    let mut line: Option<Line> = None;
     let mut failed: Option<Instant> = None;
     let mut shown_text = String::new();
     loop {
@@ -211,7 +210,7 @@ async fn serve(
         if text != shown_text || line.is_none() && shown.is_some() {
             let due = failed.is_none_or(|t| t.elapsed() >= RETRY);
             if line.is_none() && shown.is_some() && due {
-                match connect(pipe, client).await {
+                match connect(places, client).await {
                     Ok(open) => {
                         line = Some(open);
                         failed = None;
@@ -292,10 +291,13 @@ async fn serve(
     }
 }
 
-async fn connect(pipe: &str, client: &str) -> io::Result<NamedPipeClient> {
+async fn connect(places: &[String], client: &str) -> io::Result<Line> {
     let mut last = io::Error::from(io::ErrorKind::NotFound);
-    for n in 0..10 {
-        match ClientOptions::new().open(format!("{pipe}{n}")) {
+    for name in places
+        .iter()
+        .flat_map(|place| (0..10).map(move |n| format!("{place}{n}")))
+    {
+        match line::open(&name).await {
             Ok(mut open) => {
                 let hello = serde_json::to_vec(&Hello {
                     v: 1,
@@ -314,7 +316,7 @@ async fn connect(pipe: &str, client: &str) -> io::Result<NamedPipeClient> {
 /// Waits until Discord says something without being asked, for hours if need be, and
 /// returns the first bytes of it. An error means that it is gone. The wait can be given up
 /// at any moment: whoever gets the bytes has to read the rest.
-async fn stir(line: Option<&NamedPipeClient>) -> io::Result<([u8; 8], usize)> {
+async fn stir(line: Option<&Line>) -> io::Result<([u8; 8], usize)> {
     let Some(open) = line else {
         return std::future::pending().await;
     };
@@ -331,7 +333,7 @@ async fn stir(line: Option<&NamedPipeClient>) -> io::Result<([u8; 8], usize)> {
     }
 }
 /// Reads the rest of what [`stir`] found. Only a farewell matters, and a question.
-async fn heed(open: &mut NamedPipeClient, mut head: [u8; 8], got: usize) -> io::Result<()> {
+async fn heed(open: &mut Line, mut head: [u8; 8], got: usize) -> io::Result<()> {
     let rest = tokio::time::timeout(ANSWER, open.read_exact(&mut head[got..]));
     rest.await??;
     match body(open, head).await? {
@@ -341,7 +343,7 @@ async fn heed(open: &mut NamedPipeClient, mut head: [u8; 8], got: usize) -> io::
     }
 }
 /// Whether Discord took it.
-async fn set(open: &mut NamedPipeClient, activity: Option<Shown<'_>>) -> io::Result<bool> {
+async fn set(open: &mut Line, activity: Option<Shown<'_>>) -> io::Result<bool> {
     let nonce = crate::oauth::random_text().map_err(io::Error::other)?;
     let command = serde_json::to_vec(&Command {
         cmd: "SET_ACTIVITY",
@@ -359,7 +361,7 @@ async fn set(open: &mut NamedPipeClient, activity: Option<Shown<'_>>) -> io::Res
     }
     Ok(taken)
 }
-async fn send(open: &mut NamedPipeClient, kind: u32, body: &[u8]) -> io::Result<()> {
+async fn send(open: &mut Line, kind: u32, body: &[u8]) -> io::Result<()> {
     let mut frame = Vec::with_capacity(body.len() + 8);
     frame.extend_from_slice(&kind.to_le_bytes());
     frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
@@ -367,13 +369,13 @@ async fn send(open: &mut NamedPipeClient, kind: u32, body: &[u8]) -> io::Result<
     tokio::time::timeout(ANSWER, open.write_all(&frame)).await?
 }
 /// The next frame, whatever it is.
-async fn hear(open: &mut NamedPipeClient) -> io::Result<(u32, Vec<u8>)> {
+async fn hear(open: &mut Line) -> io::Result<(u32, Vec<u8>)> {
     let mut head = [0u8; 8];
     tokio::time::timeout(ANSWER, open.read_exact(&mut head)).await??;
     body(open, head).await
 }
 /// What follows the first eight bytes of a frame.
-async fn body(open: &mut NamedPipeClient, head: [u8; 8]) -> io::Result<(u32, Vec<u8>)> {
+async fn body(open: &mut Line, head: [u8; 8]) -> io::Result<(u32, Vec<u8>)> {
     let kind = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
     let size = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
     if size > MAX_FRAME {
@@ -384,7 +386,7 @@ async fn body(open: &mut NamedPipeClient, head: [u8; 8]) -> io::Result<(u32, Vec
     Ok((kind, body))
 }
 /// The answer to a command.
-async fn receive(open: &mut NamedPipeClient) -> io::Result<Reply> {
+async fn receive(open: &mut Line) -> io::Result<Reply> {
     loop {
         match hear(open).await? {
             (FRAME, body) => return Ok(serde_json::from_slice(&body)?),
@@ -395,14 +397,98 @@ async fn receive(open: &mut NamedPipeClient) -> io::Result<Reply> {
     }
 }
 
+/// The named pipe of Windows.
+#[cfg(windows)]
+mod line {
+    use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
+
+    pub type Line = NamedPipeClient;
+    pub fn places() -> Vec<String> {
+        vec![r"\\.\pipe\discord-ipc-".to_owned()]
+    }
+    pub async fn open(name: &str) -> std::io::Result<Line> {
+        ClientOptions::new().open(name)
+    }
+}
+/// The socket of everyone else.
+#[cfg(not(windows))]
+mod line {
+    use std::{io, path::PathBuf};
+    use tokio::net::UnixStream;
+
+    pub type Line = UnixStream;
+    /// In the folder of the session, or where a Flatpak or a Snap sees that folder.
+    pub fn places() -> Vec<String> {
+        const INSIDE: [&str; 5] = [
+            "",
+            "app/com.discordapp.Discord",
+            "app/com.discordapp.DiscordCanary",
+            "app/dev.vencord.Vesktop",
+            "snap.discord",
+        ];
+        ["XDG_RUNTIME_DIR", "TMPDIR"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .map(PathBuf::from)
+            .chain([PathBuf::from("/tmp")])
+            .flat_map(|folder| INSIDE.map(|inside| folder.join(inside).join("discord-ipc-")))
+            .filter_map(|place| place.into_os_string().into_string().ok())
+            .collect()
+    }
+    pub async fn open(name: &str) -> io::Result<Line> {
+        UnixStream::connect(name).await.map_err(|e| match e.kind() {
+            // Left behind by a Discord that ended.
+            io::ErrorKind::ConnectionRefused => io::ErrorKind::NotFound.into(),
+            _ => e,
+        })
+    }
+}
+use line::Line;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
     use sumiya_exec::ExecConfig;
-    use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 
-    async fn frame(server: &mut NamedPipeServer) -> (u32, serde_json::Value) {
+    #[cfg(windows)]
+    mod discord {
+        use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+        pub type Server = NamedPipeServer;
+        pub struct Place(String);
+        pub fn place() -> (Place, String) {
+            let name = format!(r"\\.\pipe\sumiya-test-{}-", std::process::id());
+            (Place(format!("{name}0")), name)
+        }
+        /// Listens at once; the answer comes when somebody connects.
+        pub fn listen(place: &Place) -> impl Future<Output = Server> + use<> {
+            let server = ServerOptions::new().create(&place.0).unwrap();
+            async move {
+                server.connect().await.unwrap();
+                server
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    mod discord {
+        use tokio::net::{UnixListener, UnixStream};
+        pub type Server = UnixStream;
+        pub struct Place(tempfile::TempDir);
+        pub fn place() -> (Place, String) {
+            let folder = tempfile::tempdir().unwrap();
+            let name = folder.path().join("discord-ipc-");
+            (Place(folder), name.into_os_string().into_string().unwrap())
+        }
+        pub fn listen(place: &Place) -> impl Future<Output = Server> + use<> {
+            let path = place.0.path().join("discord-ipc-0");
+            let _ = std::fs::remove_file(&path);
+            let listener = UnixListener::bind(path).unwrap();
+            async move { listener.accept().await.unwrap().0 }
+        }
+    }
+    use discord::Server;
+
+    async fn frame(server: &mut Server) -> (u32, serde_json::Value) {
         let mut head = [0u8; 8];
         server.read_exact(&mut head).await.unwrap();
         let size = u32::from_le_bytes(head[4..].try_into().unwrap());
@@ -413,7 +499,7 @@ mod tests {
             serde_json::from_slice(&body).unwrap(),
         )
     }
-    async fn answer(server: &mut NamedPipeServer, body: &str) {
+    async fn answer(server: &mut Server, body: &str) {
         let mut out = FRAME.to_le_bytes().to_vec();
         out.extend((body.len() as u32).to_le_bytes());
         out.extend(body.as_bytes());
@@ -466,13 +552,13 @@ mod tests {
         let settings = Arc::new(Mutex::new(Arc::new(start)));
         let shared = settings.clone();
         let source: SettingsSource = Arc::new(move || shared.lock().unwrap().clone());
-        let pipe = format!(r"\\.\pipe\sumiya-test-{}-", std::process::id());
+        let (place, name) = discord::place();
         exec.block_on(async {
-            let mut server = ServerOptions::new().create(format!("{pipe}0")).unwrap();
-            let presence = Presence::on(&exec, source, pipe.clone());
+            let waiting = discord::listen(&place);
+            let presence = Presence::on(&exec, source, vec![name]);
             presence.show(Some(reading()));
             let talk = async {
-                server.connect().await.unwrap();
+                let mut server = waiting.await;
                 let (kind, hello) = frame(&mut server).await;
                 assert_eq!((kind, hello["client_id"].as_str()), (HANDSHAKE, Some("42")));
                 answer(&mut server, r#"{"cmd":"DISPATCH","evt":"READY"}"#).await;
@@ -495,9 +581,9 @@ mod tests {
                 assert_eq!(frame(&mut server).await.0, PONG);
                 assert_eq!(presence.link(), Link::Shown);
                 // Discord is closed and opened again: the status comes back on its own.
-                let next = ServerOptions::new().create(format!("{pipe}0")).unwrap();
-                drop(std::mem::replace(&mut server, next));
-                server.connect().await.unwrap();
+                let next = discord::listen(&place);
+                drop(server);
+                let mut server = next.await;
                 assert_eq!(frame(&mut server).await.0, HANDSHAKE);
                 answer(&mut server, r#"{"cmd":"DISPATCH","evt":"READY"}"#).await;
                 let (_, again) = frame(&mut server).await;
@@ -536,7 +622,11 @@ mod tests {
         let presence = Presence::on(
             &exec,
             Arc::new(move || s.clone()),
-            r"\\.\pipe\sumiya-nobody-".to_owned(),
+            vec![if cfg!(windows) {
+                r"\\.\pipe\sumiya-nobody-".to_owned()
+            } else {
+                "/nonexistent/sumiya-nobody-".to_owned()
+            }],
         );
         for _ in 0..100 {
             presence.show(Some(reading()));

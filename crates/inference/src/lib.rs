@@ -17,6 +17,7 @@ mod models;
 mod network;
 mod onnx;
 mod plan;
+mod precision;
 mod profiles;
 mod sessions;
 mod store;
@@ -47,6 +48,8 @@ pub struct GpuInfo {
     /// What this process may still take, considering every other program.
     pub vram_free: u64,
     pub driver: String,
+    /// Libraries made for CUDA can work with it: a card of NVIDIA with NVIDIA's driver.
+    pub cuda: bool,
     /// CUDA compute capability, on NVIDIA cards.
     pub compute: Option<(u32, u32)>,
 }

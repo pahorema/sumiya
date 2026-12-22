@@ -114,11 +114,6 @@ struct Inner {
 pub fn jvm_worker() -> Result<()> {
     sumiya_jvm::worker_main()
 }
-/// The window of a manual check of a site, started the same way with `--webview`. Needs
-/// the main thread.
-pub fn webview_worker() -> Result<()> {
-    sumiya_extensions::webview::run()
-}
 
 /// Decode a picture that comes with the application.
 pub fn decode_picture(bytes: &[u8]) -> Result<sumiya_core::Picture> {
@@ -127,11 +122,28 @@ pub fn decode_picture(bytes: &[u8]) -> Result<sumiya_core::Picture> {
 
 /// The files of the profile in use below a folder of data.
 pub fn profile(base: PathBuf) -> Result<Paths> {
+    // What somebody reads, and the cookies of their sites, are for them alone. On Windows
+    // the folder of the account already is.
+    #[cfg(unix)]
+    if !base.exists() {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&base)?;
+    }
     let profiles = Profiles::new(&base);
     profiles.paths(&profiles.current()?)
 }
+/// The program with a window, beside whichever one is running: what the system has to start
+/// for a file or a link. Never the path of the running file itself, which on Linux follows a
+/// file that an update has put aside.
+pub fn program() -> Result<PathBuf> {
+    let name = format!("sumiya{}", std::env::consts::EXE_SUFFIX);
+    Ok(std::env::current_exe()?.with_file_name(name))
+}
 /// Where the profile is. `MANGA_DATA` wins, then a `portable.flag` beside the
-/// executable, then the folder of the Windows account.
+/// executable, then the folder of the account.
 pub fn locate() -> Result<PathBuf> {
     if let Some(chosen) = std::env::var_os("MANGA_DATA") {
         return Ok(std::path::absolute(chosen)?);
@@ -140,8 +152,19 @@ pub fn locate() -> Result<PathBuf> {
     if flag.is_file() {
         return Ok(flag.with_file_name("data"));
     }
-    let local = std::env::var_os("LOCALAPPDATA").or_kind(ErrorKind::NotFound, "LOCALAPPDATA")?;
-    Ok(PathBuf::from(local).join("MangaReader"))
+    if cfg!(windows) {
+        let local =
+            std::env::var_os("LOCALAPPDATA").or_kind(ErrorKind::NotFound, "LOCALAPPDATA")?;
+        return Ok(PathBuf::from(local).join("MangaReader"));
+    }
+    let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
+    let data = match data.filter(|folder| folder.is_absolute()) {
+        Some(data) => data,
+        None => std::env::home_dir()
+            .or_kind(ErrorKind::NotFound, "HOME")?
+            .join(".local/share"),
+    };
+    Ok(data.join("sumiya"))
 }
 
 fn machine_memory() -> MachineMemory {

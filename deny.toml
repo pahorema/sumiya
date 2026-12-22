@@ -1,5 +1,5 @@
 [graph]
-targets = ["x86_64-pc-windows-msvc"]
+targets = ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
 
 [licenses]
 allow = [
@@ -7,6 +7,12 @@ allow = [
     "BSD-3-Clause", "ISC", "0BSD", "Unicode-3.0", "OFL-1.1", "CC0-1.0", "Zlib", "Unlicense"
 ]
 private = { ignore = true }
+# Both come with the window for sites on Linux. The first is unmodified and its source is
+# public; the second only takes part in the build.
+exceptions = [
+    { name = "option-ext", allow = ["MPL-2.0"] },
+    { name = "target-lexicon", allow = ["Apache-2.0 WITH LLVM-exception"] },
+]
 
 [sources]
 unknown-registry = "deny"

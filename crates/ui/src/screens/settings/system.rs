@@ -1,11 +1,13 @@
-//! What is asked of Windows and of the disk: notifications, Explorer, energy, caches, and
-//! what can be forgotten.
+//! What is asked of the system and of the disk: notifications, the file manager, energy,
+//! caches, and what can be forgotten.
 use super::{SettingsScreen, heading, line, screen};
 use crate::{Ui, kit::*, overlay::Question, screens::Ctx};
 use std::path::PathBuf;
 use sumiya_core::{Ctl, NoticeLevel, Priority, Result};
 use sumiya_i18n::{bytes, percent, t, t_args};
-use sumiya_platform::{APP_ID, FileLabels, Launch, Registered, Shell, Toast, ToastStatus, Toaster};
+use sumiya_platform::{
+    APP_ID, FileLabels, Launch, Registered, SettingsPage, Shell, Toast, ToastStatus, Toaster,
+};
 use sumiya_services::{CacheKind, CacheUse};
 use sumiya_tracking::DiscordLink;
 
@@ -26,13 +28,21 @@ pub struct System {
     busy: bool,
 }
 
-/// The program without a console, beside whichever one is running.
 fn program() -> Result<PathBuf> {
-    let here = std::env::current_exe()?;
-    let quiet = here.with_file_name("sumiya.exe");
-    Ok(if quiet.is_file() { quiet } else { here })
+    let path = sumiya_services::program()?;
+    // Under another name, somebody renamed it.
+    Ok(if path.is_file() {
+        path
+    } else {
+        std::env::current_exe()?
+    })
 }
+/// What draws the covers in the file manager: a library Explorer loads, or on Linux the
+/// program itself.
 fn cover_library() -> Result<Option<PathBuf>> {
+    if !cfg!(windows) {
+        return program().map(Some);
+    }
     let path = program()?.with_file_name("sumiya_thumbnails.dll");
     Ok(path.is_file().then_some(path))
 }
@@ -107,6 +117,7 @@ pub fn introduce(ui: &Ui, done: impl FnOnce(&mut Ui) + Send + 'static) {
         .await
     };
     ui.act(work, |ui, (), _| {
+        ui.refresh_jump_list();
         done(ui);
         screen(ui, |s, ui| {
             let ctx = s.ctx.clone();
@@ -136,7 +147,7 @@ pub fn blocked(s: &SettingsScreen) -> El {
         t(key),
         Some(
             button("toasts-windows", t("notify-open-windows-settings"))
-                .on(|ui, tx| windows_settings(ui, tx, "ms-settings:notifications")),
+                .on(|ui, tx| system_settings(ui, tx, SettingsPage::Notifications)),
         ),
     ))
 }
@@ -166,9 +177,17 @@ pub fn toasts(s: &SettingsScreen, ui: &Ui) -> El {
             }),
     )
 }
-fn windows_settings(ui: &mut Ui, tx: &mut Tx, page: &str) {
-    if let Err(e) = tx.open_url(page) {
-        tracing::warn!("{page}: {e:?}");
+#[cfg_attr(not(windows), expect(unused_variables))]
+fn system_settings(ui: &mut Ui, tx: &mut Tx, page: SettingsPage) {
+    #[cfg(windows)]
+    let opened = tx.open_url(match page {
+        SettingsPage::Notifications => "ms-settings:notifications",
+        SettingsPage::Programs => "ms-settings:defaultapps",
+    });
+    #[cfg(not(windows))]
+    let opened = sumiya_platform::open_settings(page);
+    if let Err(e) = opened {
+        tracing::warn!("{page:?}: {e:?}");
         ui.overlays()
             .toast(NoticeLevel::Error, t("error-permission").into_owned());
     }
@@ -270,6 +289,7 @@ fn tie(ui: &mut Ui, what: Tie, on: bool) {
         .await
     };
     ui.act(work, |ui, (done, now), _| {
+        ui.refresh_jump_list();
         screen(ui, |s, _| {
             (s.system.shell, s.system.busy) = (Some(now), false)
         });
@@ -285,7 +305,7 @@ pub fn shell(s: &SettingsScreen, _: &Ui) -> El {
             button("default-apps", t("explorer-default-apps"))
                 .quiet()
                 .glyph(&icons::OPEN)
-                .on(|ui, tx| windows_settings(ui, tx, "ms-settings:defaultapps")),
+                .on(|ui, tx| system_settings(ui, tx, SettingsPage::Programs)),
         ),
     ));
     let Some(now) = &s.system.shell else {

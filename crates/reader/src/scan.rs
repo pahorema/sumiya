@@ -11,7 +11,7 @@ use crate::{
 };
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    path::{Path, PathBuf},
+    path::{MAIN_SEPARATOR, Path, PathBuf},
     sync::{
         Mutex,
         atomic::{AtomicU32, AtomicUsize, Ordering},
@@ -218,7 +218,7 @@ pub fn scan(
         .collect();
     let under = |path: &str, folder: &Path| {
         path.strip_prefix(&path_key(folder))
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('\\'))
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(MAIN_SEPARATOR))
     };
     report.missing = known
         .by_path
@@ -415,6 +415,8 @@ fn group(books: Vec<ScannedBook>, root: &Path) -> Vec<ScannedSeries> {
             .push(book);
     }
     let mut out: Vec<ScannedSeries> = series.into_values().collect();
+    // In the order people expect, also where two cases make two paths.
+    out.sort_by_cached_key(|series| series.path.to_string_lossy().to_lowercase());
     for series in &mut out {
         series.books.sort_by(|a, b| {
             let place =

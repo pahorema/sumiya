@@ -215,7 +215,7 @@ pub(crate) enum Command {
         /// saver, speed, quality or maximum.
         #[arg(long)]
         profile: Option<String>,
-        /// auto, rtx, cuda or directml.
+        /// auto, rtx, cuda, directml or webgpu.
         #[arg(long)]
         ep: Option<String>,
     },

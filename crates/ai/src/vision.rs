@@ -4,10 +4,17 @@ use std::path::{Path, PathBuf};
 use sumiya_core::{ContentHash, Ctl, Provider, Result};
 use sumiya_inference::{Engine, Network, NetworkOptions};
 
+/// What runs on any card: the one of Windows, and the one of everybody else.
+pub const GENERAL: Provider = if cfg!(windows) {
+    Provider::Directml
+} else {
+    Provider::Webgpu
+};
+
 /// Open a network whose open dimensions get these values, in the order the file names
 /// them. DirectML comes first: on the card in docs/BENCHMARKS.md it opens these
 /// networks in seconds, where TensorRT-RTX compiles for up to a minute, and runs them
-/// as fast.
+/// as fast. On Linux WebGPU stands in its place, for the same reason.
 pub async fn open(
     engine: &Engine,
     file: &Path,
@@ -19,13 +26,13 @@ pub async fn open(
             .iter()
             .map(|(name, n)| ((*name).to_owned(), *n))
             .collect(),
-        provider: Provider::Directml,
+        provider: GENERAL,
     };
-    if engine.available()?.contains(&Provider::Directml) {
+    if engine.available()?.contains(&GENERAL) {
         match Network::open(engine, file, &options, ctl).await {
             Ok(network) => return Ok(network),
             Err(e) if e.is_cancelled() => return Err(e),
-            Err(e) => tracing::warn!(file = %file.display(), "DirectML: {e:#}"),
+            Err(e) => tracing::warn!(file = %file.display(), "{GENERAL}: {e:#}"),
         }
     }
     options.provider = Provider::Auto;

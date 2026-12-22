@@ -12,7 +12,7 @@ use sumiya_core::{
     ErrorKind, Feed, Field, FieldControl, FieldValue, PageArrival, Priority, SourceChapter,
     SourceManga,
 };
-use sumiya_jvm::{Artifact, Isolation, Pool, WorkerState, retry_after};
+use sumiya_jvm::{Artifact, Candidate, Isolation, Pool, WorkerState, retry_after};
 
 fn search(query: &str) -> Feed {
     Feed::Search {
@@ -122,11 +122,7 @@ fn one_process_keeps_its_state_and_its_distance() {
     });
     let id = process(&pool);
     assert!(exec.shutdown(Duration::from_secs(10)));
-    let left = Command::new("tasklist")
-        .args(["/FI", &format!("PID eq {id}"), "/NH"])
-        .output()
-        .unwrap();
-    assert!(!String::from_utf8_lossy(&left.stdout).contains("jvm-worker"));
+    assert!(!common::is_alive(id));
     let exec = common::exec();
     let later = common::pool(&exec, dir.path(), Isolation::Container);
     exec.block_on(later.forget_containers()).unwrap();
@@ -252,14 +248,7 @@ fn stopping_and_losing_a_process() {
             }
         });
         tokio::time::sleep(Duration::from_millis(300)).await;
-        assert!(
-            Command::new("taskkill")
-                .args(["/F", "/PID", &id.to_string()])
-                .output()
-                .unwrap()
-                .status
-                .success()
-        );
+        common::end(id);
         assert_eq!(ask.await.unwrap().unwrap_err().kind(), ErrorKind::Timeout);
         assert_ne!(process(&pool), id);
         let status = pool.status();
@@ -373,7 +362,7 @@ fn pages_arrive_as_files() {
             .await
             .unwrap_err();
         assert_eq!(e.kind(), ErrorKind::Network);
-        // The same address, from a container: Windows does not let it through.
+        // The same address, from a container: the system does not let it through.
         pool.retire(&at.package).await;
         let shut = Artifact {
             this_computer: false,
@@ -427,8 +416,11 @@ fn shared_folders_and_altered_files() {
             "Call 1"
         );
 
-        // Nobody can change the file of a running extension; a changed one does not start.
-        assert!(std::fs::write(&at.jar, b"other").is_err());
+        // On Windows nobody can change the file of a running extension. A changed one does not
+        // start, on any system.
+        if cfg!(windows) {
+            assert!(std::fs::write(&at.jar, b"other").is_err());
+        }
         mine.retire(&at.package).await;
         let mut bytes = std::fs::read(&at.jar).unwrap();
         *bytes.last_mut().unwrap() ^= 1;
@@ -515,8 +507,64 @@ fn room_for_few_processes() {
     assert!(Path::new(dir.path()).exists());
 }
 
+/// The way of a package that comes as Android code only: nothing of it runs, and what reads
+/// it is confined too.
+#[test]
+#[ignore = "needs the Java runtime in runtime/"]
+fn packages_are_checked_and_converted() {
+    let dir = tempfile::tempdir().unwrap();
+    let exec = exec();
+    let pool = pool(&exec, dir.path(), Isolation::Container);
+    let stage = pool.staging().unwrap();
+    let (apk, key) = common::package(stage.path(), "fixture.small", 7);
+    let candidate = Candidate {
+        package: "fixture.small".into(),
+        version: 7,
+        key,
+        apk,
+        jar: None,
+    };
+    exec.block_on(async {
+        let found = pool.verify(&candidate, &now()).await.unwrap();
+        assert!(found.converted);
+        assert_eq!(found.classes, "fixture.Small");
+        let jar = std::fs::File::open(&found.jar).unwrap();
+        let mut jar = zip::ZipArchive::new(jar).unwrap();
+        assert!(jar.by_name("fixture/Small.class").unwrap().size() > 100);
+
+        let refused = async |candidate: Candidate| {
+            let e = pool.verify(&candidate, &now()).await.unwrap_err();
+            let kinds = [ErrorKind::Integrity, ErrorKind::Corrupt];
+            assert!(kinds.contains(&e.kind()), "{e:#}");
+        };
+        refused(Candidate {
+            version: 8,
+            ..candidate.clone()
+        })
+        .await;
+        refused(Candidate {
+            key: "00".repeat(32),
+            ..candidate.clone()
+        })
+        .await;
+        let mut bytes = std::fs::read(&candidate.apk).unwrap();
+        bytes[60] ^= 1;
+        std::fs::write(&candidate.apk, bytes).unwrap();
+        refused(candidate).await;
+    });
+    exec.block_on(pool.forget_containers()).unwrap();
+    assert!(exec.shutdown(Duration::from_secs(10)));
+}
+
 /// Stop all threads of a process without ending it.
 fn freeze(id: u32) {
+    if !cfg!(windows) {
+        let done = Command::new("kill")
+            .args(["-STOP", &id.to_string()])
+            .status();
+        assert!(done.unwrap().success());
+        return;
+    }
     let script = format!(
         "Add-Type -Namespace W -Name N -MemberDefinition '[DllImport(\"ntdll.dll\")] public static extern int NtSuspendProcess(System.IntPtr p);'; [W.N]::NtSuspendProcess((Get-Process -Id {id}).Handle)"
     );

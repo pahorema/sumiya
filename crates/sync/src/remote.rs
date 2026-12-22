@@ -452,7 +452,11 @@ mod tests {
     #[test]
     fn targets() {
         assert!(matches!(
-            Target::parse(r"C:\Users\x\OneDrive"),
+            Target::parse(if cfg!(windows) {
+                r"C:\Users\x\OneDrive"
+            } else {
+                "/home/x/Nextcloud"
+            }),
             Ok(Target::Folder(_))
         ));
         let Target::WebDav(url) = Target::parse("https://cloud.example/dav/me?x#y").unwrap() else {

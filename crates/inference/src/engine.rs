@@ -14,7 +14,10 @@
 //!   cannot be copied, and the CUDA provider ends the process.
 //! - The kernel cache of TensorRT-RTX alone: it does not hold the graph, so opening
 //!   still takes seconds. Together with the compiled graph it takes half a second.
-use crate::gpu::{Gpu, Vendor, driver_number};
+use crate::{
+    gpu::{Gpu, driver_number},
+    precision,
+};
 use ort::{
     compiler::ModelCompiler,
     environment::Environment,
@@ -24,7 +27,10 @@ use ort::{
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
     time::UNIX_EPOCH,
 };
 use sumiya_cache::DiskCache;
@@ -45,6 +51,8 @@ pub struct OrtRuntime {
     /// Folder of the cuDNN libraries, which the CUDA provider needs.
     pub cudnn_dir: Option<PathBuf>,
     pub directml: Option<DirectMl>,
+    /// Folder of the WebGPU provider, for every card with Vulkan.
+    pub webgpu_dir: Option<PathBuf>,
 }
 /// The build of ONNX Runtime with DirectML inside. It can host the NVIDIA providers as
 /// well, so where it is present it is the one that gets loaded, and one provider can
@@ -61,6 +69,34 @@ impl OrtRuntime {
             Provider::Rtx => self.rtx_dir.is_some(),
             Provider::Cuda => self.cuda_dir.is_some() && self.cudnn_dir.is_some(),
             Provider::Directml => self.directml.is_some(),
+            Provider::Webgpu => self.webgpu_dir.is_some(),
+        }
+    }
+    /// The layout `xtask setup` makes, for tests and examples.
+    #[doc(hidden)]
+    pub fn in_folder(root: &Path) -> Self {
+        let there = |name: &str| Some(root.join(name)).filter(|path| path.exists());
+        if cfg!(windows) {
+            Self {
+                ort_dll: there("onnxruntime-win-x64-1.31.1/lib/onnxruntime.dll"),
+                rtx_dir: there("TensorRT-RTX-EP-ABI-v0.5.1-cu13"),
+                cuda_dir: there("cuda"),
+                cudnn_dir: there("cudnn-windows-x86_64-9.15.1.9_cuda13-archive/bin"),
+                directml: there("dml/onnxruntime.dll").map(|ort_dll| DirectMl {
+                    ort_dll,
+                    directml_dll: root.join("dml/DirectML.dll"),
+                }),
+                webgpu_dir: None,
+            }
+        } else {
+            Self {
+                ort_dll: there("onnxruntime/libonnxruntime.so.1"),
+                rtx_dir: there("tensorrt-rtx"),
+                cuda_dir: there("cuda"),
+                cudnn_dir: there("cudnn"),
+                directml: None,
+                webgpu_dir: there("webgpu"),
+            }
         }
     }
     /// ONNX Runtime looks for relative paths beside its own library.
@@ -75,6 +111,7 @@ impl OrtRuntime {
             &mut self.rtx_dir,
             &mut self.cuda_dir,
             &mut self.cudnn_dir,
+            &mut self.webgpu_dir,
         ]
         .into_iter()
         .flatten()
@@ -92,10 +129,16 @@ impl OrtRuntime {
 
 /// In the order they are tried when nothing has been measured. On the card used for
 /// docs/BENCHMARKS.md DirectML opens and runs these networks faster than CUDA.
-pub(crate) const PROVIDERS: [Provider; 3] = [Provider::Rtx, Provider::Directml, Provider::Cuda];
+/// WebGPU is what every card on Linux has, and DirectML is not there.
+pub(crate) const PROVIDERS: [Provider; 4] = [
+    Provider::Rtx,
+    Provider::Directml,
+    Provider::Webgpu,
+    Provider::Cuda,
+];
 
 /// The oldest driver and the oldest cards TensorRT-RTX 0.5 accepts.
-const RTX_DRIVER: (u32, u32) = (580, 88);
+const RTX_DRIVER: (u32, u32) = if cfg!(windows) { (580, 88) } else { (580, 65) };
 const RTX_COMPUTE: (u32, u32) = (8, 6);
 
 /// ONNX Runtime allows one environment per process and cannot be unloaded.
@@ -129,6 +172,8 @@ pub(crate) struct SessionSpec {
 pub(crate) struct Loader {
     runtime: Mutex<OrtRuntime>,
     pub gpu: Gpu,
+    /// The card calculates with 16 bits. Tests turn it off.
+    pub halves: AtomicBool,
     /// Graphs already compiled for this card by TensorRT-RTX.
     compiled: DiskCache,
     kernels: PathBuf,
@@ -136,7 +181,8 @@ pub(crate) struct Loader {
 }
 /// A compiled graph contains the weights, so it is about as large as its network.
 const COMPILED_LIMIT: u64 = 3 << 30;
-/// Larger networks are opened from their own file: a second copy costs too much disk.
+/// Larger networks are opened from their own file: a second copy costs too much, on the disk
+/// or in memory.
 const COMPILED_MODEL_LIMIT: u64 = 768 << 20;
 
 impl Loader {
@@ -144,6 +190,7 @@ impl Loader {
         let folder = paths.engines();
         Self {
             runtime: Mutex::new(runtime.absolute()),
+            halves: AtomicBool::new(gpu.halves),
             gpu,
             compiled: DiskCache::new(db, "engine", folder.join("graphs"), "onnx", COMPILED_LIMIT),
             kernels: folder.join("kernels"),
@@ -171,7 +218,7 @@ impl Loader {
                     .arg("provider", provider.title()),
             );
         }
-        if provider == Provider::Directml {
+        if matches!(provider, Provider::Directml | Provider::Webgpu) {
             return Ok(());
         }
         let refuse = |detail: String| {
@@ -179,8 +226,10 @@ impl Loader {
                 .key("error-gpu-provider")
                 .arg("provider", provider.title()))
         };
-        if self.gpu.vendor() != Vendor::Nvidia {
-            return refuse(format!("{provider} needs an NVIDIA card"));
+        if !self.gpu.has_cuda() {
+            return refuse(format!(
+                "{provider} needs an NVIDIA card and NVIDIA's driver"
+            ));
         }
         if provider == Provider::Rtx {
             if driver_number(self.gpu.driver()) < RTX_DRIVER {
@@ -217,6 +266,7 @@ impl Loader {
                 .or(runtime.ort_dll),
             runtime.rtx_dir.map(|d| d.join(RTX_PLUGIN)),
             runtime.cuda_dir.map(|d| d.join(CUDA_PLUGIN)),
+            runtime.webgpu_dir.map(|d| d.join(WEBGPU_PLUGIN)),
         ];
         let stamp: Vec<String> = files.iter().flatten().map(|f| stamp(f)).collect();
         format!(
@@ -317,6 +367,12 @@ impl Loader {
                         .register_ep_library("CUDA", dir.join(CUDA_PLUGIN))
                         .map_err(gpu_error)
                 }
+                Provider::Webgpu => {
+                    let dir = runtime.webgpu_dir.ok_or_else(missing)?;
+                    environment
+                        .register_ep_library("WebGPU", dir.join(WEBGPU_PLUGIN))
+                        .map_err(gpu_error)
+                }
                 Provider::Auto | Provider::Directml => Ok(()),
             }
         };
@@ -332,10 +388,18 @@ impl Loader {
         let environment = self.environment()?;
         self.add(&environment, spec.provider)?;
         let options = self.options(&environment, spec)?;
-        if spec.provider != Provider::Rtx
-            || spec.shapes.is_none()
-            || spec.file.metadata()?.len() > COMPILED_MODEL_LIMIT
+        let small = spec.file.metadata()?.len() <= COMPILED_MODEL_LIMIT;
+        if spec.provider == Provider::Webgpu
+            && small
+            && let Some(changed) =
+                precision::for_webgpu(&std::fs::read(&spec.file)?, self.halves.load(Relaxed))?
         {
+            return options
+                .clone()
+                .commit_from_memory(&changed)
+                .map_err(gpu_error);
+        }
+        if spec.provider != Provider::Rtx || spec.shapes.is_none() || !small {
             return options
                 .clone()
                 .commit_from_file(&spec.file)
@@ -425,6 +489,7 @@ impl Loader {
         let wanted = match spec.provider {
             Provider::Rtx => "rtx",
             Provider::Cuda => "cuda",
+            Provider::Webgpu => "webgpu",
             other => bail!(Internal, "{other} has no device"),
         };
         let device = environment
@@ -443,6 +508,16 @@ impl Loader {
         if spec.provider == Provider::Cuda {
             // Convolutions run a quarter faster with channels last (docs/BENCHMARKS.md).
             set("prefer_nhwc", "1".into());
+        } else if spec.provider == Provider::Webgpu {
+            // The card `Gpu` describes: the one with memory of its own, where there are two.
+            set("powerPreference", "high-performance".into());
+            // Attention adds up a product for every pixel of a tile. In half precision a
+            // third of the value got lost, and one pixel in five had another colour. This
+            // costs the transformers 6 % of their time and the others nothing.
+            set("enableMatmulFp32Accumulation", "1".into());
+            // Networks that look for things count places in 64 bits. WebGPU has to do that in
+            // steps, and does so only when it is told to.
+            set("enableInt64", "1".into());
         } else {
             std::fs::create_dir_all(&self.kernels)?;
             set("nv_runtime_cache_path", self.kernels.display().to_string());
@@ -466,29 +541,65 @@ impl Loader {
     }
 }
 
-const RTX_PLUGIN: &str = "onnxruntime_providers_nv_tensorrt_rtx.dll";
-const RTX_LIBRARIES: [&str; 3] = [
-    "tensorrt_rtx_1_8.dll",
-    "tensorrt_onnxparser_rtx_1_8.dll",
-    "tensorrt_plugins.dll",
-];
-const CUDA_PLUGIN: &str = "onnxruntime_providers_cuda.dll";
-const CUDA_LIBRARIES: [&str; 4] = [
-    "nvrtc-builtins64_131.dll",
-    "nvrtc64_130_0.dll",
-    "cublasLt64_13.dll",
-    "cublas64_13.dll",
-];
-const CUDNN_LIBRARIES: [&str; 8] = [
-    "cudnn64_9.dll",
-    "cudnn_graph64_9.dll",
-    "cudnn_ops64_9.dll",
-    "cudnn_cnn64_9.dll",
-    "cudnn_adv64_9.dll",
-    "cudnn_heuristic64_9.dll",
-    "cudnn_engines_precompiled64_9.dll",
-    "cudnn_engines_runtime_compiled64_9.dll",
-];
+/// The libraries of each provider, in the order they need each other.
+#[cfg(windows)]
+mod files {
+    pub const RTX_PLUGIN: &str = "onnxruntime_providers_nv_tensorrt_rtx.dll";
+    pub const RTX_LIBRARIES: [&str; 3] = [
+        "tensorrt_rtx_1_8.dll",
+        "tensorrt_onnxparser_rtx_1_8.dll",
+        "tensorrt_plugins.dll",
+    ];
+    pub const CUDA_PLUGIN: &str = "onnxruntime_providers_cuda.dll";
+    pub const CUDA_LIBRARIES: [&str; 4] = [
+        "nvrtc-builtins64_131.dll",
+        "nvrtc64_130_0.dll",
+        "cublasLt64_13.dll",
+        "cublas64_13.dll",
+    ];
+    pub const CUDNN_LIBRARIES: [&str; 8] = [
+        "cudnn64_9.dll",
+        "cudnn_graph64_9.dll",
+        "cudnn_ops64_9.dll",
+        "cudnn_cnn64_9.dll",
+        "cudnn_adv64_9.dll",
+        "cudnn_heuristic64_9.dll",
+        "cudnn_engines_precompiled64_9.dll",
+        "cudnn_engines_runtime_compiled64_9.dll",
+    ];
+    pub const WEBGPU_PLUGIN: &str = "onnxruntime_providers_webgpu.dll";
+}
+#[cfg(not(windows))]
+mod files {
+    pub const RTX_PLUGIN: &str = "libonnxruntime_providers_nv_tensorrt_rtx.so";
+    pub const RTX_LIBRARIES: [&str; 5] = [
+        "libcudart.so.13",
+        "libtensorrt_rtx.so.1",
+        "libtensorrt_onnxparser_rtx.so.1",
+        "libtensorrt_shim.so",
+        "libtensorrt_plugins.so",
+    ];
+    pub const CUDA_PLUGIN: &str = "libonnxruntime_providers_cuda.so";
+    pub const CUDA_LIBRARIES: [&str; 5] = [
+        "libcudart.so.13",
+        "libnvrtc-builtins.so.13.1",
+        "libnvrtc.so.13",
+        "libcublasLt.so.13",
+        "libcublas.so.13",
+    ];
+    pub const CUDNN_LIBRARIES: [&str; 8] = [
+        "libcudnn.so.9",
+        "libcudnn_graph.so.9",
+        "libcudnn_ops.so.9",
+        "libcudnn_cnn.so.9",
+        "libcudnn_adv.so.9",
+        "libcudnn_heuristic.so.9",
+        "libcudnn_engines_precompiled.so.9",
+        "libcudnn_engines_runtime_compiled.so.9",
+    ];
+    pub const WEBGPU_PLUGIN: &str = "libonnxruntime_providers_webgpu.so";
+}
+use files::*;
 
 /// Loaded by full path, so nothing on the search path can take its place.
 fn preload(dll: &Path) -> Result<()> {

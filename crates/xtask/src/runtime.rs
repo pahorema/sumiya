@@ -6,16 +6,33 @@ use std::{
     process::Command,
     sync::Arc,
 };
-use sumiya_components::{Catalogue, Components, Fetcher, Trust};
+use sumiya_components::{Catalogue, Components, Fetcher, PLATFORM, Trust};
 use sumiya_core::{
     ComponentPhase, Context, Ctl, ErrorKind, Event, Paths, Priority, Result, ensure,
 };
 use sumiya_exec::{Exec, ExecConfig};
 
+/// The whole Java, for its compiler. On Windows the reduced runtime is made from it as well;
+/// for Linux its authors publish one that is small enough.
 const JDK: &str = "jdk-21.0.13.1+2";
-const JDK_URL: &str = "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jdk_x64_windows_hotspot_21.0.13.1_2.zip";
-const JDK_SHA: &str = "bbebea1469996b276683c9299c227b294f85c847039c82633218186a4ad4fbf2";
-const JDK_SIZE: u64 = 205447663;
+/// Address, digest and size for each system.
+const JDK_FILE: (&str, &str, u64) = match PLATFORM.as_bytes() {
+    b"linux-x64" => (
+        "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jdk_x64_linux_hotspot_21.0.13.1_2.tar.gz",
+        "bb8a93f9ae6e7a693b2b721e85dbeff26ae1a77447985a8d7afcdd9c7cf6222e",
+        207869899,
+    ),
+    b"linux-aarch64" => (
+        "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jdk_aarch64_linux_hotspot_21.0.13.1_2.tar.gz",
+        "8c72816a6b308842d5ed1f13e5826b69c567da4784f7238d7e800efa71fe54b1",
+        206031041,
+    ),
+    _ => (
+        "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jdk_x64_windows_hotspot_21.0.13.1_2.zip",
+        "bbebea1469996b276683c9299c227b294f85c847039c82633218186a4ad4fbf2",
+        205447663,
+    ),
+};
 /// What extensions and Suwayomi reach. Found by running them, not by `jdeps`: much of it
 /// is reflection.
 const MODULES: &str = "java.se,jdk.unsupported,jdk.crypto.ec,jdk.zipfs,jdk.charsets,jdk.localedata,jdk.net,jdk.management,jdk.security.auth,jdk.crypto.mscapi,jdk.naming.dns,jdk.httpserver,jdk.jfr,jdk.attach";
@@ -67,6 +84,9 @@ pub fn setup(parts: Vec<String>) -> Result<()> {
     fs::create_dir_all(&target)?;
     let all = catalogue()?;
     let mut wanted: Vec<String> = vec!["suwayomi".to_owned()];
+    if !cfg!(windows) {
+        wanted.push("java".to_owned());
+    }
     for part in parts {
         if part == "all" {
             let usual =
@@ -130,17 +150,26 @@ fn java(exec: &Exec, target: &Path, ctl: &Ctl) -> Result<()> {
     let jdk = target.join(JDK);
     if !jdk.is_dir() {
         println!("java: downloading the JDK");
-        let sha = JDK_SHA
+        let (url, sha, size) = JDK_FILE;
+        let sha = sha
             .parse()
             .map_err(|_| sumiya_core::Error::new(ErrorKind::Internal, "digest"))?;
         let fetcher = Fetcher::new()?;
-        let zip = exec.block_on(fetcher.file(exec, JDK_URL, sha, JDK_SIZE, target, ctl, |_| {}))?;
+        let packed = exec.block_on(fetcher.file(exec, url, sha, size, target, ctl, |_| {}))?;
         // Some files of the JDK are read-only: unpack aside and move it as a whole.
         let aside = tempfile::tempdir_in(target)?;
-        zip::ZipArchive::new(fs::File::open(&zip)?)
-            .and_then(|mut z| z.extract(aside.path()))
-            .or_kind(ErrorKind::Corrupt, "unpacking the JDK")?;
+        if cfg!(windows) {
+            zip::ZipArchive::new(fs::File::open(&packed)?)
+                .and_then(|mut z| z.extract(aside.path()))
+                .or_kind(ErrorKind::Corrupt, "unpacking the JDK")?;
+        } else {
+            let mut tar = Command::new("tar");
+            run(tar.arg("-xzf").arg(&packed).arg("-C").arg(aside.path()))?;
+        }
         fs::rename(aside.path().join(JDK), &jdk)?;
+    }
+    if !cfg!(windows) {
+        return Ok(());
     }
     let jre = target.join("jre");
     if !jre.join("bin/server/jvm.dll").is_file() {
@@ -180,7 +209,12 @@ pub fn shim() -> Result<()> {
     fs::create_dir_all(&out)?;
     let path = std::env::join_paths([target.join("apksig.jar"), target.join("compat.jar")])
         .or_kind(ErrorKind::Invalid, "class path")?;
-    run(Command::new(target.join(JDK).join("bin/javac.exe"))
+    let compiler = if cfg!(windows) {
+        "bin/javac.exe"
+    } else {
+        "bin/javac"
+    };
+    run(Command::new(target.join(JDK).join(compiler))
         .args(["-proc:none", "-encoding", "UTF-8", "-Xlint:none", "-cp"])
         .arg(path)
         .arg("-d")

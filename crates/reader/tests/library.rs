@@ -284,6 +284,9 @@ fn links_between_folders_do_not_go_in_circles() {
     let root = dir.path().join("radice");
     put(&root, "Serie/v1.cbz", &book(1, 2));
     let elsewhere = put(dir.path(), "altrove/v2.cbz", &book(2, 2));
+    #[cfg(unix)]
+    let link = |from: &Path, to: &Path| std::os::unix::fs::symlink(to, from).unwrap();
+    #[cfg(windows)]
     let link = |from: &Path, to: &Path| {
         // Junctions need no privilege, symbolic links do.
         let done = std::process::Command::new("cmd")
@@ -303,8 +306,13 @@ fn links_between_folders_do_not_go_in_circles() {
         [root.join("Altra/v2.cbz"), root.join("Serie/v1.cbz")]
     );
     // Take the links away first, so that cleaning up does not follow them.
-    std::fs::remove_dir(root.join("Serie/giro")).unwrap();
-    std::fs::remove_dir(root.join("Altra")).unwrap();
+    let unlink = if cfg!(windows) {
+        std::fs::remove_dir
+    } else {
+        std::fs::remove_file
+    };
+    unlink(root.join("Serie/giro")).unwrap();
+    unlink(root.join("Altra")).unwrap();
 }
 
 #[test]

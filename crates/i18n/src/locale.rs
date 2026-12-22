@@ -5,6 +5,9 @@ use std::borrow::Cow;
 
 /// Messages that refer to messages; more than this is a circle.
 const DEPTH: usize = 8;
+/// On Linux a message with this at the end of its name takes the place of the one without:
+/// `error-permission-linux` of `error-permission`. Elsewhere it does not exist.
+pub(crate) const VARIANT: &str = "-linux";
 
 /// Where to look for what a language lacks. Asked only then: a complete language does not
 /// cost the reading of another one at every start.
@@ -40,6 +43,19 @@ impl Locale {
         mut messages: FxHashMap<&'static str, Pattern>,
         fallback: Option<Fallback>,
     ) -> Self {
+        let variants: Vec<&'static str> = messages
+            .keys()
+            .copied()
+            .filter(|key| key.ends_with(VARIANT))
+            .collect();
+        for key in variants {
+            let pattern = messages.remove(key);
+            if cfg!(target_os = "linux")
+                && let Some(pattern) = pattern
+            {
+                messages.insert(&key[..key.len() - VARIANT.len()], pattern);
+            }
+        }
         let mut commands = FxHashMap::default();
         for (key, pattern) in &mut messages {
             join(pattern);

@@ -2,7 +2,7 @@
 //!
 //! `measure JAR CLASSES PACKAGE SOURCE [search words]`
 //!
-//! Needs `runtime/` in the current folder and `jvm-worker.exe` next to the parent of this
+//! Needs `runtime/` in the current folder and `jvm-worker` next to the parent of this
 //! program. Prints one CSV line per operation; `RUST_LOG=debug` shows what goes on.
 use std::{
     path::{Path, PathBuf},
@@ -39,6 +39,12 @@ fn memory(pool: &Pool, when: &str) {
     }
 }
 
+const WORKER: &str = if cfg!(windows) {
+    "jvm-worker.exe"
+} else {
+    "jvm-worker"
+};
+
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -57,8 +63,8 @@ fn main() -> Result<()> {
     let work = tempfile::tempdir()?;
     let program = std::env::current_exe()?
         .ancestors()
-        .find_map(|p| Some(p.join("jvm-worker.exe")).filter(|p| p.is_file()))
-        .or_kind(ErrorKind::NotFound, "jvm-worker.exe")?;
+        .find_map(|p| Some(p.join(WORKER)).filter(|p| p.is_file()))
+        .or_kind(ErrorKind::NotFound, WORKER)?;
     let at = Artifact {
         package: args[2].as_str().into(),
         jar: PathBuf::from(&args[0]),

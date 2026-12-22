@@ -69,6 +69,11 @@ thread_local! {
 
 /// Height of the band at the top of the window.
 pub const BAR: f32 = 48.;
+/// The tabs are in the band at the top, with the buttons of the window beside them, also on
+/// the desktops of Linux that would add a band of their own above it.
+pub fn titlebar() -> rune::Titlebar {
+    rune::Titlebar::new(BAR).own_frame(true)
+}
 pub const SIDEBAR_SLIM: f32 = 60.;
 
 const DISPLAY: Family = Family::Named("Bahnschrift");

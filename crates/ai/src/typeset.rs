@@ -563,7 +563,12 @@ mod tests {
     #[test]
     fn characters_keep_their_marks() {
         let fonts = Fonts::default();
-        let font = fonts.get("", Language::Japanese).unwrap();
+        let font = match fonts.get("", Language::Japanese) {
+            Ok(font) => font,
+            // Linux comes without one more often than not.
+            Err(e) if !cfg!(windows) => return println!("{e:#}"),
+            Err(e) => panic!("{e:#}"),
+        };
         let list = pieces("「逃げろ！」早く", Language::Japanese, &font, true);
         assert_eq!(
             list.iter().map(|p| p.text.as_str()).collect::<Vec<_>>(),

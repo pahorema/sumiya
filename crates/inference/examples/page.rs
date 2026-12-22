@@ -10,7 +10,7 @@ use sumiya_core::{
 };
 use sumiya_database::Database;
 use sumiya_exec::{Exec, ExecConfig};
-use sumiya_inference::{DirectMl, Engine, OrtRuntime, Overrides, UpscaleRequest, Upscaler};
+use sumiya_inference::{Engine, OrtRuntime, Overrides, UpscaleRequest, Upscaler};
 
 fn main() -> Result<()> {
     let mut files = Vec::new();
@@ -48,17 +48,10 @@ fn main() -> Result<()> {
     let paths = Paths::single(&data);
     let exec = Exec::new(ExecConfig::default())?;
     let db = Database::open(&paths.database())?;
-    let directml = DirectMl {
-        ort_dll: runtime.join("dml/onnxruntime.dll"),
-        directml_dll: runtime.join("dml/DirectML.dll"),
-    };
-    let libraries = OrtRuntime {
-        ort_dll: Some(runtime.join("onnxruntime-win-x64-1.31.1/lib/onnxruntime.dll")),
-        rtx_dir: Some(runtime.join("TensorRT-RTX-EP-ABI-v0.5.1-cu13")),
-        cuda_dir: Some(runtime.join("cuda")),
-        cudnn_dir: Some(runtime.join("cudnn-windows-x86_64-9.15.1.9_cuda13-archive/bin")),
-        directml: (get("build", "directml") == "directml").then_some(directml),
-    };
+    let mut libraries = OrtRuntime::in_folder(&runtime);
+    if get("build", "directml") != "directml" {
+        libraries.directml = None;
+    }
     let engine = Engine::new(exec.clone(), db.clone(), &paths, libraries)?;
     let results = DiskCache::new(db, "upscaled", paths.upscaled(), "png", 1 << 30);
     let models = PathBuf::from(get("models", "runtime/model"));

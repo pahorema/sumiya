@@ -144,9 +144,18 @@ fn key(path: &Path) -> Option<&str> {
 fn normal(path: &Path) -> Result<PathBuf> {
     Ok(std::path::absolute(path)?.components().collect())
 }
+/// The same for every way of writing a path. Only Windows takes two that differ in case for
+/// one.
+fn folded(path: &str) -> String {
+    if cfg!(windows) {
+        path.to_lowercase()
+    } else {
+        path.to_owned()
+    }
+}
 fn inside(path: &Path, folder: &Path) -> bool {
-    let lower = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
-    lower(path).starts_with(lower(folder))
+    let folded = |p: &Path| PathBuf::from(folded(&p.to_string_lossy()));
+    folded(path).starts_with(folded(folder))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -659,10 +668,7 @@ impl Library {
     /// about `unknown` files, and those inside `unknown` folders, nothing could be said.
     /// Everything else is there. Returns how many are missing now.
     pub fn finish_scan(&self, root: RootId, gone: &[PathBuf], unknown: &[PathBuf]) -> Result<u32> {
-        let gone: HashSet<String> = gone
-            .iter()
-            .map(|p| p.to_string_lossy().to_lowercase())
-            .collect();
+        let gone: HashSet<String> = gone.iter().map(|p| folded(&p.to_string_lossy())).collect();
         let missing = self.write(|tx| {
             row::execute(
                 tx,
@@ -673,7 +679,7 @@ impl Library {
                 if unknown.iter().any(|u| inside(Path::new(path), u)) {
                     was
                 } else {
-                    gone.contains(&path.to_lowercase())
+                    gone.contains(&folded(path))
                 }
             })
         })?;

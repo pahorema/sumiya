@@ -1,5 +1,5 @@
 //! The application outside its windows: notification area, taskbar, jump list, links and
-//! files handed over by Windows or by a second start.
+//! files handed over by the system or by a second start.
 use crate::{At, Reading, Route, Ui, state::MAIN};
 use rune::{
     AppHandle, Tx,
@@ -34,6 +34,32 @@ pub struct Desktop {
     /// The tray's menu offers to resume rather than to pause.
     paused: bool,
     jump: Option<JumpList>,
+}
+
+/// What a right click on the icon of the application offers on Linux, which has no jump
+/// list: the same, as part of its desktop entry.
+#[cfg(not(windows))]
+async fn on_icon(app: &sumiya_services::App, recent: &[sumiya_core::MangaSummary]) {
+    let mut tasks = vec![
+        (t("jump-resume").into_owned(), Launch::Resume),
+        (t("jump-library").into_owned(), Launch::Library),
+        (t("jump-downloads").into_owned(), Launch::Downloads),
+    ];
+    tasks.extend(
+        recent
+            .iter()
+            .map(|title| (title.title.clone(), Launch::Manga(title.id))),
+    );
+    let ctl = sumiya_core::Ctl::new(sumiya_core::Priority::Background);
+    let done = app
+        .exec()
+        .disk(&ctl, move || {
+            sumiya_platform::Shell::new(sumiya_services::program()?).set_tasks(&tasks)
+        })
+        .await;
+    if let Err(e) = done {
+        tracing::warn!("actions of the icon: {e:#}");
+    }
 }
 
 fn tray_icon() -> Result<TrayIcon, TrayError> {
@@ -204,7 +230,7 @@ impl Ui {
         });
     }
 
-    fn refresh_jump_list(&mut self) {
+    pub(crate) fn refresh_jump_list(&mut self) {
         let settings = self.settings();
         let private = settings.privacy.incognito || !settings.windows.jump_list;
         let app = self.app.clone();
@@ -217,6 +243,8 @@ impl Ui {
                     .await
                     .unwrap_or_default()
             };
+            #[cfg(not(windows))]
+            on_icon(&app, &recent).await;
             desk.put(move |ui, _| {
                 let link = |launch: Launch| launch.link().unwrap_or_default();
                 let list = JumpList::new()

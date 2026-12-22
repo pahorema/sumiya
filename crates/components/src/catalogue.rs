@@ -4,12 +4,24 @@
 //! size of every file, and the members to take out of it. `to` is relative to the folder
 //! of the part and should start with a folder of its own, because `runtime/` beside the
 //! executable is one such folder shared by all of them. Networks need no code; anything
-//! else gets its path from [`crate::Components::location`].
+//! else gets its path from [`crate::Components::location`]. A part that is different for
+//! each system stands there once for each, with the same `id` and a `platform`.
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::LazyLock};
 use sumiya_core::{ContentHash, ErrorKind, Result, ensure};
 
 const BUILT_IN: &str = include_str!("../catalogue.json");
+/// What this program runs on, as the catalogue, archives and updates call it. A system
+/// nobody made parts for gets a catalogue with networks only.
+pub const PLATFORM: &str = if cfg!(all(windows, target_arch = "x86_64")) {
+    "win-x64"
+} else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+    "linux-x64"
+} else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+    "linux-aarch64"
+} else {
+    "other"
+};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Catalogue {
@@ -22,6 +34,9 @@ pub struct Catalogue {
 #[serde(deny_unknown_fields)]
 pub struct Part {
     pub id: String,
+    /// Where it runs, one of the values of [`PLATFORM`]. Nothing means everywhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
     /// Localisation key of its name. The key with `-text` at the end explains it.
     pub title: String,
     pub version: String,
@@ -60,6 +75,10 @@ pub enum Archive {
     Plain,
     Zip,
     Seven,
+    /// `tar.gz`, as most things for Linux come.
+    Tgz,
+    /// `tar.xz`
+    Txz,
 }
 /// A member of an archive and where it goes. A name with `/` at the end stands for the
 /// whole folder.
@@ -74,7 +93,9 @@ pub struct Take {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Needs {
-    pub directx12: bool,
+    /// A graphics card that can run networks: with DirectX 12 on Windows, with Vulkan on
+    /// Linux.
+    pub gpu: bool,
     pub nvidia: bool,
     /// Oldest NVIDIA driver, such as `580.88`.
     pub driver: Option<String>,
@@ -93,7 +114,7 @@ pub struct Licence {
 /// What this computer has, as far as parts care. Filled in by whoever looked.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Hardware {
-    pub directx12: bool,
+    pub gpu: bool,
     pub nvidia: bool,
     pub driver: Option<(u32, u32)>,
     pub compute: Option<(u32, u32)>,
@@ -112,8 +133,8 @@ impl Needs {
         };
         if self.nvidia && !hardware.nvidia {
             Some("component-needs-nvidia")
-        } else if self.directx12 && !hardware.directx12 {
-            Some("component-needs-directx12")
+        } else if self.gpu && !hardware.gpu {
+            Some("component-needs-gpu")
         } else if below(&self.compute, hardware.compute) {
             Some("component-needs-compute")
         } else if below(&self.driver, hardware.driver) {
@@ -133,7 +154,13 @@ impl Catalogue {
         Self::parse(BUILT_IN)
     }
     pub fn parse(text: &str) -> Result<Self> {
-        let all: Self = serde_json::from_str(text)?;
+        Self::parse_for(text, PLATFORM)
+    }
+    fn parse_for(text: &str, platform: &str) -> Result<Self> {
+        let mut all: Self = serde_json::from_str(text)?;
+        all.parts
+            .retain(|p| p.platform.as_deref().is_none_or(|p| p == platform));
+        all.settle();
         all.check()?;
         Ok(all)
     }
@@ -143,7 +170,22 @@ impl Catalogue {
     /// Add parts known only at run time.
     pub fn extend(&mut self, parts: impl IntoIterator<Item = Part>) -> Result<()> {
         self.parts.extend(parts);
+        self.settle();
         self.check()
+    }
+    /// Leave out of each choice what exists only for other systems.
+    fn settle(&mut self) {
+        static EVERYWHERE: LazyLock<HashSet<String>> = LazyLock::new(|| {
+            let all = serde_json::from_str::<Catalogue>(BUILT_IN);
+            all.into_iter()
+                .flat_map(|a| a.parts)
+                .map(|p| p.id)
+                .collect()
+        });
+        let here: HashSet<String> = self.parts.iter().map(|p| p.id.clone()).collect();
+        for choice in self.parts.iter_mut().flat_map(|p| &mut p.depends) {
+            choice.retain(|id| here.contains(id) || !EVERYWHERE.contains(id));
+        }
     }
     fn check(&self) -> Result<()> {
         ensure!(
@@ -223,24 +265,36 @@ impl Part {
 mod tests {
     use super::*;
 
+    /// For every system, whichever one this runs on.
     #[test]
     fn the_built_in_catalogue_is_sound() {
-        let all = Catalogue::built_in().unwrap();
+        for platform in ["win-x64", "linux-x64", "linux-aarch64"] {
+            sound(platform);
+        }
+        let networks: Vec<Part> = serde_json::from_str::<Catalogue>(BUILT_IN).unwrap().parts;
+        let known = |p: &Part| {
+            let platform = p.platform.as_deref();
+            platform.is_none_or(|p| ["win-x64", "linux-x64", "linux-aarch64"].contains(&p))
+        };
+        assert!(networks.iter().all(known));
+    }
+    fn sound(platform: &str) {
+        let all = Catalogue::parse_for(BUILT_IN, platform).unwrap();
         for part in &all.parts {
             assert!(part.size > 0 && !part.proof().is_empty(), "{}", part.id);
             for file in &part.files {
                 assert!(file.url.starts_with("https://") && file.size > 0);
+                let whole = file.take.iter().any(|t| t.from.ends_with('/'));
+                assert!(!whole || !part.key.is_empty(), "{}: what shows it", part.id);
             }
         }
-        for id in [
-            "java",
-            "suwayomi",
-            "bridge",
-            "directml",
-            "tensorrt-rtx",
-            "cuda",
-        ] {
-            assert!(all.part(id).is_some(), "{id}");
+        let card = if platform.starts_with("win") {
+            "directml"
+        } else {
+            "webgpu"
+        };
+        for id in ["java", "suwayomi", "bridge", card, "tensorrt-rtx", "cuda"] {
+            assert!(all.part(id).is_some(), "{id} for {platform}");
         }
         // The networks may not be sold, so they never travel with the application.
         for part in all.parts.iter().filter(|p| p.id.starts_with("models-")) {
@@ -271,7 +325,7 @@ mod tests {
         let all = Catalogue::built_in().unwrap();
         let rtx = &all.part("tensorrt-rtx").unwrap().needs;
         let mut card = Hardware {
-            directx12: true,
+            gpu: true,
             nvidia: true,
             driver: Some((621, 47)),
             compute: Some((12, 0)),
@@ -283,7 +337,8 @@ mod tests {
         assert_eq!(rtx.unmet(&card), Some("component-needs-compute"));
         card.nvidia = false;
         assert_eq!(rtx.unmet(&card), Some("component-needs-nvidia"));
-        assert_eq!(all.part("directml").unwrap().needs.unmet(&card), None);
+        assert_eq!(all.part("onnxruntime").unwrap().needs.gpu, !cfg!(windows));
+        assert_eq!(all.part("models-manga").unwrap().needs.unmet(&card), None);
         assert!(Needs::default().unmet(&Hardware::default()).is_none());
     }
 }

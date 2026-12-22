@@ -14,6 +14,9 @@ RTX 5070 with driver 621.47, 240 Hz monitor.
 - **Interface:** drawn without a window from 720 × 520 to 3440 × 1440 points, up to 4K, dark, light and AMOLED, in English and Italian.
 - **Discord:** the status kept through page turns and three chapters, and taken away on closing, with a real Discord on the same
   computer.
+- **Linux:** on Arch Linux for ARM, Apple M5 Pro, KDE Plasma 6.8 on Wayland. The whole test suite; the 22 official networks, text in five languages and
+  translation on WebGPU; extensions made for the tests, confined, from checking the package to its pages; the real window, a second start, links,
+  notifications, the window for sites; parts installed from their publishers.
 - **Synchronisation:** 400 random histories on three devices with clocks out of step, all in agreement.
 
 ## Not tried for real
@@ -21,6 +24,8 @@ RTX 5070 with driver 621.47, 240 Hz monitor.
 They need hardware, accounts or situations that were not there.
 
 - AMD and Intel cards, a driver that hangs, graphics memory running out.
+- On Linux: x86-64 computers (only its command line, under emulation), cards of NVIDIA with TensorRT and CUDA, cards without 16-bit arithmetic, GNOME and other desktops, X11, real extensions from a
+  repository, an update of the application.
 - Signing in to AniList and MyAnimeList, a real WebDAV server, a backup opened in the Mihon app.
 - Touch, pen, controllers, Narrator, HDR monitors, battery and metered networks.
 - A site's anti-bot check completed by hand in Sumiya's window.
@@ -36,4 +41,10 @@ They need hardware, accounts or situations that were not there.
 - **First use of a network on RTX:** TensorRT compiles it, 6 to 22 seconds. It does not happen again until the driver changes.
 - **Updates and notifications** arrive only while Sumiya is open or in the notification area.
 - **Signature:** the program has no commercial certificate, so SmartScreen may warn.
+- **Speed on Linux:** WebGPU knows nothing special about any card. An RTX card is several times faster with TensorRT.
+- **Translation on Linux** needs a card with 16-bit arithmetic: not the GeForce GTX 900 and 1000.
+- **Files that differ only in capitals**, which Linux allows in one folder, are the same book for the library.
+- **Checks of sites on Linux** open in WebKitGTK, which some sites trust less than Chrome.
+- **Covers on GNOME:** its file manager only runs programs below `/usr`. Elsewhere Sumiya says so and leaves things as they are.
+- **Fonts on Linux:** titles in Japanese, Chinese or Korean need a font with those letters, such as Noto Sans CJK.
 - **Windows 11 before 24H2:** a black window may flash at the start. Windows 10 is not among the tested systems.

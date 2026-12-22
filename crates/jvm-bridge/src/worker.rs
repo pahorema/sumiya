@@ -3,8 +3,8 @@
 #![allow(unsafe_code)]
 
 use crate::{
+    os,
     protocol::{self, Setup},
-    win,
 };
 use jni::{
     Env, InitArgsBuilder, JavaVM, NativeMethod,
@@ -80,7 +80,7 @@ pub fn worker_main() -> Result<()> {
             .unwrap_or_else(|| Err(Error::new(ErrorKind::Invalid, "started by hand")))
     };
     let (output, input) = (next()?, next()?);
-    let (mut input, output) = (win::adopt(input)?, win::adopt(output)?);
+    let (mut input, output) = (os::adopt(input)?, os::adopt(output)?);
     let (setup, _) = protocol::read_frame(&mut input, protocol::REQUEST_LIMIT, 0)?
         .or_kind(ErrorKind::Worker, "no instructions")?;
     let setup: Setup = serde_json::from_slice(&setup)?;
@@ -88,7 +88,8 @@ pub fn worker_main() -> Result<()> {
         input: Mutex::new(input),
         output: Mutex::new(output),
     });
-    serve(&setup).inspect_err(|e| {
+    let served = os::raise(&setup.fence).and_then(|()| serve(&setup));
+    served.inspect_err(|e| {
         let line = serde_json::json!({"id": 0, "log": e.report()}).to_string();
         let mut output = pipes.output.lock().unwrap_or_else(PoisonError::into_inner);
         let _ = protocol::write_frame(&mut *output, line.as_bytes(), &[]);

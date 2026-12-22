@@ -43,6 +43,7 @@ pub struct Decoder(Arc<Shared>);
 const PACKED: &str = "sumiya-4bit.bin";
 const LAYOUT: &str = "sumiya-4bit.json";
 const GRAPH: &str = "sumiya-4bit.onnx";
+const GRAPH_WEBGPU: &str = "sumiya-4bit-webgpu.onnx";
 const PUBLISHED: &str = "model.safetensors";
 
 /// The small weights, made from the published ones the first time. Once they are there
@@ -64,11 +65,12 @@ fn packed(folder: &Path, ctl: &Ctl) -> Result<Layout> {
     std::fs::write(plan, serde_json::to_vec(&layout)?)?;
     Ok(layout)
 }
-fn prepare(folder: &Path, ctl: &Ctl) -> Result<(PathBuf, Config, Tokens)> {
+fn prepare(folder: &Path, provider: Provider, ctl: &Ctl) -> Result<(PathBuf, Config, Tokens)> {
     let config = Config::read(&folder.join("config.json"))?;
     let tokens = Tokens::read(&folder.join("tokenizer.json"))?;
-    let raw = graph::build(&config, &packed(folder, ctl)?)?;
-    let file = folder.join(GRAPH);
+    let webgpu = provider == Provider::Webgpu;
+    let raw = graph::build(&config, &packed(folder, ctl)?, webgpu)?;
+    let file = folder.join(if webgpu { GRAPH_WEBGPU } else { GRAPH });
     if !std::fs::read(&file).is_ok_and(|old| old == raw) {
         std::fs::write(&file, &raw)?;
     }
@@ -121,7 +123,7 @@ impl Decoder {
                 if first {
                     say(ComponentPhase::Installing);
                 }
-                let made = prepare(&place, &inner);
+                let made = prepare(&place, provider, &inner);
                 if first {
                     say(ComponentPhase::Ready);
                 }

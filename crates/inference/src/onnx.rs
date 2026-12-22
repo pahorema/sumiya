@@ -150,15 +150,20 @@ fn text(raw: &[u8]) -> Result<String> {
         .to_owned())
 }
 
-enum Value<'a> {
+#[derive(Clone, Copy)]
+pub(crate) enum Value<'a> {
     Number(u64),
     Bytes(&'a [u8]),
-    Fixed,
+    /// Four or eight bytes.
+    Fixed(&'a [u8]),
 }
 /// The fields of one protobuf message, in the order they were written.
-struct Fields<'a>(&'a [u8]);
+pub(crate) struct Fields<'a>(pub &'a [u8]);
 impl<'a> Fields<'a> {
-    fn number(&mut self) -> Result<u64> {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub fn number(&mut self) -> Result<u64> {
         let mut value = 0u64;
         for shift in (0..64).step_by(7) {
             let (&byte, rest) = self
@@ -185,18 +190,12 @@ impl<'a> Fields<'a> {
         let key = self.number()?;
         let value = match key & 7 {
             0 => Value::Number(self.number()?),
-            1 => {
-                self.take(8)?;
-                Value::Fixed
-            }
+            1 => Value::Fixed(self.take(8)?),
             2 => {
                 let length = self.number()?;
                 Value::Bytes(self.take(length)?)
             }
-            5 => {
-                self.take(4)?;
-                Value::Fixed
-            }
+            5 => Value::Fixed(self.take(4)?),
             other => bail!(Corrupt, "unknown wire type {other} in the model"),
         };
         Ok((key >> 3, value))

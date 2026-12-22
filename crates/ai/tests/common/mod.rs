@@ -9,26 +9,19 @@ use sumiya_ai::{Ai, located};
 use sumiya_core::{Paths, Picture, Settings};
 use sumiya_database::Database;
 use sumiya_exec::{Exec, ExecConfig};
-use sumiya_inference::{DirectMl, Engine, OrtRuntime};
+use sumiya_inference::{Engine, OrtRuntime};
 use ttf_parser::{Face, OutlineBuilder};
 
 pub fn runtime() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../runtime")
 }
 pub fn libraries() -> OrtRuntime {
-    let root = runtime();
+    let mut all = OrtRuntime::in_folder(&runtime());
     // `SUMIYA_TEST_BUILD=nvidia` stands for a computer without the DirectML part.
-    let nvidia = std::env::var("SUMIYA_TEST_BUILD").is_ok_and(|v| v == "nvidia");
-    OrtRuntime {
-        ort_dll: Some(root.join("onnxruntime-win-x64-1.31.1/lib/onnxruntime.dll")),
-        rtx_dir: Some(root.join("TensorRT-RTX-EP-ABI-v0.5.1-cu13")),
-        cuda_dir: Some(root.join("cuda")),
-        cudnn_dir: Some(root.join("cudnn-windows-x86_64-9.15.1.9_cuda13-archive/bin")),
-        directml: (!nvidia).then(|| DirectMl {
-            ort_dll: root.join("dml/onnxruntime.dll"),
-            directml_dll: root.join("dml/DirectML.dll"),
-        }),
+    if std::env::var("SUMIYA_TEST_BUILD").is_ok_and(|v| v == "nvidia") {
+        all.directml = None;
     }
+    all
 }
 pub struct Bench {
     pub exec: Exec,
@@ -232,6 +225,41 @@ impl Canvas {
 /// and what they say.
 pub type RubyMark = (usize, usize, &'static str);
 
+pub fn has_font(name: &str) -> bool {
+    std::panic::catch_unwind(|| font_file(name, 0)).is_ok()
+}
+/// A font of Windows, or the one of Noto that comes closest: `noto-fonts-cjk` or the like
+/// has to be installed.
+fn font_file(name: &str, index: u32) -> (Vec<u8>, u32) {
+    if cfg!(windows) {
+        let path = Path::new("C:/Windows/Fonts").join(name);
+        return (std::fs::read(path).unwrap(), index);
+    }
+    let family = match name {
+        "YuGothB.ttc" => "Noto Sans CJK JP:bold",
+        "YuGothM.ttc" => "Noto Sans CJK JP:medium",
+        "msgothic.ttc" => "Noto Serif CJK JP",
+        "msyh.ttc" => "Noto Sans CJK SC",
+        "simsun.ttc" => "Noto Serif CJK SC",
+        "msjh.ttc" => "Noto Sans CJK TC",
+        "malgun.ttf" => "Noto Sans CJK KR",
+        _ => "Noto Sans:semibold",
+    };
+    let found = std::process::Command::new("fc-match")
+        .args(["-f", "%{file}\n%{index}\n%{family}", family])
+        .output()
+        .unwrap();
+    let found = String::from_utf8(found.stdout).unwrap();
+    let mut found = found.lines();
+    let (file, index) = (found.next().unwrap(), found.next().unwrap());
+    let wanted = family.split(':').next().unwrap();
+    assert!(
+        found.next().is_some_and(|got| got.contains(wanted)),
+        "{wanted} is not installed"
+    );
+    (std::fs::read(file).unwrap(), index.parse().unwrap())
+}
+
 /// A page of two by three panels, a balloon in each. Vertical text goes from right to
 /// left. Texts come in reading order.
 pub fn page(
@@ -241,7 +269,7 @@ pub fn page(
     vertical: bool,
     size: f32,
 ) -> Canvas {
-    let data = std::fs::read(Path::new("C:/Windows/Fonts").join(font)).unwrap();
+    let (data, index) = font_file(font, index);
     let face = Face::parse(&data, index).unwrap();
     let mut canvas = Canvas::new(1100, 1600);
     for (i, (text, ruby)) in texts.iter().take(6).enumerate() {

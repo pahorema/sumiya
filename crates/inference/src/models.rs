@@ -129,7 +129,12 @@ impl Model {
     /// Milliseconds for one tile on a GeForce RTX 5070, for estimates made before
     /// anything was measured here.
     pub(crate) fn reference_ms(&self, provider: Provider, tile: u32) -> f64 {
-        use Provider::{Cuda, Directml};
+        use Provider::{Cuda, Directml, Webgpu};
+        if provider == Webgpu {
+            // Not measured on that card. The same work as DirectML, with less of it made for
+            // each card.
+            return self.reference_ms(Directml, tile) * 1.25;
+        }
         // Nanoseconds per input pixel at the best tile size.
         let pixel = match (self.arch, self.factor, provider) {
             (Arch::Span, _, Directml) => 36.,
@@ -180,6 +185,8 @@ impl Model {
             (Provider::Cuda, Arch::Span) => 100.,
             (Provider::Cuda, Arch::Esrgan) => 900.,
             (Provider::Cuda, _) => 9000.,
+            (Provider::Webgpu, Arch::Span) => 100.,
+            (Provider::Webgpu, _) => 300.,
             (Provider::Directml, Arch::Span) => 900.,
             (Provider::Directml, _) => 3000.,
             (_, Arch::Span) => 250.,

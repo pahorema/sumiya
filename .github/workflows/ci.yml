@@ -40,6 +40,21 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test --locked --workspace --no-fail-fast
 
+  # The oldest distribution releases are for: a program runs on newer ones, not on older.
+  linux:
+    name: Linux
+    runs-on: ubuntu-22.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends libwebkit2gtk-4.1-dev fontconfig fonts-noto-cjk
+      - run: rustup toolchain install $RUST_VERSION --profile minimal --component clippy && rustup default $RUST_VERSION
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace --no-fail-fast
+
   licences:
     name: Licences and sources
     runs-on: ubuntu-latest
@@ -50,6 +65,36 @@ jobs:
           command: check licenses bans sources
           # The image comes with an older Cargo, which cannot read Rune's manifest.
           rust-version: ${{ env.RUST_VERSION }}
+
+  package-linux:
+    name: Portable archive (${{ matrix.platform }})
+    needs: [linux]
+    if: github.event_name != 'pull_request'
+    strategy:
+      matrix:
+        include:
+          - { platform: linux-x64, runner: ubuntu-22.04 }
+          - { platform: linux-aarch64, runner: ubuntu-22.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends libwebkit2gtk-4.1-dev
+      - run: rustup toolchain install $RUST_VERSION --profile minimal && rustup default $RUST_VERSION
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # A throwaway key: test builds cannot sign real updates.
+      - run: cargo xtask key
+      - run: cargo xtask dist
+      - run: cargo xtask verify dist/Sumiya-*-${{ matrix.platform }}.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sumiya-test-${{ matrix.platform }}
+          path: |
+            dist/Sumiya-*-${{ matrix.platform }}.tar.gz
+            dist/SHA256SUMS-${{ matrix.platform }}.txt
+          retention-days: 14
 
   package:
     name: Portable archive

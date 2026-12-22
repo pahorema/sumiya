@@ -321,8 +321,12 @@ pub(crate) fn series_folder<'a>(
     None
 }
 
-/// Windows compares names without case.
+/// The same for two ways of writing one path. Windows compares names without case and has
+/// two signs between them; elsewhere both make a difference.
 pub(crate) fn path_key(path: &Path) -> String {
+    if !cfg!(windows) {
+        return path.to_string_lossy().trim_end_matches('/').to_owned();
+    }
     path.to_string_lossy()
         .trim_end_matches(['\\', '/'])
         .to_lowercase()
@@ -426,20 +430,23 @@ mod tests {
 
     #[test]
     fn folders_fill_the_gaps() {
-        let root = Path::new(r"D:\Manga");
+        let root = Path::new("/Manga");
         let at = |p: &str| guess(Path::new(p), false, Some(root));
-        let g = at(r"D:\Manga\Naruto (2002)\Volume 3\12 - Il ponte.cbz");
+        let g = at("/Manga/Naruto (2002)/Volume 3/12 - Il ponte.cbz");
         assert_eq!(g.series.as_deref(), Some("Naruto"));
         assert_eq!(
             (g.volume, g.number, g.year),
             (Some(3.), Some(12.), Some(2002))
         );
-        assert_eq!(at(r"D:\Manga\012.cbz").series, None);
-        assert_eq!(at(r"d:\manga\Akira 2.cbz").series.as_deref(), Some("Akira"));
+        assert_eq!(at("/Manga/012.cbz").series, None);
+        assert_eq!(at("/Manga/Akira 2.cbz").series.as_deref(), Some("Akira"));
+        let other_case = Path::new("/manga/Akira 2.cbz");
         assert_eq!(
-            series_folder(Path::new(r"d:\manga\Akira 2.cbz"), Some(root)),
-            None
+            series_folder(other_case, Some(root)).is_none(),
+            cfg!(windows)
         );
+        #[cfg(windows)]
+        assert!(same_path(Path::new(r"d:\Manga\"), Path::new("D:/manga")));
     }
 
     #[test]

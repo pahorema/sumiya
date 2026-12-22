@@ -12,7 +12,7 @@ use std::{
 };
 use sumiya_components::{
     Applied, Archive, Catalogue, Components, Download, Fetcher, Hardware, Installation, Licence,
-    Needs, PackageSource, Part, PartState, SecretKey, Take, Trust, confirm, pack_folder,
+    Needs, PLATFORM, PackageSource, Part, PartState, SecretKey, Take, Trust, confirm, pack_folder,
     pack_update, rollback, swap_pending, write_packages,
 };
 use sumiya_core::{ComponentPhase, ContentHash, Ctl, ErrorKind, Event, Paths, Priority};
@@ -148,6 +148,7 @@ fn random(size: usize, seed: u32) -> Vec<u8> {
 fn part(id: &str, version: &str, url: String, raw: &[u8], takes: &[(&str, &str)]) -> Part {
     Part {
         id: id.into(),
+        platform: None,
         title: format!("component-{id}"),
         version: version.into(),
         package: false,
@@ -465,7 +466,7 @@ fn bundled_parts_and_hardware() {
     fs::write(place.folder.path().join("runtime/card/a.dll"), "x").unwrap();
     assert_eq!(state(&components, "card"), PartState::Bundled);
     components.set_hardware(Hardware {
-        directx12: true,
+        gpu: true,
         ..Hardware::default()
     });
     assert_eq!(
@@ -585,8 +586,15 @@ fn updates_swap_confirm_and_roll_back() {
             ("lib/y.dll", b"twice"),
         ],
     );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let program = fs::Permissions::from_mode(0o755);
+        fs::set_permissions(new.join("sumiya.exe"), program).unwrap();
+    }
     let version = |v: &str| v.parse().unwrap();
     let first = pack_update(
+        PLATFORM,
         &base.join("old"),
         version("0.3.0"),
         None,
@@ -595,6 +603,7 @@ fn updates_swap_confirm_and_roll_back() {
         &key,
     );
     let manifest = pack_update(
+        PLATFORM,
         &new,
         version("0.4.0"),
         None,
@@ -647,6 +656,15 @@ fn updates_swap_confirm_and_roll_back() {
 
     // A file that cannot move, as when another program has it open: everything returns
     // to what it was.
+    #[cfg(unix)]
+    let close = |closed: bool| {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if closed { 0o555 } else { 0o755 };
+        fs::set_permissions(&app, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    #[cfg(unix)]
+    close(true);
+    #[cfg(windows)]
     let blocker = {
         use std::os::windows::fs::OpenOptionsExt;
         fs::OpenOptions::new()
@@ -657,7 +675,10 @@ fn updates_swap_confirm_and_roll_back() {
     };
     assert!(swap_pending(&here, Some(&public)).is_err());
     assert_eq!(tree(&app), untouched);
+    #[cfg(windows)]
     drop(blocker);
+    #[cfg(unix)]
+    close(false);
     assert!(swap_pending(&here, Some(&public)).unwrap().is_none());
 
     // The download was changed on disk after it was verified.
@@ -683,6 +704,13 @@ fn updates_swap_confirm_and_roll_back() {
         }
     );
     assert_eq!(tree(&app), tree(&new));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |name: &str| fs::metadata(app.join(name)).unwrap().permissions().mode();
+        assert_eq!(mode("sumiya.exe") & 0o777, 0o755, "it has to start again");
+        assert_eq!(mode("lib/x.dll") & 0o111, 0);
+    }
     let now = Installation {
         folder: app.clone(),
         version: version("0.4.0"),
@@ -726,7 +754,16 @@ fn an_interrupted_swap_is_undone() {
             ("z.exe", b"3"),
         ],
     );
-    pack_update(&new, "1.1.0".parse().unwrap(), None, None, &out, &key).unwrap();
+    pack_update(
+        PLATFORM,
+        &new,
+        "1.1.0".parse().unwrap(),
+        None,
+        None,
+        &out,
+        &key,
+    )
+    .unwrap();
     place.server.put_folder("", &out);
     let here = Installation {
         folder: app.clone(),
@@ -797,14 +834,28 @@ fn the_project_runtime_is_complete() {
     )
     .unwrap();
     for status in components.status() {
-        assert_eq!(status.state, PartState::Bundled, "{}", status.id);
+        // On Linux only some people have a card for these.
+        if cfg!(windows) || !["tensorrt-rtx", "cuda", "cudnn"].contains(&status.id.as_str()) {
+            assert_eq!(status.state, PartState::Bundled, "{}", status.id);
+        }
     }
     let java = components.java().unwrap();
-    assert!(java.home.join("bin/server/jvm.dll").is_file());
+    let machine = if cfg!(windows) {
+        "bin/server/jvm.dll"
+    } else {
+        "lib/server/libjvm.so"
+    };
+    assert!(java.home.join(machine).is_file());
     assert!(java.compat_jar.is_file() && java.apksig_jar.is_file());
     assert!(java.shim.join("sumiya/Host.class").is_file());
     let ort = components.ort().unwrap();
     assert!(ort.ort_dll.unwrap().is_file());
+    assert!(components.models().len() >= 2);
+    if !cfg!(windows) {
+        let webgpu = ort.webgpu_dir.unwrap();
+        assert!(webgpu.join("libonnxruntime_providers_webgpu.so").is_file());
+        return;
+    }
     let (runtime, directml) = ort.directml.unwrap();
     assert!(runtime.is_file() && directml.is_file());
     for (folder, file) in [
@@ -814,7 +865,6 @@ fn the_project_runtime_is_complete() {
     ] {
         assert!(folder.unwrap().join(file).is_file());
     }
-    assert!(components.models().len() >= 2);
 }
 
 /// The smallest real downloads, end to end.
@@ -832,12 +882,14 @@ fn real_parts_install() {
         Fetcher::new().unwrap(),
     )
     .unwrap();
-    for id in ["directml", "models-illustration"] {
+    let general = if cfg!(windows) { "directml" } else { "webgpu" };
+    for id in [general, "models-illustration"] {
         exec.block_on(components.install(id, &ctl())).unwrap();
         let checked = exec.block_on(components.verify(id, &ctl())).unwrap();
         println!("{id}: {checked:?}");
         assert!(checked.files > 0 && checked.damaged.is_empty());
     }
-    assert!(components.ort().unwrap().directml.is_some());
+    let ort = components.ort().unwrap();
+    assert!(ort.directml.is_some() || ort.webgpu_dir.is_some());
     assert_eq!(components.models().len(), 2);
 }

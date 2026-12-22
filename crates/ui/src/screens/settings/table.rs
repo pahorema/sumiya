@@ -133,8 +133,19 @@ fn tongue(ui: &Ui, id: &'static str, now: &str, set: fn(&mut AiSettings, String)
         },
     )
 }
-/// Fonts that suit balloons and come with Windows; empty lets each script have its own.
+/// Fonts that suit balloons and come with the system, or are easily had; empty lets each
+/// script have its own.
 fn font(ui: &Ui) -> El {
+    #[cfg(not(windows))]
+    const FONTS: [&str; 6] = [
+        "",
+        "Comic Neue",
+        "Noto Sans",
+        "DejaVu Sans",
+        "Liberation Sans",
+        "Noto Sans CJK JP",
+    ];
+    #[cfg(windows)]
     const FONTS: [&str; 6] = [
         "",
         "Comic Sans MS",
@@ -477,7 +488,12 @@ pub fn parts(section: &str) -> Vec<Part> {
                     Provider::Auto,
                     Provider::Rtx,
                     Provider::Cuda,
-                    Provider::Directml
+                    // What every other card can use, on each system.
+                    if cfg!(windows) {
+                        Provider::Directml
+                    } else {
+                        Provider::Webgpu
+                    }
                 ]
                 .into_iter()
                 .map(|x| (

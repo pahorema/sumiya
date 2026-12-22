@@ -16,6 +16,8 @@ tokio.workspace = true
 tempfile.workspace = true
 tracing.workspace = true
 zip.workspace = true
+
+[target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
     "Win32_Security_Authorization",
     "Win32_Security_Isolation",
@@ -28,6 +30,11 @@ windows = { workspace = true, features = [
     "Win32_System_SystemServices",
     "Win32_System_Threading",
 ] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "=0.4.8"
+libc = "=0.2.192"
+rustix = { workspace = true, features = ["event", "fs", "net", "pipe", "process", "stdio", "thread"] }
 
 [dev-dependencies]
 tracing-subscriber.workspace = true

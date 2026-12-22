@@ -3,7 +3,8 @@
 //! Messages live in `locales/*.ftl`, a small part of [Fluent](https://projectfluent.org).
 //! Italian and English are inside the program; a file called after its language, such as
 //! `fr.ftl`, in the folder given to [`set_folder`] adds one, and what it lacks is shown in
-//! English.
+//! English. Where Linux needs other words than Windows, the message is there twice, the
+//! second time with `-linux` after its name.
 //!
 //! ```
 //! use sumiya_i18n::{set_language, t, t_args, tr};
@@ -202,7 +203,7 @@ pub fn load(tag: &str) -> Option<&'static Locale> {
     Some(made)
 }
 
-/// Change the language of the program. An empty tag follows Windows. What is not there
+/// Change the language of the program. An empty tag follows the system. What is not there
 /// falls back: `de-AT`, `de`, English. Returns the tag of the language found.
 pub fn set_language(tag: &str) -> &'static str {
     let wanted = if tag.is_empty() {

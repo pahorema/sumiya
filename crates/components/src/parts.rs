@@ -72,7 +72,7 @@ pub struct PartStatus {
 /// Paths the extension host needs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JavaParts {
-    /// Folder with `bin/server/jvm.dll`.
+    /// Folder with `bin/server/jvm.dll`, or `lib/server/libjvm.so`.
     pub home: PathBuf,
     pub compat_jar: PathBuf,
     pub apksig_jar: PathBuf,
@@ -88,6 +88,8 @@ pub struct OrtParts {
     pub cudnn_dir: Option<PathBuf>,
     /// The build of ONNX Runtime with DirectML, and DirectML itself.
     pub directml: Option<(PathBuf, PathBuf)>,
+    /// Folder of the provider for every card with Vulkan.
+    pub webgpu_dir: Option<PathBuf>,
 }
 
 /// Result of comparing an installed part with what was installed.
@@ -532,12 +534,30 @@ impl Components {
             Some(path.parent()?.to_owned())
         };
         let dll = |id: &str, file: &str| Some(folder(id, file)?.join(file));
+        let [ort, rtx, cuda, cudnn, webgpu] = if cfg!(windows) {
+            [
+                "onnxruntime.dll",
+                "onnxruntime_providers_nv_tensorrt_rtx.dll",
+                "onnxruntime_providers_cuda.dll",
+                "cudnn64_9.dll",
+                "onnxruntime_providers_webgpu.dll",
+            ]
+        } else {
+            [
+                "libonnxruntime.so.1",
+                "libonnxruntime_providers_nv_tensorrt_rtx.so",
+                "libonnxruntime_providers_cuda.so",
+                "libcudnn.so.9",
+                "libonnxruntime_providers_webgpu.so",
+            ]
+        };
         let parts = OrtParts {
-            ort_dll: dll("onnxruntime", "onnxruntime.dll"),
-            rtx_dir: folder("tensorrt-rtx", "onnxruntime_providers_nv_tensorrt_rtx.dll"),
-            cuda_dir: folder("cuda", "onnxruntime_providers_cuda.dll"),
-            cudnn_dir: folder("cudnn", "cudnn64_9.dll"),
-            directml: dll("directml", "onnxruntime.dll").zip(dll("directml", "DirectML.dll")),
+            ort_dll: dll("onnxruntime", ort),
+            rtx_dir: folder("tensorrt-rtx", rtx),
+            cuda_dir: folder("cuda", cuda),
+            cudnn_dir: folder("cudnn", cudnn),
+            directml: dll("directml", ort).zip(dll("directml", "DirectML.dll")),
+            webgpu_dir: folder("webgpu", webgpu),
         };
         (parts.ort_dll.is_some() || parts.directml.is_some()).then_some(parts)
     }
@@ -619,8 +639,9 @@ impl Shared {
         match part.id.as_str() {
             "java" | "suwayomi" | "bridge" => true,
             // DirectML also hosts the NVIDIA providers and is the faster of the two
-            // general ones, so CUDA and the second runtime are for special cases.
-            "directml" | "models-manga" | "models-illustration" => hardware.is_some(),
+            // general ones, so CUDA and the second runtime are for special cases. Where
+            // there is no DirectML, WebGPU runs on every card, and brings the runtime.
+            "directml" | "webgpu" | "models-manga" | "models-illustration" => hardware.is_some(),
             "tensorrt-rtx" => hardware.is_some_and(|h| h.nvidia),
             _ => false,
         }

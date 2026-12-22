@@ -1,8 +1,8 @@
 //! What a worker needs before it can start: the runtime, readable from inside a
 //! container, and an archive of prepared classes that halves the time a JVM takes.
 use crate::{
+    os::{self, Fence, Isolation, Spawn},
     protocol::Setup,
-    win::{self, Isolation, Spawn},
 };
 use std::{
     collections::BTreeMap,
@@ -18,7 +18,7 @@ use sumiya_core::{ContentHash, Context, ErrorKind, Result, ensure};
 /// caller; in development everything is in the `runtime` folder of the project.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JvmRuntime {
-    /// `jre/bin/server/jvm.dll`
+    /// `jre/bin/server/jvm.dll`, or `jre/lib/server/libjvm.so`.
     pub jvm_dll: PathBuf,
     /// The shim (a folder or a JAR), `apksig.jar`, `compat.jar`, in this order.
     pub classpath: Vec<PathBuf>,
@@ -28,12 +28,17 @@ pub struct JvmRuntime {
 impl JvmRuntime {
     /// The layout `xtask setup` makes and the component keeps.
     pub fn in_folder(root: &Path) -> Self {
+        let (jvm, folders) = if cfg!(windows) {
+            ("jre/bin/server/jvm.dll", ["jre/bin", "jre/bin/server"])
+        } else {
+            ("jre/lib/server/libjvm.so", ["jre/lib", "jre/lib/server"])
+        };
         Self {
-            jvm_dll: root.join("jre/bin/server/jvm.dll"),
+            jvm_dll: root.join(jvm),
             classpath: ["shim", "apksig.jar", "compat.jar"]
                 .map(|n| root.join(n))
                 .into(),
-            dll_dirs: ["jre/bin", "jre/bin/server"].map(|n| root.join(n)).into(),
+            dll_dirs: folders.map(|n| root.join(n)).into(),
         }
     }
     pub fn is_present(&self) -> bool {
@@ -133,12 +138,19 @@ impl Prepared {
         if done.exists() {
             return Ok(());
         }
+        os::share_with_workers(&self.places()?)?;
+        File::create(done)?;
+        Ok(())
+    }
+
+    /// Everything a worker reads that does not belong to its package.
+    pub fn places(&self) -> Result<Vec<&Path>> {
         let home = self
             .runtime
             .jvm_dll
             .ancestors()
             .nth(3)
-            .or_kind(ErrorKind::Component, "unexpected place of jvm.dll")?;
+            .or_kind(ErrorKind::Component, "unexpected place of the JVM")?;
         let mut paths = vec![home, &self.folder];
         paths.extend(
             self.runtime
@@ -147,9 +159,7 @@ impl Prepared {
                 .filter(|p| p.is_file())
                 .map(PathBuf::as_path),
         );
-        win::share_with_workers(&paths)?;
-        File::create(done)?;
-        Ok(())
+        Ok(paths)
     }
 
     fn archive(&self) -> PathBuf {
@@ -159,7 +169,7 @@ impl Prepared {
         self.archive().is_file()
     }
 
-    pub fn setup(&self, home: &Path, heap_mib: u32, isolation: Isolation) -> Setup {
+    pub fn setup(&self, home: &Path, heap_mib: u32, isolation: Isolation, fence: Fence) -> Setup {
         let mut options = self.options(home);
         // So that it can explain why a server on this computer does not answer.
         options.push(format!(
@@ -184,6 +194,7 @@ impl Prepared {
             jvm_dll: self.runtime.jvm_dll.clone(),
             options,
             home: home.to_owned(),
+            fence,
         }
     }
     fn options(&self, home: &Path) -> Vec<String> {
@@ -203,6 +214,24 @@ impl Prepared {
 
     /// Everything a worker finds in its environment. Nothing of the user's is passed on.
     pub fn environment(&self, home: &Path) -> Result<BTreeMap<OsString, OsString>> {
+        if !cfg!(windows) {
+            let home = home.as_os_str().to_owned();
+            let tmp = Path::new(&home).join("tmp").into_os_string();
+            return Ok(BTreeMap::from(
+                [
+                    ("PATH", OsString::from("/usr/bin:/bin")),
+                    ("HOME", home),
+                    ("TMPDIR", tmp),
+                    ("LANG", "C.UTF-8".into()),
+                    // The usual way of asking for two addresses at once is one a container
+                    // may not use: an address could hide in it.
+                    ("RES_OPTIONS", "single-request".into()),
+                    // Threads come and go here, and each would keep some memory.
+                    ("MALLOC_ARENA_MAX", "2".into()),
+                ]
+                .map(|(name, value)| (name.into(), value)),
+            ));
+        }
         let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
         let mut path = self.runtime.dll_dirs.clone();
         path.push(Path::new(&windows).join("System32"));
@@ -245,14 +274,16 @@ impl Prepared {
             options.push("-Xshare:dump".into());
             options.push(format!("-XX:SharedClassListFile={}", list.display()));
             options.push(format!("-XX:SharedArchiveFile={}", draft.display()));
+            const MEMORY: u64 = 2 << 30;
             let setup = Setup {
                 jvm_dll: self.runtime.jvm_dll.clone(),
                 options,
                 home: work.to_owned(),
+                fence: Spawn::fence(Isolation::Job, work, Vec::new(), MEMORY),
             };
-            let (their_input, mut our_output) = win::pipe()?;
-            let (mut our_input, their_output) = win::pipe()?;
-            let process = win::spawn(&Spawn {
+            let (their_input, mut our_output) = os::pipe()?;
+            let (mut our_input, their_output) = os::pipe()?;
+            let process = os::spawn(&Spawn {
                 program,
                 args,
                 env: &self.environment(work)?,
@@ -260,7 +291,7 @@ impl Prepared {
                 pipes: [&their_input, &their_output],
                 isolation: Isolation::Job,
                 container: "",
-                memory: 2 << 30,
+                memory: MEMORY,
                 background: true,
             })?;
             drop((their_input, their_output));
@@ -278,8 +309,11 @@ impl Prepared {
             );
             // The JVM leaves the file read-only.
             let mut rights = fs::metadata(&draft)?.permissions();
+            #[cfg(windows)]
             #[expect(clippy::permissions_set_readonly_false, reason = "Windows attribute")]
             rights.set_readonly(false);
+            #[cfg(not(windows))]
+            std::os::unix::fs::PermissionsExt::set_mode(&mut rights, 0o644);
             fs::set_permissions(&draft, rights)?;
             if let Err(e) = fs::rename(&draft, self.archive()) {
                 ensure!(self.is_archived(), Storage, "keeping the archive: {e}");

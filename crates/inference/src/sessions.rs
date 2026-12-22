@@ -271,7 +271,7 @@ impl Engine {
         self.0.opening.run(ctl, move || shared.evict()).await
     }
     /// Whether a session that needs this much would stay on the card, after closing the
-    /// ones nobody uses. Windows moves what does not fit to ordinary memory without a
+    /// ones nobody uses. The system moves what does not fit to ordinary memory without a
     /// word, and everything becomes many times slower.
     pub(crate) fn fits(&self, spec: &SessionSpec, guess: u64) -> bool {
         let residents = lock(&self.0.residents);
@@ -331,7 +331,7 @@ impl Shared {
     fn tick(&self) -> u64 {
         self.clock.fetch_add(1, Relaxed)
     }
-    /// Memory Windows, the interface and other programs should keep.
+    /// Memory the desktop, the interface and other programs should keep.
     fn reserve(&self) -> u64 {
         (self.loader.gpu.info().vram_total / 12).clamp(256 << 20, 1 << 30)
     }
@@ -344,7 +344,7 @@ impl Shared {
             if !self.evict() {
                 return;
             }
-            // Ask Windows again instead of trusting the last answer.
+            // Ask the system again instead of trusting the last answer.
             self.loader.gpu.used();
         }
     }
@@ -422,7 +422,7 @@ impl Shared {
                     .write()
                     .unwrap_or_else(PoisonError::into_inner);
             }
-            Provider::Auto | Provider::Cuda => {}
+            Provider::Auto | Provider::Cuda | Provider::Webgpu => {}
         }
         let expected = lock(&self.sizes).get(&spec).copied();
         self.make_room(expected.unwrap_or(UNKNOWN_VRAM));

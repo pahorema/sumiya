@@ -71,6 +71,7 @@ pub(crate) struct Setup {
     pub jvm_dll: PathBuf,
     pub options: Vec<String>,
     pub home: PathBuf,
+    pub fence: crate::os::Fence,
 }
 
 #[derive(Debug, Serialize)]

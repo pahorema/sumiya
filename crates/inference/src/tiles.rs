@@ -238,6 +238,16 @@ impl Samples {
             Self::Full(v) => v.len(),
         }
     }
+    /// Change the precision, if it is another one.
+    pub fn convert(&mut self, half: bool) {
+        match self {
+            Self::Half(v) if !half => *self = Self::Full(v.iter().map(|x| x.to_f32()).collect()),
+            Self::Full(v) if half => {
+                *self = Self::Half(v.iter().map(|x| f16::from_f32(*x)).collect())
+            }
+            _ => {}
+        }
+    }
     /// The network produced something that is not a number.
     fn broken(&self) -> bool {
         // Written without early exits so that it runs over many values at once.

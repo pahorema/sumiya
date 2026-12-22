@@ -1,5 +1,5 @@
 //! The language files against each other and against the code of every crate.
-use super::*;
+use super::{locale::VARIANT, *};
 use fluent_syntax::ast;
 use std::collections::{BTreeMap, BTreeSet};
 use sumiya_core::{ErrorKind, Preferences, Settings};
@@ -20,7 +20,7 @@ fn files_are_read_without_a_complaint() {
             .body
             .iter()
             .filter_map(|entry| match entry {
-                ast::Entry::Message(m) => Some(m.id.name),
+                ast::Entry::Message(m) => Some(m.id.name).filter(|n| !n.ends_with(VARIANT)),
                 ast::Entry::Junk { content } => panic!("{tag}.ftl: {content}"),
                 _ => None,
             })
@@ -58,6 +58,38 @@ fn languages_say_the_same_things() {
         }
     }
     assert!(wrong.is_empty(), "different values:\n{}", wrong.join("\n"));
+}
+
+/// The words for Linux stand beside those for Windows, in both languages, and use the same
+/// values.
+#[test]
+fn variants_have_a_message_to_replace() {
+    let read = |tag| crate::ftl::parse(source(tag)).messages;
+    let (it, en) = (read(IT), read(EN));
+    let values = |pattern| {
+        let (mut names, mut refers) = (Vec::new(), Vec::new());
+        crate::ftl::uses(pattern, &mut names, &mut refers);
+        names.sort_unstable();
+        names.dedup();
+        names
+    };
+    let mut count = 0;
+    for key in it.keys().chain(en.keys()) {
+        let Some(base) = key.strip_suffix(VARIANT) else {
+            continue;
+        };
+        count += 1;
+        for (tag, messages) in [(IT, &it), (EN, &en)] {
+            let variant = messages.get(key);
+            let variant = variant.unwrap_or_else(|| panic!("{key} is missing in {tag}.ftl"));
+            let replaced = messages.get(base);
+            let replaced = replaced.unwrap_or_else(|| panic!("{key} replaces nothing in {tag}"));
+            assert_eq!(values(variant), values(replaced), "{key} in {tag}.ftl");
+        }
+    }
+    assert!(count > 40);
+    let chosen = embedded(EN).text("theme-system");
+    assert_eq!(chosen.contains("Windows"), cfg!(windows), "{chosen}");
 }
 
 #[test]
@@ -435,12 +467,13 @@ fn languages_change_while_running() {
             .join()
             .unwrap()
     );
-    let windows = system_languages();
+    let system = system_languages();
     println!(
-        "Windows speaks {windows:?}, Sumiya chooses {}",
+        "the system speaks {system:?}, Sumiya chooses {}",
         set_language("")
     );
-    assert!(!windows.is_empty());
+    #[cfg(windows)]
+    assert!(!system.is_empty());
 }
 
 #[test]

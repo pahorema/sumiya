@@ -8,12 +8,60 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
 };
-use sumiya_components::{SecretKey, pack_folder, pack_update, write_packages};
-use sumiya_core::{ContentHash, Context, Error, ErrorKind, Result, ensure};
+use sumiya_components::{PLATFORM, SecretKey, pack_folder, pack_update, write_packages};
+use sumiya_core::{ContentHash, Context, ErrorKind, Result, ensure};
 
 /// Parts of the archive that needs no downloads. The networks for enhancement are only
 /// for personal use and stay out; CUDA and cuDNN are large and slower than DirectML.
-const INCLUDED: [&str; 5] = ["java", "suwayomi", "bridge", "directml", "tensorrt-rtx"];
+const INCLUDED: &[&str] = if cfg!(windows) {
+    &["java", "suwayomi", "bridge", "directml", "tensorrt-rtx"]
+} else {
+    &["java", "suwayomi", "bridge", "onnxruntime", "webgpu"]
+};
+/// What gets built, and what comes of it. The program that draws covers in Explorer and the
+/// one with the window for sites are separate where the system wants them so.
+pub const PACKAGES: [&str; 2] = if cfg!(windows) {
+    ["sumiya", "sumiya-thumbnails"]
+} else {
+    ["sumiya", "sumiya-webview"]
+};
+pub const PROGRAMS: [&str; 2] = if cfg!(windows) {
+    ["sumiya.exe", "sumiya_thumbnails.dll"]
+} else {
+    PACKAGES
+};
+/// Who an archive is for: the computer it is made on, or on Linux one with another processor.
+pub struct Target {
+    pub triple: &'static str,
+    platform: &'static str,
+    /// Another one than this computer.
+    foreign: bool,
+}
+impl Target {
+    pub fn new(triple: Option<&str>) -> Result<Self> {
+        let all: &[(&str, &str)] = if cfg!(windows) {
+            &[("x86_64-pc-windows-msvc", "win-x64")]
+        } else {
+            &[
+                ("x86_64-unknown-linux-gnu", "linux-x64"),
+                ("aarch64-unknown-linux-gnu", "linux-aarch64"),
+            ]
+        };
+        let found = all.iter().find(|(name, platform)| match triple {
+            Some(wanted) => *name == wanted,
+            None => *platform == PLATFORM,
+        });
+        let (triple, platform) = found.or_kind(ErrorKind::Unsupported, "target")?;
+        Ok(Self {
+            triple,
+            platform,
+            foreign: *platform != PLATFORM,
+        })
+    }
+}
+/// Linux keeps in the archive which files are programs, and a ZIP does not say it to every
+/// tool.
+const ENDING: &str = if cfg!(windows) { "zip" } else { "tar.gz" };
 /// Names that have no business in an archive.
 pub const FORBIDDEN: [&str; 10] = [
     ".pdb",
@@ -109,7 +157,13 @@ pub fn components() -> Result<()> {
             .replace('+', "_"))
     };
     let mut packages = Vec::new();
-    for (id, folder) in [("java", "jre"), ("bridge", "shim")] {
+    // On Linux Java comes straight from its authors.
+    let made: &[(&str, &str)] = if cfg!(windows) {
+        &[("java", "jre"), ("bridge", "shim")]
+    } else {
+        &[("bridge", "shim")]
+    };
+    for &(id, folder) in made {
         let stage = tempfile::tempdir_in(output()?)?;
         copy(&runtime.join(folder), &stage.path().join(folder))?;
         only_to_run(&stage.path().join(folder))?;
@@ -139,7 +193,7 @@ fn below(folder: &Path, prefix: &str, out: &mut Vec<Entry>) -> Result<()> {
     }
     Ok(())
 }
-fn write_zip(folder: &Path, target: &Path) -> Result<()> {
+fn entries(folder: &Path) -> Result<Vec<Entry>> {
     let mut files = Vec::new();
     below(folder, "", &mut files)?;
     files.sort();
@@ -151,7 +205,32 @@ fn write_zip(folder: &Path, target: &Path) -> Result<()> {
             "{name} does not belong in an archive"
         );
     }
-    let bad = |e: zip::result::ZipError| Error::from_cause(ErrorKind::Storage, e);
+    Ok(files)
+}
+/// Made by nobody at no time, with programs marked as such.
+#[cfg(not(windows))]
+fn write_archive(folder: &Path, target: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let file = std::io::BufWriter::new(fs::File::create(target)?);
+    let packed = flate2::GzBuilder::new().write(file, flate2::Compression::best());
+    let mut tar = tar::Builder::new(packed);
+    for (name, path) in entries(folder)? {
+        let about = path.metadata()?;
+        let program = about.permissions().mode() & 0o100 != 0;
+        let mut header = tar::Header::new_gnu();
+        header.set_size(about.len());
+        header.set_mode(if program { 0o755 } else { 0o644 });
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_mtime(0);
+        tar.append_data(&mut header, name, fs::File::open(path)?)?;
+    }
+    Ok(tar.into_inner()?.finish()?.flush()?)
+}
+#[cfg(windows)]
+fn write_archive(folder: &Path, target: &Path) -> Result<()> {
+    let files = entries(folder)?;
+    let bad = |e: zip::result::ZipError| sumiya_core::Error::from_cause(ErrorKind::Storage, e);
     let mut zip = zip::ZipWriter::new(std::io::BufWriter::new(fs::File::create(target)?));
     let when = zip::DateTime::default();
     for (name, path) in files {
@@ -186,35 +265,52 @@ struct Published {
     sha256: ContentHash,
 }
 
-pub fn dist(full: bool, notes: Option<PathBuf>, no_build: bool) -> Result<()> {
+pub fn dist(full: bool, notes: Option<PathBuf>, no_build: bool, target: &Target) -> Result<()> {
     let (root, out, key) = (root()?, output()?, key()?);
+    ensure!(
+        !(full && target.foreign),
+        Unsupported,
+        "the full archive needs the parts of the same system: run it there"
+    );
+    let (platform, mut build) = (target.platform, vec!["build", "--release", "--locked"]);
+    if target.foreign {
+        build.extend(["--target", target.triple]);
+    }
     if !no_build {
         runtime::run(
             Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
                 .current_dir(&root)
                 .env("SUMIYA_PUBLIC_KEY", key.public().to_string())
                 .env("CARGO_ENCODED_RUSTFLAGS", nameless(&root)?)
-                .args([
-                    "build",
-                    "--release",
-                    "--locked",
-                    "-p",
-                    "sumiya",
-                    "-p",
-                    "sumiya-thumbnails",
-                ]),
+                .args(build)
+                .args(PACKAGES.map(|name| format!("--package={name}"))),
         )?;
     }
     fs::create_dir_all(&out)?;
     let stage = tempfile::tempdir_in(&out)?;
     let base = stage.path().join("Sumiya");
     fs::create_dir_all(&base)?;
-    let built = root.join("target/release");
-    for file in ["sumiya.exe", "sumiya_thumbnails.dll"] {
+    let built = match env::var_os("CARGO_TARGET_DIR") {
+        Some(folder) => PathBuf::from(folder),
+        None => root.join("target"),
+    };
+    let built = if target.foreign {
+        built.join(target.triple).join("release")
+    } else {
+        built.join("release")
+    };
+    for file in PROGRAMS {
         copy(&built.join(file), &base.join(file))?;
     }
     for (from, to) in [
-        ("docs/README.txt", "README.txt"),
+        (
+            if cfg!(windows) {
+                "docs/README.txt"
+            } else {
+                "docs/README-linux.txt"
+            },
+            "README.txt",
+        ),
         ("LICENSE", "licenses/LICENSE.txt"),
         ("THIRD_PARTY_NOTICES.md", "licenses/COMPONENTS.md"),
         ("CHANGELOG.md", "CHANGELOG.md"),
@@ -222,24 +318,29 @@ pub fn dist(full: bool, notes: Option<PathBuf>, no_build: bool) -> Result<()> {
         copy(&root.join(from), &base.join(to))?;
     }
     copy(&root.join("docs/licenses"), &base.join("licenses"))?;
-    licences::write(&base.join("licenses/CRATES.txt"))?;
+    licences::write(&base.join("licenses/CRATES.txt"), target)?;
 
     // What an installed copy updates to: the same files, without the mark of the portable
     // version, so that both kinds can use them.
     let update = out.join("update");
-    empty(&update)?;
+    if target.foreign {
+        // Beside those of this computer: the files are named after their content.
+        fs::create_dir_all(&update)?;
+    } else {
+        empty(&update)?;
+    }
     let notes = notes.map(fs::read_to_string).transpose()?;
     let version = VERSION.parse().or_kind(ErrorKind::Internal, "version")?;
-    pack_update(&base, version, notes, None, &update, &key)?;
+    pack_update(platform, &base, version, notes, None, &update, &key)?;
 
     fs::write(base.join("portable.flag"), "")?;
     fs::write(base.join("SHA256SUMS"), checksums(&base, "SHA256SUMS")?)?;
-    let small = out.join(format!("Sumiya-{VERSION}-win-x64.zip"));
-    write_zip(stage.path(), &small)?;
+    let small = out.join(format!("Sumiya-{VERSION}-{platform}.{ENDING}"));
+    write_archive(stage.path(), &small)?;
     let mut archives = vec![small];
     if full {
         let parts = runtime::installed()?;
-        for id in INCLUDED {
+        for &id in INCLUDED {
             let part = parts
                 .catalogue()
                 .part(id)
@@ -264,8 +365,8 @@ pub fn dist(full: bool, notes: Option<PathBuf>, no_build: bool) -> Result<()> {
             }
         }
         fs::write(base.join("SHA256SUMS"), checksums(&base, "SHA256SUMS")?)?;
-        let large = out.join(format!("Sumiya-{VERSION}-win-x64-full.zip"));
-        write_zip(stage.path(), &large)?;
+        let large = out.join(format!("Sumiya-{VERSION}-{platform}-full.{ENDING}"));
+        write_archive(stage.path(), &large)?;
         archives.push(large);
     }
     let mut list = Vec::new();
@@ -285,9 +386,15 @@ pub fn dist(full: bool, notes: Option<PathBuf>, no_build: bool) -> Result<()> {
             sha256,
         });
     }
-    fs::write(out.join("SHA256SUMS.txt"), sums)?;
+    // A release has the files of every system side by side.
+    let of = if cfg!(windows) {
+        String::new()
+    } else {
+        format!("-{platform}")
+    };
+    fs::write(out.join(format!("SHA256SUMS{of}.txt")), sums)?;
     fs::write(
-        out.join("manifest.json"),
+        out.join(format!("manifest{of}.json")),
         serde_json::to_vec_pretty(&serde_json::json!({ "version": VERSION, "files": list }))?,
     )?;
     Ok(())
@@ -303,13 +410,13 @@ mod tests {
         fs::create_dir_all(from.join("b")).unwrap();
         fs::write(from.join("b/two.txt"), "2").unwrap();
         fs::write(from.join("one.txt"), "1").unwrap();
-        let (a, b) = (folder.path().join("a.zip"), folder.path().join("b.zip"));
-        write_zip(&from, &a).unwrap();
+        let (a, b) = (folder.path().join("a"), folder.path().join("b"));
+        write_archive(&from, &a).unwrap();
         // Written again later, and with other times on the files.
         fs::write(from.join("one.txt"), "1").unwrap();
-        write_zip(&from, &b).unwrap();
+        write_archive(&from, &b).unwrap();
         assert_eq!(fs::read(&a).unwrap(), fs::read(&b).unwrap());
         fs::write(from.join("reader.sqlite"), "x").unwrap();
-        assert!(write_zip(&from, &b).is_err());
+        assert!(write_archive(&from, &b).is_err());
     }
 }

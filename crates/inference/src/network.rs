@@ -187,13 +187,23 @@ impl Network {
         }
         let session = self.engine.session(&self.spec, ctl).await?;
         self.engine
-            .turn(ctl, session, move |session| run(session, &inputs))
+            .turn(ctl, session, move |session| run(session, inputs))
             .await
     }
 }
-fn run(session: &mut Session, inputs: &[(String, Tensor)]) -> Result<Vec<Tensor>> {
+fn run(session: &mut Session, mut inputs: Vec<(String, Tensor)>) -> Result<Vec<Tensor>> {
+    for (name, tensor) in &mut inputs {
+        let port = session.inputs().iter().find(|port| port.name() == name);
+        let wants = port.and_then(|port| port.dtype().tensor_type());
+        // The card has no half precision: see `precision`.
+        if matches!(tensor.data, TensorData::F16(_))
+            && wants.map(Element::from) == Some(Element::F32)
+        {
+            tensor.data = TensorData::F32(tensor.to_f32()?);
+        }
+    }
     let mut values: Vec<(&str, SessionInputValue<'_>)> = Vec::with_capacity(inputs.len());
-    for (name, tensor) in inputs {
+    for (name, tensor) in &inputs {
         let shape = tensor.shape.clone();
         let value: SessionInputValue<'_> = match &tensor.data {
             TensorData::F32(v) => TensorRef::from_array_view((shape, &v[..]))

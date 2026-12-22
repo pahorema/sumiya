@@ -22,7 +22,7 @@ use sumiya_core::{
 use sumiya_downloads::{PageData, PageProcessor, PageSupplier};
 use sumiya_inference::{
     Area, CalibrationStep, CustomModel, DirectMl, Engine, EngineStats, GpuInfo, GpuProfile,
-    OrtRuntime, Overrides, Timing, UpscaleRequest, Upscaled, Upscaler, Vendor, official_models,
+    OrtRuntime, Overrides, Timing, UpscaleRequest, Upscaled, Upscaler, official_models,
 };
 
 /// Results larger than this would not fit in memory next to everything else.
@@ -69,6 +69,7 @@ pub(crate) fn runtime(parts: Option<OrtParts>) -> OrtRuntime {
             ort_dll,
             directml_dll,
         }),
+        webgpu_dir: p.webgpu_dir,
     })
 }
 /// A file name made fit to be read: `2x_IllustrationJaNai_V3_SPAN_S.onnx`.
@@ -575,8 +576,8 @@ impl App {
             .disk(&Ctl::new(Priority::Adjacent), move || {
                 let hardware = match app.graphics_card() {
                     Some(card) => Hardware {
-                        directx12: true,
-                        nvidia: card.vendor == Vendor::Nvidia,
+                        gpu: true,
+                        nvidia: card.cuda,
                         driver: version(&card.driver),
                         compute: card.compute,
                     },

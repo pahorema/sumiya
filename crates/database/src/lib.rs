@@ -27,8 +27,12 @@ use sumiya_core::{Context, Error, ErrorKind, Result, ensure, text};
 use sumiya_diagnostics::Metric;
 
 const READERS: usize = 6;
-/// Handles long paths and keeps Windows' own file locking.
-const VFS: &str = "win32-longpath";
+/// On Windows, the one that handles long paths and keeps the system's own file locking.
+const VFS: &str = if cfg!(windows) {
+    "win32-longpath"
+} else {
+    "unix"
+};
 
 struct Readers {
     idle: Vec<Connection>,

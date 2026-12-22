@@ -340,11 +340,16 @@ fn webtoons_with_filters_and_a_lost_process() {
         assert!(!popular(x, source).await.unwrap().is_empty());
 
         // Killed from outside: the next request does not notice.
-        let done = Command::new("taskkill")
-            .args(["/F", "/PID", &id.to_string()])
-            .output()
-            .unwrap();
-        assert!(done.status.success());
+        let mut end = if cfg!(windows) {
+            let mut end = Command::new("taskkill");
+            end.args(["/F", "/PID"]);
+            end
+        } else {
+            let mut end = Command::new("kill");
+            end.arg("-KILL");
+            end
+        };
+        assert!(end.arg(id.to_string()).output().unwrap().status.success());
         x.forget_answers(None);
         let start = Instant::now();
         assert!(!popular(x, source).await.unwrap().is_empty());

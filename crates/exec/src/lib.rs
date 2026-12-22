@@ -97,6 +97,23 @@ impl Exec {
     pub fn emit(&self, event: Event) {
         self.0.bus.emit(event);
     }
+    /// Returns when the system asks the program to end: at the end of a session on Linux, or
+    /// `Ctrl+C` in its terminal. On Windows the window hears of it.
+    #[cfg(unix)]
+    pub async fn told_to_end() -> Result<()> {
+        use tokio::signal::unix::{SignalKind, signal};
+        let [mut end, mut interrupt, mut hangup] = [
+            signal(SignalKind::terminate())?,
+            signal(SignalKind::interrupt())?,
+            signal(SignalKind::hangup())?,
+        ];
+        tokio::select! {
+            _ = end.recv() => {}
+            _ = interrupt.recv() => {}
+            _ = hangup.recv() => {}
+        }
+        Ok(())
+    }
     /// Cancelled when the application is closing.
     pub fn stopping(&self) -> &CancellationToken {
         &self.0.stop

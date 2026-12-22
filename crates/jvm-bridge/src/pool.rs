@@ -4,18 +4,17 @@
 //! one cookie jar and one set of services for the whole JVM.
 use crate::{
     lease::Lease,
+    os::{self, Isolation, Spawn},
     process::{Answer, Pages, Worker},
     protocol::{self, Checked, Loaded, LoadedSource, Op, Origin, Vitals, WebCookie},
     queue::Queue,
     runtime::{JvmRuntime, Prepared},
-    win::{self, Isolation, Spawn},
 };
 use std::{
     collections::HashMap,
     ffi::OsString,
     fs::{self, File, OpenOptions},
     io::Read,
-    os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
@@ -486,11 +485,11 @@ impl Pool {
     /// Check the signatures of a package, converting its code if needed. Runs none of it.
     pub async fn verify(&self, candidate: &Candidate, ctl: &Ctl) -> Result<Verified> {
         // The verifier may write in the folder these files are in, but not to them.
-        let _held = [Some(&candidate.apk), candidate.jar.as_ref()]
+        let held = [Some(&candidate.apk), candidate.jar.as_ref()]
             .into_iter()
             .flatten()
-            .map(|path| unchangeable(path))
-            .collect::<Result<Vec<File>>>()?;
+            .map(|path| Held::new(path))
+            .collect::<Result<Vec<Held>>>()?;
         let op = Op::Verify {
             apk: candidate.apk.clone(),
             jar: candidate.jar.clone(),
@@ -504,6 +503,7 @@ impl Pool {
         };
         let (answer, _) = self.run(VERIFIER, &purpose, &op, None, ctl).await?;
         let Checked { classes } = protocol::parse(&answer)?;
+        held.iter().try_for_each(Held::check)?;
         if let Some(jar) = &candidate.jar {
             return Ok(Verified {
                 jar: jar.clone(),
@@ -513,14 +513,19 @@ impl Pool {
         }
         // Java takes every ZIP file for read-only in a confined process: it asks Windows in
         // a way that does not know about the confinement. The converter has to write one,
-        // so it runs without. It sees only packages whose signature holds.
-        purpose.most = Isolation::Job;
+        // so there it runs without, in a process of its own. It sees only packages whose
+        // signature holds. Elsewhere the verifier does it, which has their folder already.
+        let mut who = VERIFIER;
+        if cfg!(windows) {
+            who = CONVERTER;
+            purpose.most = Isolation::Job;
+        }
         let out = candidate.apk.with_file_name("converted.jar");
         let op = Op::Convert {
             apk: candidate.apk.clone(),
             out: out.clone(),
         };
-        self.run(CONVERTER, &purpose, &op, None, ctl).await?;
+        self.run(who, &purpose, &op, None, ctl).await?;
         Ok(Verified {
             jar: out,
             classes,
@@ -781,13 +786,18 @@ impl Pool {
                     if isolation == Isolation::Container {
                         ready.share()?;
                         if let Some(jar) = &jar {
-                            win::show(jar, &container)?;
+                            os::show(jar, &container)?;
                         }
                     }
                     hand_over_once(&place, &container, isolation)?;
                     let env = ready.environment(&place)?;
-                    Worker::start(&package, &ready.setup(&place, heap, isolation), |pipes| {
-                        win::spawn(&Spawn {
+                    let memory = u64::from(heap) * MIB + OUTSIDE_HEAP;
+                    let readable = ready.places()?.into_iter().map(Path::to_owned);
+                    let readable = readable.chain(jar).collect();
+                    let fence = Spawn::fence(isolation, &place, readable, memory);
+                    let setup = ready.setup(&place, heap, isolation, fence);
+                    Worker::start(&package, &setup, |pipes| {
+                        os::spawn(&Spawn {
                             program: &pool.config.program,
                             args: &pool.config.args,
                             env: &env,
@@ -795,7 +805,7 @@ impl Pool {
                             pipes,
                             isolation,
                             container: &container,
-                            memory: u64::from(heap) * MIB + OUTSIDE_HEAP,
+                            memory,
                             background: false,
                         })
                     })
@@ -898,7 +908,7 @@ impl Pool {
             return fixed;
         }
         let taken = *lock(&self.0.alive.taken);
-        let (all, free) = win::machine_memory();
+        let (all, free) = os::machine_memory();
         let spare = free.saturating_sub(all / 10) / WEIGHT;
         (taken + usize::try_from(spare).unwrap_or(usize::MAX)).clamp(2, 8)
     }
@@ -1026,7 +1036,7 @@ impl Pool {
         self.0
             .exec
             .disk(&Ctl::new(Priority::Background), move || {
-                win::unregister(&container(&home));
+                os::unregister(&container(&home));
                 match fs::remove_dir_all(&home) {
                     Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
                     _ => Ok(()),
@@ -1045,7 +1055,7 @@ impl Pool {
                 for home in fs::read_dir(homes)? {
                     let note = home?.path().join(CONTAINED);
                     if let Ok(container) = fs::read_to_string(&note) {
-                        win::unregister(&container);
+                        os::unregister(&container);
                         fs::remove_file(note)?;
                     }
                 }
@@ -1099,7 +1109,7 @@ impl Pool {
             return;
         }
         let rested = live.rested();
-        let (all, free) = win::machine_memory();
+        let (all, free) = os::machine_memory();
         let why = if live.worker.spoiled() {
             "a class failed to set itself up"
         } else if live.served.load(Ordering::Relaxed) >= SERVICE_LIFE {
@@ -1216,18 +1226,52 @@ fn hand_over_once(home: &Path, container: &str, isolation: Isolation) -> Result<
     if fs::read(&note).is_ok_and(|n| n == container.as_bytes()) {
         return Ok(());
     }
-    win::hand_over(home, container, isolation)?;
+    os::hand_over(home, container, isolation)?;
     fs::write(note, container)?;
     Ok(())
 }
 
-/// Open a file so that nobody can change or delete it.
+/// Open a file so that nobody can change or delete it, where the system has such a thing.
 fn unchangeable(path: &Path) -> Result<File> {
-    const FILE_SHARE_READ: u32 = 1;
-    Ok(OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ)
-        .open(path)?)
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        const FILE_SHARE_READ: u32 = 1;
+        std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, FILE_SHARE_READ);
+    }
+    Ok(options.open(path)?)
+}
+/// A file that has to be the same after somebody was near it.
+struct Held {
+    _file: File,
+    path: PathBuf,
+    /// Only where nothing keeps others from changing it.
+    hash: Option<ContentHash>,
+}
+impl Held {
+    fn new(path: &Path) -> Result<Self> {
+        Ok(Self {
+            _file: unchangeable(path)?,
+            hash: if cfg!(windows) {
+                None
+            } else {
+                Some(ContentHash::of(&fs::read(path)?))
+            },
+            path: path.to_owned(),
+        })
+    }
+    fn check(&self) -> Result<()> {
+        if let Some(hash) = self.hash {
+            let now = ContentHash::of(&fs::read(&self.path)?);
+            ensure!(
+                now == hash,
+                Integrity,
+                "a package changed while it was verified"
+            );
+        }
+        Ok(())
+    }
 }
 /// Hold a JAR and check that it is still the one that was installed.
 fn intact(jar: &Path, hash: ContentHash) -> Result<File> {

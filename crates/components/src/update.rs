@@ -3,11 +3,14 @@
 //!
 //! Windows allows renaming a program that runs, but not replacing it. So nothing is
 //! ever overwritten: the old file moves away, the new one takes its name.
+//!
+//! Every system has a manifest of its own, so that none is offered the programs of another.
 use crate::{
+    catalogue::PLATFORM,
     fetch::Fetcher,
     packages::files_below,
     signed::{PublicKey, SecretKey},
-    unpack::{digest_file, safe},
+    unpack::{digest_file, runnable, safe},
 };
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -21,7 +24,15 @@ use sumiya_core::{
 };
 use sumiya_exec::Exec;
 
-const MANIFEST: &str = "update.json";
+/// Windows was the only one when this was the name of it.
+const fn manifest_of(platform: &str) -> &'static str {
+    match platform.as_bytes() {
+        b"linux-x64" => "update-linux-x64.json",
+        b"linux-aarch64" => "update-linux-aarch64.json",
+        _ => "update.json",
+    }
+}
+const MANIFEST: &str = manifest_of(PLATFORM);
 const MAX_MANIFEST: usize = 8 << 20;
 /// Lives in the application's own folder: renames only work on one disk.
 const FOLDER: &str = ".update";
@@ -50,6 +61,9 @@ pub struct UpdateFile {
     pub path: String,
     pub size: u64,
     pub sha256: ContentHash,
+    /// A program, where files have to say so.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub program: bool,
 }
 impl UpdateManifest {
     fn parse(raw: &[u8]) -> Result<Self> {
@@ -395,6 +409,9 @@ fn exchange(
             "{} was not downloaded completely",
             file.path
         );
+        if file.program {
+            runnable(&staged)?;
+        }
         files.push((path, Some(staged), file.path.clone()));
     }
     for name in &manifest.remove {
@@ -404,7 +421,11 @@ fn exchange(
         }
     }
     // Programs last: as long as they are untouched, the old version still starts.
-    files.sort_by_key(|(_, _, name)| name.to_ascii_lowercase().ends_with(".exe"));
+    let program = |name: &str| {
+        let listed = manifest.files.iter().any(|f| f.program && f.path == name);
+        listed || name.to_ascii_lowercase().ends_with(".exe")
+    };
+    files.sort_by_key(|(_, _, name)| program(name));
     clear(&swap.root.join("previous"))?;
     let mut state = State {
         from: installation.version.to_string(),
@@ -479,9 +500,23 @@ pub fn rollback(folder: &Path) -> Result<Applied> {
     swap.go_back(&state)
 }
 
+fn is_program(path: &Path) -> Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        Ok(fs::metadata(path)?.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(false)
+    }
+}
+
 /// Release side: publish a folder as a version. `out` receives the signed manifest and
 /// the files, named after their digests, ready to be uploaded as they are.
 pub fn pack_update(
+    platform: &str,
     folder: &Path,
     version: Version,
     notes: Option<String>,
@@ -502,7 +537,12 @@ pub fn pack_update(
             fs::copy(&source, temp.path())?;
             temp.persist(&target).map_err(|e| e.error)?;
         }
-        files.push(UpdateFile { path, size, sha256 });
+        files.push(UpdateFile {
+            program: is_program(&source)?,
+            path,
+            size,
+            sha256,
+        });
     }
     let remove = earlier
         .map(|e| {
@@ -525,10 +565,8 @@ pub fn pack_update(
     };
     let raw = serde_json::to_vec_pretty(&manifest)?;
     UpdateManifest::parse(&raw)?;
-    write(
-        &out.join(format!("{MANIFEST}.sig")),
-        key.sign(&raw).as_bytes(),
-    )?;
-    write(&out.join(MANIFEST), &raw)?;
+    let name = manifest_of(platform);
+    write(&out.join(format!("{name}.sig")), key.sign(&raw).as_bytes())?;
+    write(&out.join(name), &raw)?;
     Ok(manifest)
 }

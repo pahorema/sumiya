@@ -477,11 +477,8 @@ pub async fn run(app: &App, command: Command) -> Result<Answer> {
     }
 }
 
-/// The program with a window: what Explorer has to start.
 fn shell() -> Result<Shell> {
-    Ok(Shell::new(
-        std::env::current_exe()?.with_file_name("sumiya.exe"),
-    ))
+    Ok(Shell::new(sumiya_services::program()?))
 }
 async fn favorite(app: &App, manga: Vec<i64>, on: bool) -> Result<Answer> {
     let ids: Vec<MangaId> = manga.into_iter().map(MangaId).collect();

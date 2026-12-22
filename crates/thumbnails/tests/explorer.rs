@@ -1,4 +1,5 @@
 //! The library as Windows uses it.
+#![cfg(windows)]
 use std::{
     ffi::c_void,
     io::Write as _,

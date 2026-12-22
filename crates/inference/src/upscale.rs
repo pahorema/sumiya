@@ -1161,19 +1161,31 @@ impl TileNetwork {
     }
     fn fits(&self, buffers: &Buffers, side: usize) -> bool {
         let factor = usize::from(self.model.factor);
-        buffers.input.is_half() == self.input_half
-            && buffers.output.is_half() == self.output_half
-            && buffers.input.len() == self.input_channels * side * side
+        buffers.input.len() == self.input_channels * side * side
             && buffers.output.len() == self.output_channels * side * side * factor * factor
+    }
+    /// The precision the session works in. It is not that of the file where the card has no
+    /// half precision; see `precision`.
+    fn agree(session: &Session, buffers: &mut Buffers) {
+        let half = |port: &ort::value::Outlet| {
+            port.dtype().tensor_type().map(Element::from) == Some(Element::F16)
+        };
+        if let ([input, ..], [output, ..]) = (session.inputs(), session.outputs()) {
+            buffers.input.convert(half(input));
+            if buffers.output.is_half() != half(output) {
+                buffers.output = Samples::new(half(output), buffers.output.len());
+            }
+        }
     }
     /// Run one tile without knowing how large the result is. Returns its shape and its
     /// numbers.
     pub fn run_free(
         &self,
         session: &mut Session,
-        buffers: &Buffers,
+        buffers: &mut Buffers,
     ) -> Result<(Vec<i64>, Vec<f32>)> {
         use crate::engine::gpu_error;
+        Self::agree(session, buffers);
         let side = (buffers.input.len() / self.input_channels).isqrt();
         let shape = [1, self.input_channels, side, side];
         let outputs = match &buffers.input {
@@ -1185,7 +1197,7 @@ impl TileNetwork {
             ]),
         }
         .map_err(gpu_error)?;
-        if self.output_half {
+        if buffers.output.is_half() {
             let (shape, v) = outputs[0]
                 .try_extract_tensor::<half::f16>()
                 .map_err(gpu_error)?;
@@ -1198,6 +1210,7 @@ impl TileNetwork {
     /// Run one tile. The runtime reads and writes our buffers directly.
     pub fn run(&self, session: &mut Session, buffers: &mut Buffers) -> Result<()> {
         use crate::engine::gpu_error;
+        Self::agree(session, buffers);
         let side = (buffers.input.len() / self.input_channels).isqrt();
         let large = side * usize::from(self.model.factor);
         let shape = [1, self.input_channels, side, side];

@@ -1,15 +1,15 @@
 //! Tests that need the card, the libraries in `runtime/` and the official networks.
-//! They run one provider per process: `SUMIYA_TEST_PROVIDER=rtx|cuda|directml`.
+//! They run one provider per process: `SUMIYA_TEST_PROVIDER=rtx|cuda|directml|webgpu`.
 use crate::{
-    Area, DirectMl, Engine, Network, NetworkOptions, OrtRuntime, Tensor, TileUpdate,
-    UpscaleRequest, Upscaler,
+    Area, Engine, Network, NetworkOptions, OrtRuntime, Tensor, TileUpdate, UpscaleRequest,
+    Upscaler,
     models::{Arch, Model, official_models},
     tiles::{Canvas, Margins, Plan, pack},
     upscale::TileNetwork,
 };
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::Ordering::Relaxed},
     time::{Duration, Instant},
 };
 use sumiya_cache::DiskCache;
@@ -17,28 +17,27 @@ use sumiya_core::{
     ContentHash, Ctl, ErrorKind, Noise, Paths, Picture, Priority, Profile, Provider, Result, ensure,
 };
 use sumiya_database::Database;
+use sumiya_diagnostics::Metric;
 use sumiya_exec::{Exec, ExecConfig};
 
 fn project() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 pub(crate) fn provider() -> Provider {
-    std::env::var("SUMIYA_TEST_PROVIDER").map_or(Provider::Rtx, |v| v.parse().unwrap())
+    let usual = if cfg!(windows) {
+        Provider::Rtx
+    } else {
+        Provider::Webgpu
+    };
+    std::env::var("SUMIYA_TEST_PROVIDER").map_or(usual, |v| v.parse().unwrap())
 }
 fn libraries() -> OrtRuntime {
-    let root = project().join("runtime");
+    let mut all = OrtRuntime::in_folder(&project().join("runtime"));
     // `SUMIYA_TEST_BUILD=nvidia` tests the build without DirectML.
-    let nvidia = std::env::var("SUMIYA_TEST_BUILD").is_ok_and(|v| v == "nvidia");
-    OrtRuntime {
-        ort_dll: Some(root.join("onnxruntime-win-x64-1.31.1/lib/onnxruntime.dll")),
-        rtx_dir: Some(root.join("TensorRT-RTX-EP-ABI-v0.5.1-cu13")),
-        cuda_dir: Some(root.join("cuda")),
-        cudnn_dir: Some(root.join("cudnn-windows-x86_64-9.15.1.9_cuda13-archive/bin")),
-        directml: (!nvidia).then(|| DirectMl {
-            ort_dll: root.join("dml/onnxruntime.dll"),
-            directml_dll: root.join("dml/DirectML.dll"),
-        }),
+    if std::env::var("SUMIYA_TEST_BUILD").is_ok_and(|v| v == "nvidia") {
+        all.directml = None;
     }
+    all
 }
 impl Drop for Bench {
     fn drop(&mut self) {
@@ -312,6 +311,41 @@ fn every_official_network_runs() {
         bench.exec.block_on(engine.release(&ctl)).unwrap();
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// What a card without 16-bit arithmetic gets on WebGPU. The picture is the same, except
+/// for the last digit of a number.
+#[test]
+#[ignore = "needs a GPU with Vulkan, the runtime and the official networks"]
+fn full_precision_gives_the_same_picture() {
+    if provider() != Provider::Webgpu {
+        return;
+    }
+    let pages: Vec<Vec<Picture>> = [true, false]
+        .map(|halves| {
+            let bench = setup();
+            let loader = bench.upscaler.engine().loader();
+            loader.halves.store(halves, Relaxed);
+            [
+                "2x_IllustrationJaNai_V3detail_SPAN",
+                "2x_MangaJaNai_1600p",
+                "4x_IllustrationJaNai_V3detail_FDAT_M",
+            ]
+            .map(|part| {
+                let network = bench.network(model(part));
+                let gray = network.model.arch == Arch::Esrgan;
+                let margins = network.model.margins();
+                let picture = drawing(200, 200, gray);
+                bench.tiled(&network, &picture, 256, margins, gray).unwrap()
+            })
+            .into()
+        })
+        .into();
+    for (half, full) in pages[0].iter().zip(&pages[1]) {
+        let (worst, far) = compare(half, full, 0);
+        println!("PRECISION,max {worst},far {:.4}%", far * 100.);
+        assert!(far < 0.001, "{worst} {far}");
+    }
 }
 
 /// Tiles against the whole picture, as version 0.2 checked it. The small colour network
@@ -705,6 +739,7 @@ fn several_networks_stay_open() {
             ahead.await.unwrap().as_secs_f64() * 1000.,
             worst.as_secs_f64() * 1000.
         );
+        let opened = Metric::SessionOpen.summary().count;
         let mut times = [Vec::new(), Vec::new()];
         for _ in 0..6 {
             for (page, list) in [&color, &gray].into_iter().zip(&mut times) {
@@ -729,7 +764,7 @@ fn several_networks_stay_open() {
         for s in &stats.sessions {
             println!("SESSION,{},{},{} MiB", s.provider, s.model, s.vram >> 20);
         }
-        assert!(times[0][5] < 1000. && times[1][5] < 2000., "something was opened again");
+        assert_eq!(Metric::SessionOpen.summary().count, opened, "something was opened again");
         up.engine().release(&ctl).await.unwrap();
         assert!(up.engine().stats().sessions.is_empty());
     });
@@ -738,7 +773,8 @@ fn several_networks_stay_open() {
 /// Runs networks on several providers in one process, in the order given by
 /// `SUMIYA_TEST_ORDER`, such as `directml:SPAN,rtx:FDAT_M`.
 #[test]
-#[ignore = "needs a GPU, the runtime and the official networks"]
+#[cfg_attr(not(windows), ignore = "about DirectML, which only Windows has")]
+#[cfg_attr(windows, ignore = "needs a GPU, the runtime and the official networks")]
 fn providers_side_by_side() {
     let bench = setup();
     let ctl = Ctl::new(Priority::Visible);

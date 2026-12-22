@@ -231,7 +231,10 @@ pub fn option(
         .child(label(title, body(13.5, 560.), c.ink).w_full().wrap());
     if !note.is_empty() {
         // A path has no spaces to break it at.
-        let path = note.contains('\\');
+        let path = note.contains('\\')
+            || note
+                .split_whitespace()
+                .any(|word| word.starts_with('/') && word.len() > 1);
         let note = label(
             note,
             body(12., 450.).lh((17. * frame().text).round()),

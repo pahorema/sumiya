@@ -100,6 +100,14 @@ pub(crate) fn unpack(
             out.write(&safe(&take.to)?, take.sha256, &mut source)?;
             return Ok(out.written);
         }
+        Archive::Tgz => {
+            let file = std::io::BufReader::new(File::open(archive)?);
+            tape(flate2::read::GzDecoder::new(file), takes, &mut out)?;
+        }
+        Archive::Txz => {
+            let file = std::io::BufReader::new(File::open(archive)?);
+            tape(lzma_rust2::XzReader::new(file, true), takes, &mut out)?;
+        }
         Archive::Zip => {
             let mut zip = zip::ZipArchive::new(std::io::BufReader::new(File::open(archive)?))
                 .or_kind(ErrorKind::Corrupt, "opening the archive")?;
@@ -116,7 +124,9 @@ pub(crate) fn unpack(
                     .or_kind(ErrorKind::Corrupt, "name in the archive")?
                     .into_owned();
                 if let Some((path, sha)) = target(takes, &name)? {
+                    let program = member.unix_mode().is_some_and(|mode| mode & 0o111 != 0);
                     out.write(&path, sha, &mut member)?;
+                    out.finish(&path, program)?;
                     out.found.insert(name);
                 }
             }
@@ -163,6 +173,33 @@ pub(crate) fn unpack(
     Ok(out.written)
 }
 
+/// Go through a tape archive once. Links are passed over, whatever they point to: those
+/// that matter are listed by the name of the file behind them.
+fn tape(input: impl Read, takes: &[Take], out: &mut Output<'_>) -> Result<()> {
+    let mut tape = tar::Archive::new(input);
+    let members = tape
+        .entries()
+        .or_kind(ErrorKind::Corrupt, "opening the archive")?;
+    for (count, member) in members.enumerate() {
+        ensure!(count < MAX_MEMBERS, Corrupt, "too many members");
+        out.ctl.check()?;
+        let mut member = member.or_kind(ErrorKind::Corrupt, "reading the archive")?;
+        if !member.header().entry_type().is_file() {
+            continue;
+        }
+        let name = member.path_bytes().into_owned();
+        let name = String::from_utf8(name).or_kind(ErrorKind::Corrupt, "name in the archive")?;
+        let name = name.strip_prefix("./").unwrap_or(&name).to_owned();
+        if let Some((path, sha)) = target(takes, &name)? {
+            let program = member.header().mode().is_ok_and(|mode| mode & 0o111 != 0);
+            out.write(&path, sha, &mut member)?;
+            out.finish(&path, program)?;
+            out.found.insert(name);
+        }
+    }
+    Ok(())
+}
+
 struct Output<'a> {
     folder: &'a Path,
     left: u64,
@@ -171,6 +208,13 @@ struct Output<'a> {
     found: HashSet<String>,
 }
 impl Output<'_> {
+    /// Say that a file can be run, where a file has to say it.
+    fn finish(&self, path: &Path, program: bool) -> Result<()> {
+        if program {
+            crate::unpack::runnable(&self.folder.join(path))?;
+        }
+        Ok(())
+    }
     fn write(
         &mut self,
         path: &Path,
@@ -216,6 +260,17 @@ impl Output<'_> {
         });
         Ok(())
     }
+}
+
+/// Let a file be run as a program. Windows decides by the name.
+pub(crate) fn runnable(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+    }
+    let _ = path;
+    Ok(())
 }
 
 /// Digest of a file, a piece at a time.
@@ -317,6 +372,57 @@ mod tests {
         wanted.sha256 = Some(ContentHash::of(b"other"));
         let e = run(zip.path(), &[wanted], 100).1.unwrap_err();
         assert_eq!(e.kind(), ErrorKind::Integrity);
+    }
+    #[test]
+    fn tapes_give_files_and_no_links() {
+        let mut tape = tar::Builder::new(Vec::new());
+        let mut add = |name: &str, mode, data: &[u8]| {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(mode);
+            tape.append_data(&mut header, name, data).unwrap();
+        };
+        add("jre/lib/libjvm.so", 0o644, b"machine");
+        add("jre/bin/java", 0o755, b"start");
+        add("other/x", 0o644, b"x");
+        let mut link = tar::Header::new_gnu();
+        link.set_entry_type(tar::EntryType::Symlink);
+        link.set_size(0);
+        tape.append_link(&mut link, "jre/legal", "/etc/passwd")
+            .unwrap();
+        let raw = tape.into_inner().unwrap();
+
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(&raw).unwrap();
+        let options = lzma_rust2::XzOptions::with_preset(0);
+        let mut xz = lzma_rust2::XzWriter::new(Vec::new(), options).unwrap();
+        xz.write_all(&raw).unwrap();
+        for (format, bytes) in [
+            (Archive::Tgz, gz.finish().unwrap()),
+            (Archive::Txz, xz.finish().unwrap()),
+        ] {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            fs::write(file.path(), &bytes).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let ctl = Ctl::new(Priority::Background);
+            let go =
+                |takes: &[Take], limit| unpack(file.path(), format, takes, dir.path(), limit, &ctl);
+            let written = go(&[take("jre/", "java/jre")], 100).unwrap();
+            assert_eq!(written.len(), 2);
+            let program = dir.path().join("java/jre/bin/java");
+            assert_eq!(fs::read(&program).unwrap(), b"start");
+            assert!(!dir.path().join("java/jre/legal").exists());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode();
+                assert_eq!(mode(&program) & 0o777, 0o755);
+                assert_eq!(mode(&dir.path().join("java/jre/lib/libjvm.so")) & 0o111, 0);
+            }
+            assert!(go(&[take("jre/legal", "legal")], 100).is_err(), "a link");
+            let e = go(&[take("jre/", "again")], 3).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::Corrupt);
+        }
     }
     proptest! {
         #[test]

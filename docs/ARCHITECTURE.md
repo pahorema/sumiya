@@ -1,7 +1,7 @@
 # Architecture
 
-`x86_64-pc-windows-msvc` only. Everything Sumiya can do lives in crates without a window; the interface and the command line sit
-on top of `sumiya-services` and see nothing else.
+`x86_64-pc-windows-msvc`, and Linux with glibc on `x86_64` and `aarch64`. Everything Sumiya can do lives in crates without a window; the
+interface and the command line sit on top of `sumiya-services` and see nothing else.
 
 ```mermaid
 flowchart TB
@@ -35,7 +35,8 @@ flowchart TB
 | `ai` | text recognition, translation, panels, cleaning, dictionary |
 | `components` | optional parts and updates of the application |
 | `tracking`, `sync` | AniList, MyAnimeList, Discord; backups, Mihon, synchronisation, profiles |
-| `platform-windows`, `thumbnails` | power, network, secrets, notifications, Explorer, controllers; covers in Explorer |
+| `platform`, `thumbnails` | power, network, secrets, notifications, file manager, controllers; covers in the file manager |
+| `webview` | the window in which a person passes the check of a site; on Linux a program of its own |
 | `i18n` | texts in Fluent, plurals, dates, numbers |
 | `xtask` | development runtime, packages, verification, licences |
 
@@ -47,8 +48,31 @@ flowchart TB
   expected and becomes visible moves ahead without starting over.
 - **Changes are announced after they are written**, with an `Event` on the bus. Whoever is looking updates only what changed.
 - **Whatever comes from outside has a limit:** size, count, depth, time.
-- **Unsafe code is confined** to `platform-windows/src/sys`, `jvm-bridge/src/win.rs`, `worker.rs`, `thumbnails` and the tensor loans of
-  `inference`. Everywhere else the compiler forbids it.
+- **Unsafe code is confined** to `platform/src/{windows,linux}/sys`, `jvm-bridge/src/os`, `worker.rs`, `thumbnails/src/com.rs`, `gpu/dxgi.rs`
+  and the tensor loans of `inference`. Everywhere else the compiler forbids it.
+- **Systems differ in few places.** A crate that needs the system has a folder for each, with the same functions: `platform`,
+  `jvm-bridge/src/os`, `reader/src/image/system`, `i18n/src/system`. Nothing above them asks which system it is, except to leave out a
+  choice that does not exist there.
+
+## Windows and Linux
+
+| | Windows | Linux |
+| --- | --- | --- |
+| Drawing | Direct3D 12 | Vulkan, on Wayland or X11 |
+| Networks on any card | DirectML | WebGPU over Vulkan |
+| Extensions | AppContainer and a job | Landlock, a filter of system calls, and connections made by the application |
+| AVIF and HEIC | Windows Imaging Component | libheif, if it is there |
+| Passwords | DPAPI | the keyring of the desktop, or a file only the account can read |
+| Notifications, power, network, metered lines | WinRT | D-Bus: Notifications, UPower, NetworkManager |
+| File manager | registry, a library Explorer loads | desktop entries, menus of Dolphin and Nemo, a thumbnailer |
+| Recent titles on the icon | jump list | actions of the desktop entry |
+| Checks of a site by hand | WebView2, in the same program | WebKitGTK, in `sumiya-webview` |
+| Data | `%LOCALAPPDATA%\MangaReader` | `$XDG_DATA_HOME/sumiya` |
+
+What a Linux desktop does not have is left out, never fatal: without a keyring, a notification service or libheif the rest works.
+
+A text that has to say something else on Linux has a second message with `-linux` after its key. It takes the place of the first there and
+is dropped elsewhere.
 
 ## A page, from disk to screen
 

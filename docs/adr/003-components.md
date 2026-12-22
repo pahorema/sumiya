@@ -16,6 +16,9 @@ reader and a catalogue of optional parts: Java and the bridge for extensions, gr
   and three failed starts bring the previous version back. No check without consent.
 - **The private key never enters the repository.** A build without `SUMIYA_PUBLIC_KEY` accepts neither signed packages nor updates.
 
+Every part says which system it is for. On Linux Java comes from Eclipse Temurin as it is: its reduced runtime is small enough, and there is
+nothing to pack ourselves. Each system has its own list of the files of an update.
+
 ## Consequences
 
 - No MSIX and no installer: a folder to copy.

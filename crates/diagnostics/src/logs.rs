@@ -175,10 +175,15 @@ impl Drop for Sink {
 }
 
 /// Mask what a log must never keep: credentials, query strings and the name of the
-/// Windows account inside paths.
+/// account inside paths.
 pub fn redact(line: &str) -> String {
     let mut text = line.to_owned();
-    if let Some(home) = std::env::var_os("USERPROFILE").and_then(|h| h.into_string().ok())
+    let (home, shown) = if cfg!(windows) {
+        ("USERPROFILE", "%USERPROFILE%")
+    } else {
+        ("HOME", "~")
+    };
+    if let Some(home) = std::env::var_os(home).and_then(|h| h.into_string().ok())
         && home.len() > 3
     {
         for form in [
@@ -186,7 +191,7 @@ pub fn redact(line: &str) -> String {
             home.replace('\\', "\\\\"),
             home.replace('\\', "/"),
         ] {
-            text = text.replace(&form, "%USERPROFILE%");
+            text = text.replace(&form, shown);
         }
     }
     let mut out = String::with_capacity(text.len());

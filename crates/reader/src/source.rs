@@ -8,7 +8,6 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs::{File, Metadata},
     io::{self, Read, Seek, SeekFrom},
-    os::windows::fs::FileExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::UNIX_EPOCH,
@@ -45,7 +44,15 @@ pub(crate) fn modified(meta: &Metadata) -> i64 {
     }
 }
 
-/// Windows codes that mean the drive or the server went away, not the file.
+/// Codes of the system that mean the drive or the server went away, not the file.
+#[cfg(not(windows))]
+fn drive_gone(e: &io::Error) -> bool {
+    // no such device or address, no such device, network down, unreachable, aborted, reset,
+    // not connected, timeout, host down, no route, stale handle, remote error, no medium
+    const GONE: [i32; 13] = [6, 19, 100, 101, 103, 104, 107, 110, 112, 113, 116, 121, 123];
+    e.raw_os_error().is_some_and(|code| GONE.contains(&code))
+}
+#[cfg(windows)]
 fn drive_gone(e: &io::Error) -> bool {
     matches!(
         e.raw_os_error(),
@@ -70,10 +77,39 @@ fn drive_gone(e: &io::Error) -> bool {
     )
 }
 /// Whether anything answers at the start of this path: a drive, a share.
+#[cfg(windows)]
 pub(crate) fn drive_answers(path: &Path) -> bool {
     path.ancestors()
         .last()
         .is_none_or(|root| root.as_os_str().is_empty() || root.exists())
+}
+/// Whether the drive or the share below which this path is has been mounted. Its place may
+/// be there without it, and is then empty.
+#[cfg(not(windows))]
+pub(crate) fn drive_answers(path: &Path) -> bool {
+    volume(path)
+        .is_none_or(|root| std::fs::read_dir(root).is_ok_and(|mut inside| inside.next().is_some()))
+}
+/// Where the desktop and people put what can be taken away. Everything else is always there.
+#[cfg(not(windows))]
+fn volume(path: &Path) -> Option<&Path> {
+    // How many names below each place belong to the drive itself.
+    const PLACES: [(&str, usize); 4] = [
+        ("/run/media", 2),
+        ("/run/user", 3),
+        ("/media", 1),
+        ("/mnt", 1),
+    ];
+    let (place, below) = PLACES.iter().find(|(place, _)| path.starts_with(place))?;
+    let deep = Path::new(place).components().count() + below;
+    let whole = path.components().count();
+    let found = path.ancestors().nth(whole.checked_sub(deep)?)?;
+    // Some desktops have a folder for each person here too.
+    let own = std::env::var_os("USER").is_some_and(|user| found.file_name() == Some(&user));
+    if *place == "/media" && own {
+        return path.ancestors().nth(whole.checked_sub(deep + 1)?);
+    }
+    Some(found)
 }
 /// Explain a failure to reach `path` in terms the reader can act on.
 pub(crate) fn unreachable(path: &Path, e: io::Error) -> Error {
@@ -208,10 +244,17 @@ impl Source {
     }
 }
 
+/// Read from a place without disturbing the others who read the same file.
+fn read_there(file: &File, buf: &mut [u8], at: u64) -> io::Result<usize> {
+    #[cfg(windows)]
+    return std::os::windows::fs::FileExt::seek_read(file, buf, at);
+    #[cfg(not(windows))]
+    return std::os::unix::fs::FileExt::read_at(file, buf, at);
+}
 fn fill(file: &File, at: u64, buf: &mut [u8]) -> io::Result<usize> {
     let mut done = 0;
     while done < buf.len() {
-        match file.seek_read(&mut buf[done..], at + done as u64) {
+        match read_there(file, &mut buf[done..], at + done as u64) {
             Ok(0) => break,
             Ok(n) => done += n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -366,6 +409,23 @@ mod tests {
         assert!(source.exactly(data.len() as u64 - 3, 10).is_err());
     }
 
+    #[cfg(not(windows))]
+    #[test]
+    fn drives_that_can_be_taken_away() {
+        let root = |path: &str| volume(Path::new(path)).map(|p| p.to_string_lossy().into_owned());
+        let drive = Some("/run/media/ada/Comics".to_owned());
+        assert_eq!(root("/run/media/ada/Comics/A/1.cbz"), drive);
+        assert_eq!(root("/mnt/nas/A/1.cbz"), Some("/mnt/nas".to_owned()));
+        assert_eq!(
+            root("/run/user/1000/gvfs/smb-share:x/A"),
+            Some("/run/user/1000/gvfs/smb-share:x".to_owned())
+        );
+        assert_eq!(root("/home/ada/mnt/1.cbz"), None);
+        assert_eq!(root("/mnt"), None);
+        assert!(drive_answers(Path::new("/home/ada/1.cbz")));
+        assert!(!drive_answers(Path::new("/mnt/sumiya-no-such-drive/1.cbz")));
+    }
+
     #[test]
     fn notices_a_replaced_and_a_missing_file() {
         let (_dir, path, _) = sample(1000);
@@ -383,10 +443,14 @@ mod tests {
             (e.kind(), e.message_key()),
             (ErrorKind::NotFound, "error-book-missing")
         );
-        let free = (b'D'..=b'Z')
-            .map(|c| format!("{}:\\", char::from(c)))
-            .find(|root| !Path::new(root).exists())
-            .unwrap();
+        let free = if cfg!(windows) {
+            (b'D'..=b'Z')
+                .map(|c| format!("{}:\\", char::from(c)))
+                .find(|root| !Path::new(root).exists())
+                .unwrap()
+        } else {
+            "/run/media/nobody/drive".to_owned()
+        };
         let e = Source::open(&Path::new(&free).join("Manga/uno.cbz")).unwrap_err();
         assert_eq!(e.message_key(), "error-book-unreachable");
     }

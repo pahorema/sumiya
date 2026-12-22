@@ -16,6 +16,7 @@ pub mod webview;
 pub use ext_repo::http::{Cached, Http};
 pub use install::{Installed, Phase, Previous, Removal};
 pub use repos::{Available, CatalogQuery, CatalogSource, ContentWarning, RepoPreview};
+pub use sumiya_jvm::WebCookie;
 pub use webview::WebTexts;
 
 use ext_repo::Store;
@@ -120,8 +121,8 @@ impl Extensions {
     pub fn http(&self) -> &Http {
         &self.0.http
     }
-    /// The program that shows the window of a manual check, by calling
-    /// [`webview::run`]. Without this it is the running program with `--webview`.
+    /// The program that shows the window of a manual check, in place of the usual one: see
+    /// [`webview`].
     pub fn browser(&self, program: PathBuf, args: Vec<OsString>) {
         *lock(&self.0.browser) = Some((program, args));
     }

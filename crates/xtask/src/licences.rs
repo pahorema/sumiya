@@ -1,5 +1,8 @@
 //! The licences of the crates in the program, as their authors wrote them.
-use crate::root;
+use crate::{
+    dist::{PACKAGES, Target},
+    root,
+};
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -86,7 +89,7 @@ fn texts(package: &Package) -> Vec<String> {
         .collect()
 }
 
-pub fn write(output: &Path) -> Result<()> {
+pub fn write(output: &Path, target: &Target) -> Result<()> {
     let made = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
         .current_dir(root()?)
         .args([
@@ -95,7 +98,7 @@ pub fn write(output: &Path) -> Result<()> {
             "--format-version",
             "1",
             "--filter-platform",
-            "x86_64-pc-windows-msvc",
+            target.triple,
         ])
         .output()?;
     ensure!(
@@ -111,7 +114,7 @@ pub fn write(output: &Path) -> Result<()> {
         .iter()
         .map(|n| (n.id.as_str(), n))
         .collect();
-    let programs = ["sumiya", "sumiya-thumbnails"];
+    let programs = PACKAGES;
     let mut waiting: Vec<&str> = all
         .packages
         .iter()

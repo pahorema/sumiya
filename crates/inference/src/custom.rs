@@ -238,7 +238,7 @@ impl Upscaler {
                     false,
                     &mut buffers.input,
                 )?;
-                let (shape, values) = network.run_free(session, &buffers)?;
+                let (shape, values) = network.run_free(session, &mut buffers)?;
                 let [_, _, height, width] = shape[..] else {
                     sumiya_core::bail!(Unsupported, "the result is not a picture")
                 };

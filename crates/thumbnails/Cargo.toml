@@ -3,19 +3,25 @@ name = "sumiya-thumbnails"
 version.workspace = true
 edition.workspace = true
 publish = false
-description = "Covers of comic archives in File Explorer"
+description = "Covers of comic archives in the file manager"
 
 [lib]
 name = "sumiya_thumbnails"
-# The second form is for the tests, which also load the first.
+# The first form is the one Windows loads. The second is for the application on Linux, and
+# for the tests, which also load the first.
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 sumiya-core.workspace = true
 sumiya-reader.workspace = true
+
+[target.'cfg(not(windows))'.dependencies]
+image.workspace = true
+
+[target.'cfg(windows)'.dependencies]
 windows-core = "=0.62.2"
 
-[dependencies.windows]
+[target.'cfg(windows)'.dependencies.windows]
 workspace = true
 features = [
     "Win32_Foundation",
@@ -26,12 +32,14 @@ features = [
 
 [dev-dependencies]
 image.workspace = true
-sumiya-platform.workspace = true
 tempfile.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+sumiya-platform.workspace = true
 windows-registry.workspace = true
 zip.workspace = true
 
-[dev-dependencies.windows]
+[target.'cfg(windows)'.dev-dependencies.windows]
 workspace = true
 features = ["Win32_System_LibraryLoader", "Win32_System_Com_StructuredStorage"]
 

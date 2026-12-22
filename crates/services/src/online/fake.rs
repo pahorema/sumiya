@@ -226,8 +226,11 @@ impl Fake {
         if self.mood == Mood::Missing {
             return Err(Error::new(ErrorKind::Component, "made up"));
         }
-        let mut d = Dice::of(format!("manners{source}"));
-        let time = 60 + d.below(500) as u64;
+        // Every source takes a time of its own, far enough from the others that the answers
+        // always come in the same order.
+        const PLACES: i64 = 41;
+        let place = (source.0.rem_euclid(PLACES) * 17).rem_euclid(PLACES);
+        let time = 60 + place.unsigned_abs() * 13;
         let fail = |kind, key: Option<&'static str>| {
             let e = Error::new(kind, "a made-up failure");
             Err(match key {

@@ -30,8 +30,8 @@ body:
   - type: input
     id: system
     attributes:
-      label: Windows and graphics card
-      placeholder: Windows 11 25H2, RTX 4060, driver 600.12
+      label: System and graphics card
+      placeholder: Windows 11 25H2, RTX 4060, driver 600.12 · or Fedora 43, GNOME on Wayland, Radeon RX 7600, Mesa 26.3
     validations:
       required: true
   - type: dropdown

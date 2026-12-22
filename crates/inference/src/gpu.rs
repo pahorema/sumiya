@@ -1,4 +1,8 @@
 //! Which graphics card there is and how much of its memory this process may still take.
+#[cfg_attr(windows, path = "gpu/dxgi.rs")]
+#[cfg_attr(not(windows), path = "gpu/vulkan.rs")]
+mod card;
+
 use crate::GpuInfo;
 use std::{
     process::{Command, Stdio},
@@ -28,11 +32,35 @@ impl Vendor {
     }
 }
 
-/// The card inference uses: the one Windows calls the fastest.
+/// What the system says about a card.
+struct Description {
+    name: String,
+    vendor: Vendor,
+    /// Bytes it works in: its own, or those it may take of the computer's.
+    memory: u64,
+    driver: String,
+    /// It has the driver of NVIDIA, which CUDA needs. Linux has another one as well.
+    cuda: bool,
+    /// It calculates with 16 bits as well. DirectML takes care of that itself.
+    halves: bool,
+}
+#[derive(Clone, Copy)]
+struct Memory {
+    budget: u64,
+    used: u64,
+}
+impl Memory {
+    fn free(&self) -> u64 {
+        self.budget.saturating_sub(self.used)
+    }
+}
+
+/// The card inference uses: the one the system calls the fastest.
 pub struct Gpu {
-    adapter: dxgi::Adapter,
+    adapter: card::Adapter,
     fixed: GpuInfo,
-    memory: Mutex<Option<(Instant, dxgi::Memory)>>,
+    pub halves: bool,
+    memory: Mutex<Option<(Instant, Memory)>>,
     compute: OnceLock<Option<(u32, u32)>>,
 }
 /// Memory changes slowly compared with the time a tile takes.
@@ -40,34 +68,35 @@ const FRESH: Duration = Duration::from_millis(200);
 
 impl Gpu {
     pub fn discover() -> Result<Self> {
-        let (adapter, desc) = dxgi::fastest()
-            .or_kind(ErrorKind::Gpu, "listing graphics cards")?
-            .or_kind(ErrorKind::Gpu, "no DirectX 12 graphics card")
+        let (adapter, desc) = card::fastest()
+            .or_kind(ErrorKind::Gpu, "listing graphics cards")
+            .and_then(|found| found.or_kind(ErrorKind::Gpu, "no card with DirectX 12 or Vulkan"))
             .map_err(|e| e.key("error-gpu-none"))?;
-        let vendor = Vendor::from_pci(desc.vendor);
         Ok(Self {
             fixed: GpuInfo {
                 name: desc.name,
-                vendor,
-                vram_total: desc.dedicated,
+                vendor: desc.vendor,
+                vram_total: desc.memory,
                 vram_free: 0,
-                driver: driver_name(vendor, desc.driver),
+                driver: desc.driver,
+                cuda: desc.cuda,
                 compute: None,
             },
             adapter,
+            halves: desc.halves,
             memory: Mutex::new(None),
             compute: OnceLock::new(),
         })
     }
 
-    fn memory(&self) -> dxgi::Memory {
+    fn memory(&self) -> Memory {
         let mut last = self.memory.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((at, memory)) = *last
             && at.elapsed() < FRESH
         {
             return memory;
         }
-        let memory = self.adapter.memory().unwrap_or(dxgi::Memory {
+        let memory = self.adapter.memory().unwrap_or(Memory {
             budget: self.fixed.vram_total,
             used: 0,
         });
@@ -75,7 +104,7 @@ impl Gpu {
         *last = Some((Instant::now(), memory));
         memory
     }
-    /// Bytes this process can still allocate before Windows starts moving its memory
+    /// Bytes this process can still allocate before the system starts moving its memory
     /// out of the card. Takes other programs into account.
     pub fn free(&self) -> u64 {
         self.memory().free()
@@ -85,8 +114,9 @@ impl Gpu {
         *self.memory.lock().unwrap_or_else(PoisonError::into_inner) = None;
         self.memory().used
     }
-    pub fn vendor(&self) -> Vendor {
-        self.fixed.vendor
+    /// Whether libraries made for CUDA can work with it.
+    pub fn has_cuda(&self) -> bool {
+        self.fixed.cuda
     }
     pub fn driver(&self) -> &str {
         &self.fixed.driver
@@ -101,11 +131,9 @@ impl Gpu {
     /// The CUDA compute capability. Asks `nvidia-smi` the first time, which takes about
     /// a tenth of a second.
     pub fn compute(&self) -> Option<(u32, u32)> {
-        *self.compute.get_or_init(|| {
-            (self.fixed.vendor == Vendor::Nvidia)
-                .then(nvidia_compute)
-                .flatten()
-        })
+        *self
+            .compute
+            .get_or_init(|| self.fixed.cuda.then(nvidia_compute).flatten())
     }
     /// Identifies what measurements depend on.
     pub fn identity(&self) -> String {
@@ -115,7 +143,8 @@ impl Gpu {
 
 /// NVIDIA writes its own version in the last five digits of the Windows one:
 /// 32.0.16.2147 is 621.47.
-fn driver_name(vendor: Vendor, version: [u16; 4]) -> String {
+#[cfg(any(windows, test))]
+fn windows_driver(vendor: Vendor, version: [u16; 4]) -> String {
     let [a, b, c, d] = version;
     if vendor == Vendor::Nvidia {
         let digits = (u32::from(c) % 10) * 10_000 + u32::from(d);
@@ -123,20 +152,28 @@ fn driver_name(vendor: Vendor, version: [u16; 4]) -> String {
     }
     format!("{a}.{b}.{c}.{d}")
 }
-/// `621.47` as `(621, 47)`, for comparisons.
+/// `621.47` as `(621, 47)`, for comparisons. `580.95.05` of Linux as `(580, 95)`.
 pub(crate) fn driver_number(driver: &str) -> (u32, u32) {
     let mut parts = driver.split('.').map(|p| p.parse().unwrap_or(0));
     (parts.next().unwrap_or(0), parts.next().unwrap_or(0))
 }
 
+/// The tool that comes with the driver of NVIDIA.
+fn nvidia_smi() -> Option<Command> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const NO_WINDOW: u32 = 0x0800_0000;
+        let system = std::path::PathBuf::from(std::env::var_os("SystemRoot")?);
+        let mut command = Command::new(system.join("System32").join("nvidia-smi.exe"));
+        command.creation_flags(NO_WINDOW);
+        Some(command)
+    }
+    #[cfg(not(windows))]
+    Some(Command::new("nvidia-smi"))
+}
 fn nvidia_compute() -> Option<(u32, u32)> {
-    use std::os::windows::process::CommandExt;
-    const NO_WINDOW: u32 = 0x0800_0000;
-    let tool = std::path::PathBuf::from(std::env::var_os("SystemRoot")?)
-        .join("System32")
-        .join("nvidia-smi.exe");
-    let mut child = Command::new(tool)
-        .creation_flags(NO_WINDOW)
+    let mut child = nvidia_smi()?
         .args(["--query-gpu=compute_cap", "--format=csv,noheader"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -154,7 +191,7 @@ fn nvidia_compute() -> Option<(u32, u32)> {
         std::thread::sleep(Duration::from_millis(10));
     }
     let output = child.wait_with_output().ok()?;
-    // With several cards the most capable one is also the one Windows prefers.
+    // With several cards the most capable one is also the one the system prefers.
     String::from_utf8(output.stdout)
         .ok()?
         .lines()
@@ -165,101 +202,19 @@ fn nvidia_compute() -> Option<(u32, u32)> {
         .max()
 }
 
-/// The only place that talks to DXGI.
-mod dxgi {
-    #![allow(unsafe_code)]
-    use windows::{
-        Win32::Graphics::Dxgi::{
-            CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
-            DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3,
-            IDXGIDevice, IDXGIFactory6,
-        },
-        core::{Interface, Result},
-    };
-
-    pub struct Adapter(IDXGIAdapter3);
-    pub struct Description {
-        pub name: String,
-        pub vendor: u32,
-        pub dedicated: u64,
-        pub driver: [u16; 4],
-    }
-    #[derive(Clone, Copy)]
-    pub struct Memory {
-        pub budget: u64,
-        pub used: u64,
-    }
-    impl Memory {
-        pub fn free(&self) -> u64 {
-            self.budget.saturating_sub(self.used)
-        }
-    }
-
-    pub fn fastest() -> Result<Option<(Adapter, Description)>> {
-        // SAFETY: a plain COM factory call without arguments to get wrong.
-        let factory: IDXGIFactory6 = unsafe { CreateDXGIFactory1() }?;
-        for index in 0.. {
-            // SAFETY: the factory is alive; an index past the end is reported as an error.
-            let found = unsafe {
-                factory.EnumAdapterByGpuPreference::<IDXGIAdapter3>(
-                    index,
-                    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
-                )
-            };
-            let Ok(adapter) = found else { break };
-            // SAFETY: the adapter is alive and returns the description by value.
-            let desc = unsafe { adapter.GetDesc1() }?;
-            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
-                continue;
-            }
-            // SAFETY: the interface identifier is a constant that outlives the call.
-            let version =
-                unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0) as u64;
-            let length = desc
-                .Description
-                .iter()
-                .position(|c| *c == 0)
-                .unwrap_or(desc.Description.len());
-            return Ok(Some((
-                Adapter(adapter),
-                Description {
-                    name: String::from_utf16_lossy(&desc.Description[..length]),
-                    vendor: desc.VendorId,
-                    dedicated: desc.DedicatedVideoMemory as u64,
-                    driver: [48, 32, 16, 0].map(|shift| (version >> shift) as u16),
-                },
-            )));
-        }
-        Ok(None)
-    }
-
-    impl Adapter {
-        pub fn memory(&self) -> Result<Memory> {
-            let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-            // SAFETY: `info` is a valid place for the one structure the call fills in.
-            unsafe {
-                self.0
-                    .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &raw mut info)
-            }?;
-            Ok(Memory {
-                budget: info.Budget,
-                used: info.CurrentUsage,
-            })
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn driver_versions() {
-        assert_eq!(driver_name(Vendor::Nvidia, [32, 0, 16, 2147]), "621.47");
-        assert_eq!(driver_name(Vendor::Nvidia, [32, 0, 15, 8088]), "580.88");
-        assert_eq!(driver_name(Vendor::Amd, [32, 0, 11, 5]), "32.0.11.5");
+        assert_eq!(windows_driver(Vendor::Nvidia, [32, 0, 16, 2147]), "621.47");
+        assert_eq!(windows_driver(Vendor::Nvidia, [32, 0, 15, 8088]), "580.88");
+        assert_eq!(windows_driver(Vendor::Amd, [32, 0, 11, 5]), "32.0.11.5");
         assert_eq!(driver_number("621.47"), (621, 47));
         assert!(driver_number("580.65") < (580, 88));
+        assert_eq!(driver_number("580.95.05"), (580, 95));
+        assert_eq!(driver_number("Mesa 26.3.1"), (0, 3));
     }
 
     #[test]

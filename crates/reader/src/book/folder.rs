@@ -9,13 +9,25 @@ use crate::{
 use std::{
     collections::HashSet,
     fs::Metadata,
-    os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 use sumiya_core::{Ctl, Error, ErrorKind, Priority, Result, text};
 
-const HIDDEN: u32 = 0x2;
-const SYSTEM: u32 = 0x4;
+/// Marked as hidden or as part of the system. Elsewhere than on Windows the name says it,
+/// which [`is_junk_name`] sees.
+fn is_marked(meta: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        const HIDDEN: u32 = 0x2;
+        const SYSTEM: u32 = 0x4;
+        std::os::windows::fs::MetadataExt::file_attributes(meta) & (HIDDEN | SYSTEM) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
 
 /// Names that belong to tools, not to the reader.
 pub(crate) fn is_junk_name(name: &str) -> bool {
@@ -72,7 +84,7 @@ pub(crate) fn list(folder: &Path, links: bool) -> Result<Vec<Item>> {
         let Ok(mut meta) = entry.metadata() else {
             continue;
         };
-        if meta.file_attributes() & (HIDDEN | SYSTEM) != 0 {
+        if is_marked(&meta) {
             continue;
         }
         let link = meta.is_symlink();

@@ -1,2 +1,6 @@
 [alias]
 xtask = "run --locked --package xtask --"
+
+[env]
+# As the application does when it starts: see crates/platform/src/linux/sys/start.rs.
+ORT_WEBGPU_EP_ALLOW_SOFTWARE_ADAPTER = "1"

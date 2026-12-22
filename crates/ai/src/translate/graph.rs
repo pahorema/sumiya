@@ -153,8 +153,9 @@ impl Builder<'_> {
     }
 }
 
-/// Describe the network. The file must lie beside the weights.
-pub fn build(config: &Config, layout: &Layout) -> Result<Vec<u8>> {
+/// Describe the network. The file must lie beside the weights. `few`: an operation may not
+/// have many results, because WebGPU passes only a handful of buffers to each.
+pub fn build(config: &Config, layout: &Layout, few: bool) -> Result<Vec<u8>> {
     let (n, m, d) = (TOKENS as i64, MEMORY as i64, config.head_dim as i64);
     let (heads, pairs) = (
         config.num_attention_heads as i64,
@@ -173,13 +174,23 @@ pub fn build(config: &Config, layout: &Layout) -> Result<Vec<u8>> {
     let x =
         b.g.op("Gather", &[&table, &ids], &[Attribute::Int("axis", 0)]);
     let mut x = x;
-    let sizes = b.g.ints(&vec![1; layers * 2]);
-    let before = b.g.ops(
-        "Split",
-        &[&past, &sizes],
-        layers * 2,
-        &[Attribute::Int("axis", 0)],
-    );
+    let before: Vec<String> = if few {
+        let axis = b.g.ints(&[0]);
+        (0..layers as i64 * 2)
+            .map(|slab| {
+                let (from, to) = (b.g.ints(&[slab]), b.g.ints(&[slab + 1]));
+                b.g.op("Slice", &[&past, &from, &to, &axis], &[])
+            })
+            .collect()
+    } else {
+        let sizes = b.g.ints(&vec![1; layers * 2]);
+        b.g.ops(
+            "Split",
+            &[&past, &sizes],
+            layers * 2,
+            &[Attribute::Int("axis", 0)],
+        )
+    };
     let shrink = b.g.half(1. / (config.head_dim as f32).sqrt());
     let mut fresh: Vec<String> = Vec::new();
     for layer in 0..layers {

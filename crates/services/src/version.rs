@@ -2,7 +2,7 @@
 use crate::App;
 use std::{
     path::PathBuf,
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{LazyLock, Mutex, MutexGuard, PoisonError},
 };
 use sumiya_components::{Applied, Available, Fetcher, Installation, PublicKey};
 use sumiya_core::{Context, Ctl, Error, ErrorKind, Event, Priority, Result};
@@ -58,9 +58,14 @@ pub fn swap_pending() -> Result<Option<Applied>> {
 }
 
 impl App {
-    /// Whether this build can update itself at all.
+    /// Whether this copy can update itself at all. One that a package of the distribution
+    /// put in place belongs to the administrator, and is updated with everything else.
     pub fn can_update(&self) -> bool {
-        PublicKey::built_in().is_some()
+        static OURS: LazyLock<bool> = LazyLock::new(|| {
+            cfg!(windows)
+                || installation().is_ok_and(|copy| tempfile::tempfile_in(copy.folder).is_ok())
+        });
+        PublicKey::built_in().is_some() && *OURS
     }
     pub fn update(&self) -> Update {
         self.0.updates.lock().clone()

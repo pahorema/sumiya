@@ -1,7 +1,7 @@
 //! One live worker process and the conversation with it.
 use crate::{
+    os::{self, Process},
     protocol::{self, BODY_LIMIT, HEAD_LIMIT, Happening, Message, Op, Request, Setup, Vitals},
-    win::{self, Process},
 };
 use serde_json::value::RawValue;
 use std::{
@@ -220,8 +220,8 @@ impl Worker {
         setup: &Setup,
         spawn: impl FnOnce([&File; 2]) -> Result<Process>,
     ) -> Result<Self> {
-        let (their_input, mut our_output) = win::pipe()?;
-        let (mut our_input, their_output) = win::pipe()?;
+        let (their_input, mut our_output) = os::pipe()?;
+        let (mut our_input, their_output) = os::pipe()?;
         let process = spawn([&their_input, &their_output])?;
         // Only the worker keeps its ends, so that ours notice when it is gone.
         drop((their_input, their_output));

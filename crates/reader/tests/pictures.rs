@@ -498,7 +498,7 @@ fn jpeg_xl() {
 }
 
 #[test]
-fn avif_through_windows() {
+fn avif_through_the_system() {
     let raw = include_bytes!("fixtures/tiny.avif");
     assert_eq!(
         sumiya_core::digest(raw),
@@ -508,7 +508,8 @@ fn avif_through_windows() {
     assert_eq!(head.format, ImageFormat::Avif);
     match decode(raw, &DecodeOptions::default()) {
         Ok(p) => assert_eq!(p.size(), head.size()),
-        // Windows can list the format and still lack the part for AV1, as its servers do.
+        // Windows can list the format and still lack the part for AV1, as its servers do;
+        // Linux may have no `libheif`.
         // Either way the reader is told what to install.
         Err(e) => assert_eq!(
             (e.kind(), e.message_key()),
@@ -606,6 +607,7 @@ fn damaged_pictures_never_panic() {
 
 /// Windows can write HEIC only with the HEVC extension installed: without it there is
 /// nothing to read either.
+#[cfg(windows)]
 #[test]
 fn heic_through_windows() {
     use windows::{

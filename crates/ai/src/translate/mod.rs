@@ -137,7 +137,7 @@ impl Translator {
                 }
                 let mut last = None;
                 // TensorRT-RTX does not know matrices in four bits.
-                for provider in [Provider::Directml, Provider::Cuda] {
+                for provider in [Provider::Directml, Provider::Webgpu, Provider::Cuda] {
                     if !usable.contains(&provider) {
                         continue;
                     }
@@ -153,8 +153,11 @@ impl Translator {
                     }
                 }
                 Err(last.unwrap_or_else(|| {
-                    Error::new(ErrorKind::Component, "translation needs DirectML or CUDA")
-                        .key("error-translation-provider")
+                    Error::new(
+                        ErrorKind::Component,
+                        "translation needs DirectML, WebGPU or CUDA",
+                    )
+                    .key("error-translation-provider")
                 }))
             })
             .await

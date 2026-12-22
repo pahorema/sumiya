@@ -1,14 +1,7 @@
 # The Java side of the extension workers
 
 Plain Java 21, compiled against `apksig.jar` and `compat.jar` (Suwayomi 2.4.2373) into
-`runtime/shim`. From the root of the project, in PowerShell:
-
-```powershell
-$rt = "$PWD\runtime"
-$files = Get-ChildItem crates\jvm-bridge\java -Recurse -Filter *.java | ForEach-Object FullName
-& "$rt\jdk-21.0.13.1+2\bin\javac.exe" -proc:none -encoding UTF-8 -Xlint:all,-classfile,-this-escape,-deprecation,-serial `
-    -cp "$rt\apksig.jar;$rt\compat.jar" -d "$rt\shim" $files
-```
+`runtime/shim` by `cargo xtask shim`, on any system.
 
 - `sumiya/Host` serves the requests of `src/protocol.rs`; `Extension` holds the loaded sources; `Controls` turns
   filters and preferences into fields and back; `Verifier` checks and converts packages; `Compat` and `Network` set up

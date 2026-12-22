@@ -59,16 +59,69 @@ pub fn pool(exec: &Exec, homes: &Path, isolation: Isolation) -> Pool {
     Pool::new(exec, Some(runtime()), config)
 }
 
+/// A program of the JDK that `xtask setup` leaves in `runtime/`.
+fn jdk(name: &str) -> Command {
+    let tools = root().join("runtime/jdk-21.0.13.1+2/bin");
+    Command::new(tools.join(format!("{name}{}", std::env::consts::EXE_SUFFIX)))
+}
+/// Run it, and give back what it printed.
+fn output(command: &mut Command) -> String {
+    let done = command.output().unwrap();
+    let said = String::from_utf8_lossy(&done.stderr);
+    assert!(done.status.success(), "{command:?}: {said}");
+    String::from_utf8(done.stdout).unwrap()
+}
+/// A signed Android package with one class, made here, and the fingerprint of its key.
+pub fn package(dir: &Path, name: &str, version: i64) -> (PathBuf, String) {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture");
+    let classpath = std::env::join_paths(runtime().classpath).unwrap();
+    let (keys, dex, apk) = (
+        dir.join("keys.p12"),
+        dir.join("classes.dex"),
+        dir.join("source.apk"),
+    );
+    output(
+        jdk("javac")
+            .args(["--release", "8", "-nowarn", "-Xlint:-options", "-d"])
+            .arg(dir)
+            .arg(fixture.join("Small.java")),
+    );
+    output(
+        jdk("java")
+            .arg("-cp")
+            .arg(&classpath)
+            .args(["com.android.dx.command.Main", "--dex"])
+            .arg(format!("--output={}", dex.display()))
+            .arg("fixture/Small.class")
+            .current_dir(dir),
+    );
+    output(
+        jdk("keytool")
+            .args(["-genkeypair", "-alias", "fixture", "-keyalg", "RSA"])
+            .args(["-dname", "CN=Fixture", "-storepass", "fixture", "-keystore"])
+            .arg(&keys),
+    );
+    let key = output(
+        jdk("java")
+            .arg("-cp")
+            .arg(&classpath)
+            .arg(fixture.join("Package.java"))
+            .args([&dex, &keys])
+            .args([name, &version.to_string(), "fixture.Small"])
+            .arg(&apk),
+    );
+    (apk, key)
+}
+
 fn jar() -> &'static Path {
     static JAR: OnceLock<PathBuf> = OnceLock::new();
     JAR.get_or_init(|| {
-        let tools = root().join("runtime/jdk-21.0.13.1+2/bin");
         let out =
             Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("fixture-{}", std::process::id()));
         let classes = out.join("classes");
         std::fs::create_dir_all(&classes).unwrap();
         let path = std::env::join_paths(runtime().classpath).unwrap();
-        let done = Command::new(tools.join("javac.exe"))
+        let done = jdk("javac")
             .args(["-proc:none", "-nowarn", "-encoding", "UTF-8", "-cp"])
             .arg(path)
             .arg("-d")
@@ -82,7 +135,7 @@ fn jar() -> &'static Path {
             String::from_utf8_lossy(&done.stderr)
         );
         let jar = out.join("fixture.jar");
-        let done = Command::new(tools.join("jar.exe"))
+        let done = jdk("jar")
             .arg("cf")
             .arg(&jar)
             .arg("-C")
@@ -94,6 +147,32 @@ fn jar() -> &'static Path {
         jar
     })
 }
+/// Whether a process of this name is still there.
+pub fn is_alive(id: u32) -> bool {
+    if cfg!(windows) {
+        let left = Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {id}"), "/NH"])
+            .output()
+            .unwrap();
+        return String::from_utf8_lossy(&left.stdout).contains("jvm-worker");
+    }
+    std::fs::read_to_string(format!("/proc/{id}/comm")).is_ok_and(|name| name.contains("jvm"))
+}
+/// End a process from outside.
+pub fn end(id: u32) {
+    let mut command = if cfg!(windows) {
+        let mut command = Command::new("taskkill");
+        command.args(["/F", "/PID"]);
+        command
+    } else {
+        let mut command = Command::new("kill");
+        command.arg("-KILL");
+        command
+    };
+    let done = command.arg(id.to_string()).output().unwrap();
+    assert!(done.status.success());
+}
+
 /// The test extension under a package name of its own, in the given folder.
 pub fn artifact(dir: &Path, package: &str) -> Artifact {
     let bytes = std::fs::read(jar()).unwrap();

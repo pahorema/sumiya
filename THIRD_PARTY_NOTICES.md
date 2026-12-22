@@ -17,10 +17,11 @@ program. The full archive already contains those marked ●.
 
 | Part | Project | Licence |
 | --- | --- | --- |
-| Java ● | [Eclipse Temurin 21](https://github.com/adoptium/temurin21-binaries), reduced with jlink | GPL-2.0 with Classpath Exception, notices in `runtime/jre/legal` |
+| Java ● | [Eclipse Temurin 21](https://github.com/adoptium/temurin21-binaries), reduced with jlink on Windows, as published on Linux | GPL-2.0 with Classpath Exception, notices in `runtime/jre/legal` |
 | Extension compatibility ● | [Suwayomi-Server 2.4.2373](https://github.com/Suwayomi/Suwayomi-Server/tree/9f8cc818b5df6d0e7e10e0de415903635d2c04de), unmodified, with AndroidCompat, Kotlin, OkHttp and dex2jar | [MPL 2.0](docs/licenses/Suwayomi-MPL.txt) and the licences of its components |
 | Package verification ● | [Android apksig](https://android.googlesource.com/platform/tools/apksig/) | Apache 2.0 |
 | DirectML ● | [ONNX Runtime](https://github.com/microsoft/onnxruntime) and [DirectML 1.15.4](https://www.nuget.org/packages/Microsoft.AI.DirectML/1.15.4) | MIT, Microsoft terms |
+| ONNX Runtime and WebGPU, on Linux ● | [ONNX Runtime 1.31.1](https://github.com/microsoft/onnxruntime) and its [WebGPU EP 0.6.0](https://pypi.org/project/onnxruntime-ep-webgpu/), with [Dawn](https://dawn.googlesource.com/dawn) inside | MIT, BSD-3-Clause |
 | TensorRT for RTX ● | [TensorRT-RTX EP 0.5.1](https://github.com/NVIDIA/TensorRT-RTX-EP-ABI) | Apache 2.0, NVIDIA terms |
 | CUDA and cuDNN | [ONNX Runtime CUDA EP](https://github.com/microsoft/onnxruntime/releases/tag/plugin-ep-cuda/v0.4.0), cuBLAS, NVRTC, cuDNN | MIT, CUDA EULA, cuDNN SLA |
 | Page models | [MangaJaNai and IllustrationJaNai](https://github.com/the-database/MangaJaNai/releases) by the-database | [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/), non-commercial use only |

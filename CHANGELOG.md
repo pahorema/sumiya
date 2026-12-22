@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Linux
+- Sumiya runs on Linux, on Wayland and X11, for x86-64 and ARM computers. Everything is there: extensions in isolated processes, enhancement, text and
+  translation, notifications, the notification area, controllers, comics and covers in the file manager, sync, updates.
+- Extensions are shut in with Landlock and a filter of system calls, and cannot reach the computer they run on.
+
+### Graphics card
+- On Linux pages are enhanced, read and translated on any card with Vulkan: AMD, Intel, NVIDIA, Apple, Qualcomm, old ones included. On Windows DirectML
+  already did this for every DirectX 12 card. TensorRT and CUDA are there for NVIDIA cards on both.
+
 ## 0.3.2
 
 - The Discord status stays for as long as you read. In 0.3.1 Sumiya took a silent Discord for one that had been closed, and the status went away after a few seconds.

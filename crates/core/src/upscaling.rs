@@ -80,15 +80,26 @@ pub enum Provider {
     /// TensorRT for RTX.
     Rtx,
     Cuda,
+    /// Any card with DirectX 12, on Windows.
     Directml,
+    /// Any card with Vulkan: the one for everybody on Linux.
+    Webgpu,
 }
 impl Provider {
+    pub const ALL: [Self; 5] = [
+        Self::Auto,
+        Self::Rtx,
+        Self::Cuda,
+        Self::Directml,
+        Self::Webgpu,
+    ];
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Auto => "auto",
             Self::Rtx => "rtx",
             Self::Cuda => "cuda",
             Self::Directml => "directml",
+            Self::Webgpu => "webgpu",
         }
     }
     pub const fn title(self) -> &'static str {
@@ -97,6 +108,7 @@ impl Provider {
             Self::Rtx => "TensorRT-RTX",
             Self::Cuda => "CUDA",
             Self::Directml => "DirectML",
+            Self::Webgpu => "WebGPU",
         }
     }
 }
@@ -108,7 +120,7 @@ impl fmt::Display for Provider {
 impl FromStr for Provider {
     type Err = String;
     fn from_str(s: &str) -> Result<Self, String> {
-        [Self::Auto, Self::Rtx, Self::Cuda, Self::Directml]
+        Self::ALL
             .into_iter()
             .find(|p| p.as_str().eq_ignore_ascii_case(s))
             .ok_or_else(|| format!("unknown provider {s}"))

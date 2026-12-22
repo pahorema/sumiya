@@ -110,11 +110,12 @@
    }
   ],
   "needs": {
-   "directx12": true
+   "gpu": true
   },
   "depends": [
    [
     "directml",
+    "webgpu",
     "tensorrt-rtx",
     "cuda"
    ]
@@ -189,11 +190,12 @@
    "models-ai/translation/tokenizer.json"
   ],
   "needs": {
-   "directx12": true
+   "gpu": true
   },
   "depends": [
    [
     "directml",
+    "webgpu",
     "cuda"
    ]
   ],
@@ -254,11 +256,12 @@
    "models-ai/translation-manga/tokenizer.json"
   ],
   "needs": {
-   "directx12": true
+   "gpu": true
   },
   "depends": [
    [
     "directml",
+    "webgpu",
     "cuda"
    ]
   ],
@@ -315,11 +318,12 @@
    }
   ],
   "needs": {
-   "directx12": true
+   "gpu": true
   },
   "depends": [
    [
     "directml",
+    "webgpu",
     "tensorrt-rtx",
     "cuda"
    ]
@@ -351,11 +355,12 @@
    }
   ],
   "needs": {
-   "directx12": true
+   "gpu": true
   },
   "depends": [
    [
     "directml",
+    "webgpu",
     "tensorrt-rtx",
     "cuda"
    ]

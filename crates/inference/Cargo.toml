@@ -22,7 +22,12 @@ tempfile.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = ["Win32_Graphics_Dxgi"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+sumiya-platform.workspace = true
 
 [dev-dependencies]
 image.workspace = true

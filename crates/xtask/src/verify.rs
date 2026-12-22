@@ -1,14 +1,20 @@
 //! An archive as whoever downloads it finds it: another folder, no development runtime, no
 //! variables.
-use crate::{VERSION, dist::FORBIDDEN};
+use crate::{
+    VERSION,
+    dist::{FORBIDDEN, PROGRAMS},
+};
 use std::{collections::BTreeMap, fs, path::Path, process::Command};
 use sumiya_core::{ContentHash, Context, Error, ErrorKind, Result, ensure};
 
-pub fn verify(archive: &Path) -> Result<()> {
-    let folder = tempfile::tempdir()?;
-    let bad = |e: zip::result::ZipError| Error::from_cause(ErrorKind::Corrupt, e);
+fn bad(e: zip::result::ZipError) -> Error {
+    Error::from_cause(ErrorKind::Corrupt, e)
+}
+/// Extract the archive, and say what is in it.
+#[cfg(windows)]
+fn unpack(archive: &Path, folder: &Path) -> Result<Vec<String>> {
     let mut zip = zip::ZipArchive::new(fs::File::open(archive)?).map_err(bad)?;
-    let mut names = (0..zip.len())
+    let names = (0..zip.len())
         .map(|i| {
             Ok(zip
                 .by_index_raw(i)
@@ -18,6 +24,48 @@ pub fn verify(archive: &Path) -> Result<()> {
                 .into_owned())
         })
         .collect::<Result<Vec<String>>>()?;
+    zip.extract(folder).map_err(bad)?;
+    Ok(names)
+}
+#[cfg(not(windows))]
+fn unpack(archive: &Path, folder: &Path) -> Result<Vec<String>> {
+    use std::os::unix::fs::PermissionsExt;
+    let open = || -> Result<_> {
+        let file = std::io::BufReader::new(fs::File::open(archive)?);
+        Ok(tar::Archive::new(flate2::read::GzDecoder::new(file)))
+    };
+    let mut names = Vec::new();
+    for entry in open()?.entries()? {
+        let entry = entry?;
+        ensure!(
+            entry.header().entry_type().is_file(),
+            Integrity,
+            "not a file"
+        );
+        names.push(entry.path()?.to_string_lossy().into_owned());
+    }
+    // With the tool everybody has.
+    let done = Command::new("tar")
+        .arg("-xzf")
+        .arg(archive)
+        .arg("-C")
+        .arg(folder)
+        .status()?;
+    ensure!(done.success(), Corrupt, "tar cannot read it");
+    for program in PROGRAMS {
+        let mode = fs::metadata(folder.join("Sumiya").join(program))?.permissions();
+        ensure!(
+            mode.mode() & 0o111 == 0o111,
+            Integrity,
+            "{program} cannot be started"
+        );
+    }
+    Ok(names)
+}
+
+pub fn verify(archive: &Path) -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let mut names = unpack(archive, folder.path())?;
     let mut sorted = names.clone();
     sorted.sort();
     names.sort();
@@ -45,15 +93,11 @@ pub fn verify(archive: &Path) -> Result<()> {
             "a profile is in the archive"
         );
     }
-    zip.extract(folder.path()).map_err(bad)?;
     let root = folder.path().join("Sumiya");
-    for needed in [
-        "sumiya.exe",
-        "sumiya_thumbnails.dll",
-        "portable.flag",
-        "README.txt",
-        "licenses/CRATES.txt",
-    ] {
+    for needed in ["portable.flag", "README.txt", "licenses/CRATES.txt"]
+        .into_iter()
+        .chain(PROGRAMS)
+    {
         ensure!(
             root.join(needed).is_file(),
             Integrity,
@@ -79,11 +123,15 @@ pub fn verify(archive: &Path) -> Result<()> {
         ensure!(found == *wanted, Integrity, "{name} changed");
     }
     // Traces of the computer it was built on.
-    let user = std::env::var("USERNAME").unwrap_or_default();
-    if user.len() > 3 {
-        for file in ["sumiya.exe", "sumiya_thumbnails.dll"] {
+    let home = if cfg!(windows) {
+        let user = std::env::var("USERNAME").unwrap_or_default();
+        format!("Users\\{user}")
+    } else {
+        std::env::var("HOME").unwrap_or_default()
+    };
+    if home.len() > 9 {
+        for file in PROGRAMS {
             let raw = fs::read(root.join(file))?;
-            let home = format!("Users\\{user}");
             let found = raw
                 .windows(home.len())
                 .any(|w| w.eq_ignore_ascii_case(home.as_bytes()));
@@ -96,7 +144,7 @@ pub fn verify(archive: &Path) -> Result<()> {
     }
     // It runs, keeps its data beside itself, and answers.
     let run = |args: &[&str]| -> Result<String> {
-        let mut command = Command::new(root.join("sumiya.exe"));
+        let mut command = Command::new(root.join(PROGRAMS[0]));
         for (name, _) in std::env::vars_os() {
             let text = name.to_string_lossy().to_ascii_uppercase();
             if text.starts_with("MANGA_")

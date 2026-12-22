@@ -8,7 +8,6 @@ use std::{
     fs::File,
     io::Write,
     ops::Range,
-    os::windows::fs::FileExt,
     path::Path,
     sync::{
         Arc, Mutex, PoisonError,
@@ -329,7 +328,10 @@ fn spread<T: Send>(count: usize, work: impl Fn(usize) -> Result<T> + Sync) -> Re
 
 fn read_at(file: &File, mut at: u64, mut out: &mut [u8]) -> Result<()> {
     while !out.is_empty() {
-        let n = file.seek_read(out, at)?;
+        #[cfg(windows)]
+        let n = std::os::windows::fs::FileExt::seek_read(file, out, at)?;
+        #[cfg(not(windows))]
+        let n = std::os::unix::fs::FileExt::read_at(file, out, at)?;
         ensure!(n > 0, Corrupt, "the file ends too early");
         at += n as u64;
         out = &mut out[n..];

@@ -25,6 +25,10 @@ tracing.workspace = true
 ttf-parser = "=0.25.1"
 zip.workspace = true
 
+# Where fonts are is written in the files of fontconfig.
+[target.'cfg(not(windows))'.dependencies]
+fontdb = { version = "=0.24.0", default-features = false, features = ["fontconfig"] }
+
 [dev-dependencies]
 async-trait.workspace = true
 image.workspace = true

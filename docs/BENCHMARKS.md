@@ -91,6 +91,31 @@ The 0.2 times include reading the file and writing a PNG, which 0.3 does elsewhe
 With everything loaded: recognition 60 to 110, translation 700 to 3,800 for a page. Wrong characters on pages drawn with comic fonts:
 Japanese up to 3.6%, Chinese 6.7%, Italian 5.3%, English close to none, Korean up to 22%.
 
+## On Linux
+
+Arch Linux for ARM, Apple M5 Pro with its own graphics, Mesa 27.0.0-devel, Plasma on Wayland in a window nobody sees. Another computer, so these numbers say
+nothing about Linux against Windows.
+
+| | |
+| --- | ---: |
+| From starting the program to its first screen with content, median of four | 55 |
+| The first start after extracting it | 304 |
+| 800 × 800, colour, speed profile, WebGPU | 419 |
+| 800 × 1200, grey, WebGPU | 3,690 |
+| Strip 1600 × 20000, colour, through the disk, WebGPU | 18,200 |
+| Text of a page | 175 to 580 |
+| Translation of a page | 2,900 to 4,300 |
+
+One tile of 256 × 256 on WebGPU, with the sums in half precision as the provider makes them, as Sumiya asks for them, and with the whole network in full
+precision, as cards without 16-bit arithmetic get it. The error is the largest difference from full precision, out of 255.
+
+| | half | error | as used | error | full |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 2× colour, FDAT M | 105 | 31 | 112 | 1.7 | 164 |
+| 4× colour, FDAT M | 436 | 86 | 462 | 1.8 | 725 |
+| 4× colour, FDAT XL | 1,829 | 88 | 1,997 | 1.5 | 3,221 |
+| 2× grey | 157 | 3.6 | 157 | 3.6 | 195 |
+
 ## Repeating them
 
 ```powershell

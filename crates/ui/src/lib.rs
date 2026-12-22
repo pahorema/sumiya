@@ -23,9 +23,12 @@ pub use rune::{release_instance, single_instance};
 pub use screens::settings_section;
 pub use state::{At, Reading, Route, Ui};
 
-use rune::{AppSpec, Key, KeyEvent, Tx, WindowBackdrop};
+use rune::{AppSpec, Key, KeyEvent, Tx};
 use sumiya_platform::Request;
 use sumiya_services::App;
+
+#[cfg(not(windows))]
+const ICON: &[u8] = include_bytes!("../../app/assets/sumiya-256.png");
 
 /// How the application starts.
 pub struct Start {
@@ -66,6 +69,8 @@ fn focus(ui: &mut Ui, on: bool, tx: &mut Tx) {
 /// Runs until the last window closes, and then ends the process: see [`Start::last`].
 pub fn run(app: App, start: Start) {
     let budget = app.budgets().textures;
+    #[cfg(unix)]
+    let exec = app.exec().clone();
     sumiya_renderer::Textures::set_budget(budget);
     let Start {
         first,
@@ -77,7 +82,16 @@ pub fn run(app: App, start: Start) {
         rune::fast_exit(last);
     }
     // The one Explorer shows, from the resources of the executable.
+    #[cfg(windows)]
     rune::set_app_icon_resource(1);
+    // The desktop entry has the same one; it need not be registered.
+    #[cfg(not(windows))]
+    {
+        rune::set_app_id(sumiya_platform::APP_ID);
+        if let Err(e) = rune::set_app_icon(ICON) {
+            tracing::warn!("{e}");
+        }
+    }
     // Windows waits for the graphics card before it shows a window that lets the desktop
     // through. Any other is painted at once, and handed to the card when that is ready.
     let clear = shell::is_clear(&app.settings().appearance);
@@ -93,7 +107,7 @@ pub fn run(app: App, start: Start) {
     let window = window
         .with_init(move || Ui::new(app, first, headless))
         .window_key(state::MAIN)
-        .titlebar(rune::Titlebar::new(theme::BAR))
+        .titlebar(crate::theme::titlebar())
         .tab_visits_controls(true)
         .window_options(rune::WindowOptions::default().transparent(clear))
         .prewarm_shaders(sumiya_renderer::prewarm())
@@ -132,7 +146,7 @@ pub fn run(app: App, start: Start) {
         .keep_running()
         .release_gpu_when_closed();
     let window = if clear {
-        window.window_backdrop(WindowBackdrop::Mica)
+        window.window_backdrop(shell::MATERIAL)
     } else {
         window
     };
@@ -141,6 +155,16 @@ pub fn run(app: App, start: Start) {
     } else {
         reader::measure::attach(window)
     };
+    #[cfg(unix)]
+    if !headless {
+        let handle = window.handle();
+        exec.spawn(async move {
+            match sumiya_exec::Exec::told_to_end().await {
+                Ok(()) => handle.quit(),
+                Err(e) => tracing::warn!("signals: {e:#}"),
+            }
+        });
+    }
     if !headless {
         let handle = window.handle();
         handle.clone().update(move |ui, tx| {

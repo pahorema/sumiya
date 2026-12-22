@@ -478,6 +478,13 @@ thread_local! {
     pub static CLEAR: Cell<bool> = const { Cell::new(false) };
     static MICA: Cell<bool> = const { Cell::new(false) };
 }
+/// What the system puts behind a window that lets the desktop through: the colours of the
+/// wallpaper, or a blurred picture of what is there.
+pub const MATERIAL: WindowBackdrop = if cfg!(windows) {
+    WindowBackdrop::Mica
+} else {
+    WindowBackdrop::Blur
+};
 pub fn is_clear(appearance: &Appearance) -> bool {
     appearance.mica && appearance.theme != Theme::Amoled
 }
@@ -489,7 +496,7 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
     ui.enter(cx.window_key());
     let immersive = ui.immersive();
     crate::theme::set(ui, cx, immersive);
-    MICA.set(CLEAR.get() && cx.window_backdrop_supported(WindowBackdrop::Mica));
+    MICA.set(CLEAR.get() && cx.window_backdrop_supported(MATERIAL));
     let c = p();
     let page = ui.page();
     let content = ui
@@ -548,6 +555,6 @@ pub fn open_window(ui: &mut Ui, tx: &mut Tx, route: Route) {
                     ui.quit_if_alone(tx);
                 }
             })
-            .titlebar(rune::Titlebar::new(BAR)),
+            .titlebar(crate::theme::titlebar()),
     );
 }

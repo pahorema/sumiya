@@ -21,6 +21,12 @@ sumiya-services.workspace = true
 sumiya-ui.workspace = true
 tracing.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+sumiya-webview.workspace = true
+
+[target.'cfg(not(windows))'.dependencies]
+sumiya-thumbnails.workspace = true
+
 [dev-dependencies]
 image.workspace = true
 serde_json.workspace = true

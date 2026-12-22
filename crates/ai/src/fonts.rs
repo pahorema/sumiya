@@ -8,6 +8,7 @@ use sumiya_core::{Context, ErrorKind, Result};
 
 /// Tried in this order when the reader chose none. The first ones are made for comics
 /// and are used where someone installed them.
+#[cfg(windows)]
 fn usual(language: Language) -> &'static [&'static str] {
     match language {
         Language::English | Language::Italian => {
@@ -17,6 +18,58 @@ fn usual(language: Language) -> &'static [&'static str] {
         Language::Chinese => &["Microsoft YaHei UI", "Microsoft YaHei", "SimSun"],
         Language::Traditional => &["Microsoft JhengHei UI", "Microsoft JhengHei", "MingLiU"],
         Language::Korean => &["Malgun Gothic", "Gulim"],
+    }
+}
+
+/// The same for the fonts that distributions of Linux come with or offer.
+#[cfg(not(windows))]
+fn usual(language: Language) -> &'static [&'static str] {
+    match language {
+        Language::English | Language::Italian => &[
+            "Comic Neue",
+            "Anime Ace",
+            "Comic Relief",
+            "Comic Sans MS",
+            "Noto Sans",
+            "Open Sans",
+            "Ubuntu",
+            "Cantarell",
+            "Adwaita Sans",
+            "DejaVu Sans",
+            "Liberation Sans",
+        ],
+        Language::Japanese => &[
+            "Noto Sans CJK JP",
+            "Noto Sans JP",
+            "Source Han Sans JP",
+            "Source Han Sans",
+            "IPAexGothic",
+            "IPAPGothic",
+            "TakaoPGothic",
+            "VL PGothic",
+        ],
+        Language::Chinese => &[
+            "Noto Sans CJK SC",
+            "Noto Sans SC",
+            "Source Han Sans SC",
+            "Source Han Sans CN",
+            "WenQuanYi Micro Hei",
+            "WenQuanYi Zen Hei",
+        ],
+        Language::Traditional => &[
+            "Noto Sans CJK TC",
+            "Noto Sans TC",
+            "Source Han Sans TC",
+            "Source Han Sans TW",
+            "WenQuanYi Micro Hei",
+        ],
+        Language::Korean => &[
+            "Noto Sans CJK KR",
+            "Noto Sans KR",
+            "Source Han Sans KR",
+            "NanumGothic",
+            "UnDotum",
+        ],
     }
 }
 
@@ -85,23 +138,38 @@ impl Fonts {
             Language::Korean => '가',
             Language::English | Language::Italian => 'e',
         };
-        let found = names
-            .filter_map(|name| {
-                let query = fontdb::Query {
-                    families: &[fontdb::Family::Name(name)],
-                    ..fontdb::Query::default()
-                };
-                let id = all.query(&query)?;
-                let (data, index) = all.with_face_data(id, |data, index| (data.to_vec(), index))?;
-                let face = ttf_parser::Face::parse(&data, index).ok()?;
+        let open = |name: &str, id: fontdb::ID| {
+            // Copied only when it has the letters: some are large.
+            let (data, index) = all.with_face_data(id, |data, index| {
+                let face = ttf_parser::Face::parse(data, index).ok()?;
                 face.glyph_index(sample)?;
-                Some(Font {
-                    family: name.to_owned(),
-                    widths: Mutex::default(),
-                    data,
-                    index,
-                })
+                Some((data.to_vec(), index))
+            })??;
+            Some(Font {
+                family: name.to_owned(),
+                widths: Mutex::default(),
+                data,
+                index,
             })
+        };
+        let named = names.filter_map(|name| {
+            let query = fontdb::Query {
+                families: &[fontdb::Family::Name(name)],
+                ..fontdb::Query::default()
+            };
+            open(name, all.query(&query)?)
+        });
+        // None of those: the first upright one with the letters.
+        let others = all
+            .faces()
+            .filter(|face| {
+                face.style == fontdb::Style::Normal
+                    && face.weight == fontdb::Weight::NORMAL
+                    && !face.monospaced
+            })
+            .filter_map(|face| open(&face.families.first()?.0, face.id));
+        let found = named
+            .chain(others)
             .next()
             .or_kind(ErrorKind::NotFound, format!("no font for {language}"))?;
         let font = Arc::new(found);

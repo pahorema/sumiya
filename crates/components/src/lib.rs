@@ -14,7 +14,7 @@ mod signed;
 mod unpack;
 mod update;
 
-pub use catalogue::{Archive, Catalogue, Download, Hardware, Licence, Needs, Part, Take};
+pub use catalogue::{Archive, Catalogue, Download, Hardware, Licence, Needs, PLATFORM, Part, Take};
 pub use fetch::Fetcher;
 pub use packages::{Package, PackageList, PackageSource, pack_folder, write_packages};
 pub use parts::{Checked, Components, JavaParts, OrtParts, PartState, PartStatus, Space, Trust};

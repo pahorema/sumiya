@@ -17,11 +17,21 @@ processes that are Sumiya itself started with `--jvm`.
   Where the container cannot be made it falls back to low integrity, then to the job alone, and the interface says which isolation is in use.
 - **No server.** No open ports, not even local ones.
 
+## On Linux
+
+The same promises, kept by other means. The process shuts itself in before it runs anything: Landlock leaves it the runtime, its own
+folder and its package; a filter takes away other programs, other processes and most of the kernel. Landlock cannot tell this computer
+from the internet, so **every connection is made by the application**, which looks at the address first and refuses those of this computer
+and nothing else. Without Landlock (Linux 5.13) or this kind of filter it falls back as on Windows, and the interface says so.
+
+Changes of file permissions are answered with a yes and not made: Java asks for them after writing any archive, and a filter cannot see
+which file they are for. Packages that come as Android code only are converted inside the same walls, which on Windows is not possible.
+
 ## Consequences
 
 - A crash stops a source, not the reader. After an error the process starts again on its own.
 - A source that is a server on this computer cannot be reached until the reader allows it for that extension.
 - Isolation limits the damage, it does not prove that an extension is harmless: the publisher's signature and the digest are always
   checked before it runs, and trust is given by a person.
-- Checks by sites (Cloudflare and the like) stay manual, in a separate WebView2 window. Extensions that need an embedded browser do not
+- Checks by sites (Cloudflare and the like) stay manual, in a separate window with WebView2 or WebKitGTK. Extensions that need an embedded browser do not
   work.

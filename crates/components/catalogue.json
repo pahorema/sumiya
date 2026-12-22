@@ -3,6 +3,7 @@
  "parts": [
   {
    "id": "java",
+   "platform": "win-x64",
    "title": "component-java",
    "version": "21.0.13.1+2",
    "package": true,
@@ -19,6 +20,72 @@
     "bundle": true
    },
    "size": 120112722
+  },
+  {
+   "id": "java",
+   "platform": "linux-x64",
+   "title": "component-java",
+   "version": "21.0.13.1+2",
+   "files": [
+    {
+     "name": "java.tar.gz",
+     "url": "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jre_x64_linux_hotspot_21.0.13.1_2.tar.gz",
+     "sha256": "18f44fab9065217f3ba61d0eef8a7b5f3c3713aa7293001b0d4ac10ede3850f0",
+     "size": 52190567,
+     "format": "tgz",
+     "take": [
+      {
+       "from": "jdk-21.0.13.1+2-jre/",
+       "to": "jre"
+      }
+     ]
+    }
+   ],
+   "key": [
+    "jre/lib/server/libjvm.so",
+    "jre/lib/modules"
+   ],
+   "needs": {},
+   "depends": [],
+   "licence": {
+    "name": "GPL-2.0 with Classpath Exception",
+    "url": "https://openjdk.org/legal/gplv2+ce.html",
+    "bundle": true
+   },
+   "size": 165606637
+  },
+  {
+   "id": "java",
+   "platform": "linux-aarch64",
+   "title": "component-java",
+   "version": "21.0.13.1+2",
+   "files": [
+    {
+     "name": "java.tar.gz",
+     "url": "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jre_aarch64_linux_hotspot_21.0.13.1_2.tar.gz",
+     "sha256": "52bc58323d9266538a6361a3cf8365fc1186dd9510d7f33f623681c4aabb7e72",
+     "size": 51283573,
+     "format": "tgz",
+     "take": [
+      {
+       "from": "jdk-21.0.13.1+2-jre/",
+       "to": "jre"
+      }
+     ]
+    }
+   ],
+   "key": [
+    "jre/lib/server/libjvm.so",
+    "jre/lib/modules"
+   ],
+   "needs": {},
+   "depends": [],
+   "licence": {
+    "name": "GPL-2.0 with Classpath Exception",
+    "url": "https://openjdk.org/legal/gplv2+ce.html",
+    "bundle": true
+   },
+   "size": 165373721
   },
   {
    "id": "suwayomi",
@@ -88,6 +155,7 @@
   },
   {
    "id": "directml",
+   "platform": "win-x64",
    "title": "component-directml",
    "version": "1.24.4",
    "files": [
@@ -143,7 +211,7 @@
     }
    ],
    "needs": {
-    "directx12": true
+    "gpu": true
    },
    "depends": [],
    "licence": {
@@ -155,6 +223,7 @@
   },
   {
    "id": "onnxruntime",
+   "platform": "win-x64",
    "title": "component-onnxruntime",
    "version": "1.31.1",
    "files": [
@@ -196,7 +265,180 @@
    "size": 17621095
   },
   {
+   "id": "onnxruntime",
+   "platform": "linux-x64",
+   "title": "component-onnxruntime",
+   "version": "1.31.1",
+   "files": [
+    {
+     "name": "ort.tar.gz",
+     "url": "https://github.com/microsoft/onnxruntime/releases/download/v1.31.1/onnxruntime-linux-x64-1.31.1.tgz",
+     "sha256": "c849e36a1ef3e22d4ff217b9d1ce4a3cf5b9467b975610913ae959ad5b16bdc9",
+     "size": 11413655,
+     "format": "tgz",
+     "take": [
+      {
+       "from": "onnxruntime-linux-x64-1.31.1/lib/libonnxruntime.so.1.31.1",
+       "to": "onnxruntime/libonnxruntime.so.1"
+      },
+      {
+       "from": "onnxruntime-linux-x64-1.31.1/lib/libonnxruntime_providers_shared.so",
+       "to": "onnxruntime/libonnxruntime_providers_shared.so"
+      },
+      {
+       "from": "onnxruntime-linux-x64-1.31.1/LICENSE",
+       "to": "onnxruntime/LICENSE"
+      },
+      {
+       "from": "onnxruntime-linux-x64-1.31.1/ThirdPartyNotices.txt",
+       "to": "onnxruntime/ThirdPartyNotices.txt"
+      }
+     ]
+    }
+   ],
+   "needs": {
+    "gpu": true
+   },
+   "depends": [],
+   "licence": {
+    "name": "MIT",
+    "url": "https://github.com/microsoft/onnxruntime/blob/main/LICENSE",
+    "bundle": true
+   },
+   "size": 29699177
+  },
+  {
+   "id": "onnxruntime",
+   "platform": "linux-aarch64",
+   "title": "component-onnxruntime",
+   "version": "1.31.1",
+   "files": [
+    {
+     "name": "ort.tar.gz",
+     "url": "https://github.com/microsoft/onnxruntime/releases/download/v1.31.1/onnxruntime-linux-aarch64-1.31.1.tgz",
+     "sha256": "5317505e2da99be65f8e2775ba3c2afd6d2961fd78aba1bd8f56159f48820c78",
+     "size": 10332381,
+     "format": "tgz",
+     "take": [
+      {
+       "from": "onnxruntime-linux-aarch64-1.31.1/lib/libonnxruntime.so.1.31.1",
+       "to": "onnxruntime/libonnxruntime.so.1"
+      },
+      {
+       "from": "onnxruntime-linux-aarch64-1.31.1/lib/libonnxruntime_providers_shared.so",
+       "to": "onnxruntime/libonnxruntime_providers_shared.so"
+      },
+      {
+       "from": "onnxruntime-linux-aarch64-1.31.1/LICENSE",
+       "to": "onnxruntime/LICENSE"
+      },
+      {
+       "from": "onnxruntime-linux-aarch64-1.31.1/ThirdPartyNotices.txt",
+       "to": "onnxruntime/ThirdPartyNotices.txt"
+      }
+     ]
+    }
+   ],
+   "needs": {
+    "gpu": true
+   },
+   "depends": [],
+   "licence": {
+    "name": "MIT",
+    "url": "https://github.com/microsoft/onnxruntime/blob/main/LICENSE",
+    "bundle": true
+   },
+   "size": 25804361
+  },
+  {
+   "id": "webgpu",
+   "platform": "linux-x64",
+   "title": "component-webgpu",
+   "version": "0.6.0",
+   "files": [
+    {
+     "name": "webgpu.zip",
+     "url": "https://files.pythonhosted.org/packages/98/57/656e7b4071d754674fc9f749bcd9dc0229efc685b084ca71932a34d7cad4/onnxruntime_ep_webgpu-0.6.0-py3-none-manylinux_2_28_x86_64.whl",
+     "sha256": "791d991f2779ae23cdd273d4689413e798080cfa4b736012ec53da8cd14a7c79",
+     "size": 7244584,
+     "format": "zip",
+     "take": [
+      {
+       "from": "onnxruntime_ep_webgpu/libonnxruntime_providers_webgpu.so",
+       "to": "webgpu/libonnxruntime_providers_webgpu.so"
+      },
+      {
+       "from": "onnxruntime_ep_webgpu-0.6.0.dist-info/licenses/LICENSE",
+       "to": "webgpu/LICENSE"
+      },
+      {
+       "from": "onnxruntime_ep_webgpu-0.6.0.dist-info/licenses/ThirdPartyNotices.txt",
+       "to": "webgpu/ThirdPartyNotices.txt"
+      }
+     ]
+    }
+   ],
+   "needs": {
+    "gpu": true
+   },
+   "depends": [
+    [
+     "onnxruntime"
+    ]
+   ],
+   "licence": {
+    "name": "MIT",
+    "url": "https://github.com/microsoft/onnxruntime/blob/main/LICENSE",
+    "bundle": true
+   },
+   "size": 17723428
+  },
+  {
+   "id": "webgpu",
+   "platform": "linux-aarch64",
+   "title": "component-webgpu",
+   "version": "0.6.0",
+   "files": [
+    {
+     "name": "webgpu.zip",
+     "url": "https://files.pythonhosted.org/packages/0b/03/9386f307447c5805774f8a870bd1eb0e853db0848a3213d419e17f6f113c/onnxruntime_ep_webgpu-0.6.0-py3-none-manylinux_2_28_aarch64.whl",
+     "sha256": "974d8d2cdc280bdb962ef19a306e5bd98ed17bfdfd40c8f540010fb48283740a",
+     "size": 6404194,
+     "format": "zip",
+     "take": [
+      {
+       "from": "onnxruntime_ep_webgpu/libonnxruntime_providers_webgpu.so",
+       "to": "webgpu/libonnxruntime_providers_webgpu.so"
+      },
+      {
+       "from": "onnxruntime_ep_webgpu-0.6.0.dist-info/licenses/LICENSE",
+       "to": "webgpu/LICENSE"
+      },
+      {
+       "from": "onnxruntime_ep_webgpu-0.6.0.dist-info/licenses/ThirdPartyNotices.txt",
+       "to": "webgpu/ThirdPartyNotices.txt"
+      }
+     ]
+    }
+   ],
+   "needs": {
+    "gpu": true
+   },
+   "depends": [
+    [
+     "onnxruntime"
+    ]
+   ],
+   "licence": {
+    "name": "MIT",
+    "url": "https://github.com/microsoft/onnxruntime/blob/main/LICENSE",
+    "bundle": true
+   },
+   "size": 15114140
+  },
+  {
    "id": "tensorrt-rtx",
+   "platform": "win-x64",
    "title": "component-tensorrt-rtx",
    "version": "0.5.1",
    "files": [
@@ -261,7 +503,154 @@
    "size": 263955983
   },
   {
+   "id": "tensorrt-rtx",
+   "platform": "linux-x64",
+   "title": "component-tensorrt-rtx",
+   "version": "0.5.1",
+   "files": [
+    {
+     "name": "nv.zip",
+     "url": "https://github.com/NVIDIA/TensorRT-RTX-EP-ABI/releases/download/v0.5.1/TensorRT-RTX-EP-ABI-v0.5.1-cu13-linux-x86_64.zip",
+     "sha256": "e1e2502beee8a588dbe7c75ad0054da093dc26ae623f0b4ed275c7db9dd9af59",
+     "size": 151624098,
+     "format": "zip",
+     "take": [
+      {
+       "from": "TensorRT-RTX-EP-ABI-v0.5.1-cu13-linux-x86_64/libonnxruntime_providers_nv_tensorrt_rtx.so",
+       "to": "tensorrt-rtx/libonnxruntime_providers_nv_tensorrt_rtx.so"
+      },
+      {
+       "from": "TensorRT-RTX-EP-ABI-v0.5.1-cu13-linux-x86_64/libcudart.so.13.5.18",
+       "to": "tensorrt-rtx/libcudart.so.13"
+      },
+      {
+       "from": "TensorRT-RTX-EP-ABI-v0.5.1-cu13-linux-x86_64/libtensorrt_rtx.so.1.8.1",
+       "to": "tensorrt-rtx/libtensorrt_rtx.so.1"
+      },
+      {
+       "from": "TensorRT-RTX-EP-ABI-v0.5.1-cu13-linux-x86_64/libtensorrt_onnxparser_rtx.so.1.8.1",
+       "to": "tensorrt-rtx/libtensorrt_onnxparser_rtx.so.1"
+      },
+      {
+       "from": "TensorRT-RTX-EP-ABI-v0.5.1-cu13-linux-x86_64/libtensorrt_shim.so",
+       "to": "tensorrt-rtx/libtensorrt_shim.so"
+      },
+      {
+       "from": "TensorRT-RTX-EP-ABI-v0.5.1-cu13-linux-x86_64/libtensorrt_plugins.so",
+       "to": "tensorrt-rtx/libtensorrt_plugins.so"
+      },
+      {
+       "from": "TensorRT-RTX-EP-ABI-v0.5.1-cu13-linux-x86_64/LICENSE",
+       "to": "tensorrt-rtx/LICENSE"
+      },
+      {
+       "from": "TensorRT-RTX-EP-ABI-v0.5.1-cu13-linux-x86_64/ThirdPartyNotices.txt",
+       "to": "tensorrt-rtx/ThirdPartyNotices.txt"
+      },
+      {
+       "from": "TensorRT-RTX-EP-ABI-v0.5.1-cu13-linux-x86_64/TRT_RTX_Acknowledgements.txt",
+       "to": "tensorrt-rtx/TRT_RTX_Acknowledgements.txt"
+      },
+      {
+       "from": "TensorRT-RTX-EP-ABI-v0.5.1-cu13-linux-x86_64/TRT_RTX_README.txt",
+       "to": "tensorrt-rtx/TRT_RTX_README.txt"
+      }
+     ]
+    }
+   ],
+   "needs": {
+    "nvidia": true,
+    "driver": "580.65",
+    "compute": "8.6"
+   },
+   "depends": [
+    [
+     "onnxruntime"
+    ]
+   ],
+   "licence": {
+    "name": "Apache-2.0, NVIDIA",
+    "url": "https://github.com/NVIDIA/TensorRT-RTX-EP-ABI/blob/main/LICENSE",
+    "bundle": true
+   },
+   "size": 329562916
+  },
+  {
+   "id": "tensorrt-rtx",
+   "platform": "linux-aarch64",
+   "title": "component-tensorrt-rtx",
+   "version": "0.5.1",
+   "files": [
+    {
+     "name": "nv.zip",
+     "url": "https://github.com/NVIDIA/TensorRT-RTX-EP-ABI/releases/download/v0.5.1/TensorRT-RTX-EP-ABI-v0.5.1-cu13-linux-aarch64.zip",
+     "sha256": "8739805833152831d1a441236b1157f98e3e68a2c9fdc6be2f5207d58c9dcc9c",
+     "size": 139776994,
+     "format": "zip",
+     "take": [
+      {
+       "from": "TensorRT-RTX-EP-ABI-v0.5.1-cu13-linux-aarch64/libonnxruntime_providers_nv_tensorrt_rtx.so",
+       "to": "tensorrt-rtx/libonnxruntime_providers_nv_tensorrt_rtx.so"
+      },
+      {
+       "from": "TensorRT-RTX-EP-ABI-v0.5.1-cu13-linux-aarch64/libcudart.so.13.5.18",
+       "to": "tensorrt-rtx/libcudart.so.13"
+      },
+      {
+       "from": "TensorRT-RTX-EP-ABI-v0.5.1-cu13-linux-aarch64/libtensorrt_rtx.so.1.8.1",
+       "to": "tensorrt-rtx/libtensorrt_rtx.so.1"
+      },
+      {
+       "from": "TensorRT-RTX-EP-ABI-v0.5.1-cu13-linux-aarch64/libtensorrt_onnxparser_rtx.so.1.8.1",
+       "to": "tensorrt-rtx/libtensorrt_onnxparser_rtx.so.1"
+      },
+      {
+       "from": "TensorRT-RTX-EP-ABI-v0.5.1-cu13-linux-aarch64/libtensorrt_shim.so",
+       "to": "tensorrt-rtx/libtensorrt_shim.so"
+      },
+      {
+       "from": "TensorRT-RTX-EP-ABI-v0.5.1-cu13-linux-aarch64/libtensorrt_plugins.so",
+       "to": "tensorrt-rtx/libtensorrt_plugins.so"
+      },
+      {
+       "from": "TensorRT-RTX-EP-ABI-v0.5.1-cu13-linux-aarch64/LICENSE",
+       "to": "tensorrt-rtx/LICENSE"
+      },
+      {
+       "from": "TensorRT-RTX-EP-ABI-v0.5.1-cu13-linux-aarch64/ThirdPartyNotices.txt",
+       "to": "tensorrt-rtx/ThirdPartyNotices.txt"
+      },
+      {
+       "from": "TensorRT-RTX-EP-ABI-v0.5.1-cu13-linux-aarch64/TRT_RTX_Acknowledgements.txt",
+       "to": "tensorrt-rtx/TRT_RTX_Acknowledgements.txt"
+      },
+      {
+       "from": "TensorRT-RTX-EP-ABI-v0.5.1-cu13-linux-aarch64/TRT_RTX_README.txt",
+       "to": "tensorrt-rtx/TRT_RTX_README.txt"
+      }
+     ]
+    }
+   ],
+   "needs": {
+    "nvidia": true,
+    "driver": "580.65",
+    "compute": "8.6"
+   },
+   "depends": [
+    [
+     "onnxruntime"
+    ]
+   ],
+   "licence": {
+    "name": "Apache-2.0, NVIDIA",
+    "url": "https://github.com/NVIDIA/TensorRT-RTX-EP-ABI/blob/main/LICENSE",
+    "bundle": true
+   },
+   "size": 304066140
+  },
+  {
    "id": "cuda",
+   "platform": "win-x64",
    "title": "component-cuda",
    "version": "0.4.0",
    "files": [
@@ -341,7 +730,202 @@
    "size": 833527655
   },
   {
+   "id": "cuda",
+   "platform": "linux-x64",
+   "title": "component-cuda",
+   "version": "0.4.0",
+   "files": [
+    {
+     "name": "cuda.tar.gz",
+     "url": "https://github.com/microsoft/onnxruntime/releases/download/plugin-ep-cuda/v0.4.0/cuda_ep_cuda13_0.4.0_linux-x64.tar.gz",
+     "sha256": "ca577e239b2070b189d40d649587e92c9e2420e3d3378e8ba1dcd5eb71b32c43",
+     "size": 237019583,
+     "format": "tgz",
+     "take": [
+      {
+       "from": "libonnxruntime_providers_cuda.so",
+       "to": "cuda/libonnxruntime_providers_cuda.so"
+      }
+     ]
+    },
+    {
+     "name": "cudart.tar.xz",
+     "url": "https://developer.download.nvidia.com/compute/cuda/redist/cuda_cudart/linux-x86_64/cuda_cudart-linux-x86_64-13.1.80-archive.tar.xz",
+     "sha256": "b626f4790f46bc9324a1047f2fbcc9a42bc4a722b053056e61cc00da54ad6f32",
+     "size": 1549648,
+     "format": "txz",
+     "take": [
+      {
+       "from": "cuda_cudart-linux-x86_64-13.1.80-archive/lib/libcudart.so.13.1.80",
+       "to": "cuda/libcudart.so.13"
+      },
+      {
+       "from": "cuda_cudart-linux-x86_64-13.1.80-archive/LICENSE",
+       "to": "cuda/CUDA-LICENSE"
+      }
+     ]
+    },
+    {
+     "name": "blas.tar.xz",
+     "url": "https://developer.download.nvidia.com/compute/cuda/redist/libcublas/linux-x86_64/libcublas-linux-x86_64-13.2.1.1-archive.tar.xz",
+     "sha256": "b1cde2e14d1547f575f61f9b90dc91e9b80991d114971d50d535dd8bd72b5466",
+     "size": 798288312,
+     "format": "txz",
+     "take": [
+      {
+       "from": "libcublas-linux-x86_64-13.2.1.1-archive/lib/libcublas.so.13.2.1.1",
+       "to": "cuda/libcublas.so.13"
+      },
+      {
+       "from": "libcublas-linux-x86_64-13.2.1.1-archive/lib/libcublasLt.so.13.2.1.1",
+       "to": "cuda/libcublasLt.so.13"
+      },
+      {
+       "from": "libcublas-linux-x86_64-13.2.1.1-archive/LICENSE",
+       "to": "cuda/cuBLAS-LICENSE"
+      }
+     ]
+    },
+    {
+     "name": "nvrtc.tar.xz",
+     "url": "https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvrtc/linux-x86_64/cuda_nvrtc-linux-x86_64-13.1.115-archive.tar.xz",
+     "sha256": "86077f16674ccea3e621ade9678887a37aca8f7500091aee4cabb1915e0c527b",
+     "size": 60146948,
+     "format": "txz",
+     "take": [
+      {
+       "from": "cuda_nvrtc-linux-x86_64-13.1.115-archive/lib/libnvrtc.so.13.1.115",
+       "to": "cuda/libnvrtc.so.13"
+      },
+      {
+       "from": "cuda_nvrtc-linux-x86_64-13.1.115-archive/lib/libnvrtc-builtins.so.13.1.115",
+       "to": "cuda/libnvrtc-builtins.so.13.1"
+      },
+      {
+       "from": "cuda_nvrtc-linux-x86_64-13.1.115-archive/LICENSE",
+       "to": "cuda/NVRTC-LICENSE"
+      }
+     ]
+    }
+   ],
+   "needs": {
+    "nvidia": true
+   },
+   "depends": [
+    [
+     "onnxruntime"
+    ],
+    [
+     "cudnn"
+    ]
+   ],
+   "licence": {
+    "name": "MIT, NVIDIA CUDA EULA",
+    "url": "https://docs.nvidia.com/cuda/eula/index.html",
+    "bundle": true
+   },
+   "size": 987160492
+  },
+  {
+   "id": "cuda",
+   "platform": "linux-aarch64",
+   "title": "component-cuda",
+   "version": "0.4.0",
+   "files": [
+    {
+     "name": "cuda.tar.gz",
+     "url": "https://github.com/microsoft/onnxruntime/releases/download/plugin-ep-cuda/v0.4.0/cuda_ep_cuda13_0.4.0_linux-aarch64.tar.gz",
+     "sha256": "cd31563424f7de9a2ce1857621eeddb2bea32934a693cb11d8e769167682d48b",
+     "size": 304012498,
+     "format": "tgz",
+     "take": [
+      {
+       "from": "libonnxruntime_providers_cuda.so",
+       "to": "cuda/libonnxruntime_providers_cuda.so"
+      }
+     ]
+    },
+    {
+     "name": "cudart.tar.xz",
+     "url": "https://developer.download.nvidia.com/compute/cuda/redist/cuda_cudart/linux-sbsa/cuda_cudart-linux-sbsa-13.1.80-archive.tar.xz",
+     "sha256": "b0f50edb6bd7a4a1b6c642167cbb1aab4765dbf94a96f98e48e1ae53243c6011",
+     "size": 1548184,
+     "format": "txz",
+     "take": [
+      {
+       "from": "cuda_cudart-linux-sbsa-13.1.80-archive/lib/libcudart.so.13.1.80",
+       "to": "cuda/libcudart.so.13"
+      },
+      {
+       "from": "cuda_cudart-linux-sbsa-13.1.80-archive/LICENSE",
+       "to": "cuda/CUDA-LICENSE"
+      }
+     ]
+    },
+    {
+     "name": "blas.tar.xz",
+     "url": "https://developer.download.nvidia.com/compute/cuda/redist/libcublas/linux-sbsa/libcublas-linux-sbsa-13.2.1.1-archive.tar.xz",
+     "sha256": "693cc5b991a374bf28917b4e957248e93d86c2d57c92652de2cb7967d1179a71",
+     "size": 1005398628,
+     "format": "txz",
+     "take": [
+      {
+       "from": "libcublas-linux-sbsa-13.2.1.1-archive/lib/libcublas.so.13.2.1.1",
+       "to": "cuda/libcublas.so.13"
+      },
+      {
+       "from": "libcublas-linux-sbsa-13.2.1.1-archive/lib/libcublasLt.so.13.2.1.1",
+       "to": "cuda/libcublasLt.so.13"
+      },
+      {
+       "from": "libcublas-linux-sbsa-13.2.1.1-archive/LICENSE",
+       "to": "cuda/cuBLAS-LICENSE"
+      }
+     ]
+    },
+    {
+     "name": "nvrtc.tar.xz",
+     "url": "https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvrtc/linux-sbsa/cuda_nvrtc-linux-sbsa-13.1.115-archive.tar.xz",
+     "sha256": "77ea897622931bbbe5761161454e1eab2cb82f9a8fc1386999415b71e8ff7bed",
+     "size": 55137576,
+     "format": "txz",
+     "take": [
+      {
+       "from": "cuda_nvrtc-linux-sbsa-13.1.115-archive/lib/libnvrtc.so.13.1.115",
+       "to": "cuda/libnvrtc.so.13"
+      },
+      {
+       "from": "cuda_nvrtc-linux-sbsa-13.1.115-archive/lib/libnvrtc-builtins.so.13.1.115",
+       "to": "cuda/libnvrtc-builtins.so.13.1"
+      },
+      {
+       "from": "cuda_nvrtc-linux-sbsa-13.1.115-archive/LICENSE",
+       "to": "cuda/NVRTC-LICENSE"
+      }
+     ]
+    }
+   ],
+   "needs": {
+    "nvidia": true
+   },
+   "depends": [
+    [
+     "onnxruntime"
+    ],
+    [
+     "cudnn"
+    ]
+   ],
+   "licence": {
+    "name": "MIT, NVIDIA CUDA EULA",
+    "url": "https://docs.nvidia.com/cuda/eula/index.html",
+    "bundle": true
+   },
+   "size": 1111227956
+  },
+  {
    "id": "cudnn",
+   "platform": "win-x64",
    "title": "component-cudnn",
    "version": "9.15.1.9",
    "files": [
@@ -401,6 +985,132 @@
     "bundle": true
    },
    "size": 418399494
+  },
+  {
+   "id": "cudnn",
+   "platform": "linux-x64",
+   "title": "component-cudnn",
+   "version": "9.15.1.9",
+   "files": [
+    {
+     "name": "cudnn.tar.xz",
+     "url": "https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/linux-x86_64/cudnn-linux-x86_64-9.15.1.9_cuda13-archive.tar.xz",
+     "sha256": "cb3434657f66dd548ee71b5646a7451b3a4be197caecbebae8c18f8ffba22666",
+     "size": 646569604,
+     "format": "txz",
+     "take": [
+      {
+       "from": "cudnn-linux-x86_64-9.15.1.9_cuda13-archive/lib/libcudnn.so.9.15.1",
+       "to": "cudnn/libcudnn.so.9"
+      },
+      {
+       "from": "cudnn-linux-x86_64-9.15.1.9_cuda13-archive/lib/libcudnn_adv.so.9.15.1",
+       "to": "cudnn/libcudnn_adv.so.9"
+      },
+      {
+       "from": "cudnn-linux-x86_64-9.15.1.9_cuda13-archive/lib/libcudnn_cnn.so.9.15.1",
+       "to": "cudnn/libcudnn_cnn.so.9"
+      },
+      {
+       "from": "cudnn-linux-x86_64-9.15.1.9_cuda13-archive/lib/libcudnn_engines_precompiled.so.9.15.1",
+       "to": "cudnn/libcudnn_engines_precompiled.so.9"
+      },
+      {
+       "from": "cudnn-linux-x86_64-9.15.1.9_cuda13-archive/lib/libcudnn_engines_runtime_compiled.so.9.15.1",
+       "to": "cudnn/libcudnn_engines_runtime_compiled.so.9"
+      },
+      {
+       "from": "cudnn-linux-x86_64-9.15.1.9_cuda13-archive/lib/libcudnn_graph.so.9.15.1",
+       "to": "cudnn/libcudnn_graph.so.9"
+      },
+      {
+       "from": "cudnn-linux-x86_64-9.15.1.9_cuda13-archive/lib/libcudnn_heuristic.so.9.15.1",
+       "to": "cudnn/libcudnn_heuristic.so.9"
+      },
+      {
+       "from": "cudnn-linux-x86_64-9.15.1.9_cuda13-archive/lib/libcudnn_ops.so.9.15.1",
+       "to": "cudnn/libcudnn_ops.so.9"
+      },
+      {
+       "from": "cudnn-linux-x86_64-9.15.1.9_cuda13-archive/LICENSE",
+       "to": "cudnn/LICENSE"
+      }
+     ]
+    }
+   ],
+   "needs": {
+    "nvidia": true
+   },
+   "depends": [],
+   "licence": {
+    "name": "NVIDIA cuDNN SLA",
+    "url": "https://docs.nvidia.com/deeplearning/cudnn/latest/eula.html",
+    "bundle": true
+   },
+   "size": 463420598
+  },
+  {
+   "id": "cudnn",
+   "platform": "linux-aarch64",
+   "title": "component-cudnn",
+   "version": "9.15.1.9",
+   "files": [
+    {
+     "name": "cudnn.tar.xz",
+     "url": "https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/linux-sbsa/cudnn-linux-sbsa-9.15.1.9_cuda13-archive.tar.xz",
+     "sha256": "4e8bcd859105d4b9749a16c88cfbe177611e60ae88cd0d0ed04412ccb9822897",
+     "size": 774001728,
+     "format": "txz",
+     "take": [
+      {
+       "from": "cudnn-linux-sbsa-9.15.1.9_cuda13-archive/lib/libcudnn.so.9.15.1",
+       "to": "cudnn/libcudnn.so.9"
+      },
+      {
+       "from": "cudnn-linux-sbsa-9.15.1.9_cuda13-archive/lib/libcudnn_adv.so.9.15.1",
+       "to": "cudnn/libcudnn_adv.so.9"
+      },
+      {
+       "from": "cudnn-linux-sbsa-9.15.1.9_cuda13-archive/lib/libcudnn_cnn.so.9.15.1",
+       "to": "cudnn/libcudnn_cnn.so.9"
+      },
+      {
+       "from": "cudnn-linux-sbsa-9.15.1.9_cuda13-archive/lib/libcudnn_engines_precompiled.so.9.15.1",
+       "to": "cudnn/libcudnn_engines_precompiled.so.9"
+      },
+      {
+       "from": "cudnn-linux-sbsa-9.15.1.9_cuda13-archive/lib/libcudnn_engines_runtime_compiled.so.9.15.1",
+       "to": "cudnn/libcudnn_engines_runtime_compiled.so.9"
+      },
+      {
+       "from": "cudnn-linux-sbsa-9.15.1.9_cuda13-archive/lib/libcudnn_graph.so.9.15.1",
+       "to": "cudnn/libcudnn_graph.so.9"
+      },
+      {
+       "from": "cudnn-linux-sbsa-9.15.1.9_cuda13-archive/lib/libcudnn_heuristic.so.9.15.1",
+       "to": "cudnn/libcudnn_heuristic.so.9"
+      },
+      {
+       "from": "cudnn-linux-sbsa-9.15.1.9_cuda13-archive/lib/libcudnn_ops.so.9.15.1",
+       "to": "cudnn/libcudnn_ops.so.9"
+      },
+      {
+       "from": "cudnn-linux-sbsa-9.15.1.9_cuda13-archive/LICENSE",
+       "to": "cudnn/LICENSE"
+      }
+     ]
+    }
+   ],
+   "needs": {
+    "nvidia": true
+   },
+   "depends": [],
+   "licence": {
+    "name": "NVIDIA cuDNN SLA",
+    "url": "https://docs.nvidia.com/deeplearning/cudnn/latest/eula.html",
+    "bundle": true
+   },
+   "size": 509266758
   },
   {
    "id": "models-manga",
@@ -488,7 +1198,7 @@
     }
    ],
    "needs": {
-    "directx12": true
+    "gpu": true
    },
    "depends": [],
    "licence": {
@@ -554,7 +1264,7 @@
     }
    ],
    "needs": {
-    "directx12": true
+    "gpu": true
    },
    "depends": [],
    "licence": {

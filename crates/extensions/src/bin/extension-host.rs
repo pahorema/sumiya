@@ -1,9 +1,8 @@
-//! The two helper processes alone, for the tests of this crate. The application does the
-//! same when it is started with these arguments.
+//! The helper processes, for the tests of this crate. The application does the same as the
+//! first when it is started with this argument.
 fn main() {
     let result = match std::env::args().nth(1).as_deref() {
         Some("--jvm") => sumiya_jvm::worker_main(),
-        Some("--webview") => sumiya_extensions::webview::run(),
         // Stands for a reader who passed the check and agreed: no window.
         Some("--agree") => {
             println!(
@@ -15,7 +14,7 @@ fn main() {
         }
         _ => Err(sumiya_core::Error::new(
             sumiya_core::ErrorKind::Invalid,
-            "--jvm or --webview",
+            "--jvm or --agree",
         )),
     };
     if let Err(e) = result {

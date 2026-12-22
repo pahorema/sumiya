@@ -398,7 +398,9 @@ fn the_page_on_screen_comes_first() {
             "enlarging alone {large:?}, among others {:?} with {} of 33 still waiting",
             shared.0, shared.1
         );
-        assert!(busy.1 >= 15 && busy.0 < alone * 8);
+        // Reading takes the card a few times, and each time a tile of an enlargement may be
+        // on it. On a slow card one of those takes longer than the reading.
+        assert!(busy.1 >= 15 && busy.0 < (alone * 8).max(large / 2));
         for other in others {
             other.await.unwrap();
         }

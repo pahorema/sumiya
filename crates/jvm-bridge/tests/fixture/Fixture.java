@@ -151,8 +151,9 @@ public final class Fixture implements SourceFactory {
                     }
                     case "child" -> {
                         String found;
+                        boolean windows = System.getProperty("os.name").startsWith("Windows");
                         try {
-                            new ProcessBuilder("cmd.exe", "/c", "exit").start();
+                            (windows ? new ProcessBuilder("cmd.exe", "/c", "exit") : new ProcessBuilder("/bin/true")).start();
                             found = "started";
                         } catch (java.io.IOException e) {
                             found = "refused";
