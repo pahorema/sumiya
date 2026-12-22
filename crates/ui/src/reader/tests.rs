@@ -205,6 +205,33 @@ fn enhanced_pages_can_be_compared_every_way() {
     b.until("the fourth tab", |_, keys| has(keys, "options-tab-3"));
 }
 
+/// The sheet has its measures before the pages are here. That made the first chapter look
+/// like one that had been on screen for long: no marks, no colour, nothing on Discord.
+#[test]
+fn the_first_chapter_is_announced_like_any_other() {
+    let mut b = Bench::new(false);
+    b.window.update(|ui, _| {
+        ui.with::<Reader, _>(|r, _| {
+            let page = PageId::new(r.chapter, 0);
+            r.stage.get_mut().sheet.pages = vec![super::spread::Placed {
+                page,
+                x: 0.,
+                y: 0.,
+                w: 200.,
+                h: 300.,
+                columns: None,
+            }];
+        });
+    });
+    b.until("the first chapter", |r, _| r.announced == Some(r.chapter));
+    b.window.update(|ui, _| {
+        ui.with::<Reader, _>(|r, _| {
+            r.close();
+            assert_eq!(r.announced, None);
+        });
+    });
+}
+
 #[test]
 fn nothing_is_offered_that_cannot_be_done() {
     let mut b = Bench::new(false);

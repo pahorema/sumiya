@@ -7,6 +7,7 @@ use sumiya_core::{Ctl, NoticeLevel, Priority, Result};
 use sumiya_i18n::{bytes, percent, t, t_args};
 use sumiya_platform::{APP_ID, FileLabels, Launch, Registered, Shell, Toast, ToastStatus, Toaster};
 use sumiya_services::{CacheKind, CacheUse};
+use sumiya_tracking::DiscordLink;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Registrations {
@@ -202,6 +203,32 @@ pub fn power(ui: &Ui) -> El {
         } else {
             "settings-not-saving"
         })),
+    )
+}
+
+/// Whether friends can see it now, and if not, why.
+pub fn discord(ui: &Ui) -> El {
+    let privacy = &ui.settings().privacy;
+    let (what, on) = if !privacy.discord {
+        ("discord-off", false)
+    } else if privacy.incognito {
+        ("discord-incognito", false)
+    } else {
+        match ui.app.discord() {
+            DiscordLink::Quiet => ("discord-ready", true),
+            DiscordLink::Shown => ("discord-shown", true),
+            DiscordLink::Absent => ("discord-absent", false),
+            DiscordLink::Refused => ("discord-refused", false),
+        }
+    };
+    let state = t(if on { "discord-on" } else { "discord-hidden" });
+    line(
+        "discord-now",
+        t("discord-now"),
+        t(what),
+        &[],
+        None,
+        tag(state),
     )
 }
 

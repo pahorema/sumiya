@@ -4,7 +4,7 @@ use std::{sync::Arc, time::Duration};
 use sumiya_core::{ChapterId, Ctl, Event, MangaId, Priority, Result, Timestamp};
 use sumiya_i18n::t;
 use sumiya_library::Mark;
-use sumiya_tracking::{Account, Activity, PageTexts, Service, Tracking};
+use sumiya_tracking::{Account, Activity, DiscordLink, PageTexts, Service, Tracking};
 
 /// Shows an address in the browser.
 pub type ShowPage = Arc<dyn Fn(&str) -> Result<()> + Send + Sync>;
@@ -23,11 +23,14 @@ impl App {
         self.tracking().sign_in(service, &*open, &texts, ctl).await
     }
 
+    /// How things stand with Discord.
+    pub fn discord(&self) -> DiscordLink {
+        self.0.presence.link()
+    }
     /// Say what is open in the reader, or that nothing is. Only Discord hears it, and
-    /// only when the reader asked for that.
+    /// only when the reader asked for that, never in incognito.
     pub fn reading_now(&self, what: Option<(String, String)>) {
-        let shown = what.filter(|_| !self.settings().privacy.incognito);
-        self.0.presence.show(shown.map(|(title, chapter)| Activity {
+        self.0.presence.show(what.map(|(title, chapter)| Activity {
             generic: t("presence-reading").into_owned(),
             title,
             chapter,

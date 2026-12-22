@@ -15,7 +15,7 @@ mod myanimelist;
 mod oauth;
 mod service;
 
-pub use discord::{Activity, Presence};
+pub use discord::{Activity, Link as DiscordLink, Presence};
 pub use model::{
     Account, Change, Conflict, ConflictField, Entry, Keep, Link, RemoteTitle, ScoreScale, Service,
     Suggestion, Tracked,

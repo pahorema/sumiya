@@ -2825,6 +2825,15 @@ tray-downloading = { $count ->
    *[other] { $count } chapters to download
 }
 presence-reading = Reading
+discord-now = Right now
+discord-on = On
+discord-hidden = Not visible
+discord-off = The status is off
+discord-incognito = Nothing is shown in incognito
+discord-ready = It will appear when you open a chapter
+discord-shown = Your friends can see that you are reading
+discord-absent = Discord is not running on this computer. Sumiya tries again every now and then
+discord-refused = Discord refused the status. Try restarting it
 sign-in-page-title = Sumiya
 sign-in-page-done = You are signed in. You can close this page and go back to Sumiya.
 sign-in-page-failed = Signing in did not work. Go back to Sumiya and try again.

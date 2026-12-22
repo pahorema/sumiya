@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.1
+
+- The Discord status works. In 0.3.0 the switch did nothing: Sumiya was not registered with Discord, and the first chapter opened was never announced.
+- The settings say whether your friends can see the status, and if not, why. It also comes back after Discord is closed and opened again.
+- Bookmarks, other editions and the colour of the cover are always there from the first chapter opened. They could be missing until the next one.
+
 ## 0.3.0
 
 Sumiya rewritten from the ground up: same profile, same progress, almost everything else is new.

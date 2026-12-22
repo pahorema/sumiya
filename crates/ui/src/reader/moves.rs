@@ -349,7 +349,11 @@ impl Reader {
         drop(stage);
         self.settle = None;
         self.hand.release();
-        self.entered_if(ui, chapter != from.0 || first);
+        // Not whether the sheet was empty: it can be laid out before its pages are here.
+        if self.announced != Some(chapter) {
+            self.entered(ui);
+            self.load_marks(ui);
+        }
         self.guided_landed(forward);
         self.note();
         if self.leaf_near_end()
@@ -367,13 +371,6 @@ impl Reader {
             super::turned(ui, tx.input_time());
         }
     }
-    fn entered_if(&mut self, ui: &mut Ui, new: bool) {
-        if new {
-            self.entered(ui);
-            self.load_marks(ui);
-        }
-    }
-
     // ── The page that leaves ─────────────────────────────────────────────────────────
     fn start_turn(&mut self, kind: PageTransition, forward: bool, start: f64) {
         let stage = self.stage.borrow();

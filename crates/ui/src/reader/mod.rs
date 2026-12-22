@@ -253,6 +253,9 @@ pub struct Reader {
     focused: bool,
     /// Another page is on show, or none.
     closed: bool,
+    /// The chapter the rest of the application knows about: its marks and its colour are
+    /// here, and Discord shows it.
+    announced: Option<ChapterId>,
     /// Colour of the cover, for the accent that follows it.
     tint: Option<u32>,
     /// The window was full screen when it was last drawn.
@@ -338,6 +341,7 @@ pub fn open(ui: &mut Ui, reading: Reading, ctx: Ctx) -> Reader {
         gauged: 0.,
         focused: true,
         closed: false,
+        announced: None,
         tint: None,
         full: Cell::new(false),
         laid_for: Cell::new(Room::default()),
@@ -1120,6 +1124,7 @@ impl Reader {
             book.open.manga.title.clone(),
             book.open.chapter.title.clone(),
         );
+        self.announced = Some(self.chapter);
         self.app.reading_now(Some(names));
         self.broken.retain(|id, _| *id == self.chapter);
         self.told = None;
@@ -1328,6 +1333,7 @@ impl Reader {
         self.noted = None;
         self.write_place();
         self.app.library().track(Activity::Closed);
+        self.announced = None;
         self.app.reading_now(None);
         self.pad.set_active(false);
         self.advance = None;

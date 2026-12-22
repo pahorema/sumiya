@@ -2826,6 +2826,15 @@ tray-downloading = { $count ->
    *[other] { $count } capitoli da scaricare
 }
 presence-reading = Sta leggendo
+discord-now = Adesso
+discord-on = Attivo
+discord-hidden = Non visibile
+discord-off = Lo stato è spento
+discord-incognito = In incognito non si mostra niente
+discord-ready = Comparirà quando apri un capitolo
+discord-shown = I tuoi contatti vedono che stai leggendo
+discord-absent = Discord non è aperto su questo computer. Sumiya riprova ogni tanto
+discord-refused = Discord ha rifiutato lo stato. Prova a riavviarlo
 sign-in-page-title = Sumiya
 sign-in-page-done = Accesso riuscito. Puoi chiudere questa pagina e tornare a Sumiya.
 sign-in-page-failed = Accesso non riuscito. Torna a Sumiya e riprova.

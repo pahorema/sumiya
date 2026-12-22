@@ -3,7 +3,7 @@
 use crate::service::SettingsSource;
 use serde::{Deserialize, Serialize};
 use std::{io, time::Duration};
-use sumiya_core::{Settings, Timestamp};
+use sumiya_core::{Event, Settings, Timestamp};
 use sumiya_exec::Exec;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -12,6 +12,13 @@ use tokio::{
     time::Instant,
 };
 
+/// How Discord knows Sumiya. It is public and opens nothing: it only gives the status a
+/// name and an icon. A reader's own, `discord` in `tracking.clients`, comes before it.
+const APPLICATION: &str = "1584768488638128202";
+const ICON: &str =
+    "https://raw.githubusercontent.com/pahorema/sumiya/main/crates/app/assets/sumiya-256.png";
+/// Reading is not among the activities Discord knows. Watching is the nearest.
+const WATCHING: u8 = 3;
 const PIPE: &str = r"\\.\pipe\discord-ipc-";
 /// Discord takes five changes every twenty seconds and drops the rest.
 const BETWEEN: Duration = Duration::from_secs(5);
@@ -34,6 +41,19 @@ pub struct Activity {
     pub since: Option<Timestamp>,
 }
 
+/// How things stand with Discord.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Link {
+    /// Nothing to show, or nobody asked for it.
+    #[default]
+    Quiet,
+    Shown,
+    /// Not running, or not installed. It is looked for again now and then.
+    Absent,
+    /// It answered, and did not want the status.
+    Refused,
+}
+
 #[derive(Serialize)]
 struct Hello<'a> {
     v: u8,
@@ -52,11 +72,19 @@ struct Args<'a> {
 }
 #[derive(Clone, Debug, PartialEq, Serialize)]
 struct Shown<'a> {
+    #[serde(rename = "type")]
+    kind: u8,
+    assets: Assets,
     details: std::borrow::Cow<'a, str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     state: Option<std::borrow::Cow<'a, str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     timestamps: Option<Times>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize)]
+struct Assets {
+    large_image: &'static str,
+    large_text: &'static str,
 }
 #[derive(Clone, Debug, PartialEq, Serialize)]
 struct Times {
@@ -86,49 +114,59 @@ fn fit(text: &str) -> std::borrow::Cow<'_, str> {
 fn allowed<'a>(activity: Option<&'a Activity>, settings: &Settings) -> Option<Shown<'a>> {
     let privacy = &settings.privacy;
     let activity = activity.filter(|_| privacy.discord && !privacy.incognito)?;
-    let timestamps = activity.since.map(|t| Times { start: t.0 });
-    Some(if privacy.discord_title && !activity.title.is_empty() {
-        Shown {
-            details: fit(&activity.title),
-            state: Some(&activity.chapter)
-                .filter(|c| !c.is_empty())
-                .map(|c| fit(c)),
-            timestamps,
-        }
-    } else {
-        Shown {
-            details: fit(&activity.generic),
-            state: None,
-            timestamps,
-        }
+    let named = privacy.discord_title && !activity.title.is_empty();
+    Some(Shown {
+        kind: WATCHING,
+        assets: Assets {
+            large_image: ICON,
+            large_text: "Sumiya",
+        },
+        details: fit(if named {
+            &activity.title
+        } else {
+            &activity.generic
+        }),
+        state: Some(&activity.chapter)
+            .filter(|c| named && !c.is_empty())
+            .map(|c| fit(c)),
+        timestamps: activity.since.map(|t| Times { start: t.0 }),
     })
 }
 
 /// Shows what is being read for as long as it exists.
 #[derive(Clone)]
-pub struct Presence(watch::Sender<Option<Activity>>);
+pub struct Presence {
+    wanted: watch::Sender<Option<Activity>>,
+    link: watch::Receiver<Link>,
+}
 
 impl Presence {
-    /// The identifier of the Discord application comes from the settings, under
-    /// `tracking.clients.discord`. Without one nothing is ever shown.
     pub fn start(exec: &Exec, settings: SettingsSource) -> Self {
         Self::on(exec, settings, PIPE.to_owned())
     }
     fn on(exec: &Exec, settings: SettingsSource, pipe: String) -> Self {
         let (tx, rx) = watch::channel(None);
+        let (tell, link) = watch::channel(Link::Quiet);
+        let bus = exec.clone();
         exec.service("discord", move |stop| async move {
+            let tell = |now: Link| {
+                if tell.send_replace(now) != now {
+                    tracing::info!(status = ?now, "Discord");
+                    bus.emit(Event::Status);
+                }
+            };
             tokio::select! {
-                () = serve(rx, &settings, &pipe, &stop) => {}
+                () = serve(rx, &settings, &pipe, &stop, tell) => {}
                 // `serve` takes the status away before it ends; this is for when
                 // Discord does not answer.
                 () = async { stop.cancelled().await; tokio::time::sleep(Duration::from_millis(800)).await } => {}
             }
         });
-        Self(tx)
+        Self { wanted: tx, link }
     }
     /// Never waits. `None` takes the status away.
     pub fn show(&self, activity: Option<Activity>) {
-        self.0.send_if_modified(|now| {
+        self.wanted.send_if_modified(|now| {
             let changed = *now != activity;
             *now = activity;
             changed
@@ -136,7 +174,10 @@ impl Presence {
     }
     /// Look at the settings again.
     pub fn refresh(&self) {
-        self.0.send_modify(|_| {});
+        self.wanted.send_modify(|_| {});
+    }
+    pub fn link(&self) -> Link {
+        *self.link.borrow()
     }
 }
 
@@ -145,6 +186,7 @@ async fn serve(
     settings: &SettingsSource,
     pipe: &str,
     stop: &sumiya_core::CancellationToken,
+    tell: impl Fn(Link),
 ) {
     let mut line: Option<NamedPipeClient> = None;
     let mut failed: Option<Instant> = None;
@@ -163,14 +205,12 @@ async fn serve(
             .clients
             .get("discord")
             .map(|c| c.trim())
-            .filter(|c| !c.is_empty());
+            .filter(|c| !c.is_empty())
+            .unwrap_or(APPLICATION);
+        let quiet = text.is_empty();
         if text != shown_text || line.is_none() && shown.is_some() {
             let due = failed.is_none_or(|t| t.elapsed() >= RETRY);
-            if line.is_none()
-                && shown.is_some()
-                && due
-                && let Some(client) = client
-            {
+            if line.is_none() && shown.is_some() && due {
                 match connect(pipe, client).await {
                     Ok(open) => {
                         line = Some(open);
@@ -178,13 +218,25 @@ async fn serve(
                     }
                     Err(e) => {
                         tracing::debug!("Discord not reached: {e}");
+                        tell(match e.kind() {
+                            io::ErrorKind::NotFound => Link::Absent,
+                            _ => Link::Refused,
+                        });
                         failed = Some(Instant::now());
                     }
                 }
             }
             if let Some(open) = &mut line {
+                let some = shown.is_some();
                 match set(open, shown).await {
-                    Ok(()) => shown_text = text,
+                    Ok(taken) => {
+                        shown_text = text;
+                        tell(match (some, taken) {
+                            (false, _) => Link::Quiet,
+                            (true, true) => Link::Shown,
+                            (true, false) => Link::Refused,
+                        });
+                    }
                     Err(e) => {
                         tracing::debug!("Discord went away: {e}");
                         line = None;
@@ -192,6 +244,9 @@ async fn serve(
                         failed = Some(Instant::now());
                     }
                 }
+            }
+            if quiet {
+                tell(Link::Quiet);
             }
             // Nothing to show: leave Discord alone altogether.
             if shown_text.is_empty()
@@ -203,8 +258,7 @@ async fn serve(
         if closing {
             return;
         }
-        let retry =
-            line.is_none() && allowed(activity.as_ref(), &now).is_some() && client.is_some();
+        let retry = line.is_none() && allowed(activity.as_ref(), &now).is_some();
         tokio::select! {
             changed = wanted.changed() => if changed.is_err() {
                 // The last handle is gone: only the farewell is left.
@@ -213,6 +267,14 @@ async fn serve(
             },
             () = stop.cancelled() => continue,
             () = tokio::time::sleep(RETRY), if retry => continue,
+            // Closed and opened again meanwhile, Discord has forgotten everything.
+            gone = listen(&mut line), if line.is_some() => {
+                tracing::debug!("Discord went away: {gone}");
+                (line, failed) = (None, None);
+                shown_text.clear();
+                tell(Link::Absent);
+                continue;
+            }
         }
         // Several changes in a row become one.
         tokio::select! {
@@ -242,7 +304,30 @@ async fn connect(pipe: &str, client: &str) -> io::Result<NamedPipeClient> {
     }
     Err(last)
 }
-async fn set(open: &mut NamedPipeClient, activity: Option<Shown<'_>>) -> io::Result<()> {
+/// Ends when Discord does. It may also ask whether Sumiya is still there.
+async fn listen(line: &mut Option<NamedPipeClient>) -> io::Error {
+    let Some(open) = line else {
+        return std::future::pending().await;
+    };
+    loop {
+        // Only this wait can be interrupted by the caller, so no frame is ever cut in two.
+        if let Err(e) = open.readable().await {
+            return e;
+        }
+        match hear(open).await {
+            Ok((PING, body)) => {
+                if let Err(e) = send(open, PONG, &body).await {
+                    return e;
+                }
+            }
+            Ok((CLOSE, _)) => return io::ErrorKind::ConnectionAborted.into(),
+            Ok(_) => {}
+            Err(e) => return e,
+        }
+    }
+}
+/// Whether Discord took it.
+async fn set(open: &mut NamedPipeClient, activity: Option<Shown<'_>>) -> io::Result<bool> {
     let nonce = crate::oauth::random_text().map_err(io::Error::other)?;
     let command = serde_json::to_vec(&Command {
         cmd: "SET_ACTIVITY",
@@ -254,10 +339,11 @@ async fn set(open: &mut NamedPipeClient, activity: Option<Shown<'_>>) -> io::Res
     })?;
     send(open, FRAME, &command).await?;
     let reply = receive(open).await?;
-    if reply.evt.as_deref() == Some("ERROR") {
-        tracing::debug!("Discord refused the status");
+    let taken = reply.evt.as_deref() != Some("ERROR");
+    if !taken {
+        tracing::warn!("Discord refused the status");
     }
-    Ok(())
+    Ok(taken)
 }
 async fn send(open: &mut NamedPipeClient, kind: u32, body: &[u8]) -> io::Result<()> {
     let mut frame = Vec::with_capacity(body.len() + 8);
@@ -266,25 +352,29 @@ async fn send(open: &mut NamedPipeClient, kind: u32, body: &[u8]) -> io::Result<
     frame.extend_from_slice(body);
     tokio::time::timeout(ANSWER, open.write_all(&frame)).await?
 }
+/// The next frame, whatever it is.
+async fn hear(open: &mut NamedPipeClient) -> io::Result<(u32, Vec<u8>)> {
+    let read = async {
+        let mut head = [0u8; 8];
+        open.read_exact(&mut head).await?;
+        let kind = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
+        let size = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
+        if size > MAX_FRAME {
+            return Err(io::Error::from(io::ErrorKind::InvalidData));
+        }
+        let mut body = vec![0; size as usize];
+        open.read_exact(&mut body).await?;
+        Ok((kind, body))
+    };
+    tokio::time::timeout(ANSWER, read).await?
+}
+/// The answer to a command.
 async fn receive(open: &mut NamedPipeClient) -> io::Result<Reply> {
     loop {
-        let read = async {
-            let mut head = [0u8; 8];
-            open.read_exact(&mut head).await?;
-            let kind = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
-            let size = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
-            if size > MAX_FRAME {
-                return Err(io::Error::from(io::ErrorKind::InvalidData));
-            }
-            let mut body = vec![0; size as usize];
-            open.read_exact(&mut body).await?;
-            Ok((kind, body))
-        };
-        let (kind, body) = tokio::time::timeout(ANSWER, read).await??;
-        match kind {
-            FRAME => return Ok(serde_json::from_slice(&body)?),
-            PING => send(open, PONG, &body).await?,
-            CLOSE => return Err(io::Error::from(io::ErrorKind::ConnectionAborted)),
+        match hear(open).await? {
+            (FRAME, body) => return Ok(serde_json::from_slice(&body)?),
+            (PING, body) => send(open, PONG, &body).await?,
+            (CLOSE, _) => return Err(io::Error::from(io::ErrorKind::ConnectionAborted)),
             _ => {}
         }
     }
@@ -339,6 +429,13 @@ mod tests {
         assert_eq!(fit(&"è".repeat(300)).chars().count(), 128);
     }
 
+    /// Version 0.3.0 had a switch and no identifier, so it never showed anything.
+    #[test]
+    fn sumiya_is_registered() {
+        assert!((17..=20).contains(&APPLICATION.len()));
+        assert!(APPLICATION.bytes().all(|b| b.is_ascii_digit()));
+    }
+
     #[test]
     fn the_whole_conversation() {
         let exec = Exec::new(ExecConfig {
@@ -369,6 +466,18 @@ mod tests {
                 assert_eq!(set["args"]["activity"]["details"], "Berserk");
                 assert_eq!(set["args"]["activity"]["timestamps"]["start"], 100);
                 answer(&mut server, r#"{"cmd":"SET_ACTIVITY","evt":null}"#).await;
+                while presence.link() != Link::Shown {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                // Discord is closed and opened again: the status comes back on its own.
+                let next = ServerOptions::new().create(format!("{pipe}0")).unwrap();
+                drop(std::mem::replace(&mut server, next));
+                server.connect().await.unwrap();
+                assert_eq!(frame(&mut server).await.0, HANDSHAKE);
+                answer(&mut server, r#"{"cmd":"DISPATCH","evt":"READY"}"#).await;
+                let (_, again) = frame(&mut server).await;
+                assert_eq!(again["args"]["activity"]["details"], "Berserk");
+                answer(&mut server, r#"{"cmd":"SET_ACTIVITY","evt":null}"#).await;
                 // Incognito takes the status away without anyone calling `show`.
                 let mut hidden = Settings::clone(&settings.lock().unwrap());
                 hidden.privacy.incognito = true;
@@ -378,6 +487,7 @@ mod tests {
                 assert!(clear["args"]["activity"].is_null(), "{clear}");
                 answer(&mut server, r#"{"cmd":"SET_ACTIVITY","evt":null}"#).await;
                 assert_eq!(frame(&mut server).await.0, CLOSE);
+                assert_eq!(presence.link(), Link::Quiet);
             };
             tokio::time::timeout(Duration::from_secs(20), talk)
                 .await
@@ -407,6 +517,7 @@ mod tests {
             presence.show(Some(reading()));
         }
         std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(presence.link(), Link::Absent);
         assert!(exec.shutdown(Duration::from_secs(3)));
     }
 }

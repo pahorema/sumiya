@@ -43,6 +43,7 @@ pub enum Own {
     Blocked,
     Toasts,
     Erase,
+    Discord,
     PowerNow,
     Shell,
     Accounts,
@@ -126,6 +127,7 @@ impl Own {
             Self::Blocked => &["notify-off-in-windows"],
             Self::Toasts => &["settings-toast-test", "settings-toast-test-hint"],
             Self::Erase => &["settings-erase", "history-clear", "statistics-clear"],
+            Self::Discord => &["discord-now"],
             Self::PowerNow => &["diagnostics-power"],
             Self::Shell => &[
                 "explorer-title",
@@ -274,6 +276,7 @@ impl Own {
             Self::Blocked => system::blocked(s),
             Self::Toasts => system::toasts(s, ui),
             Self::Erase => system::erase(),
+            Self::Discord => system::discord(ui),
             Self::PowerNow => system::power(ui),
             Self::Shell => system::shell(s, ui),
             Self::Accounts => accounts::view(s, ui, width),

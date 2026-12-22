@@ -805,6 +805,7 @@ pub fn parts(section: &str) -> Vec<Part> {
             Part::Title("settings-discord"),
             flag!(privacy.discord),
             flag!(privacy.discord_title, |ui| ui.settings().privacy.discord),
+            Part::Own(Own::Discord),
         ],
         "power" => vec![
             Part::Own(Own::PowerNow),
