@@ -1,4 +1,4 @@
-# Status of Sumiya 0.3.1
+# Status of Sumiya 0.3.2
 
 What was tested, what was not, and the limits we know of. Updated on 22 December 2026, on Windows 11 Pro 26300, Ryzen 5 5600X, 32 GB,
 RTX 5070 with driver 621.47, 240 Hz monitor.
@@ -12,7 +12,8 @@ RTX 5070 with driver 621.47, 240 Hz monitor.
 - **Graphics card:** the 22 official networks on TensorRT-RTX, DirectML and CUDA; seams, cancellation, strips up to 128 megapixels.
 - **Text:** drawn pages and pages of Pepper&Carrot in five languages.
 - **Interface:** drawn without a window from 720 × 520 to 3440 × 1440 points, up to 4K, dark, light and AMOLED, in English and Italian.
-- **Discord:** the status shown, taken away on closing, with a real Discord on the same computer.
+- **Discord:** the status kept through page turns and three chapters, and taken away on closing, with a real Discord on the same
+  computer.
 - **Synchronisation:** 400 random histories on three devices with clocks out of step, all in agreement.
 
 ## Not tried for real

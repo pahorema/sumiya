@@ -24,7 +24,7 @@ body:
     attributes:
       label: Sumiya version
       description: Settings → About
-      placeholder: 0.3.1
+      placeholder: 0.3.2
     validations:
       required: true
   - type: input

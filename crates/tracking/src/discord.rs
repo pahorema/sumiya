@@ -23,7 +23,7 @@ const PIPE: &str = r"\\.\pipe\discord-ipc-";
 /// Discord takes five changes every twenty seconds and drops the rest.
 const BETWEEN: Duration = Duration::from_secs(5);
 const RETRY: Duration = Duration::from_secs(30);
-const ANSWER: Duration = Duration::from_secs(5);
+const ANSWER: Duration = Duration::from_millis(if cfg!(test) { 250 } else { 5000 });
 const MAX_FRAME: u32 = 64 << 10;
 const HANDSHAKE: u32 = 0;
 const FRAME: u32 = 1;
@@ -219,7 +219,7 @@ async fn serve(
                     Err(e) => {
                         tracing::debug!("Discord not reached: {e}");
                         tell(match e.kind() {
-                            io::ErrorKind::NotFound => Link::Absent,
+                            io::ErrorKind::NotFound | io::ErrorKind::TimedOut => Link::Absent,
                             _ => Link::Refused,
                         });
                         failed = Some(Instant::now());
@@ -268,11 +268,18 @@ async fn serve(
             () = stop.cancelled() => continue,
             () = tokio::time::sleep(RETRY), if retry => continue,
             // Closed and opened again meanwhile, Discord has forgotten everything.
-            gone = listen(&mut line), if line.is_some() => {
-                tracing::debug!("Discord went away: {gone}");
-                (line, failed) = (None, None);
-                shown_text.clear();
-                tell(Link::Absent);
+            heard = stir(line.as_ref()), if line.is_some() => {
+                let left = match (heard, &mut line) {
+                    (Ok((head, got)), Some(open)) => heed(open, head, got).await.err(),
+                    (Err(e), _) => Some(e),
+                    (Ok(_), None) => None,
+                };
+                if let Some(e) = left {
+                    tracing::debug!("Discord went away: {e}");
+                    (line, failed) = (None, None);
+                    shown_text.clear();
+                    tell(Link::Absent);
+                }
                 continue;
             }
         }
@@ -304,26 +311,33 @@ async fn connect(pipe: &str, client: &str) -> io::Result<NamedPipeClient> {
     }
     Err(last)
 }
-/// Ends when Discord does. It may also ask whether Sumiya is still there.
-async fn listen(line: &mut Option<NamedPipeClient>) -> io::Error {
+/// Waits until Discord says something without being asked, for hours if need be, and
+/// returns the first bytes of it. An error means that it is gone. The wait can be given up
+/// at any moment: whoever gets the bytes has to read the rest.
+async fn stir(line: Option<&NamedPipeClient>) -> io::Result<([u8; 8], usize)> {
     let Some(open) = line else {
         return std::future::pending().await;
     };
+    let mut head = [0u8; 8];
     loop {
-        // Only this wait can be interrupted by the caller, so no frame is ever cut in two.
-        if let Err(e) = open.readable().await {
-            return e;
+        open.readable().await?;
+        // A pipe that was just read counts as readable once more, with nothing in it.
+        match open.try_read(&mut head) {
+            Ok(0) => return Err(io::ErrorKind::BrokenPipe.into()),
+            Ok(n) => return Ok((head, n)),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e),
         }
-        match hear(open).await {
-            Ok((PING, body)) => {
-                if let Err(e) = send(open, PONG, &body).await {
-                    return e;
-                }
-            }
-            Ok((CLOSE, _)) => return io::ErrorKind::ConnectionAborted.into(),
-            Ok(_) => {}
-            Err(e) => return e,
-        }
+    }
+}
+/// Reads the rest of what [`stir`] found. Only a farewell matters, and a question.
+async fn heed(open: &mut NamedPipeClient, mut head: [u8; 8], got: usize) -> io::Result<()> {
+    let rest = tokio::time::timeout(ANSWER, open.read_exact(&mut head[got..]));
+    rest.await??;
+    match body(open, head).await? {
+        (PING, body) => send(open, PONG, &body).await,
+        (CLOSE, _) => Err(io::ErrorKind::ConnectionAborted.into()),
+        _ => Ok(()),
     }
 }
 /// Whether Discord took it.
@@ -354,19 +368,20 @@ async fn send(open: &mut NamedPipeClient, kind: u32, body: &[u8]) -> io::Result<
 }
 /// The next frame, whatever it is.
 async fn hear(open: &mut NamedPipeClient) -> io::Result<(u32, Vec<u8>)> {
-    let read = async {
-        let mut head = [0u8; 8];
-        open.read_exact(&mut head).await?;
-        let kind = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
-        let size = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
-        if size > MAX_FRAME {
-            return Err(io::Error::from(io::ErrorKind::InvalidData));
-        }
-        let mut body = vec![0; size as usize];
-        open.read_exact(&mut body).await?;
-        Ok((kind, body))
-    };
-    tokio::time::timeout(ANSWER, read).await?
+    let mut head = [0u8; 8];
+    tokio::time::timeout(ANSWER, open.read_exact(&mut head)).await??;
+    body(open, head).await
+}
+/// What follows the first eight bytes of a frame.
+async fn body(open: &mut NamedPipeClient, head: [u8; 8]) -> io::Result<(u32, Vec<u8>)> {
+    let kind = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
+    let size = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
+    if size > MAX_FRAME {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut body = vec![0; size as usize];
+    tokio::time::timeout(ANSWER, open.read_exact(&mut body)).await??;
+    Ok((kind, body))
 }
 /// The answer to a command.
 async fn receive(open: &mut NamedPipeClient) -> io::Result<Reply> {
@@ -469,6 +484,16 @@ mod tests {
                 while presence.link() != Link::Shown {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
+                // Discord has nothing to say for hours, and that is no reason to leave.
+                let quiet = tokio::time::timeout(ANSWER * 4, frame(&mut server)).await;
+                assert!(quiet.is_err(), "{quiet:?}");
+                assert_eq!(presence.link(), Link::Shown);
+                // Asked whether it is there, Sumiya answers and stays.
+                server.write_all(&[3, 0, 0, 0, 2, 0]).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                server.write_all(b"\0\0{}").await.unwrap();
+                assert_eq!(frame(&mut server).await.0, PONG);
+                assert_eq!(presence.link(), Link::Shown);
                 // Discord is closed and opened again: the status comes back on its own.
                 let next = ServerOptions::new().create(format!("{pipe}0")).unwrap();
                 drop(std::mem::replace(&mut server, next));

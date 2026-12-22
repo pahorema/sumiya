@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.2
+
+- The Discord status stays for as long as you read. In 0.3.1 Sumiya took a silent Discord for one that had been closed, and the status went away after a few seconds.
+
 ## 0.3.1
 
 - The Discord status works. In 0.3.0 the switch did nothing: Sumiya was not registered with Discord, and the first chapter opened was never announced.

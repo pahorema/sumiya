@@ -81,7 +81,7 @@ target\debug\sumiya.exe --size 1920x1080 --scale 1 --realtime --fps 15 --at 2.5 
 cargo xtask key                              # only once: the key stays in .secrets/
 cargo xtask components                       # reduced Java and the bridge, with a signed list
 cargo xtask dist --full --notes notes.txt    # archives, update, digests, manifest in dist/
-cargo xtask verify dist\Sumiya-0.3.1-win-x64.zip
+cargo xtask verify dist\Sumiya-0.3.2-win-x64.zip
 ```
 
 - `dist` builds with the public key inside, removes the folders of this computer from the program, collects the licences and writes
