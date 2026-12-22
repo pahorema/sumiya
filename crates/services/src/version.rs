@@ -1,0 +1,165 @@
+//! Newer versions of the application itself.
+use crate::App;
+use std::{
+    path::PathBuf,
+    sync::{Mutex, MutexGuard, PoisonError},
+};
+use sumiya_components::{Applied, Available, Fetcher, Installation, PublicKey};
+use sumiya_core::{Context, Ctl, Error, ErrorKind, Event, Priority, Result};
+
+/// Where releases are published.
+pub const RELEASES: &str = "https://github.com/pahorema/sumiya/releases";
+
+/// How far an update of the application is.
+#[derive(Clone, Debug, Default)]
+pub enum Update {
+    /// Nobody asked yet.
+    #[default]
+    Unknown,
+    Checking,
+    /// This is the newest version.
+    Newest,
+    Available(Box<Available>),
+    /// Bytes done and in all.
+    Downloading(u64, u64),
+    /// In place at the next start.
+    Ready(String),
+    Failed(Error),
+}
+#[derive(Default)]
+pub(crate) struct Updates(Mutex<Update>);
+impl Updates {
+    fn lock(&self) -> MutexGuard<'_, Update> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// This copy of the application: the folder of the executable and its version.
+pub fn installation() -> Result<Installation> {
+    let program = std::env::current_exe()?;
+    Ok(Installation {
+        folder: program
+            .parent()
+            .or_kind(ErrorKind::Internal, "folder of the program")?
+            .to_owned(),
+        version: env!("CARGO_PKG_VERSION")
+            .parse()
+            .or_kind(ErrorKind::Internal, "own version")?,
+    })
+}
+/// The first thing at every start: put a downloaded update in place, or take back one
+/// that does not work. If it says something, start again and leave.
+pub fn swap_pending() -> Result<Option<Applied>> {
+    // A build without a key has never downloaded anything.
+    match PublicKey::built_in() {
+        Some(key) => sumiya_components::swap_pending(&installation()?, Some(&key)),
+        None => Ok(None),
+    }
+}
+
+impl App {
+    /// Whether this build can update itself at all.
+    pub fn can_update(&self) -> bool {
+        PublicKey::built_in().is_some()
+    }
+    pub fn update(&self) -> Update {
+        self.0.updates.lock().clone()
+    }
+    fn say_update(&self, update: Update) {
+        *self.0.updates.lock() = update;
+        self.exec().emit(Event::Task);
+    }
+    fn feed(&self) -> String {
+        let own = self.settings().updates.feed.clone();
+        if own.trim().is_empty() {
+            format!("{RELEASES}/latest/download")
+        } else {
+            own
+        }
+    }
+    /// Ask whether there is a newer version. Nothing is downloaded.
+    pub async fn check_update(&self) -> Result<()> {
+        if matches!(self.update(), Update::Downloading(..) | Update::Ready(_)) {
+            return Ok(());
+        }
+        self.say_update(Update::Checking);
+        let work = async {
+            let ctl = Ctl::new(Priority::Background);
+            let key = PublicKey::built_in();
+            let found = installation()?
+                .check(
+                    &self.feed(),
+                    key.as_ref(),
+                    self.exec(),
+                    &Fetcher::new()?,
+                    &ctl,
+                )
+                .await?;
+            Ok::<_, Error>(found)
+        };
+        match work.await {
+            Ok(Some(found)) => self.say_update(Update::Available(Box::new(found))),
+            Ok(None) => self.say_update(Update::Newest),
+            Err(e) => {
+                self.say_update(Update::Failed(e.clone()));
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+    /// Download what changed. The swap happens at the next start.
+    pub async fn download_update(&self) -> Result<()> {
+        let Update::Available(found) = self.update() else {
+            return Ok(());
+        };
+        self.say_update(Update::Downloading(0, found.size));
+        let app = self.clone();
+        let ctl = Ctl::new(Priority::Visible).cancel_with(self.exec().stopping().child_token());
+        let work = async {
+            installation()?
+                .download(
+                    &found,
+                    self.exec(),
+                    &Fetcher::new()?,
+                    &ctl,
+                    move |done, total| {
+                        app.say_update(Update::Downloading(done, total));
+                    },
+                )
+                .await
+        };
+        match work.await {
+            Ok(()) => {
+                self.say_update(Update::Ready(found.manifest.version.to_string()));
+                Ok(())
+            }
+            Err(e) => {
+                self.say_update(Update::Failed(e.clone()));
+                Err(e)
+            }
+        }
+    }
+    /// Go back to the version before the last update, at the next start.
+    pub async fn return_to_previous(&self) -> Result<Applied> {
+        self.exec()
+            .disk(&Ctl::new(Priority::Visible), || {
+                sumiya_components::rollback(&installation()?.folder)
+            })
+            .await
+    }
+    /// The window is up, so this version works.
+    pub fn confirm_version(&self) {
+        let exec = self.exec().clone();
+        self.exec().spawn(async move {
+            let done = exec
+                .disk(&Ctl::new(Priority::Background), || {
+                    let folder: PathBuf = installation()?.folder;
+                    sumiya_components::confirm(&folder)
+                })
+                .await;
+            if let Err(e) = done {
+                tracing::warn!("confirming the version: {e:#}");
+            }
+        });
+    }
+}

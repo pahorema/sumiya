@@ -1,0 +1,821 @@
+//! The room saved chapters take, and what can be done about it: check them, take them
+//! somewhere else, make files of them, let the read ones go.
+use super::{DownloadsScreen, delete, feed, reveal_chapter, screen};
+use crate::{
+    Route, Ui,
+    kit::{chart::Part, *},
+    overlay::{Dialog, Question, dialog},
+    screens::{Ctx, library::trouble},
+};
+use std::path::{Path, PathBuf};
+use sumiya_core::{ChapterId, Error, MangaId, NoticeLevel};
+use sumiya_downloads::{Export, SpaceUsage, Target};
+use sumiya_i18n::{bytes, number, t, t_args};
+use sumiya_services::{CacheKind, Damaged, Finished, SavedCheck, TaskKind};
+
+/// Titles listed before one asks for all of them.
+const FIRST: usize = 12;
+
+#[derive(Default)]
+pub struct Space {
+    usage: Option<SpaceUsage>,
+    /// Files and bytes kept from reading online.
+    online: (u64, u64),
+    finished: Finished,
+    failed: Option<Error>,
+    busy: bool,
+    pub stale: bool,
+    all: bool,
+    check: Option<SavedCheck>,
+    place: Place,
+}
+
+impl Space {
+    pub fn load(&mut self, ui: &mut Ui, ctx: &Ctx) {
+        self.busy = true;
+        self.stale = false;
+        let (app, page) = (ui.app.clone(), ctx.page);
+        let work = async move {
+            Ok((
+                app.downloads().usage().await?,
+                app.downloads().online_usage().await?,
+                app.finished_saved().await?,
+            ))
+        };
+        ui.work(
+            &ctx.scope,
+            work,
+            move |ui, result: sumiya_core::Result<_>, _| {
+                ui.with_page::<DownloadsScreen, _>(page, |s, _| {
+                    let s = &mut s.space;
+                    s.busy = false;
+                    match result {
+                        Ok((usage, online, finished)) => {
+                            s.failed = None;
+                            s.usage = Some(usage);
+                            s.online = online;
+                            s.finished = finished;
+                        }
+                        Err(e) => s.failed = Some(e),
+                    }
+                });
+            },
+        );
+    }
+    pub fn tick(&mut self, ui: &mut Ui, ctx: &Ctx) {
+        if self.stale && !self.busy {
+            self.load(ui, ctx);
+        }
+    }
+
+    pub fn view(&self, ui: &Ui, width: f32, g: f32) -> El {
+        if let Some(e) = &self.failed {
+            return trouble(e, g, |ui, _| {
+                screen(ui, |s, ui| {
+                    let ctx = s.ctx.clone();
+                    s.space.load(ui, &ctx);
+                });
+            });
+        }
+        let Some(usage) = &self.usage else {
+            return col().w_full().px(g).child(skeleton());
+        };
+        let wide = width >= 900.;
+        let side = if wide {
+            ((width - 48.) * 0.42).floor()
+        } else {
+            width
+        };
+        let main = if wide { width - 48. - side } else { width };
+        let mut body = if wide {
+            row().w_full().gap(48.).items_start()
+        } else {
+            col().w_full().gap(12.)
+        };
+        let left = col()
+            .w(main)
+            .gap(12.)
+            .child(self.titles(ui, usage))
+            .child(self.sources(usage));
+        let right = col().w(side).child(self.care(ui));
+        body = if usage.chapters == 0 {
+            body.child(right.w(width.min(760.)))
+        } else {
+            body.child(left).child(right)
+        };
+        scroller_at(
+            "space-scroll",
+            &self.place,
+            col()
+                .w_full()
+                .px(g)
+                .pb(56.)
+                .gap(22.)
+                .child(self.facts(usage))
+                .child(body),
+        )
+    }
+    fn facts(&self, usage: &SpaceUsage) -> El {
+        let c = p();
+        let big = |value: String, name: &str| {
+            col()
+                .gap(1.)
+                .child(label(value, figures(25., 620.), c.ink).nowrap())
+                .child(label(t(name), body(12., 450.), c.ink3).nowrap())
+        };
+        let mut facts = row()
+            .w_full()
+            .gaps(14., 44.)
+            .flex_wrap()
+            .child(big(bytes(usage.bytes), "space-used"));
+        if let Some(free) = usage.free {
+            facts = facts.child(big(bytes(free), "space-free"));
+        }
+        facts
+            .child(big(number(usage.chapters.into()), "chapters"))
+            .child(big(number(usage.titles.len() as f64), "space-titles"))
+            .child(big(bytes(self.online.1), "space-online"))
+    }
+    fn titles(&self, ui: &Ui, usage: &SpaceUsage) -> El {
+        let count = usage.titles.len();
+        let shown = if self.all {
+            count.min(400)
+        } else {
+            count.min(FIRST)
+        };
+        let list = usage.titles[..shown]
+            .iter()
+            .map(|one| {
+                let id = one.manga;
+                let tall = (46. * frame().text).round();
+                let wide = (tall * 0.7).round();
+                Part {
+                    key: format!("space-{id}"),
+                    name: one.title.clone(),
+                    value: bytes(one.bytes),
+                    detail: t_args("chapters-count", &[("count", &one.chapters.to_string())]),
+                    amount: one.bytes as f64,
+                    lead: Some(cover(ui.covers.get(id, 0, wide), &one.title, wide, tall)),
+                    press: Some(Box::new(move |ui, tx| menu(ui, tx, id))),
+                }
+            })
+            .collect();
+        let mut block = col()
+            .w_full()
+            .gap(14.)
+            .child(group(t("space-by-title")))
+            .child(chart::parts(
+                "space-titles",
+                t("space-by-title").into_owned(),
+                list,
+            ));
+        if count > shown {
+            block = block.child(
+                row().child(
+                    button(
+                        "space-all",
+                        t_args("space-show-all", &[("count", &count.to_string())]),
+                    )
+                    .quiet()
+                    .on(|ui, _| {
+                        screen(ui, |s, _| s.space.all = true);
+                    }),
+                ),
+            );
+        }
+        block
+    }
+    fn sources(&self, usage: &SpaceUsage) -> El {
+        if usage.sources.len() < 2 {
+            return el();
+        }
+        let list = usage
+            .sources
+            .iter()
+            .take(FIRST)
+            .map(|one| Part {
+                key: format!("space-source-{}", one.source),
+                name: one.name.clone(),
+                value: bytes(one.bytes),
+                detail: t_args("chapters-count", &[("count", &one.chapters.to_string())]),
+                amount: one.bytes as f64,
+                lead: None,
+                press: None,
+            })
+            .collect();
+        col()
+            .w_full()
+            .gap(14.)
+            .child(group(t("space-by-source")))
+            .child(chart::parts(
+                "space-sources",
+                t("space-by-source").into_owned(),
+                list,
+            ))
+    }
+
+    /// Checks, cleaning, moving, exporting.
+    fn care(&self, ui: &Ui) -> El {
+        let any = self.usage.as_ref().is_some_and(|u| u.chapters > 0);
+        let mut block = col().w_full().child(group(t("space-care")));
+        if any {
+            block = block.child(self.verify(ui));
+            let done = &self.finished;
+            let mut note = if done.chapters.is_empty() {
+                t("space-read-none").into_owned()
+            } else {
+                format!(
+                    "{}, {}",
+                    t_args(
+                        "chapters-count",
+                        &[("count", &done.chapters.len().to_string())]
+                    ),
+                    bytes(done.bytes)
+                )
+            };
+            if done.kept > 0 {
+                note = format!(
+                    "{note}. {}",
+                    t_args("space-read-kept", &[("count", &done.kept.to_string())])
+                );
+            }
+            block = block.child(rule()).child(option(
+                t("space-read"),
+                note,
+                button("space-delete-read", t("delete"))
+                    .danger()
+                    .disabled(done.chapters.is_empty())
+                    .on(|ui, _| {
+                        let done = ui
+                            .screen::<DownloadsScreen>()
+                            .map(|s| s.space.finished.clone())
+                            .unwrap_or_default();
+                        if !done.chapters.is_empty() {
+                            delete(ui, done.chapters, done.bytes);
+                        }
+                    }),
+            ));
+        }
+        block = block.child(rule()).child(option(
+            t("space-online-title"),
+            t_args("space-online-note", &[("size", &bytes(self.online.1))]),
+            button("space-clear-online", t("cache-clear"))
+                .disabled(self.online.1 == 0)
+                .on(|ui, _| {
+                    let app = ui.app.clone();
+                    ui.act(
+                        async move { app.clear_cache(CacheKind::Online).await },
+                        |ui, freed, _| {
+                            ui.overlays().toast(
+                                NoticeLevel::Success,
+                                t_args("cache-cleared", &[("size", &bytes(freed))]),
+                            );
+                            screen(ui, |s, _| s.space.stale = true);
+                        },
+                    );
+                }),
+        ));
+        block = block.child(rule()).child(folder(ui));
+        if any {
+            block = block
+                .child(rule())
+                .child(match ui.app.task(TaskKind::Export) {
+                    Some(task) => {
+                        working_on("export", t("space-exporting"), task, TaskKind::Export)
+                    }
+                    None => option(
+                        t("space-export"),
+                        t("space-export-hint"),
+                        button("space-export", t("export"))
+                            .glyph(&icons::EXPORT)
+                            .on(|ui, _| export(ui, vec![Target::All], None)),
+                    ),
+                });
+            if let Some(task) = ui.app.task(TaskKind::Enhance) {
+                block = block.child(rule()).child(working_on(
+                    "enhance",
+                    t("upscaling-preparing"),
+                    task,
+                    TaskKind::Enhance,
+                ));
+            }
+        }
+        block
+    }
+    fn verify(&self, ui: &Ui) -> El {
+        let c = p();
+        if let Some(task) = ui.app.task(TaskKind::Verify) {
+            return working_on("verify", t("space-verifying"), task, TaskKind::Verify);
+        }
+        if let Some(task) = ui.app.task(TaskKind::Repair) {
+            return working_on("repair", t("space-repairing"), task, TaskKind::Repair);
+        }
+        let start =
+            button("space-verify", t("space-verify-start")).on(|ui, _| check(ui, Target::All));
+        let Some(check) = &self.check else {
+            return option(t("downloads-check"), t("space-verify-hint"), start);
+        };
+        let bad = check.damaged.len();
+        let mut block = col().w_full().child(option(
+            t("downloads-check"),
+            t_args("downloads-check-done", &[("count", &bad.to_string())]),
+            if bad == 0 {
+                start
+            } else {
+                button("space-repair", t("space-repair"))
+                    .primary()
+                    .glyph(&icons::REFRESH)
+                    .on(|ui, _| {
+                        let list = ui
+                            .screen::<DownloadsScreen>()
+                            .and_then(|s| s.space.check.clone())
+                            .map(|c| c.damaged)
+                            .unwrap_or_default();
+                        repair(ui, list);
+                    })
+            },
+        ));
+        for one in check.damaged.iter().take(8) {
+            let missing = one.health.missing.len() + one.health.damaged.len();
+            block = block.child(
+                row()
+                    .w_full()
+                    .min_h((30. * frame().text).round())
+                    .gap(10.)
+                    .center_y()
+                    .child(icon(&icons::WARNING, 14.).color(c.danger))
+                    .child(
+                        label(
+                            format!("{} · {}", one.title, one.chapter_title),
+                            body(12.5, 480.),
+                            c.ink2,
+                        )
+                        .grow(1.)
+                        .shrink()
+                        .truncate(),
+                    )
+                    .child(
+                        label(
+                            t_args("pages-count", &[("count", &missing.to_string())]),
+                            figures(13., 480.),
+                            c.ink3,
+                        )
+                        .nowrap(),
+                    ),
+            );
+        }
+        if bad > 8 {
+            block = block.child(label(
+                t_args("space-more", &[("count", &(bad - 8).to_string())]),
+                body(12.5, 450.),
+                c.ink3,
+            ));
+        }
+        block
+    }
+}
+
+/// Long work: how far it is, and a way to stop it.
+pub fn working_on(
+    key: &str,
+    title: Cow<'static, str>,
+    task: sumiya_services::Task,
+    kind: TaskKind,
+) -> El {
+    let c = p();
+    let count = if task.total > 0 {
+        t_args(
+            "of-total",
+            &[
+                ("done", &number(task.done.into())),
+                ("total", &number(task.total.into())),
+            ],
+        )
+    } else {
+        t("working").into_owned()
+    };
+    col()
+        .key(format!("task-{key}"))
+        .role("progressbar")
+        .label(title.clone())
+        .range_value(f64::from(task.done), 0., f64::from(task.total.max(1)))
+        .w_full()
+        .min_h(dense(56., 48., 40.))
+        .justify_center()
+        .py(8.)
+        .gap(8.)
+        .child(
+            row()
+                .w_full()
+                .gap(10.)
+                .center_y()
+                .child(spinner(15., c.accent_ink))
+                .child(label(title, body(13.5, 560.), c.ink).truncate().shrink())
+                .child(el().grow(1.))
+                .child(label(count, figures(13.5, 500.), c.ink2).nowrap())
+                .child(tool(
+                    format!("{key}-stop"),
+                    &icons::CLOSE,
+                    t("stop"),
+                    move |ui, _| ui.app.stop_task(kind),
+                )),
+        )
+        .child(meter(task.fraction()))
+}
+
+fn check(ui: &mut Ui, target: Target) {
+    screen(ui, |s, _| s.space.check = None);
+    let app = ui.app.clone();
+    ui.act(
+        async move { app.check_saved(target).await },
+        |ui, check, _| {
+            let bad = check.damaged.len();
+            let level = if bad == 0 {
+                NoticeLevel::Success
+            } else {
+                NoticeLevel::Warning
+            };
+            ui.overlays().toast(
+                level,
+                t_args("downloads-check-done", &[("count", &bad.to_string())]),
+            );
+            screen(ui, |s, _| s.space.check = Some(check));
+        },
+    );
+}
+fn repair(ui: &mut Ui, list: Vec<Damaged>) {
+    let app = ui.app.clone();
+    ui.act(
+        async move { app.repair_saved(list).await },
+        |ui, (whole, failed), _| {
+            if whole > 0 {
+                ui.overlays().toast(
+                    NoticeLevel::Success,
+                    t_args("space-repaired", &[("count", &whole.to_string())]),
+                );
+            }
+            if let Some((_, e)) = failed.first() {
+                let text = format!(
+                    "{} {}",
+                    t_args(
+                        "space-repair-failed",
+                        &[("count", &failed.len().to_string())]
+                    ),
+                    sumiya_i18n::error(e)
+                );
+                ui.overlays().toast(NoticeLevel::Error, text);
+            }
+            screen(ui, |s, _| {
+                if let Some(check) = &mut s.space.check {
+                    check.damaged = failed.into_iter().map(|(one, _)| one).collect();
+                }
+            });
+        },
+    );
+}
+
+/// What can be done with the saved chapters of one title.
+fn menu(ui: &mut Ui, tx: &mut Tx, id: MangaId) {
+    use crate::overlay::Item;
+    let with = move |run: fn(&mut Ui, MangaId)| move |ui: &mut Ui, _: &mut Tx| run(ui, id);
+    let items = vec![
+        Item::new("space-open", t("title-open"), move |ui, tx| {
+            feed::open(ui, tx, Route::Manga(id))
+        })
+        .glyph(&icons::LIBRARY),
+        Item::new(
+            "space-show",
+            t("show-in-folder"),
+            with(|ui, id| {
+                let app = ui.app.clone();
+                ui.act(async move { app.saved_of(id).await }, |ui, list, _| {
+                    if let Some(first) = list.first() {
+                        reveal_chapter(ui, *first);
+                    }
+                });
+            }),
+        )
+        .glyph(&icons::FOLDER),
+        Item::rule(),
+        Item::new(
+            "space-check",
+            t("downloads-check"),
+            with(|ui, id| check(ui, Target::Title(id))),
+        )
+        .glyph(&icons::CHECK_ALL),
+        Item::new(
+            "space-cbz",
+            t("chapter-export"),
+            with(|ui, id| {
+                let name = ui
+                    .screen::<DownloadsScreen>()
+                    .and_then(|s| {
+                        s.space
+                            .usage
+                            .as_ref()?
+                            .titles
+                            .iter()
+                            .find(|x| x.manga == id)
+                    })
+                    .map(|x| x.title.clone());
+                export(ui, vec![Target::Title(id)], name);
+            }),
+        )
+        .glyph(&icons::EXPORT),
+        Item::rule(),
+        Item::new(
+            "space-delete",
+            t("chapter-download-delete"),
+            with(|ui, id| {
+                let size = ui
+                    .screen::<DownloadsScreen>()
+                    .and_then(|s| {
+                        s.space
+                            .usage
+                            .as_ref()?
+                            .titles
+                            .iter()
+                            .find(|x| x.manga == id)
+                    })
+                    .map_or(0, |x| x.bytes);
+                let app = ui.app.clone();
+                ui.act(async move { app.saved_of(id).await }, move |ui, list, _| {
+                    if !list.is_empty() {
+                        delete(ui, list, size);
+                    }
+                });
+            }),
+        )
+        .glyph(&icons::TRASH)
+        .danger(),
+    ];
+    let at = tx.press_point().map(|e| (e.x, e.y));
+    match at {
+        Some((x, y)) => ui.overlays().context_menu(x, y, items),
+        // From the keyboard: under the line.
+        None => crate::overlay::under(tx, &format!("space-{id}"), items),
+    }
+}
+
+// ── The folder of the downloads ──────────────────────────────────────────────────────
+/// Where new chapters go, and a way to change it. The settings show the same.
+pub fn folder(ui: &Ui) -> El {
+    if let Some(task) = ui.app.task(TaskKind::Move) {
+        return working_on("move", t("space-moving"), task, TaskKind::Move);
+    }
+    let own = ui.settings().downloads.folder.clone();
+    let shown = own.clone().unwrap_or_else(|| ui.app.paths().chapters());
+    let mut buttons = row().gaps(6., 6.).center_y().flex_wrap().child(
+        button("downloads-folder", t("choose-folder"))
+            .glyph(&icons::FOLDER)
+            .on(choose_folder),
+    );
+    if own.is_some() {
+        buttons = buttons.child(
+            button("downloads-folder-reset", t("downloads-folder-profile"))
+                .quiet()
+                .on(|ui, _| set_folder(ui, None)),
+        );
+    }
+    let open = shown.clone();
+    buttons = buttons.child(tool(
+        "downloads-folder-open",
+        &icons::OPEN,
+        t("open-folder"),
+        move |ui, tx| open_folder(ui, tx, &open),
+    ));
+    option(
+        t("set-downloads-folder"),
+        shown.display().to_string(),
+        buttons,
+    )
+}
+pub fn open_folder(ui: &mut Ui, tx: &mut Tx, path: &Path) {
+    // Nothing was saved yet, so nobody made the folder.
+    if tx.open_path(path).is_err() {
+        let text = crate::overlay::message(
+            "error-file-missing",
+            &[("path", path.display().to_string())],
+        );
+        ui.overlays().toast(NoticeLevel::Error, text);
+    }
+}
+fn choose_folder(_: &mut Ui, tx: &mut Tx) {
+    tx.open_folder(
+        crate::files::options("set-downloads-folder"),
+        |ui: &mut Ui, result, _| match result {
+            Ok(Some(path)) => set_folder(ui, Some(path)),
+            Ok(None) => {}
+            Err(e) => tracing::warn!("folder dialog: {e:?}"),
+        },
+    );
+}
+fn set_folder(ui: &mut Ui, path: Option<PathBuf>) {
+    if ui.settings().downloads.folder == path {
+        return;
+    }
+    ui.change(move |s| s.downloads.folder = path);
+    let app = ui.app.clone();
+    ui.act(
+        async move { app.downloads().usage().await },
+        |ui, usage, _| {
+            if usage.chapters == 0 {
+                return;
+            }
+            ui.confirm(Question::new(
+                t("dialog-move-downloads"),
+                t_args(
+                    "dialog-move-downloads-body",
+                    &[
+                        ("count", &usage.chapters.to_string()),
+                        ("size", &bytes(usage.bytes)),
+                    ],
+                ),
+                t("dialog-move-downloads-yes"),
+                |ui, _| {
+                    let app = ui.app.clone();
+                    ui.act(async move { app.move_saved().await }, |ui, report, _| {
+                        let text = t_args("space-moved", &[("count", &report.moved.to_string())]);
+                        match report.failed.first() {
+                            None => ui.overlays().toast(NoticeLevel::Success, text),
+                            Some((_, e)) => {
+                                let more = t_args(
+                                    "space-move-failed",
+                                    &[("count", &report.failed.len().to_string())],
+                                );
+                                let text = format!("{text}. {more} {}", sumiya_i18n::error(e));
+                                ui.overlays().toast(NoticeLevel::Error, text);
+                            }
+                        }
+                        screen(ui, |s, _| s.space.stale = true);
+                    });
+                },
+            ));
+        },
+    );
+}
+
+/// Make the pages of these saved chapters better now, for later.
+pub fn prepare(ui: &mut Ui, chapters: Vec<ChapterId>) {
+    ui.overlays()
+        .toast(NoticeLevel::Info, t("upscaling-preparing-hint"));
+    let app = ui.app.clone();
+    ui.act(
+        async move { app.prepare_chapters(chapters).await },
+        |ui, pages, _| {
+            ui.overlays().toast(
+                NoticeLevel::Success,
+                t_args("upscaling-prepared", &[("count", &pages.to_string())]),
+            );
+        },
+    );
+}
+
+// ── Export ───────────────────────────────────────────────────────────────────────────
+struct Exporting {
+    targets: Vec<Target>,
+    /// The title they belong to, when it is only one.
+    name: Option<String>,
+    folder: Option<PathBuf>,
+    per_volume: bool,
+    /// Pages made better on the graphics card, instead of the ones that were saved.
+    enhanced: bool,
+}
+pub fn export(ui: &mut Ui, targets: Vec<Target>, name: Option<String>) {
+    ui.overlays().show(Exporting {
+        targets,
+        name,
+        folder: None,
+        per_volume: false,
+        enhanced: false,
+    });
+}
+impl Dialog for Exporting {
+    fn view(&self, ui: &Ui, _: &mut Cx<Ui>) -> El {
+        let c = p();
+        let title = match &self.name {
+            Some(name) => t_args("export-title-of", &[("title", name)]).into(),
+            None => t("space-export"),
+        };
+        let place = match &self.folder {
+            Some(path) => path.display().to_string(),
+            None => t("export-no-folder").into_owned(),
+        };
+        dialog(
+            "export",
+            title,
+            520.,
+            col()
+                .w_full()
+                .child(option(
+                    t("export-where"),
+                    place,
+                    button("export-folder", t("choose-folder"))
+                        .glyph(&icons::FOLDER)
+                        .on(|_, tx| {
+                            tx.open_folder(
+                                crate::files::options("export-where"),
+                                |ui: &mut Ui, result, _| {
+                                    if let (Ok(Some(path)), Some(d)) =
+                                        (result, ui.overlays().dialog_mut::<Self>())
+                                    {
+                                        d.folder = Some(path);
+                                    }
+                                },
+                            );
+                        }),
+                ))
+                .child(rule())
+                .child(option(
+                    t("export-per-volume"),
+                    t("export-per-volume-hint"),
+                    switch(
+                        "export-per-volume",
+                        t("export-per-volume"),
+                        self.per_volume,
+                        |ui, on| {
+                            if let Some(d) = ui.overlays().dialog_mut::<Self>() {
+                                d.per_volume = on;
+                            }
+                        },
+                    ),
+                ))
+                .children(ui.app.can_enhance().then(|| {
+                    option(
+                        t("export-enhanced"),
+                        t("export-enhanced-hint"),
+                        switch(
+                            "export-enhanced",
+                            t("export-enhanced"),
+                            self.enhanced,
+                            |ui, on| {
+                                if let Some(d) = ui.overlays().dialog_mut::<Self>() {
+                                    d.enhanced = on;
+                                }
+                            },
+                        ),
+                    )
+                }))
+                .child(
+                    label(t("export-note"), body(12.5, 450.).lh(18.), c.ink3)
+                        .w_full()
+                        .wrap()
+                        .pt(10.),
+                ),
+            vec![
+                button("dismiss", t("cancel")).quiet().on(|ui, _| {
+                    ui.dismiss();
+                }),
+                button("export-go", t("export"))
+                    .primary()
+                    .glyph(&icons::EXPORT)
+                    .disabled(self.folder.is_none())
+                    .on(|ui, _| {
+                        let supplier = ui.app.enhanced_pages();
+                        let Some(d) = ui.overlays().dialog_mut::<Self>() else {
+                            return;
+                        };
+                        let Some(folder) = d.folder.clone() else {
+                            return;
+                        };
+                        let job = Export {
+                            targets: std::mem::take(&mut d.targets),
+                            folder: folder.clone(),
+                            per_volume: d.per_volume,
+                            pages: d.enhanced.then_some(supplier),
+                        };
+                        ui.overlays().close_dialog();
+                        let app = ui.app.clone();
+                        ui.act(
+                            async move { app.export_saved(job).await },
+                            move |ui, report, _| {
+                                let text = t_args(
+                                    "export-done",
+                                    &[("count", &report.files.len().to_string())],
+                                );
+                                if let Some((_, e)) = report.failed.first() {
+                                    let more = t_args(
+                                        "export-failed",
+                                        &[("count", &report.failed.len().to_string())],
+                                    );
+                                    ui.overlays().toast(
+                                        NoticeLevel::Error,
+                                        format!("{text}. {more} {}", sumiya_i18n::error(e)),
+                                    );
+                                } else {
+                                    ui.overlays().toast_with(
+                                        NoticeLevel::Success,
+                                        text,
+                                        t("open-folder"),
+                                        move |ui, tx| {
+                                            open_folder(ui, tx, &folder);
+                                        },
+                                    );
+                                }
+                            },
+                        );
+                    }),
+            ],
+        )
+    }
+}

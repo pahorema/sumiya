@@ -1,0 +1,27 @@
+[package]
+name = "sumiya-metadata"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Title matching across sources and public metadata services"
+
+[dependencies]
+sumiya-core = { workspace = true, features = ["sqlite"] }
+sumiya-database.workspace = true
+sumiya-diagnostics.workspace = true
+sumiya-exec.workspace = true
+sumiya-library.workspace = true
+futures-util.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+proptest.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

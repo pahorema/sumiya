@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Problems with a single extension
+    url: https://github.com/keiyoushi/extensions-source/issues
+    about: If the same source does not work in Mihon either, the problem is in the extension and belongs to whoever maintains it.

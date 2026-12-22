@@ -1,0 +1,890 @@
+//! The whole service against a source made of code.
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU32, Ordering},
+    },
+    time::Duration,
+};
+use sumiya_core::{
+    ChapterId, Ctl, DownloadState, Error, ErrorKind, Event, Feed, Field, MangaId, PageArrival,
+    PageId, Paths, Priority, Result, Settings, SourceChapter, SourceDetails, SourceGateway,
+    SourceId, SourceInfo, SourceManga, SourcePage,
+};
+use sumiya_database::Database;
+use sumiya_downloads::{
+    Control, Downloads, Export, Hold, PageData, PageProcessor, Pick, Place, Target,
+};
+use sumiya_exec::{Exec, ExecConfig};
+use sumiya_reader::Book;
+
+fn picture(chapter: &str, page: u32) -> Vec<u8> {
+    let shade = chapter.bytes().map(u32::from).sum::<u32>();
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_fn(40, 60, |x, y| {
+        image::Rgb([
+            (shade + page * 13) as u8,
+            (x * 5) as u8,
+            (y * 3 + page) as u8,
+        ])
+    })
+    .write_to(&mut out, image::ImageFormat::Png)
+    .unwrap();
+    out.into_inner()
+}
+
+/// Failures to act out, by chapter and page.
+#[derive(Clone)]
+enum Trouble {
+    /// Fails this many times, then works.
+    Error(ErrorKind, u32),
+    /// The page is cut half way this many times.
+    Cut(u32),
+}
+struct Site {
+    pages: Mutex<HashMap<String, u32>>,
+    delay: Mutex<Duration>,
+    trouble: Mutex<HashMap<(String, u32), Trouble>>,
+    /// Every page sent, in order.
+    sent: Mutex<Vec<(String, u32)>>,
+    requests: AtomicU32,
+    busy: Mutex<HashMap<SourceId, (u32, u32)>>,
+}
+impl Site {
+    fn sent(&self, chapter: &str) -> Vec<u32> {
+        let sent = self.sent.lock().unwrap();
+        sent.iter()
+            .filter(|s| s.0 == chapter)
+            .map(|s| s.1)
+            .collect()
+    }
+    fn forget(&self) {
+        self.sent.lock().unwrap().clear();
+    }
+}
+#[async_trait::async_trait]
+impl SourceGateway for Site {
+    fn sources(&self) -> Result<Vec<SourceInfo>> {
+        Ok(Vec::new())
+    }
+    async fn list(&self, _: SourceId, _: &Feed, _: u32, _: &Ctl) -> Result<SourcePage> {
+        Err(Error::new(ErrorKind::Unsupported, "not needed here"))
+    }
+    async fn details(&self, _: SourceId, _: &SourceManga, _: &Ctl) -> Result<SourceDetails> {
+        Err(Error::new(ErrorKind::Unsupported, "not needed here"))
+    }
+    async fn pages(
+        &self,
+        source: SourceId,
+        chapter: &SourceChapter,
+        first: u32,
+        limit: u32,
+        dir: &Path,
+        arrival: &(dyn Fn(PageArrival) + Send + Sync),
+        ctl: &Ctl,
+    ) -> Result<u32> {
+        self.requests.fetch_add(1, Ordering::SeqCst);
+        {
+            let mut busy = self.busy.lock().unwrap();
+            let b = busy.entry(source).or_default();
+            b.0 += 1;
+            b.1 = b.1.max(b.0);
+        }
+        let work = async {
+            let total = *self
+                .pages
+                .lock()
+                .unwrap()
+                .get(&chapter.url)
+                .ok_or_else(|| Error::new(ErrorKind::NotFound, "no such chapter"))?;
+            arrival(PageArrival::Count(total));
+            for index in first..total.min(first + limit) {
+                let delay = *self.delay.lock().unwrap();
+                tokio::select! {
+                    () = tokio::time::sleep(delay) => {}
+                    () = ctl.cancel.cancelled() => return Err(Error::cancelled()),
+                }
+                let mut raw = picture(&chapter.url, index);
+                let key = (chapter.url.clone(), index);
+                let mut trouble = self.trouble.lock().unwrap();
+                match trouble.get_mut(&key) {
+                    Some(Trouble::Error(kind, left)) if *left > 0 => {
+                        *left -= 1;
+                        return Err(Error::new(*kind, "acted out"));
+                    }
+                    Some(Trouble::Cut(left)) if *left > 0 => {
+                        *left -= 1;
+                        raw.truncate(raw.len() / 2);
+                    }
+                    _ => {}
+                }
+                drop(trouble);
+                self.sent.lock().unwrap().push(key);
+                std::fs::write(dir.join(format!("{index}.img")), &raw)?;
+                arrival(PageArrival::Page {
+                    index,
+                    bytes: raw.len() as u64,
+                });
+            }
+            Ok(total)
+        };
+        let result = work.await;
+        self.busy.lock().unwrap().get_mut(&source).unwrap().0 -= 1;
+        result
+    }
+    async fn cover(&self, _: SourceId, _: &str, _: &Ctl) -> Result<Vec<u8>> {
+        Err(Error::new(ErrorKind::Unsupported, "not needed here"))
+    }
+    async fn filters(&self, _: SourceId, _: &Ctl) -> Result<Vec<Field>> {
+        Err(Error::new(ErrorKind::Unsupported, "not needed here"))
+    }
+}
+
+struct World {
+    dir: tempfile::TempDir,
+    exec: Exec,
+    db: Database,
+    paths: Paths,
+    site: Arc<Site>,
+    settings: Arc<Mutex<Settings>>,
+    downloads: Downloads,
+}
+impl Drop for World {
+    fn drop(&mut self) {
+        self.exec.shutdown(Duration::from_secs(5));
+    }
+}
+impl World {
+    /// Title 1 ("Alfa: uno", source 41) with chapters 1 to 4 of 10 pages, oldest first,
+    /// and title 2 (source 42) with chapter 5 of 3 pages.
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::single(dir.path().join("profile"));
+        let db = Database::open(&paths.database()).unwrap();
+        db.write(|tx| {
+            tx.execute_batch(
+                "INSERT INTO repo(id,url,fingerprint,validators,catalog) VALUES(1,'https://example.org','k','{}','{}');
+                 INSERT INTO install(package,repo,version,hash,classes,sources) VALUES('a',1,1,'h','c','[]'),('b',1,1,'h2','c','[]');
+                 INSERT INTO source(id,package,name,language) VALUES(41,'a','Fonte','it'),(42,'b','Altra','en');
+                 INSERT INTO manga(id,package,source,url,title,author,genres,favorite) VALUES
+                    (1,'a',41,'/a','Alfa: uno','Rossi','[\"Azione\"]',1),(2,'b',42,'/b','Beta',NULL,'[]',1);
+                 INSERT INTO chapter(id,manga,url,title,position,number,volume) VALUES
+                    (1,1,'a1','Capitolo 1',3,1,1),(2,1,'a2','Capitolo 2',2,2,1),(3,1,'a3','Capitolo 3',1,3,2),
+                    (4,1,'a4','Capitolo 4',0,4,NULL),(5,2,'b1','Chapter 1',0,1,NULL);",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let site = Arc::new(Site {
+            pages: Mutex::new(
+                [("a1", 10), ("a2", 10), ("a3", 10), ("a4", 10), ("b1", 3)]
+                    .map(|(k, v)| (k.to_owned(), v))
+                    .into(),
+            ),
+            delay: Mutex::new(Duration::from_millis(2)),
+            trouble: Mutex::default(),
+            sent: Mutex::default(),
+            requests: AtomicU32::new(0),
+            busy: Mutex::default(),
+        });
+        let exec = Exec::new(ExecConfig {
+            async_threads: 2,
+            cpu_threads: 2,
+            disk_threads: 4,
+        })
+        .unwrap();
+        let settings = Arc::new(Mutex::new(Settings::default()));
+        let shared = settings.clone();
+        let downloads = Downloads::new(
+            exec.clone(),
+            db.clone(),
+            paths.clone(),
+            site.clone(),
+            Arc::new(move || Arc::new(shared.lock().unwrap().clone())),
+        );
+        Self {
+            dir,
+            exec,
+            db,
+            paths,
+            site,
+            settings,
+            downloads,
+        }
+    }
+    fn set(&self, change: impl FnOnce(&mut Settings)) {
+        change(&mut self.settings.lock().unwrap());
+        self.downloads.nudge();
+    }
+    fn run<T>(&self, work: impl Future<Output = T>) -> T {
+        self.exec.block_on(async {
+            tokio::time::timeout(Duration::from_secs(40), work)
+                .await
+                .expect("took too long")
+        })
+    }
+    async fn state(&self, chapter: i64) -> Option<DownloadState> {
+        let rows = self.downloads.list().await.unwrap();
+        rows.iter()
+            .find(|r| r.chapter.0 == chapter)
+            .map(|r| r.state)
+    }
+    async fn until(&self, chapter: i64, wanted: DownloadState) {
+        while self.state(chapter).await != Some(wanted) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    fn chapter(&self, id: i64) -> (bool, i64, Option<String>, Option<u32>) {
+        self.db
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT offline,bytes,location,pages FROM chapter WHERE id=?",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )?)
+            })
+            .unwrap()
+    }
+    fn sql(&self, text: &str) {
+        self.db
+            .write(|tx| {
+                tx.execute_batch(text)?;
+                Ok(())
+            })
+            .unwrap();
+    }
+    fn files(&self, id: i64) -> usize {
+        std::fs::read_dir(self.paths.chapter(ChapterId(id))).map_or(0, |d| d.count())
+    }
+}
+fn ctl() -> Ctl {
+    Ctl::new(Priority::Visible)
+}
+fn chapters(ids: &[i64]) -> Vec<ChapterId> {
+    ids.iter().map(|n| ChapterId(*n)).collect()
+}
+
+#[test]
+fn a_chapter_from_queue_to_disk() {
+    let w = World::new();
+    let events = w.exec.bus().subscribe(None);
+    w.downloads.start();
+    w.run(async {
+        w.downloads
+            .enqueue(Pick::Title(MangaId(1)), Place::Bottom, false)
+            .await
+            .unwrap();
+        w.downloads.now(chapters(&[5]), false).await.unwrap();
+        for id in 1..=5 {
+            w.until(id, DownloadState::Done).await;
+        }
+    });
+    let (offline, bytes, location, pages) = w.chapter(1);
+    assert_eq!((offline, location, pages), (true, None, Some(10)));
+    let expected: usize = (0..10).map(|n| picture("a1", n).len()).sum();
+    assert_eq!(bytes as usize, expected);
+    assert_eq!(
+        std::fs::read(w.paths.page(ChapterId(1), 3)).unwrap(),
+        picture("a1", 3)
+    );
+    // Every page travelled once, one request at a time for each source.
+    assert_eq!(w.site.sent("a1"), (0..10).collect::<Vec<_>>());
+    assert_eq!(w.site.busy.lock().unwrap()[&SourceId(41)].1, 1);
+    let all = events.drain();
+    assert!(all.iter().any(
+        |e| matches!(e, Event::Download(p) if p.state == DownloadState::Done && p.completed == 10)
+    ));
+    assert!(
+        all.iter()
+            .any(|e| *e == Event::Chapters(MangaId(2), chapters(&[5])))
+    );
+    let usage = w.run(w.downloads.usage()).unwrap();
+    assert_eq!((usage.chapters, usage.titles[0].manga), (5, MangaId(1)));
+    assert_eq!(
+        (usage.sources[0].name.as_str(), usage.sources[0].chapters),
+        ("Fonte", 4)
+    );
+    assert!(usage.free.is_some_and(|f| f > 0));
+}
+
+#[test]
+fn an_interruption_keeps_the_pages() {
+    let w = World::new();
+    *w.site.delay.lock().unwrap() = Duration::from_millis(60);
+    w.downloads.start();
+    w.run(async {
+        w.downloads.now(chapters(&[1]), false).await.unwrap();
+        while w.files(1) < 4 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        w.downloads
+            .control(Target::All, Control::Pause)
+            .await
+            .unwrap();
+        w.until(1, DownloadState::Paused).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    });
+    let kept = w.files(1);
+    assert!((4..9).contains(&kept), "{kept}");
+    assert!(!w.chapter(1).0);
+    let before = w.site.sent("a1").len();
+    w.run(async {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(w.site.sent("a1").len(), before);
+        *w.site.delay.lock().unwrap() = Duration::ZERO;
+        w.downloads
+            .control(Target::All, Control::Resume)
+            .await
+            .unwrap();
+        w.until(1, DownloadState::Done).await;
+    });
+    // Pages already here were not asked for again.
+    let sent = w.site.sent("a1");
+    for page in 0..kept as u32 {
+        assert_eq!(
+            sent.iter().filter(|p| **p == page).count(),
+            1,
+            "page {page}"
+        );
+    }
+    assert!(w.chapter(1).0);
+}
+
+#[test]
+fn errors_retry_and_broken_pages_are_refused() {
+    let w = World::new();
+    {
+        let mut trouble = w.site.trouble.lock().unwrap();
+        trouble.insert(("a1".into(), 9), Trouble::Cut(1));
+        // A picture published broken: the same bytes every time.
+        trouble.insert(("a2".into(), 0), Trouble::Cut(99));
+        trouble.insert(("b1".into(), 1), Trouble::Error(ErrorKind::NotFound, 1));
+    }
+    w.downloads.start();
+    w.run(async {
+        w.downloads.now(chapters(&[1, 2, 5]), false).await.unwrap();
+        w.until(5, DownloadState::Failed).await;
+        let rows = w.downloads.list().await.unwrap();
+        let failed = rows.iter().find(|r| r.chapter.0 == 5).unwrap();
+        assert!(
+            failed
+                .error
+                .as_deref()
+                .unwrap()
+                .starts_with("error-not-found\n")
+        );
+        // Waits five seconds before the second attempt.
+        w.until(1, DownloadState::Done).await;
+        w.until(2, DownloadState::Done).await;
+    });
+    assert_eq!(
+        std::fs::read(w.paths.page(ChapterId(1), 9)).unwrap(),
+        picture("a1", 9)
+    );
+    let health = w.run(w.downloads.verify(ChapterId(2), &ctl())).unwrap();
+    assert_eq!((health.pages, health.damaged), (10, vec![0]));
+}
+
+#[test]
+fn verify_and_repair() {
+    let w = World::new();
+    w.downloads.start();
+    w.run(async {
+        w.downloads.now(chapters(&[1]), false).await.unwrap();
+        w.until(1, DownloadState::Done).await;
+        assert!(
+            w.downloads
+                .verify(ChapterId(1), &ctl())
+                .await
+                .unwrap()
+                .is_sound()
+        );
+        std::fs::remove_file(w.paths.page(ChapterId(1), 2)).unwrap();
+        std::fs::write(w.paths.page(ChapterId(1), 3), b"not a picture").unwrap();
+        std::fs::write(w.paths.page(ChapterId(1), 7), &picture("a1", 7)[..300]).unwrap();
+        w.site.forget();
+        let found = w.downloads.repair(ChapterId(1), &ctl()).await.unwrap();
+        assert_eq!((found.missing, found.damaged), (vec![2], vec![3, 7]));
+        assert!(
+            w.downloads
+                .verify(ChapterId(1), &ctl())
+                .await
+                .unwrap()
+                .is_sound()
+        );
+    });
+    assert_eq!(w.site.sent("a1"), [2, 3, 7]);
+}
+
+#[test]
+fn the_reader_gets_pages_and_shares_them_with_the_queue() {
+    let w = World::new();
+    *w.site.delay.lock().unwrap() = Duration::from_millis(30);
+    w.run(async {
+        let lease = w.downloads.open(ChapterId(1));
+        let (a, b) = (ctl(), Ctl::new(Priority::Adjacent));
+        let start = std::time::Instant::now();
+        let (first, second) = tokio::join!(w.downloads.page(ChapterId(1), 0, &a), async {
+            while w.site.requests.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            w.downloads.page(ChapterId(1), 1, &b).await
+        });
+        // The second waited for the request the first had started.
+        assert_eq!(w.site.requests.load(Ordering::SeqCst), 1);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(first.unwrap().read().unwrap(), picture("a1", 0));
+        assert_eq!(second.unwrap().read().unwrap(), picture("a1", 1));
+        // The rest of the group arrives by itself.
+        while w.files(1) < 4 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Forwards again, then a jump back: the page wanted comes first.
+        w.downloads.page(ChapterId(1), 8, &a).await.unwrap();
+        w.site.forget();
+        w.downloads.page(ChapterId(1), 6, &a).await.unwrap();
+        // Page 9 may still be on its way behind page 8.
+        let first = w.site.sent("a1").into_iter().find(|p| *p != 9);
+        assert_eq!(first, Some(6));
+        assert_eq!(w.downloads.length(ChapterId(1), &a).await.unwrap(), 10);
+        let e = w.downloads.page(ChapterId(1), 10, &a).await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::NotFound);
+        drop(lease);
+        // Reading online saves nothing for good, but counts what it keeps.
+        while w.downloads.online_usage().await.unwrap().0 == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!w.chapter(1).0);
+        // Offline: what is here still opens, the rest says why not.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        w.set(|s| s.network.offline = true);
+        assert!(w.downloads.page(ChapterId(1), 0, &a).await.is_ok());
+        let e = w.downloads.page(ChapterId(2), 0, &a).await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Offline);
+        w.set(|s| s.network.offline = false);
+        // The queue asks only for what reading has not brought.
+        let here = w.files(1);
+        w.site.forget();
+        w.downloads.start();
+        w.downloads.now(chapters(&[1]), false).await.unwrap();
+        w.until(1, DownloadState::Done).await;
+        assert_eq!(w.site.sent("a1").len(), 10 - here);
+        assert_eq!(w.downloads.online_usage().await.unwrap(), (0, 0));
+    });
+}
+
+#[test]
+fn closing_a_chapter_stops_what_was_asked_ahead() {
+    let w = World::new();
+    *w.site.delay.lock().unwrap() = Duration::from_millis(80);
+    w.run(async {
+        let lease = w.downloads.open(ChapterId(1));
+        w.downloads.page(ChapterId(1), 0, &ctl()).await.unwrap();
+        drop(lease);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    });
+    assert!(w.site.sent("a1").len() <= 2, "{:?}", w.site.sent("a1"));
+}
+
+#[test]
+fn a_replaced_chapter_does_not_mix_with_the_old_one() {
+    let w = World::new();
+    w.run(async {
+        w.downloads.page(ChapterId(1), 0, &ctl()).await.unwrap();
+        while w.files(1) < 4 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        w.site.pages.lock().unwrap().insert("a1".into(), 6);
+        w.downloads.page(ChapterId(1), 5, &ctl()).await.unwrap();
+        assert_eq!(w.chapter(1).3, Some(6));
+        w.downloads.start();
+        w.downloads.now(chapters(&[1]), false).await.unwrap();
+        w.until(1, DownloadState::Done).await;
+    });
+    assert_eq!(w.files(1), 6);
+}
+
+#[test]
+fn trimming_spares_what_is_open_or_queued() {
+    let w = World::new();
+    w.run(async {
+        for id in 1..=4 {
+            w.downloads.page(ChapterId(id), 0, &ctl()).await.unwrap();
+        }
+        while w.downloads.online_usage().await.unwrap().0 < 4 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        w.sql("UPDATE cache_entry SET used=100-key;");
+        w.downloads
+            .enqueue(Pick::Chapters(chapters(&[4])), Place::Bottom, false)
+            .await
+            .unwrap();
+        let _open = w.downloads.open(ChapterId(3));
+        w.downloads.trim_online(0).await.unwrap();
+    });
+    assert_eq!((w.files(1), w.files(2)), (0, 0));
+    assert!(w.files(3) > 0 && w.files(4) > 0);
+}
+
+#[test]
+fn chapters_in_the_readers_own_folder() {
+    let w = World::new();
+    // Windows may give the temporary folder by its short name, and files are kept under the
+    // long one.
+    let root = w.dir.path().canonicalize().unwrap();
+    let root = root.to_string_lossy();
+    let folder = PathBuf::from(root.trim_start_matches(r"\\?\")).join("I miei manga");
+    w.set(|s| {
+        s.downloads.folder = Some(folder.clone());
+        s.downloads.as_cbz = true;
+        s.downloads.name_pattern = "{source}/{title}/{chapter}".into();
+    });
+    w.downloads.start();
+    let c = ChapterId(1);
+    w.run(async {
+        w.downloads.now(chapters(&[1]), false).await.unwrap();
+        w.until(1, DownloadState::Done).await;
+        let path = PathBuf::from(w.chapter(1).2.unwrap());
+        assert_eq!(
+            path,
+            folder
+                .join("Fonte")
+                .join("Alfa꞉ uno")
+                .join("Capitolo 1.cbz")
+        );
+        // The profile keeps no second copy.
+        assert_eq!(w.files(1), 0);
+        let book = Book::open(&path).unwrap();
+        assert_eq!(book.len(), 10);
+        let info = book.info().unwrap();
+        assert_eq!(
+            (info.series.as_deref(), info.number.as_deref(), info.volume),
+            (Some("Alfa: uno"), Some("1"), Some(1))
+        );
+        assert_eq!(
+            (info.writer.as_deref(), &info.genres[..]),
+            (Some("Rossi"), &["Azione".to_owned()][..])
+        );
+        drop(book);
+        let page = w.downloads.page(c, 4, &ctl()).await.unwrap();
+        assert!(matches!(&page, PageData::Bytes(raw) if *raw == picture("a1", 4)));
+
+        // The same chapter as a folder of pictures.
+        w.set(|s| s.downloads.as_cbz = false);
+        let report = w
+            .downloads
+            .relocate(&Target::All, &ctl(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            (report.moved, report.skipped, report.failed.len()),
+            (1, 0, 0)
+        );
+        assert!(!path.exists());
+        let place = PathBuf::from(w.chapter(1).2.unwrap());
+        assert!(place.join("0005.png").is_file() && place.join("ComicInfo.xml").is_file());
+        assert!(w.downloads.verify(c, &ctl()).await.unwrap().is_sound());
+
+        // A page lost and one damaged come back into the same folder.
+        std::fs::remove_file(place.join("0003.png")).unwrap();
+        std::fs::write(place.join("0007.png"), b"xx").unwrap();
+        w.site.forget();
+        let found = w.downloads.repair(c, &ctl()).await.unwrap();
+        assert_eq!((found.missing, found.damaged), (vec![2], vec![6]));
+        assert_eq!(w.site.sent("a1"), [2, 6]);
+        assert!(w.downloads.verify(c, &ctl()).await.unwrap().is_sound());
+        assert_eq!(w.chapter(1).2.unwrap(), place.to_string_lossy());
+
+        // Back into the profile, then gone. Files that are not ours stay.
+        std::fs::write(place.parent().unwrap().join("appunti.txt"), b"miei").unwrap();
+        w.set(|s| s.downloads.folder = None);
+        w.downloads
+            .relocate(&Target::Title(MangaId(1)), &ctl(), None)
+            .await
+            .unwrap();
+        assert!(!place.exists() && place.parent().unwrap().join("appunti.txt").exists());
+        assert_eq!((w.files(1), w.chapter(1).2), (10, None));
+        assert!(w.downloads.verify(c, &ctl()).await.unwrap().is_sound());
+        let freed = w.downloads.delete(&chapters(&[1])).await.unwrap();
+        assert!(freed > 0);
+        assert_eq!((w.files(1), w.chapter(1).0), (0, false));
+    });
+}
+
+#[test]
+fn two_chapters_with_one_name_and_a_missing_disk() {
+    let w = World::new();
+    let folder = w.dir.path().join("out");
+    w.sql("UPDATE chapter SET title='Extra' WHERE id IN (1,2);");
+    w.set(|s| {
+        s.downloads.folder = Some(folder.clone());
+        s.downloads.as_cbz = true;
+    });
+    w.downloads.start();
+    w.run(async {
+        w.downloads.now(chapters(&[1, 2]), false).await.unwrap();
+        w.until(1, DownloadState::Done).await;
+        w.until(2, DownloadState::Done).await;
+        assert!(folder.join("Alfa꞉ uno/Extra.cbz").is_file());
+        assert!(folder.join("Alfa꞉ uno/Extra (2).cbz").is_file());
+        std::fs::rename(&folder, w.dir.path().join("unplugged")).unwrap();
+        let e = w.downloads.page(ChapterId(1), 0, &ctl()).await.unwrap_err();
+        assert_eq!(e.message_key(), "error-download-place");
+        // The chapter is gone from here, and can be fetched again.
+        let found = w.downloads.repair(ChapterId(1), &ctl()).await.unwrap();
+        assert_eq!(found.missing.len(), 10);
+        assert!(w.downloads.page(ChapterId(1), 0, &ctl()).await.is_ok());
+    });
+}
+
+#[test]
+fn exports() {
+    let w = World::new();
+    w.downloads.start();
+    let out = w.dir.path().join("export");
+    w.run(async {
+        w.downloads
+            .now(chapters(&[1, 2, 3, 5]), false)
+            .await
+            .unwrap();
+        for id in [1, 2, 3, 5] {
+            w.until(id, DownloadState::Done).await;
+        }
+        let job = |targets, per_volume, pages| Export {
+            targets,
+            folder: out.clone(),
+            per_volume,
+            pages,
+        };
+        let steps = Arc::new(AtomicU32::new(0));
+        let count = steps.clone();
+        let report = w
+            .downloads
+            .export(
+                job(vec![Target::Title(MangaId(1))], true, None),
+                &ctl(),
+                Some(Arc::new(move |done, _| count.store(done, Ordering::SeqCst))),
+            )
+            .await
+            .unwrap();
+        assert_eq!((report.files.len(), report.failed.len()), (2, 0));
+        assert_eq!(steps.load(Ordering::SeqCst), 2);
+        let first = Book::open(&report.files[0]).unwrap();
+        assert!(report.files[0].ends_with("Alfa꞉ uno v01.cbz"));
+        assert_eq!(first.len(), 20);
+        assert_eq!(first.page(10, &ctl()).unwrap(), picture("a2", 0));
+        let marks: Vec<_> = first
+            .info()
+            .unwrap()
+            .pages
+            .iter()
+            .filter(|p| !p.bookmark.is_empty())
+            .map(|p| (p.image, p.bookmark.clone()))
+            .collect();
+        assert_eq!(
+            marks,
+            [(0, "Capitolo 1".to_owned()), (10, "Capitolo 2".to_owned())]
+        );
+        drop(first);
+
+        // Enhanced pages come from the caller. An existing file is never replaced.
+        let supplier: sumiya_downloads::PageSupplier = Arc::new(|page: PageId, _| {
+            Box::pin(async move { Ok(PageData::Bytes(picture("grande", page.index).into())) })
+        });
+        for name in ["Chapter 1.cbz", "Chapter 1 (2).cbz"] {
+            let report = w
+                .downloads
+                .export(
+                    job(
+                        vec![Target::Chapters(chapters(&[5, 4]))],
+                        false,
+                        Some(supplier.clone()),
+                    ),
+                    &ctl(),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(report.skipped, 1);
+            assert!(report.files[0].ends_with(name), "{:?}", report.files);
+            let book = Book::open(&report.files[0]).unwrap();
+            assert_eq!(book.page(2, &ctl()).unwrap(), picture("grande", 2));
+        }
+        // One lost page fails the file instead of leaving a hole in it.
+        std::fs::remove_file(w.paths.page(ChapterId(3), 5)).unwrap();
+        w.set(|s| s.network.offline = true);
+        let one = w.dir.path().join("three.cbz");
+        let e = w
+            .downloads
+            .export_chapter(ChapterId(3), one.clone(), None, &ctl())
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Offline);
+        assert!(!one.exists());
+    });
+}
+
+#[test]
+fn expiry_is_opt_in_and_respects_marks() {
+    let w = World::new();
+    w.sql(
+        "UPDATE chapter SET pages=1,offline=1,finished=1,visited=1 WHERE id IN (1,2,3);
+         UPDATE chapter SET bookmark=1 WHERE id=2; INSERT INTO page_mark(chapter,page) VALUES(3,0);
+         INSERT INTO manga(id,package,source,url,title) VALUES(9,'unbound/7',7,'u','U');
+         INSERT INTO chapter(id,manga,url,position,pages,offline,finished,visited) VALUES(9,9,'u',0,1,1,1,1);",
+    );
+    for id in [1, 2, 3, 9] {
+        let dir = w.paths.chapter(ChapterId(id));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("0.img"), picture("x", 0)).unwrap();
+        std::fs::write(dir.join("note"), b"keep").unwrap();
+    }
+    w.run(async {
+        w.downloads.after_finish(MangaId(1)).await.unwrap();
+        assert_eq!(w.files(1), 2);
+        w.set(|s| s.downloads.remove_read_days = Some(7));
+        w.downloads.after_finish(MangaId(1)).await.unwrap();
+    });
+    // The page is gone, whatever else was in the folder is not ours to delete.
+    assert_eq!(w.files(1), 1);
+    assert!(w.paths.chapter(ChapterId(1)).join("note").exists());
+    // A bookmark, a marked page, a source that is no longer installed.
+    assert_eq!((w.files(2), w.files(3), w.files(9)), (2, 2, 2));
+    assert_eq!(w.run(w.downloads.expire(7)).unwrap(), 0);
+}
+
+#[test]
+fn automatic_downloads() {
+    let w = World::new();
+    w.run(async {
+        // Nothing is asked for unless the settings say so and the title is being read.
+        assert_eq!(
+            w.downloads
+                .after_update(MangaId(1), chapters(&[4]))
+                .await
+                .unwrap(),
+            0
+        );
+        w.set(|s| s.downloads.new_chapters = true);
+        assert_eq!(
+            w.downloads
+                .after_update(MangaId(1), chapters(&[4]))
+                .await
+                .unwrap(),
+            0
+        );
+        w.sql("UPDATE chapter SET finished=1,visited=9 WHERE id=1;");
+        assert_eq!(
+            w.downloads
+                .after_update(MangaId(1), chapters(&[4]))
+                .await
+                .unwrap(),
+            1
+        );
+        w.set(|s| s.downloads.keep_ahead = 2);
+        assert_eq!(w.downloads.after_finish(MangaId(1)).await.unwrap(), 2);
+        assert_eq!(w.downloads.after_finish(MangaId(1)).await.unwrap(), 0);
+        // What the reader paused stays paused.
+        w.downloads
+            .control(Target::All, Control::Pause)
+            .await
+            .unwrap();
+        assert_eq!(w.downloads.keep_ahead(MangaId(1)).await.unwrap(), 0);
+        w.sql("UPDATE manga SET state=5 WHERE id=1; DELETE FROM download;");
+        assert_eq!(w.downloads.keep_ahead(MangaId(1)).await.unwrap(), 0);
+    });
+}
+
+#[test]
+fn holds_and_limits() {
+    let w = World::new();
+    w.downloads.start();
+    w.run(async {
+        w.downloads.hold(Some(Hold::Battery));
+        w.downloads.now(chapters(&[5]), false).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(w.state(5).await, Some(DownloadState::Queued));
+        assert_eq!(
+            w.downloads.progress().await.unwrap().hold,
+            Some(Hold::Battery)
+        );
+        // "Start anyway".
+        w.downloads.force();
+        w.until(5, DownloadState::Done).await;
+        w.downloads.hold(None);
+
+        // Offline stops what is running and gives it back unharmed.
+        *w.site.delay.lock().unwrap() = Duration::from_millis(50);
+        w.downloads.now(chapters(&[1]), false).await.unwrap();
+        while w.files(1) < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let live = w.downloads.progress().await.unwrap();
+        assert_eq!(
+            (live.chapters.len(), live.all.active, live.all.pages),
+            (1, 1, 10)
+        );
+        w.set(|s| s.network.offline = true);
+        w.until(1, DownloadState::Queued).await;
+        assert_eq!(w.downloads.list().await.unwrap()[0].attempts, 0);
+        w.set(|s| s.network.offline = false);
+        w.until(1, DownloadState::Done).await;
+
+        // Two seconds of allowance for everything: the second half has to wait.
+        *w.site.delay.lock().unwrap() = Duration::ZERO;
+        let bytes: usize = (0..10).map(|n| picture("a2", n).len()).sum();
+        w.set(|s| s.downloads.bandwidth = (bytes / 1024 / 2) as u32);
+        let start = std::time::Instant::now();
+        w.downloads.now(chapters(&[2]), false).await.unwrap();
+        w.until(2, DownloadState::Done).await;
+        assert!(
+            start.elapsed() > Duration::from_millis(900),
+            "{:?}",
+            start.elapsed()
+        );
+    });
+}
+
+#[test]
+fn enhancement_follows_the_download() {
+    struct Count(AtomicU32);
+    #[async_trait::async_trait]
+    impl PageProcessor for Count {
+        async fn process(&self, page: PageId, file: PathBuf, _: &Ctl) -> Result<()> {
+            assert!(file.ends_with(format!("{}.img", page.index)));
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+    let w = World::new();
+    let count = Arc::new(Count(AtomicU32::new(0)));
+    w.downloads.set_processor(Some(count.clone()));
+    w.downloads.start();
+    w.run(async {
+        w.downloads.now(chapters(&[5]), true).await.unwrap();
+        w.until(5, DownloadState::Done).await;
+    });
+    assert_eq!(count.0.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn leftovers_are_counted_or_removed() {
+    let w = World::new();
+    for (id, pages) in [(1, 2), (2, 1), (77, 1)] {
+        let dir = w.paths.chapter(ChapterId(id));
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in 0..pages {
+            std::fs::write(dir.join(format!("{n}.img")), picture("x", n)).unwrap();
+        }
+    }
+    w.sql("UPDATE chapter SET offline=1,pages=1 WHERE id=2;");
+    w.run(async {
+        w.downloads.reconcile().await.unwrap();
+        assert_eq!(w.downloads.online_usage().await.unwrap().0, 1);
+    });
+    assert_eq!(w.chapter(2).1 as usize, picture("x", 0).len());
+    assert_eq!((w.files(1), w.files(77)), (2, 0));
+}

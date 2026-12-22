@@ -1,0 +1,22 @@
+[package]
+name = "sumiya-cli"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Terminal commands"
+
+[dependencies]
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sumiya-core.workspace = true
+sumiya-downloads.workspace = true
+sumiya-extensions.workspace = true
+sumiya-i18n.workspace = true
+sumiya-inference.workspace = true
+sumiya-library.workspace = true
+sumiya-platform.workspace = true
+sumiya-services.workspace = true
+
+[lints]
+workspace = true

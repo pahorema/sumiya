@@ -1,0 +1,40 @@
+[package]
+name = "sumiya-library"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Titles, chapters, collections, search, history and statistics over the database"
+
+[features]
+# A large, deterministic, realistic library for benches, interface tests and the CLI.
+fixture = []
+
+[dependencies]
+sumiya-core = { workspace = true, features = ["sqlite"] }
+sumiya-database.workspace = true
+sumiya-diagnostics.workspace = true
+sumiya-exec.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+time = { version = "=0.3.55", features = ["local-offset"] }
+
+[dev-dependencies]
+async-trait.workspace = true
+criterion.workspace = true
+proptest.workspace = true
+tempfile.workspace = true
+sumiya-library = { path = ".", features = ["fixture"] }
+
+[[example]]
+name = "fixture"
+required-features = ["fixture"]
+
+[[bench]]
+name = "library"
+harness = false
+
+[lints]
+workspace = true

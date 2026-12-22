@@ -1,0 +1,58 @@
+name: Bug
+description: Something does not work as it should
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happens
+      description: And what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How to reproduce it
+      placeholder: |
+        1. Open…
+        2. Press…
+        3. See…
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Sumiya version
+      description: Settings → About
+      placeholder: 0.3.0
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Windows and graphics card
+      placeholder: Windows 11 25H2, RTX 4060, driver 600.12
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Where
+      options:
+        - Reader
+        - Library
+        - Sources and extensions
+        - Downloads
+        - Page enhancement
+        - Text and translation
+        - Sync, backup, tracking
+        - Settings and appearance
+        - Something else
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: Settings → Diagnostics → Copy the last lines. Look at it first. Paths and credentials are removed, but titles may remain.
+      render: text

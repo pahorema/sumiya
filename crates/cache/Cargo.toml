@@ -1,0 +1,20 @@
+[package]
+name = "sumiya-cache"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Weighted memory cache and accounted disk cache with budgets"
+
+[dependencies]
+sumiya-core.workspace = true
+sumiya-database.workspace = true
+sumiya-diagnostics.workspace = true
+tempfile.workspace = true
+tracing.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

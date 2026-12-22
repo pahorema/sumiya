@@ -1,0 +1,109 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.3.0"
+edition = "2024"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.cargo]
+unused_workspace_dependencies = "allow"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+too_many_arguments = "allow"
+
+[workspace.dependencies]
+anyhow = "=1.0.105"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+thiserror = "=2.0.21"
+sha2 = "=0.11.3"
+reqwest = { version = "=0.13.5", default-features = false, features = ["native-tls", "stream"] }
+tokio = { version = "=1.55.0", features = ["net","rt-multi-thread", "macros", "process", "time", "fs", "sync", "io-util"] }
+image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+zip = { version = "=9.10.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+tracing = "=0.1.45"
+proptest = "=1.12.0"
+tempfile = "=3.27.0"
+criterion = "=0.8.2"
+async-trait = "=0.1.92"
+futures-util = { version = "=0.3.34", default-features = false, features = ["std", "async-await"] }
+tokio-util = { version = "=0.7.20", features = ["rt"] }
+unicode-normalization = "=0.1.26"
+tracing-subscriber = { version = "=0.3.24", features = ["env-filter", "json"] }
+rusqlite = { version = "=0.44.0", features = ["bundled", "backup", "functions", "limits"] }
+clap = { version = "=4.6.10", features = ["derive"] }
+half = "=2.7.1"
+fast_image_resize = "=6.2.0"
+windows = "=0.62.2"
+windows-registry = "=0.6.1"
+time = { version = "=0.3.55", features = ["local-offset"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "b1de20d20882d32aeaf7be6b646fb0d399c9e357", default-features = false }
+rune-kit-core = { git = "https://github.com/anomalyco/rune", rev = "b1de20d20882d32aeaf7be6b646fb0d399c9e357", default-features = false }
+ort = { version = "=2.0.0-rc.15", default-features = false }
+
+sumiya-ai = { path = "crates/ai" }
+sumiya-cache = { path = "crates/cache" }
+sumiya-cli = { path = "crates/cli" }
+sumiya-components = { path = "crates/components" }
+sumiya-core = { path = "crates/core" }
+sumiya-database = { path = "crates/database" }
+sumiya-diagnostics = { path = "crates/diagnostics" }
+sumiya-downloads = { path = "crates/downloads" }
+sumiya-exec = { path = "crates/exec" }
+sumiya-extensions = { path = "crates/extensions" }
+sumiya-i18n = { path = "crates/i18n" }
+sumiya-inference = { path = "crates/inference" }
+sumiya-jvm = { path = "crates/jvm-bridge" }
+sumiya-library = { path = "crates/library" }
+sumiya-metadata = { path = "crates/metadata" }
+sumiya-platform = { path = "crates/platform-windows" }
+sumiya-reader = { path = "crates/reader" }
+sumiya-renderer = { path = "crates/renderer" }
+sumiya-services = { path = "crates/services" }
+sumiya-sync = { path = "crates/sync" }
+sumiya-tracking = { path = "crates/tracking" }
+sumiya-ui = { path = "crates/ui" }
+ext-repo = { path = "crates/ext-repo" }
+
+[profile.dev]
+debug = 0
+
+[profile.test]
+debug = 0
+# Hashing, decoding and resampling without optimisation would make tests crawl.
+[profile.dev.package]
+fast_image_resize = { opt-level = 3 }
+half = { opt-level = 3 }
+image = { opt-level = 3 }
+png = { opt-level = 3 }
+# Every picture handed to the interface is hashed and scaled here.
+rune-core = { opt-level = 2 }
+rune-image = { opt-level = 3 }
+sha2 = { opt-level = 3 }
+sumiya-ai = { opt-level = 3 }
+sumiya-inference = { opt-level = 3 }
+sumiya-reader = { opt-level = 2 }
+sumiya-renderer = { opt-level = 2 }
+zlib-rs = { opt-level = 3 }
+zune-core = { opt-level = 3 }
+zune-jpeg = { opt-level = 3 }
+
+# Most of the code is here, and it is not where the time goes: half the size, same speed.
+[profile.release.package]
+sumiya-cli = { opt-level = "s" }
+sumiya-services = { opt-level = "s" }
+sumiya-sync = { opt-level = "s" }
+sumiya-ui = { opt-level = "s" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = "symbols"
+panic = "unwind"

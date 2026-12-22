@@ -1,0 +1,558 @@
+//! Real JVM processes with an extension written for these tests.
+mod common;
+
+use common::*;
+use std::{
+    path::Path,
+    process::Command,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+use sumiya_core::{
+    ErrorKind, Feed, Field, FieldControl, FieldValue, PageArrival, Priority, SourceChapter,
+    SourceManga,
+};
+use sumiya_jvm::{Artifact, Isolation, Pool, WorkerState, retry_after};
+
+fn search(query: &str) -> Feed {
+    Feed::Search {
+        query: query.into(),
+        filters: Vec::new(),
+    }
+}
+async fn first_title(pool: &Pool, at: &Artifact, feed: &Feed) -> sumiya_core::Result<String> {
+    let page = pool.list(at, SITE, feed, 1, &now()).await?;
+    Ok(page.items[0].title.clone())
+}
+fn process(pool: &Pool) -> u32 {
+    pool.status()
+        .workers
+        .iter()
+        .find_map(|w| w.process)
+        .unwrap()
+}
+
+#[test]
+#[ignore = "needs the Java runtime in runtime/"]
+fn one_process_keeps_its_state_and_its_distance() {
+    let dir = tempfile::tempdir().unwrap();
+    let exec = exec();
+    let pool = pool(&exec, dir.path(), Isolation::Container);
+    let at = artifact(dir.path(), "fixture.state");
+    exec.block_on(async {
+        let sources = pool.open(&at, &now()).await.unwrap();
+        assert_eq!(sources.len(), 2);
+        assert_eq!(
+            (sources[1].language.as_str(), sources[1].latest),
+            ("it", false)
+        );
+        assert_eq!(
+            first_title(&pool, &at, &Feed::Popular).await.unwrap(),
+            "Call 1"
+        );
+        assert_eq!(
+            first_title(&pool, &at, &Feed::Popular).await.unwrap(),
+            "Call 2"
+        );
+        let page = pool
+            .list(&at, SITE, &Feed::Popular, 3, &now())
+            .await
+            .unwrap();
+        assert!(!page.more);
+        assert_eq!(page.items[0].genres, ["Action", "Comedy"]);
+
+        let e = pool
+            .list(&at, SITE, &Feed::Latest, 1, &now())
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Unsupported);
+        let e = first_title(&pool, &at, &search("say")).await.unwrap_err();
+        assert_eq!(e.message_key(), "error-source-message");
+        assert_eq!(e.args()[0].1, "Sign in on the site first");
+        let e = first_title(&pool, &at, &search("parse")).await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Corrupt);
+
+        let manga = SourceManga {
+            url: "/a".into(),
+            title: "A title".into(),
+            ..SourceManga::default()
+        };
+        let found = pool.details(&at, SITE, &manga, &now()).await.unwrap();
+        assert_eq!(
+            (found.manga.url.as_str(), found.manga.title.as_str()),
+            ("/a", "A title")
+        );
+        assert_eq!(found.manga.description.as_deref(), Some("About A title"));
+        assert_eq!(found.chapters[0].number, 10.1);
+
+        // What the confinement keeps away.
+        assert_eq!(pool.status().isolation, Isolation::Container);
+        let private = dir.path().join("private.txt");
+        std::fs::write(&private, "diary").unwrap();
+        let read = search(&format!("read {}", private.display()));
+        assert_eq!(
+            first_title(&pool, &at, &read).await.unwrap(),
+            "AccessDeniedException"
+        );
+        let own = pool.data_folder(&at.package).join("access.container");
+        let read = search(&format!("read {}", own.display()));
+        assert!(
+            first_title(&pool, &at, &read)
+                .await
+                .unwrap()
+                .starts_with("read ")
+        );
+        assert_eq!(
+            first_title(&pool, &at, &search("child")).await.unwrap(),
+            "refused"
+        );
+        // An embedded browser is refused at once, not after a timeout.
+        let start = Instant::now();
+        let e = first_title(&pool, &at, &search("browser"))
+            .await
+            .unwrap_err();
+        assert_eq!(e.message_key(), "error-source-browser", "{e:#}");
+        assert!(start.elapsed() < Duration::from_secs(8));
+        // The thread that failed still serves others.
+        let e = first_title(&pool, &at, &search("browser"))
+            .await
+            .unwrap_err();
+        assert_eq!(e.message_key(), "error-source-browser");
+        assert_eq!(pool.status().workers[0].restarts, 0);
+    });
+    let id = process(&pool);
+    assert!(exec.shutdown(Duration::from_secs(10)));
+    let left = Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {id}"), "/NH"])
+        .output()
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&left.stdout).contains("jvm-worker"));
+    let exec = common::exec();
+    let later = common::pool(&exec, dir.path(), Isolation::Container);
+    exec.block_on(later.forget_containers()).unwrap();
+    assert!(exec.shutdown(Duration::from_secs(10)));
+}
+
+fn field<'a>(fields: &'a [Field], title: &str) -> &'a Field {
+    fields
+        .iter()
+        .find(|f| f.title == title)
+        .unwrap_or_else(|| panic!("{title}: {fields:?}"))
+}
+
+#[test]
+#[ignore = "needs the Java runtime in runtime/"]
+fn filters_and_preferences() {
+    let dir = tempfile::tempdir().unwrap();
+    let exec = exec();
+    let pool = pool(&exec, dir.path(), Isolation::Container);
+    let at = artifact(dir.path(), "fixture.controls");
+    exec.block_on(async {
+        let fields = pool.filters(&at, SITE, &now()).await.unwrap();
+        assert_eq!(fields[0].control, FieldControl::Label);
+        let action = field(&fields, "Genre / Action");
+        assert_eq!(action.control, FieldControl::Tri { value: 0 });
+        assert!(matches!(&field(&fields, "Order").control, FieldControl::Select { value: 0, choices } if choices.len() == 4));
+        // The next list has a new filter in front: everything moved by one place.
+        let feed = Feed::Search {
+            query: String::new(),
+            filters: vec![
+                (action.key.clone(), FieldValue::Select(2)),
+                (field(&fields, "Kind").key.clone(), FieldValue::Select(1)),
+                (field(&fields, "Order").key.clone(), FieldValue::Select(3)),
+                (field(&fields, "Genre / Adult").key.clone(), FieldValue::Toggle(true)),
+            ],
+        };
+        let state = pool.list(&at, SITE, &feed, 1, &now()).await.unwrap();
+        let state: Vec<_> = state.items.iter().map(|m| m.title.as_str())
+            .filter(|t| !t.starts_with("Filters") && !t.starts_with('=')).collect();
+        assert_eq!(state, ["Late=false", "Kind=1", "Action=2", "Romance=0", "Adult=true", "Order=1false"]);
+        let wrong = Feed::Search {
+            query: String::new(),
+            filters: vec![(action.key.clone(), FieldValue::Select(3))],
+        };
+        let e = pool.list(&at, SITE, &wrong, 1, &now()).await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Invalid);
+
+        let fields = pool.preferences(&at, SITE, Vec::new(), &now()).await.unwrap();
+        assert_eq!(field(&fields, "Quality").summary.as_deref(), Some("Shows Low"));
+        assert_eq!(field(&fields, "Skip / Second").control, FieldControl::Toggle { value: true });
+        assert_eq!(field(&fields, "A note").control, FieldControl::Label);
+        let edits = vec![
+            ("pw".into(), text("hunter22")),
+            ("quality".into(), FieldValue::Select(1)),
+            ("skip#a".into(), FieldValue::Toggle(true)),
+            // The extension refuses to turn this off.
+            ("strict".into(), FieldValue::Toggle(false)),
+        ];
+        pool.preferences(&at, SITE, edits, &now()).await.unwrap();
+        let before = process(&pool);
+        pool.retire(&at.package).await;
+        let fields = pool.preferences(&at, SITE, Vec::new(), &now()).await.unwrap();
+        assert_ne!(process(&pool), before);
+        let password = field(&fields, "Password");
+        assert_eq!(
+            password.control,
+            FieldControl::Text { value: String::new(), secret: true, saved: true }
+        );
+        assert_eq!(password.summary, None);
+        assert_eq!(field(&fields, "Quality").summary.as_deref(), Some("Shows High"));
+        assert_eq!(field(&fields, "Skip / First").control, FieldControl::Toggle { value: true });
+        assert_eq!(field(&fields, "Strict").control, FieldControl::Toggle { value: true });
+        let e = pool.preferences(&at, SITE, vec![("nope".into(), text("x"))], &now()).await;
+        assert_eq!(e.unwrap_err().kind(), ErrorKind::Invalid);
+        pool.forget(&at.package).await.unwrap();
+        assert!(!pool.data_folder(&at.package).exists());
+    });
+    exec.block_on(pool.forget_containers()).unwrap();
+    assert!(exec.shutdown(Duration::from_secs(10)));
+}
+
+#[test]
+#[ignore = "needs the Java runtime in runtime/"]
+fn stopping_and_losing_a_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let exec = exec();
+    let pool = pool(&exec, dir.path(), Isolation::Container);
+    let at = artifact(dir.path(), "fixture.crash");
+    exec.block_on(async {
+        first_title(&pool, &at, &Feed::Popular).await.unwrap();
+        let id = process(&pool);
+        // Cancelled, and out of time.
+        let ctl = now();
+        let cancel = ctl.cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            cancel.cancel();
+        });
+        let start = Instant::now();
+        let e = pool
+            .list(&at, SITE, &search("sleep"), 1, &ctl)
+            .await
+            .unwrap_err();
+        assert!(e.is_cancelled() && start.elapsed() < Duration::from_secs(1));
+        let short = now().timeout(Duration::from_millis(300));
+        let e = pool
+            .list(&at, SITE, &search("sleep"), 1, &short)
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Timeout);
+        assert_eq!(
+            first_title(&pool, &at, &Feed::Popular).await.unwrap(),
+            "Call 2"
+        );
+        assert_eq!(process(&pool), id);
+
+        // Ended from outside, while a request is running: asked again by itself.
+        let ask = tokio::spawn({
+            let (pool, at) = (pool.clone(), at.clone());
+            async move {
+                let short = now().timeout(Duration::from_secs(4));
+                pool.list(&at, SITE, &search("sleep"), 1, &short).await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            Command::new("taskkill")
+                .args(["/F", "/PID", &id.to_string()])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert_eq!(ask.await.unwrap().unwrap_err().kind(), ErrorKind::Timeout);
+        assert_ne!(process(&pool), id);
+        let status = pool.status();
+        assert_eq!(
+            (status.workers[0].restarts, status.workers[0].state),
+            (1, WorkerState::Idle)
+        );
+
+        // It ends itself, twice: reported, and later requests still work.
+        let e = first_title(&pool, &at, &search("exit")).await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Worker);
+        assert_eq!(
+            first_title(&pool, &at, &Feed::Popular).await.unwrap(),
+            "Call 1"
+        );
+        let e = first_title(&pool, &at, &search("memory"))
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Worker, "{e:#}");
+        assert!(pool.status().workers[0].restarts >= 5);
+    });
+    exec.block_on(pool.forget_containers()).unwrap();
+    assert!(exec.shutdown(Duration::from_secs(10)));
+}
+
+#[test]
+#[ignore = "needs the Java runtime in runtime/"]
+fn pages_arrive_as_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let exec = exec();
+    let pool = pool(&exec, dir.path(), Isolation::Container);
+    // The test server is on this computer, out of reach of a container.
+    let at = Artifact {
+        this_computer: true,
+        ..artifact(dir.path(), "fixture.pages")
+    };
+    let server = server();
+    let out = dir.path().join("chapter");
+    std::fs::create_dir(&out).unwrap();
+    exec.block_on(async {
+        let edits = vec![("address".into(), text(&server.address))];
+        pool.preferences(&at, SITE, edits, &now()).await.unwrap();
+        assert_eq!(pool.status().workers[0].isolation, Isolation::LowIntegrity);
+        let chapter = SourceChapter {
+            url: "/chapter".into(),
+            title: "One".into(),
+            ..SourceChapter::default()
+        };
+        let seen = Mutex::new(Vec::new());
+        let note = |a: PageArrival| {
+            if let PageArrival::Page { index, .. } = a {
+                assert!(out.join(format!("{index}.img")).is_file());
+            }
+            seen.lock().unwrap().push(a);
+        };
+        let count = pool
+            .pages(&at, SITE, &chapter, 0, 1, &out, &note, &now())
+            .await
+            .unwrap();
+        assert_eq!(count, 12);
+        assert_eq!(std::fs::read(out.join("0.img")).unwrap(), image(0));
+        let count = pool
+            .pages(&at, SITE, &chapter, 1, 100, &out, &note, &now())
+            .await
+            .unwrap();
+        assert_eq!(count, 12);
+        for n in 0..12 {
+            assert_eq!(
+                std::fs::read(out.join(format!("{n}.img"))).unwrap(),
+                image(n)
+            );
+        }
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 12);
+        let seen = seen.into_inner().unwrap();
+        assert_eq!(seen[0], PageArrival::Count(12));
+        assert_eq!(
+            seen.iter()
+                .filter(|a| matches!(a, PageArrival::Page { .. }))
+                .count(),
+            12
+        );
+        // The list of pages was asked once for both requests.
+        assert!(
+            server
+                .asked
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|p| p.ends_with("?list=1"))
+        );
+
+        let cover = pool
+            .cover(&at, SITE, &format!("{}/image/3", server.address), &now())
+            .await;
+        assert_eq!(cover.unwrap(), image(3));
+        let e = pool
+            .cover(&at, SITE, &format!("{}/status/404", server.address), &now())
+            .await;
+        assert_eq!(e.unwrap_err().kind(), ErrorKind::NotFound);
+        let e = first_title(&pool, &at, &search("status 429"))
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::RateLimited);
+        assert!(retry_after(&e).unwrap() > Duration::from_secs(70), "{e:?}");
+        let e = first_title(&pool, &at, &search("status 403"))
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Challenge);
+        assert!(e.args()[0].1.starts_with(&server.address));
+        let e = first_title(&pool, &at, &search("status 500"))
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Network);
+        // The same address, from a container: Windows does not let it through.
+        pool.retire(&at.package).await;
+        let shut = Artifact {
+            this_computer: false,
+            ..at.clone()
+        };
+        let before = server.asked.lock().unwrap().len();
+        let start = Instant::now();
+        let e = pool
+            .cover(&shut, SITE, &format!("{}/image/3", server.address), &now())
+            .await;
+        let e = e.unwrap_err();
+        println!(
+            "this computer, from a container: {e} after {:?}",
+            start.elapsed()
+        );
+        assert_eq!(e.message_key(), "error-source-this-computer");
+        assert_eq!(server.asked.lock().unwrap().len(), before);
+        assert_eq!(pool.status().workers[0].isolation, Isolation::Container);
+    });
+    exec.block_on(pool.forget_containers()).unwrap();
+    assert!(exec.shutdown(Duration::from_secs(10)));
+}
+
+#[test]
+#[ignore = "needs the Java runtime in runtime/"]
+fn shared_folders_and_altered_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let exec = exec();
+    let mine = pool(&exec, dir.path(), Isolation::LowIntegrity);
+    let theirs = pool(&exec, dir.path(), Isolation::LowIntegrity);
+    let at = artifact(dir.path(), "fixture.shared");
+    exec.block_on(async {
+        assert_eq!(
+            first_title(&mine, &at, &Feed::Popular).await.unwrap(),
+            "Call 1"
+        );
+        // The other window waits until this worker has nothing to do, then gets the folder.
+        let start = Instant::now();
+        assert_eq!(
+            first_title(&theirs, &at, &Feed::Popular).await.unwrap(),
+            "Call 1"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
+        );
+        assert!(mine.status().workers.is_empty());
+        assert_eq!(
+            first_title(&mine, &at, &Feed::Popular).await.unwrap(),
+            "Call 1"
+        );
+
+        // Nobody can change the file of a running extension; a changed one does not start.
+        assert!(std::fs::write(&at.jar, b"other").is_err());
+        mine.retire(&at.package).await;
+        let mut bytes = std::fs::read(&at.jar).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(&at.jar, bytes).unwrap();
+        let e = mine.open(&at, &now()).await.unwrap_err();
+        assert_eq!(
+            (e.kind(), e.message_key()),
+            (ErrorKind::Integrity, "error-extension-altered")
+        );
+        let broken = Artifact {
+            classes: "fixture.Missing".into(),
+            ..artifact(dir.path(), "fixture.shared")
+        };
+        assert_eq!(
+            mine.open(&broken, &now()).await.unwrap_err().kind(),
+            ErrorKind::Load
+        );
+    });
+    assert!(exec.shutdown(Duration::from_secs(10)));
+}
+
+#[test]
+#[ignore = "needs the Java runtime in runtime/"]
+fn room_for_few_processes() {
+    let dir = tempfile::tempdir().unwrap();
+    let exec = exec();
+    let pool = pool(&exec, dir.path(), Isolation::Container);
+    let mut limits = limits(Isolation::Container);
+    limits.workers = 2;
+    pool.configure(limits);
+    let all: Vec<_> = (0..4)
+        .map(|n| artifact(dir.path(), &format!("fixture.room{n}")))
+        .collect();
+    exec.block_on(async {
+        for at in &all {
+            first_title(&pool, at, &Feed::Popular).await.unwrap();
+            assert!(
+                pool.status()
+                    .workers
+                    .iter()
+                    .filter(|w| w.process.is_some())
+                    .count()
+                    <= 2
+            );
+        }
+        // The two used last are still there.
+        assert_eq!(
+            first_title(&pool, &all[3], &Feed::Popular).await.unwrap(),
+            "Call 2"
+        );
+        assert_eq!(
+            first_title(&pool, &all[2], &Feed::Popular).await.unwrap(),
+            "Call 2"
+        );
+        // Both busy: a background request waits, the page on screen does not.
+        let busy: Vec<_> = all[2..]
+            .iter()
+            .cloned()
+            .map(|at| {
+                let pool = pool.clone();
+                tokio::spawn(async move {
+                    let short = now().timeout(Duration::from_secs(3));
+                    pool.list(&at, SITE, &search("sleep"), 1, &short).await
+                })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let start = Instant::now();
+        first_title(&pool, &all[0], &Feed::Popular).await.unwrap();
+        assert!(start.elapsed() < Duration::from_millis(2500));
+        let later = sumiya_core::Ctl::new(Priority::Background);
+        let asleep = pool.list(&all[1], SITE, &Feed::Popular, 1, &later).await;
+        assert!(asleep.is_ok());
+        for task in busy {
+            assert_eq!(task.await.unwrap().unwrap_err().kind(), ErrorKind::Timeout);
+        }
+        limits.idle = Duration::from_millis(100);
+        pool.configure(limits);
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(pool.status().workers.is_empty());
+    });
+    exec.block_on(pool.forget_containers()).unwrap();
+    assert!(exec.shutdown(Duration::from_secs(10)));
+    assert!(Path::new(dir.path()).exists());
+}
+
+/// Stop all threads of a process without ending it.
+fn freeze(id: u32) {
+    let script = format!(
+        "Add-Type -Namespace W -Name N -MemberDefinition '[DllImport(\"ntdll.dll\")] public static extern int NtSuspendProcess(System.IntPtr p);'; [W.N]::NtSuspendProcess((Get-Process -Id {id}).Handle)"
+    );
+    let done = Command::new("powershell")
+        .args(["-NoProfile", "-Command", &script])
+        .output()
+        .unwrap();
+    assert!(
+        done.status.success(),
+        "{}",
+        String::from_utf8_lossy(&done.stderr)
+    );
+}
+
+#[test]
+#[ignore = "needs the Java runtime in runtime/, takes 45 seconds"]
+fn a_frozen_process_is_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let exec = exec();
+    let pool = pool(&exec, dir.path(), Isolation::Container);
+    let at = artifact(dir.path(), "fixture.frozen");
+    exec.block_on(async {
+        first_title(&pool, &at, &Feed::Popular).await.unwrap();
+        let id = process(&pool);
+        freeze(id);
+        let start = Instant::now();
+        let long = now().timeout(Duration::from_secs(90));
+        let page = pool
+            .list(&at, SITE, &Feed::Popular, 1, &long)
+            .await
+            .unwrap();
+        println!("answered by another process after {:?}", start.elapsed());
+        assert_eq!(page.items[0].title, "Call 1");
+        assert_ne!(process(&pool), id);
+        assert!(start.elapsed() < Duration::from_secs(45));
+    });
+    exec.block_on(pool.forget_containers()).unwrap();
+    assert!(exec.shutdown(Duration::from_secs(10)));
+}

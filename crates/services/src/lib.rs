@@ -1,0 +1,416 @@
+//! The application without a window: every service wired together. The interface and the
+//! command line both stand on this and on nothing below it.
+#![forbid(unsafe_code)]
+
+mod account;
+mod bulk;
+mod chapters;
+mod conditions;
+mod covers;
+mod data;
+mod enhance;
+pub mod feed;
+pub mod lists;
+mod local;
+pub mod online;
+mod palette;
+mod pictures;
+mod presets;
+pub mod reading;
+mod report;
+mod space;
+pub mod statistics;
+mod status;
+mod tasks;
+#[cfg(test)]
+mod testing;
+pub mod text;
+mod trackers;
+mod updates;
+mod upkeep;
+mod version;
+
+pub use bulk::{Change, Undo};
+pub use chapters::{OpenChapter, scopes};
+pub use conditions::Conditions;
+pub use enhance::Enlarged;
+pub use local::FolderScan;
+pub use palette::{edge_color, tint};
+pub use pictures::{Backdrop, backdrop};
+pub use report::LogLine;
+pub use space::{CacheKind, CacheUse, Damaged, Finished, SavedCheck};
+pub use status::Status;
+pub use sumiya_components::{PartState, PartStatus};
+pub use sumiya_database::Health;
+pub use sumiya_library::Opened;
+pub use sumiya_sync::{
+    AutomaticBackup, BackupContents, BackupOptions, Choice, LogEntry, MihonContents, Profile, Rule,
+    SyncStatus,
+};
+pub use tasks::{Task, TaskKind};
+pub use trackers::Unsent;
+pub use version::{RELEASES, Update, installation, swap_pending};
+
+use chapters::Pages;
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex, PoisonError, RwLock},
+    time::Duration,
+};
+use sumiya_cache::{Budgets, DiskCache, MachineMemory};
+use sumiya_core::{
+    Context, Ctl, ErrorKind, Event, MangaSummary, Paths, Priority, Result, Settings, SourceGateway,
+};
+use sumiya_database::Database;
+use sumiya_downloads::Downloads;
+use sumiya_exec::{Exec, ExecConfig};
+use sumiya_inference::Engine;
+use sumiya_library::Library;
+use sumiya_reader::Shelf;
+use sumiya_sync::{Backups, Profiles, SyncService};
+use sumiya_tracking::{Presence, Tracking};
+
+#[derive(Clone)]
+pub struct App(Arc<Inner>);
+
+type SharedSettings = Arc<RwLock<Arc<Settings>>>;
+
+struct Inner {
+    exec: Exec,
+    db: Database,
+    paths: Paths,
+    settings: SharedSettings,
+    /// Settings reach the disk in the order they were changed.
+    saving: Mutex<()>,
+    library: Library,
+    downloads: Downloads,
+    tracking: Tracking,
+    presence: Presence,
+    gateway: Arc<dyn SourceGateway>,
+    online: online::Online,
+    gpu: Option<enhance::Gpu>,
+    text: Arc<text::TextState>,
+    backups: Backups,
+    sync: SyncService,
+    profiles: Profiles,
+    updates: version::Updates,
+    pages: Pages,
+    covers: DiskCache,
+    /// Pages made better on the graphics card.
+    results: DiskCache,
+    status: Mutex<Status>,
+    /// The list of followed folders changed.
+    folders: tokio::sync::Notify,
+    scanning: local::Turn,
+    conditions: Mutex<Conditions>,
+    /// Settings or conditions changed: jobs that wait look again.
+    changed: tokio::sync::Notify,
+    /// Stops the library update that is running.
+    updating: Mutex<Option<sumiya_core::CancellationToken>>,
+    tasks: tasks::Tasks,
+}
+
+/// What a worker process does: the application starts itself again with `--jvm` first.
+pub fn jvm_worker() -> Result<()> {
+    sumiya_jvm::worker_main()
+}
+/// The window of a manual check of a site, started the same way with `--webview`. Needs
+/// the main thread.
+pub fn webview_worker() -> Result<()> {
+    sumiya_extensions::webview::run()
+}
+
+/// Decode a picture that comes with the application.
+pub fn decode_picture(bytes: &[u8]) -> Result<sumiya_core::Picture> {
+    sumiya_reader::decode(bytes, &sumiya_reader::DecodeOptions::default())
+}
+
+/// The files of the profile in use below a folder of data.
+pub fn profile(base: PathBuf) -> Result<Paths> {
+    let profiles = Profiles::new(&base);
+    profiles.paths(&profiles.current()?)
+}
+/// Where the profile is. `MANGA_DATA` wins, then a `portable.flag` beside the
+/// executable, then the folder of the Windows account.
+pub fn locate() -> Result<PathBuf> {
+    if let Some(chosen) = std::env::var_os("MANGA_DATA") {
+        return Ok(std::path::absolute(chosen)?);
+    }
+    let flag = std::env::current_exe()?.with_file_name("portable.flag");
+    if flag.is_file() {
+        return Ok(flag.with_file_name("data"));
+    }
+    let local = std::env::var_os("LOCALAPPDATA").or_kind(ErrorKind::NotFound, "LOCALAPPDATA")?;
+    Ok(PathBuf::from(local).join("MangaReader"))
+}
+
+fn machine_memory() -> MachineMemory {
+    sumiya_platform::memory().unwrap_or_default()
+}
+
+fn read(settings: &SharedSettings) -> Arc<Settings> {
+    settings
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+impl App {
+    /// Everything, with the work that goes on in the background.
+    pub fn open(paths: Paths) -> Result<Self> {
+        let app = Self::open_quietly(paths)?;
+        app.watch_status();
+        app.watch_conditions();
+        app.watch_folders();
+        app.follow_reading();
+        app.follow_changes();
+        app.tracking().start();
+        app.downloads().start();
+        app.start_upkeep();
+        app.start_online();
+        app.start_enhancement();
+        app.text().start();
+        app.backups().start();
+        app.sync().start();
+        Ok(app)
+    }
+    /// Only what is asked for happens. For the command line.
+    pub fn open_quietly(paths: Paths) -> Result<Self> {
+        let db = Database::open(&paths.database())?;
+        let settings = Arc::new(db.settings()?);
+        sumiya_i18n::set_language(&settings.language);
+        let budgets = Budgets::new(&settings.cache, machine_memory());
+        let settings: SharedSettings = Arc::new(RwLock::new(settings));
+        let exec = Exec::new(ExecConfig::default())?;
+        let library = Library::new(db.clone(), exec.clone(), paths.clone());
+        let online = online::Online::open(&exec, &db, &paths, &library)?;
+        let gateway = online.gateway();
+        let source = settings.clone();
+        let current: Arc<dyn Fn() -> Arc<Settings> + Send + Sync> = Arc::new(move || read(&source));
+        let chosen = read(&settings)
+            .cache
+            .folder
+            .as_ref()
+            .map(|f| f.join("Sumiya"));
+        let results = DiskCache::new(
+            db.clone(),
+            "results",
+            chosen.unwrap_or_else(|| paths.upscaled()),
+            "png",
+            budgets.results,
+        );
+        // Without a card everything else works all the same.
+        let engine = Engine::new(exec.clone(), db.clone(), &paths, enhance::runtime(None));
+        let engine = engine
+            .inspect_err(|e| tracing::warn!("no graphics card for networks: {e:#}"))
+            .ok();
+        let locate = {
+            let components = online.components().clone();
+            Arc::new(move |id: &str| components.location(id))
+        };
+        let ai = sumiya_ai::Ai::new(
+            exec.clone(),
+            db.clone(),
+            &paths,
+            engine.clone(),
+            current.clone(),
+            locate,
+        );
+        Ok(Self(Arc::new(Inner {
+            library,
+            gpu: engine.map(|e| enhance::Gpu::new(e, results.clone(), Vec::new())),
+            results,
+            text: Arc::new(text::TextState::new(ai)),
+            backups: Backups::new(exec.clone(), db.clone(), paths.clone(), current.clone()),
+            sync: SyncService::new(
+                exec.clone(),
+                db.clone(),
+                Arc::new(sumiya_platform::Vault),
+                current.clone(),
+            ),
+            profiles: Profiles::new(paths.base()),
+            updates: version::Updates::default(),
+            downloads: Downloads::new(
+                exec.clone(),
+                db.clone(),
+                paths.clone(),
+                gateway.clone(),
+                current.clone(),
+            ),
+            tracking: Tracking::new(
+                exec.clone(),
+                db.clone(),
+                Arc::new(sumiya_platform::Vault),
+                current.clone(),
+            )?,
+            presence: Presence::start(&exec, current),
+            gateway,
+            online,
+            pages: Pages::new(Shelf::new(Some(db.clone()), 6)),
+            covers: DiskCache::new(db.clone(), "covers", paths.covers(), "img", budgets.covers),
+            status: Mutex::default(),
+            folders: tokio::sync::Notify::new(),
+            scanning: local::Turn::default(),
+            conditions: Mutex::default(),
+            changed: tokio::sync::Notify::new(),
+            updating: Mutex::default(),
+            tasks: tasks::Tasks::default(),
+            exec,
+            db,
+            paths,
+            settings,
+            saving: Mutex::new(()),
+        })))
+    }
+
+    pub fn exec(&self) -> &Exec {
+        &self.0.exec
+    }
+    pub fn database(&self) -> &Database {
+        &self.0.db
+    }
+    pub fn paths(&self) -> &Paths {
+        &self.0.paths
+    }
+    pub fn library(&self) -> &Library {
+        &self.0.library
+    }
+    pub fn downloads(&self) -> &Downloads {
+        &self.0.downloads
+    }
+    pub(crate) fn tasks_now(&self) -> &tasks::Tasks {
+        &self.0.tasks
+    }
+    pub fn gateway(&self) -> &Arc<dyn SourceGateway> {
+        &self.0.gateway
+    }
+
+    /// Ask the library something, on a thread that may wait for the disk.
+    pub async fn query<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Library) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        self.query_with(&Ctl::new(Priority::Visible), f).await
+    }
+    pub async fn query_with<T: Send + 'static>(
+        &self,
+        ctl: &Ctl,
+        f: impl FnOnce(&Library) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let library = self.0.library.clone();
+        self.0.exec.disk(ctl, move || f(&library)).await
+    }
+
+    pub fn settings(&self) -> Arc<Settings> {
+        read(&self.0.settings)
+    }
+    /// Change the settings. They apply at once and are saved in the background.
+    pub fn change_settings(&self, edit: impl FnOnce(&mut Settings)) {
+        let (before, after) = {
+            let mut guard = self
+                .0
+                .settings
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut next = Settings::clone(&guard);
+            edit(&mut next);
+            let next = next.checked();
+            if next == **guard {
+                return;
+            }
+            if next.language != guard.language {
+                sumiya_i18n::set_language(&next.language);
+            }
+            let before = std::mem::replace(&mut *guard, Arc::new(next));
+            (before, guard.clone())
+        };
+        self.extensions().configure(&after);
+        self.folders_follow(&before, &after);
+        self.conditions_changed();
+        let app = self.clone();
+        self.0.exec.vital(async move {
+            let saved = tokio_blocking(move || {
+                let _turn = app.0.saving.lock().unwrap_or_else(PoisonError::into_inner);
+                // Read inside the turn: the last writer always writes the latest value.
+                app.0.db.save_settings(&app.settings())
+            })
+            .await;
+            if let Err(e) = saved {
+                tracing::error!("saving settings: {e:#}");
+            }
+        });
+        self.0.exec.emit(Event::Settings);
+    }
+    /// Change the settings for this run only.
+    pub fn change_settings_here(&self, edit: impl FnOnce(&mut Settings)) {
+        let mut guard = self
+            .0
+            .settings
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut next = Settings::clone(&guard);
+        edit(&mut next);
+        *guard = Arc::new(next.checked());
+    }
+
+    /// The settings in the database changed under us: a backup, or another computer.
+    pub(crate) async fn reload_settings(&self) -> Result<()> {
+        let db = self.0.db.clone();
+        let fresh = self
+            .0
+            .exec
+            .disk(&Ctl::new(Priority::Visible), move || db.settings())
+            .await?;
+        self.change_settings(|s| *s = fresh);
+        Ok(())
+    }
+
+    /// Room for each cache, from the settings and from this machine.
+    pub fn budgets(&self) -> Budgets {
+        Budgets::new(&self.settings().cache, machine_memory())
+    }
+    pub(crate) async fn extension_updates(&self) -> Result<u32> {
+        let extensions = self.extensions().clone();
+        self.0
+            .exec
+            .disk(&Ctl::new(Priority::Background), move || {
+                extensions.updates()
+            })
+            .await
+    }
+    /// Titles for the palette: what was read last, or what matches the text.
+    pub async fn quick_titles(&self, text: String, limit: usize) -> Result<Vec<MangaSummary>> {
+        self.query(move |library| {
+            if text.is_empty() {
+                let recent = library.continue_reading(limit)?;
+                return Ok(recent.into_iter().map(|(title, _)| title).collect());
+            }
+            let found = library.search(&text, limit)?;
+            Ok(found.titles.into_iter().map(|hit| hit.title).collect())
+        })
+        .await
+    }
+    /// Close everything in order. Returns whether nothing had to be cut short.
+    pub fn shutdown(&self) -> bool {
+        self.library().end_session();
+        if let Err(e) = self.library().flush_progress() {
+            tracing::error!("saving the last position: {e:#}");
+        }
+        self.clear_on_exit();
+        self.0.exec.shutdown(Duration::from_secs(8))
+    }
+    /// After [`shutdown`](Self::shutdown): the graphics card is let go of. Compiling a
+    /// network takes half a minute at worst, and the result is worth keeping.
+    pub fn leave_card(&self) -> bool {
+        let card = self.0.gpu.as_ref();
+        card.is_none_or(|g| g.engine.close(Duration::from_secs(40)))
+    }
+}
+
+async fn tokio_blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .or_kind(ErrorKind::Internal, "background task")?
+}

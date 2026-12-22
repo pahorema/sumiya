@@ -1,0 +1,560 @@
+//! The page of a title: what it is, how far one is, and its chapters.
+mod aside;
+pub mod chapters;
+pub mod edit;
+mod head;
+mod list;
+pub mod migrate;
+
+use super::{
+    Ctx,
+    library::{plan::Selection, trouble},
+};
+use crate::{
+    Reading, Route, Ui,
+    kit::*,
+    state::{At, Screen},
+};
+use chapters::{Look, Row};
+use rune::{Image, Key, KeyEvent, TextEdit};
+use std::{
+    cell::Cell,
+    collections::HashMap,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+use sumiya_core::{
+    Chapter, ChapterId, Ctl, DownloadState, Error, ErrorKind, Event, MangaId, MangaSummary,
+    Priority, text::fold,
+};
+use sumiya_i18n::{t, t_args};
+use sumiya_services::{Backdrop, lists::TitlePage};
+
+/// The widest the page gets before it is centred.
+const MAX: f32 = 1720.;
+const SCROLL: &str = "title-scroll";
+/// Height of the controls that stay above the chapters.
+const TOOLS: f32 = 54.;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Job {
+    state: DownloadState,
+    completed: u32,
+    pages: Option<u32>,
+}
+
+pub struct TitleScreen {
+    ctx: Ctx,
+    id: MangaId,
+    /// What the shelf knew, until the page itself has arrived.
+    seed: Option<MangaSummary>,
+    page: Option<Rc<TitlePage>>,
+    failed: Option<Error>,
+    asked: u64,
+    stale: bool,
+    refreshing: bool,
+    look: Look,
+    search: TextEdit,
+    rows: Rc<Vec<Row>>,
+    groups: Vec<String>,
+    version: u64,
+    selection: Selection<ChapterId>,
+    jobs: HashMap<ChapterId, Job>,
+    /// The wash behind the head, and what it was made for.
+    backdrop: Option<((i64, Backdrop), Image)>,
+    painting: Option<(i64, Backdrop)>,
+    /// The whole synopsis is shown.
+    told: bool,
+    /// On narrow windows: the facts instead of the chapters.
+    details: bool,
+    notes: TextEdit,
+    /// When the note was last touched, until it is saved.
+    noted: Option<Instant>,
+    place: Place,
+    /// Height of the head, above the chapters.
+    above: Rc<Cell<f32>>,
+}
+
+impl TitleScreen {
+    pub fn new(ui: &mut Ui, ctx: Ctx, id: MangaId) -> Self {
+        let seed = ui.opening.clone().filter(|m| m.id == id);
+        ui.use_tint(seed.as_ref().and_then(|m| m.tint));
+        let mut screen = Self {
+            ctx,
+            id,
+            seed,
+            page: None,
+            failed: None,
+            asked: 0,
+            stale: false,
+            refreshing: false,
+            look: Look::default(),
+            search: TextEdit::new(""),
+            rows: Rc::default(),
+            groups: Vec::new(),
+            version: 0,
+            selection: Selection::default(),
+            jobs: HashMap::new(),
+            backdrop: None,
+            painting: None,
+            told: false,
+            details: false,
+            notes: TextEdit::new(""),
+            noted: None,
+            place: Place::default(),
+            above: Rc::default(),
+        };
+        screen.load(ui);
+        screen.load_jobs(ui);
+        screen
+    }
+
+    fn load(&mut self, ui: &mut Ui) {
+        self.stale = false;
+        self.asked += 1;
+        let (asked, id, page) = (self.asked, self.id, self.ctx.page);
+        let app = ui.app.clone();
+        ui.work(
+            &self.ctx.scope,
+            async move { app.title_page(id).await },
+            move |ui, result, _| {
+                ui.with_page::<Self, _>(page, |s, ui| {
+                    if s.asked != asked {
+                        return;
+                    }
+                    match result {
+                        Ok(found) => s.arrived(ui, found),
+                        Err(e) => s.failed = Some(e),
+                    }
+                });
+            },
+        );
+    }
+    fn arrived(&mut self, ui: &mut Ui, found: TitlePage) {
+        let first = self.page.is_none();
+        self.failed = None;
+        if ui.page().key == self.ctx.page {
+            ui.use_tint(found.title.tint);
+        }
+        if self.noted.is_none() {
+            self.notes = TextEdit::new(&found.details.manga.notes);
+        }
+        self.groups = chapters::groups(&found.details.chapters);
+        self.look.hidden.clone_from(&found.hidden_groups);
+        self.seed = Some(found.title.clone());
+        // Opened from a list of a source: nobody has asked for its chapters yet.
+        let bare = first
+            && found.details.manga.refreshed.is_none()
+            && !found.details.manga.source.is_local();
+        self.page = Some(Rc::new(found));
+        self.arrange();
+        if bare {
+            self.refresh(ui, false);
+        }
+    }
+    fn load_jobs(&mut self, ui: &mut Ui) {
+        let app = ui.app.clone();
+        let (id, page) = (self.id, self.ctx.page);
+        ui.work(
+            &self.ctx.scope,
+            async move { app.downloads().list().await },
+            move |ui, list, _| {
+                ui.with_page::<Self, _>(page, |s, _| {
+                    let Ok(list) = list else { return };
+                    s.jobs = list
+                        .into_iter()
+                        .filter(|d| d.manga == id && d.state != DownloadState::Done)
+                        .map(|d| {
+                            (
+                                d.chapter,
+                                Job {
+                                    state: d.state,
+                                    completed: d.completed,
+                                    pages: d.pages,
+                                },
+                            )
+                        })
+                        .collect();
+                });
+            },
+        );
+    }
+    /// Ask the source what is new. `loud` says what came of it.
+    fn refresh(&mut self, ui: &mut Ui, loud: bool) {
+        if self.refreshing {
+            return;
+        }
+        self.refreshing = true;
+        let app = ui.app.clone();
+        let (id, page) = (self.id, self.ctx.page);
+        let ctl = Ctl::new(Priority::Visible).cancel_with(self.ctx.scope.clone());
+        ui.work(
+            &self.ctx.scope,
+            async move { app.refresh_title(id, &ctl).await },
+            move |ui, result, _| {
+                ui.with_page::<Self, _>(page, |s, ui| {
+                    s.refreshing = false;
+                    match result {
+                        Ok(change) => {
+                            s.load(ui);
+                            if loud {
+                                let count = change.new.len().to_string();
+                                ui.overlays().toast(
+                                    sumiya_core::NoticeLevel::Success,
+                                    t_args("library-updated", &[("count", &count)]),
+                                );
+                            }
+                        }
+                        // Nobody asked, and what is known already is here to be read.
+                        Err(e) if !loud && !s.chapters().is_empty() => {
+                            tracing::info!("not refreshed: {e:#}")
+                        }
+                        Err(e) => ui.report(&e),
+                    }
+                });
+            },
+        );
+    }
+
+    fn arrange(&mut self) {
+        let Some(page) = &self.page else { return };
+        self.look.text.clone_from(&self.search.text);
+        let list = &page.details.chapters;
+        self.rows = Rc::new(chapters::arrange(list, &self.look));
+        self.version += 1;
+        let known: std::collections::HashSet<ChapterId> = list.iter().map(|c| c.id).collect();
+        self.selection.retain(|id| known.contains(&id));
+    }
+    fn chapters(&self) -> &[Chapter] {
+        self.page.as_deref().map_or(&[], |p| &p.details.chapters)
+    }
+    fn chapter(&self, id: ChapterId) -> Option<&Chapter> {
+        self.chapters().iter().find(|c| c.id == id)
+    }
+    /// Chapters as they are listed now.
+    fn listed(&self) -> Vec<ChapterId> {
+        let list = self.chapters();
+        self.rows
+            .iter()
+            .filter_map(|r| {
+                if let Row::Chapter(i) = r {
+                    Some(list[*i].id)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+    fn chosen(&self) -> Vec<ChapterId> {
+        self.selection.list(self.listed())
+    }
+
+    fn save_notes(&mut self, ui: &mut Ui) {
+        if self.noted.take().is_none() {
+            return;
+        }
+        let (id, text, app) = (self.id, self.notes.text.clone(), ui.app.clone());
+        ui.act(
+            async move { app.query(move |library| library.set_notes(id, &text)).await },
+            |_, (), _| {},
+        );
+    }
+
+    /// Have the wash painted for the size and the colours there are now.
+    fn paint(&mut self, ui: &mut Ui) {
+        let Some(m) = &self.seed else { return };
+        let f = frame();
+        let c = p();
+        // Half the pixels are more than enough for something without edges.
+        let wide = ((room() * f.scale / 2.) as u32).div_ceil(160).clamp(2, 10) * 160;
+        let look = Backdrop {
+            width: wide,
+            height: 260,
+            ground: hex(c.bg),
+            ink: hex(c.ink2),
+        };
+        let key = (m.cover_revision, look);
+        if self.painting == Some(key) || self.backdrop.as_ref().is_some_and(|(k, _)| *k == key) {
+            return;
+        }
+        // Made for another theme it would swallow the text.
+        if self
+            .backdrop
+            .as_ref()
+            .is_some_and(|((_, old), _)| old.ground != look.ground)
+        {
+            self.backdrop = None;
+        }
+        self.painting = Some(key);
+        let app = ui.app.clone();
+        let (id, page) = (self.id, self.ctx.page);
+        let ctl = Ctl::new(Priority::Visible).cancel_with(self.ctx.scope.clone());
+        ui.work(
+            &self.ctx.scope,
+            async move { app.backdrop(id, look, &ctl).await },
+            move |ui, result, _| {
+                let image = result.ok().map(|picture| ui.covers.image(picture));
+                ui.with_page::<Self, _>(page, |s, _| {
+                    // Without a cover the page is simply plain; asking again changes nothing.
+                    if let Some(image) = image.filter(|_| s.painting == Some(key)) {
+                        s.backdrop = Some((key, image));
+                    }
+                });
+            },
+        );
+    }
+}
+
+/// A theme colour as the services want it.
+pub fn hex(c: Color) -> u32 {
+    [c.r, c.g, c.b].iter().fold(0, |out, v| {
+        let v = v.clamp(0., 1.);
+        let s = if v <= 0.003_130_8 {
+            v * 12.92
+        } else {
+            1.055 * v.powf(1. / 2.4) - 0.055
+        };
+        out << 8 | (s * 255.).round() as u32
+    })
+}
+/// What a chapter is called.
+pub fn name_of(c: &Chapter) -> String {
+    let title = c.title.trim();
+    if !title.is_empty() {
+        return title.to_owned();
+    }
+    match (c.volume, c.number) {
+        (Some(v), Some(_)) => t_args(
+            "chapter-volume-number",
+            &[
+                ("volume", &chapters::figure(Some(v))),
+                ("number", &chapters::figure(c.number)),
+            ],
+        ),
+        (None, Some(_)) => t_args("chapter-number", &[("number", &chapters::figure(c.number))]),
+        (Some(v), None) => t_args("chapter-volume", &[("volume", &chapters::figure(Some(v)))]),
+        (None, None) => t("chapter").into_owned(),
+    }
+}
+/// Open a menu right under a control, however it was pressed.
+fn under(tx: &mut Tx, key: &str, items: Vec<crate::overlay::Item>) {
+    tx.read_layout(
+        key.to_owned(),
+        move |ui: &mut Ui, at: Option<[f32; 4]>, _: &mut Tx| {
+            let [x, y, _, h] = at.unwrap_or([0.; 4]);
+            ui.overlays().context_menu(x, y + h + 4., items);
+        },
+    );
+}
+/// Show other chapters, or the same in another order. The controls stay where they are:
+/// the viewport would rather follow the chapter it had at the top.
+fn rearrange(ui: &mut Ui, f: impl FnOnce(&mut TitleScreen) + Send + 'static) {
+    ui.desk().put(move |ui, tx| {
+        screen(ui, |s, _| {
+            f(s);
+            s.arrange();
+            tx.scroll_to_instant(SCROLL, 0., s.place.offset().min(s.above.get()));
+        });
+    });
+}
+fn screen(ui: &mut Ui, f: impl FnOnce(&mut TitleScreen, &mut Ui)) {
+    ui.with::<TitleScreen, _>(f);
+}
+fn read(ui: &mut Ui, chapter: ChapterId, at: At) {
+    ui.go(Route::Read(Reading { chapter, at }));
+}
+
+impl Screen for TitleScreen {
+    fn title(&self, _: &Ui) -> String {
+        self.seed
+            .as_ref()
+            .map_or_else(|| t("title").into_owned(), |m| m.title.clone())
+    }
+
+    fn view(&self, ui: &Ui, _: &mut Cx<Ui>) -> El {
+        let g = gutter(MAX);
+        if let Some(e) = &self.failed {
+            let gone = e.kind() == ErrorKind::NotFound;
+            return col()
+                .w_full()
+                .h_full()
+                .pt(24.)
+                .pb(24.)
+                .child(trouble(e, g, move |ui, _| {
+                    if gone {
+                        ui.replace(Route::Library);
+                    } else {
+                        screen(ui, |s, ui| {
+                            s.failed = None;
+                            s.load(ui);
+                        });
+                    }
+                }));
+        }
+        let width = room() - 2. * g;
+        let split = width >= 960.;
+        let above = self.above.clone();
+        let head = self
+            .head(ui, width, g)
+            .on_layout(move |_: &mut Ui, at| above.set(at[3]));
+        let mut content = col().w_full().child(head);
+        let side = if width >= 1400. { 340. } else { 300. };
+        let list = || self.list(ui, if split { width - side - 44. } else { width });
+        let below = row()
+            .w_full()
+            .px(g)
+            .gap(44.)
+            .items_start()
+            .pb(if self.selection.is_active() {
+                100.
+            } else {
+                48.
+            });
+        content = content.child(if split {
+            below.child(list().grow(1.).shrink().min_w(0.)).child(
+                scrolling(
+                    col()
+                        .key("aside")
+                        .w(side)
+                        .max_h(frame().h - crate::theme::BAR)
+                        .scroll(rune::ScrollSpec::default())
+                        .child(self.aside(ui, side)),
+                )
+                .w(side)
+                .sticky_top(0.),
+            )
+        } else if self.details {
+            below.child(
+                col()
+                    .grow(1.)
+                    .shrink()
+                    .min_w(0.)
+                    .child(self.tabs())
+                    .child(self.aside(ui, width)),
+            )
+        } else {
+            below.child(list().grow(1.).shrink().min_w(0.))
+        });
+        let mut page = el()
+            .w_full()
+            .h_full()
+            .child(
+                col()
+                    .w_full()
+                    .h_full()
+                    .child(scroller_at(SCROLL, &self.place, content)),
+            );
+        if self.refreshing {
+            page = page.child(working(room(), 0.));
+        }
+        if self.selection.is_active() {
+            page = page.child(self.bulk());
+        }
+        page
+    }
+
+    fn event(&mut self, ui: &mut Ui, event: &Event) {
+        match event {
+            Event::Library | Event::Categories | Event::Collections => self.stale = true,
+            Event::Manga(ids) if ids.contains(&self.id) => self.stale = true,
+            Event::Chapters(id, _) | Event::Tracking(id) if *id == self.id => self.stale = true,
+            Event::Queue => self.load_jobs(ui),
+            Event::Download(d) if d.manga == self.id => {
+                if d.state == DownloadState::Done {
+                    self.jobs.remove(&d.chapter);
+                    self.stale = true;
+                } else {
+                    self.jobs.insert(
+                        d.chapter,
+                        Job {
+                            state: d.state,
+                            completed: d.completed,
+                            pages: d.pages,
+                        },
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn key(&mut self, ui: &mut Ui, e: &KeyEvent, tx: &mut Tx) -> bool {
+        let find = matches!(e.key, Key::Command('f')) && !e.mods.shift;
+        if find || (!tx.text_focused() && matches!(&e.key, Key::Text(s) if s == "/")) {
+            self.details = false;
+            tx.focus_when_shown("chapter-search", true);
+            return true;
+        }
+        if tx.text_focused() {
+            let here = tx.focused().is_some_and(|k| k.ends_with("chapter-search"));
+            if e.key == Key::Escape {
+                if here && !self.search.text.is_empty() {
+                    self.search = TextEdit::new("");
+                    self.arrange();
+                } else {
+                    tx.blur();
+                }
+                return true;
+            }
+            return false;
+        }
+        match e.key {
+            Key::Escape if self.selection.is_active() => self.selection.clear(),
+            Key::Command('a') => self.selection.all(self.listed()),
+            Key::Function(5) => self.refresh(ui, true),
+            Key::Function(2) => edit::open(ui, vec![self.id]),
+            _ => return self.list_keys(ui, e, tx),
+        }
+        true
+    }
+
+    fn tick(&mut self, ui: &mut Ui, tx: &mut Tx) -> bool {
+        if self.stale {
+            self.load(ui);
+        }
+        self.paint(ui);
+        if let Some(at) = self.noted {
+            const REST: Duration = Duration::from_millis(900);
+            if at.elapsed() >= REST {
+                self.save_notes(ui);
+            } else {
+                tx.wake_after(REST - at.elapsed());
+            }
+        }
+        false
+    }
+    fn shown(&mut self, ui: &mut Ui) {
+        ui.use_tint(self.seed.as_ref().and_then(|m| m.tint));
+        if let Some(m) = &self.seed {
+            ui.opening = Some(m.clone());
+        }
+        self.stale = true;
+        self.load_jobs(ui);
+    }
+    fn hidden(&mut self, ui: &mut Ui) {
+        self.save_notes(ui);
+    }
+}
+
+impl TitleScreen {
+    /// Its row in the list, unless the filters hide it.
+    fn place_of(&self, id: ChapterId) -> Option<usize> {
+        let list = self.chapters();
+        self.rows
+            .iter()
+            .position(|r| matches!(r, Row::Chapter(i) if list[*i].id == id))
+    }
+    /// Every other name of the title, without repeating it.
+    fn other_names(&self) -> Vec<String> {
+        let Some(page) = &self.page else {
+            return Vec::new();
+        };
+        let own = fold(&page.title.title);
+        page.details
+            .aliases
+            .iter()
+            .map(|a| a.title.clone())
+            .filter(|a| fold(a) != own)
+            .collect()
+    }
+}
