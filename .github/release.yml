@@ -1,0 +1,12 @@
+changelog:
+  exclude:
+    labels: [dependencies, ci]
+  categories:
+    - title: New
+      labels: [enhancement]
+    - title: Fixed
+      labels: [bug]
+    - title: Faster
+      labels: [performance]
+    - title: Everything else
+      labels: ["*"]

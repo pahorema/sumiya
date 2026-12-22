@@ -1,0 +1,963 @@
+//! Synchronisation between computers through a place they all reach.
+//!
+//! Every device writes only files of its own: a head that lists them, one file with
+//! everything it knows, and small files with what changed since. Nobody waits for
+//! anybody, two devices can never spoil each other's files, and a folder that some
+//! program copies around in any order works as well as a server: a file that has not
+//! arrived yet is simply looked for again next time.
+use crate::{
+    crypt::{Key, Lock, random_name},
+    engine::{Engine, LogEntry, Touched, last_serial, log, look, waiting},
+    record::{Kind, Record, Section},
+    remote::{DavLogin, Entry, Expect, Folder, MAX_FILE, Remote, Target, WebDav},
+    tables::reads,
+};
+use flate2::{Compression, read::GzDecoder, write::GzEncoder};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::{
+    collections::BTreeSet,
+    io::{BufRead, BufReader, Read, Write},
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
+use sumiya_core::{
+    BackupSettings, CancellationToken, Context, Ctl, Error, ErrorKind, Event, Priority, Result,
+    SecretStore, Settings, Timestamp, digest, ensure,
+};
+use sumiya_database::{Database, Secrets, params, rusqlite};
+use sumiya_exec::Exec;
+use tokio::sync::Notify;
+
+/// Gives the settings in force right now.
+pub type SettingsSource = Arc<dyn Fn() -> Arc<Settings> + Send + Sync>;
+
+const FORMAT: &str = "format.json";
+const VERSION: u32 = 1;
+const STATE: &str = "sync/state";
+/// After this many small files one large one replaces them.
+const MAX_CHANGES: usize = 20;
+/// Records handled in one go, so that nobody waits long for the database.
+const GROUP: usize = 500;
+/// Limits on what other devices may send.
+const MAX_LINE: u64 = 16 << 20;
+const MAX_PLAIN: u64 = 2 << 30;
+const MAX_RECORDS: usize = 5_000_000;
+/// Everything is compared again this often, whatever the dates say.
+const THOROUGH: i64 = 86_400_000;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Format {
+    format: String,
+    version: u32,
+    lock: Option<Lock>,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Piece {
+    name: String,
+    /// The head's number once this file is part of it.
+    seq: u64,
+    bytes: u64,
+    sha256: String,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Head {
+    device: String,
+    name: String,
+    seq: u64,
+    token: String,
+    at: i64,
+    snapshot: Option<Piece>,
+    changes: Vec<Piece>,
+}
+/// Where this device stands.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct State {
+    device: String,
+    name: String,
+    /// The place and the sections this state is about.
+    place: String,
+    seq: u64,
+    token: String,
+    /// The place holds everything this device knew when it counted `exported` changes.
+    settled: bool,
+    exported: i64,
+    /// A head about to be written: number, token, and `exported` once it is there.
+    next: Option<(u64, String, i64)>,
+    /// Milliseconds of the last look at the tables, and of the last thorough one.
+    captured: i64,
+    compared: i64,
+    done: Option<Timestamp>,
+    /// Localisation key and detail, one per line.
+    error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Device {
+    pub id: String,
+    pub name: String,
+    pub seen: Timestamp,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SyncStatus {
+    /// This device.
+    pub device: String,
+    pub name: String,
+    pub others: Vec<Device>,
+    pub last: Option<Timestamp>,
+    pub error: Option<String>,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SyncReport {
+    /// Records that changed here because of other devices.
+    pub received: u32,
+    /// Records sent.
+    pub sent: u32,
+    /// Files other devices announced that have not arrived yet.
+    pub pending: u32,
+}
+
+struct Inner {
+    exec: Exec,
+    db: Database,
+    secrets: Secrets,
+    settings: SettingsSource,
+    wake: Notify,
+    turn: tokio::sync::Mutex<()>,
+    /// Deriving the key is slow on purpose; once is enough.
+    key: Mutex<Option<(String, Key)>>,
+}
+#[derive(Clone)]
+pub struct SyncService(Arc<Inner>);
+
+fn sections(b: &BackupSettings) -> BTreeSet<Section> {
+    let mut out = BTreeSet::new();
+    if b.sync_library {
+        out.extend([
+            Section::Library,
+            Section::Categories,
+            Section::Tags,
+            Section::Collections,
+            Section::Tracking,
+        ]);
+    }
+    if b.sync_progress {
+        out.insert(Section::Progress);
+    }
+    if b.sync_settings {
+        out.extend([Section::Settings, Section::Preferences]);
+    }
+    if b.sync_statistics {
+        out.insert(Section::Statistics);
+    }
+    out
+}
+fn millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+fn pack(plain: &[u8], key: Option<&Key>, name: &str) -> Result<Vec<u8>> {
+    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+    gz.write_all(plain)?;
+    finish(gz, key, name)
+}
+fn finish(gz: GzEncoder<Vec<u8>>, key: Option<&Key>, name: &str) -> Result<Vec<u8>> {
+    let packed = gz.finish()?;
+    let out = match key {
+        Some(key) => key.seal(&packed, name)?,
+        None => packed,
+    };
+    ensure!(
+        out.len() as u64 <= MAX_FILE,
+        Unsupported,
+        "too much to synchronise"
+    );
+    Ok(out)
+}
+fn unpack(raw: &[u8], key: Option<&Key>, name: &str) -> Result<impl BufRead + use<>> {
+    let packed = match key {
+        Some(key) => key.open(raw, name)?,
+        None => raw.to_vec(),
+    };
+    Ok(BufReader::new(
+        GzDecoder::new(std::io::Cursor::new(packed)).take(MAX_PLAIN),
+    ))
+}
+fn small<T: DeserializeOwned>(raw: &[u8], key: Option<&Key>, name: &str) -> Result<T> {
+    let mut text = Vec::new();
+    unpack(raw, key, name)?
+        .take(MAX_LINE)
+        .read_to_end(&mut text)?;
+    Ok(serde_json::from_slice(&text)?)
+}
+/// The next group of records of a file.
+fn records(lines: &mut impl BufRead) -> Result<Vec<Record>> {
+    let mut out = Vec::new();
+    let mut line = Vec::new();
+    while out.len() < GROUP {
+        line.clear();
+        let n = lines
+            .by_ref()
+            .take(MAX_LINE + 1)
+            .read_until(b'\n', &mut line)?;
+        if n == 0 {
+            break;
+        }
+        ensure!(n as u64 <= MAX_LINE, Corrupt, "a record is too long");
+        // Kinds a later version may add are left alone.
+        if let Ok(record) = serde_json::from_slice::<Record>(&line) {
+            out.push(record);
+        }
+    }
+    Ok(out)
+}
+/// `<device>.head`, sixteen hexadecimal digits. Copies made by cloud programs when they
+/// find a conflict have other names.
+fn head_of(name: &str) -> Option<&str> {
+    let id = name.strip_suffix(".head")?;
+    is_device(id).then_some(id)
+}
+fn is_device(id: &str) -> bool {
+    id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+impl SyncService {
+    pub fn new(
+        exec: Exec,
+        db: Database,
+        store: Arc<dyn SecretStore>,
+        settings: SettingsSource,
+    ) -> Self {
+        Self(Arc::new(Inner {
+            exec,
+            secrets: Secrets::new(db.clone(), store),
+            db,
+            settings,
+            wake: Notify::new(),
+            turn: tokio::sync::Mutex::new(()),
+            key: Mutex::default(),
+        }))
+    }
+    async fn disk<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Inner) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let inner = self.0.clone();
+        self.0
+            .exec
+            .disk(&Ctl::new(Priority::Background), move || f(&inner))
+            .await
+    }
+
+    /// Synchronise from time to time while the application runs.
+    pub fn start(&self) {
+        let me = self.clone();
+        self.0
+            .exec
+            .service("sync", move |stop| async move { me.serve(stop).await });
+    }
+    async fn serve(&self, stop: CancellationToken) {
+        let mut wait = Duration::from_secs(20);
+        loop {
+            tokio::select! {
+                () = stop.cancelled() => return,
+                () = self.0.wake.notified() => {}
+                () = tokio::time::sleep(wait) => {}
+            }
+            let settings = (self.0.settings)();
+            wait = Duration::from_secs(u64::from(settings.backup.sync_minutes.max(5)) * 60);
+            if settings.backup.sync_target.is_none() || settings.network.offline {
+                continue;
+            }
+            let ctl = Ctl::new(Priority::Background).cancel_with(stop.child_token());
+            if let Err(e) = self.run(&ctl).await
+                && !e.is_cancelled()
+            {
+                tracing::warn!("synchronisation: {e:#}");
+            }
+        }
+    }
+    /// Synchronise soon instead of waiting for the next round.
+    pub fn nudge(&self) {
+        self.0.wake.notify_one();
+    }
+
+    /// Encrypt what is synchronised. Every device needs the same words. They only
+    /// matter where nothing has been synchronised yet: an existing place keeps its own.
+    pub async fn set_passphrase(&self, words: Option<String>) -> Result<()> {
+        *self.key() = None;
+        self.keep_secret("sync/passphrase", words.filter(|w| !w.is_empty()))
+            .await
+    }
+    /// The login of a WebDAV server.
+    pub async fn set_login(&self, login: Option<(String, String)>) -> Result<()> {
+        let raw = login
+            .map(|(user, password)| serde_json::to_string(&DavLogin { user, password }))
+            .transpose()?;
+        self.keep_secret("sync/webdav", raw).await
+    }
+    async fn keep_secret(&self, name: &'static str, value: Option<String>) -> Result<()> {
+        self.disk(move |i| match value {
+            Some(value) => i.secrets.put(name, &value),
+            None => i.secrets.remove(name),
+        })
+        .await
+    }
+    fn key(&self) -> std::sync::MutexGuard<'_, Option<(String, Key)>> {
+        self.0.key.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// What other devices call this one.
+    pub async fn rename(&self, name: &str) -> Result<()> {
+        let _turn = self.0.turn.lock().await;
+        let mut state = self.state().await?;
+        state.name = name.trim().chars().take(60).collect();
+        // The new name travels with the next head.
+        state.settled = false;
+        self.keep(&state).await
+    }
+
+    pub async fn status(&self) -> Result<SyncStatus> {
+        let state = self.state().await?;
+        let others = self
+            .disk(|i| {
+                i.db.read(|db| {
+                    Ok(db
+                        .prepare("SELECT device,name,seen FROM sync_device ORDER BY name,device")?
+                        .query_map([], |r| {
+                            Ok(Device {
+                                id: r.get(0)?,
+                                name: r.get(1)?,
+                                seen: Timestamp(r.get(2)?),
+                            })
+                        })?
+                        .collect::<rusqlite::Result<_>>()?)
+                })
+            })
+            .await?;
+        Ok(SyncStatus {
+            device: state.device,
+            name: state.name,
+            others,
+            last: state.done,
+            error: state.error,
+        })
+    }
+    /// Changes that met another, newest first, and which one stayed.
+    pub async fn log(&self) -> Result<Vec<LogEntry>> {
+        self.disk(|i| i.db.read(log)).await
+    }
+
+    async fn state(&self) -> Result<State> {
+        let found: Option<State> = self.disk(|i| i.db.get(STATE)).await?;
+        if let Some(state) = found.filter(|s| is_device(&s.device)) {
+            return Ok(state);
+        }
+        let device = random_name()?;
+        let state = State {
+            name: format!("Sumiya {}", &device[..4]),
+            device,
+            ..State::default()
+        };
+        self.keep(&state).await?;
+        Ok(state)
+    }
+    async fn keep(&self, state: &State) -> Result<()> {
+        let state = state.clone();
+        self.disk(move |i| i.db.set(STATE, &state)).await
+    }
+
+    async fn connect(&self, ctl: &Ctl) -> Result<(Box<dyn Remote>, String)> {
+        let settings = (self.0.settings)();
+        let raw = settings
+            .backup
+            .sync_target
+            .clone()
+            .filter(|t| !t.trim().is_empty())
+            .or_kind(ErrorKind::Invalid, "no place to synchronise with")?;
+        let remote: Box<dyn Remote> = match Target::parse(&raw)? {
+            Target::Folder(path) => Box::new(Folder::open(&path)?),
+            Target::WebDav(url) => {
+                ensure!(!settings.network.offline, Offline, "offline mode is on");
+                let login = self
+                    .disk(|i| i.secrets.get("sync/webdav"))
+                    .await?
+                    .map(|l| serde_json::from_str(&l))
+                    .transpose()?;
+                Box::new(WebDav::open(&url, login, ctl).await?)
+            }
+        };
+        Ok((remote, raw))
+    }
+    /// Agree on the format of the place, making it when this is the first device.
+    async fn unlock(&self, remote: &dyn Remote, ctl: &Ctl) -> Result<(Option<Key>, String)> {
+        let words = self.disk(|i| i.secrets.get("sync/passphrase")).await?;
+        let raw = match remote.get(FORMAT, ctl).await? {
+            Some((raw, _)) => raw,
+            None => {
+                let lock = match words.clone() {
+                    Some(words) => Some(
+                        self.0
+                            .exec
+                            .cpu(ctl, move || Ok(Lock::new(&words)?.0))
+                            .await?,
+                    ),
+                    None => None,
+                };
+                let format = Format {
+                    format: "sumiya-sync".to_owned(),
+                    version: VERSION,
+                    lock,
+                };
+                let raw = serde_json::to_vec(&format)?;
+                match remote.put(FORMAT, raw.clone(), Expect::Absent, ctl).await {
+                    Ok(_) => raw,
+                    // Another device was a moment faster.
+                    Err(e) if e.kind() == ErrorKind::Conflict => {
+                        remote
+                            .get(FORMAT, ctl)
+                            .await?
+                            .or_kind(ErrorKind::Conflict, "format of the place")?
+                            .0
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        };
+        let format: Format = serde_json::from_slice(&raw)?;
+        ensure!(
+            format.format == "sumiya-sync",
+            Corrupt,
+            "not a place of ours"
+        );
+        ensure!(
+            format.version == VERSION,
+            Unsupported,
+            "written by version {} of the format",
+            format.version
+        );
+        let mark = digest(&raw);
+        let key = match (format.lock, words) {
+            (None, None) => None,
+            // Better to stop than to write in clear what should be secret.
+            (None, Some(_)) => {
+                return Err(
+                    Error::new(ErrorKind::Conflict, "the place is not encrypted")
+                        .key("error-sync-plain"),
+                );
+            }
+            (Some(_), None) => {
+                return Err(Error::new(ErrorKind::Auth, "the place is encrypted")
+                    .key("error-sync-passphrase"));
+            }
+            (Some(lock), Some(words)) => {
+                let known = self
+                    .key()
+                    .as_ref()
+                    .filter(|k| k.0 == mark)
+                    .map(|k| k.1.clone());
+                let key = match known {
+                    Some(key) => key,
+                    None => self.0.exec.cpu(ctl, move || lock.open(&words)).await?,
+                };
+                *self.key() = Some((mark.clone(), key.clone()));
+                Some(key)
+            }
+        };
+        Ok((key, mark))
+    }
+
+    /// Exchange everything once.
+    pub async fn run(&self, ctl: &Ctl) -> Result<SyncReport> {
+        let _turn = self.0.turn.lock().await;
+        self.0.exec.emit(Event::Sync { running: true });
+        let result = self.round(ctl).await;
+        let mut state = self.state().await?;
+        match &result {
+            Ok(_) => {
+                state.done = Some(Timestamp::now());
+                state.error = None;
+            }
+            Err(e) if e.is_cancelled() => {}
+            Err(e) => state.error = Some(format!("{}\n{e}", e.message_key())),
+        }
+        self.keep(&state).await?;
+        self.0.exec.emit(Event::Sync { running: false });
+        result
+    }
+
+    async fn round(&self, ctl: &Ctl) -> Result<SyncReport> {
+        let (remote, target) = self.connect(ctl).await?;
+        let (key, mark) = self.unlock(remote.as_ref(), ctl).await?;
+        let key = key.as_ref();
+        let sections = sections(&(self.0.settings)().backup);
+        let mut state = self.state().await?;
+        let place = digest(format!("{target}\n{mark}\n{sections:?}").as_bytes());
+        if state.place != place {
+            // Another place, or another choice of what to share: nothing that was
+            // exchanged so far says anything about it.
+            state = State {
+                device: state.device,
+                name: state.name,
+                seq: state.seq,
+                place,
+                ..State::default()
+            };
+            self.disk(|i| {
+                i.db.write(|tx| {
+                    tx.execute("UPDATE sync_device SET applied=0", [])?;
+                    Ok(())
+                })
+            })
+            .await?;
+        }
+        self.capture(&mut state, &sections).await?;
+
+        let entries = remote.list(ctl).await?;
+        let own = self
+            .recognise(remote.as_ref(), key, &mut state, ctl)
+            .await?;
+        let mut report = SyncReport::default();
+        let mut touched = Touched::default();
+        for entry in &entries {
+            let Some(device) = head_of(&entry.name).filter(|d| *d != state.device) else {
+                continue;
+            };
+            ctl.check()?;
+            // One broken device must not keep the others from meeting.
+            match self
+                .receive(
+                    remote.as_ref(),
+                    key,
+                    device,
+                    &state,
+                    &sections,
+                    &mut touched,
+                    ctl,
+                )
+                .await
+            {
+                Ok(pending) => report.pending += pending,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::Corrupt | ErrorKind::Integrity | ErrorKind::Unsupported
+                    ) =>
+                {
+                    tracing::warn!(device, "files of another device: {e:#}");
+                    report.pending += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if !touched.kinds.is_empty() || state.compared == state.captured {
+            let (device, exported, chosen) =
+                (state.device.clone(), state.exported, sections.clone());
+            touched = self
+                .disk(move |i| {
+                    for kind in Kind::ALL {
+                        if !reads(kind, &chosen) {
+                            continue;
+                        }
+                        let keys = i.db.read(|db| waiting(db, kind))?;
+                        for keys in keys.chunks(GROUP) {
+                            i.db.write(|tx| {
+                                engine(tx, &device, &chosen, exported).retry(
+                                    kind,
+                                    keys,
+                                    &mut touched,
+                                )
+                            })?;
+                        }
+                    }
+                    Ok(touched)
+                })
+                .await?;
+        }
+        report.received = touched.records;
+        self.announce(&touched);
+        report.sent = self
+            .send(
+                remote.as_ref(),
+                key,
+                &mut state,
+                own,
+                &entries,
+                &sections,
+                ctl,
+            )
+            .await?;
+        Ok(report)
+    }
+
+    async fn capture(&self, state: &mut State, sections: &BTreeSet<Section>) -> Result<()> {
+        let now = millis();
+        let thorough = now - state.compared > THOROUGH || state.captured == 0;
+        // A few minutes of overlap: another process may still have been writing.
+        let since = (!thorough).then(|| state.captured - 300_000);
+        let (device, exported, chosen) = (state.device.clone(), state.exported, sections.clone());
+        self.disk(move |i| {
+            for kind in Kind::ALL {
+                if !reads(kind, &chosen) {
+                    continue;
+                }
+                // What the reader changes between one group and the next has a later
+                // date, and is found next time.
+                let look = i.db.read(|db| look(db, kind, since))?;
+                for rows in look.rows.chunks(GROUP) {
+                    i.db.write(|tx| engine(tx, &device, &chosen, exported).notice_all(kind, rows))?;
+                }
+                for keys in look.missing.chunks(GROUP) {
+                    i.db.write(|tx| engine(tx, &device, &chosen, exported).lost_all(kind, keys))?;
+                }
+            }
+            Ok(())
+        })
+        .await?;
+        state.captured = now;
+        if thorough {
+            state.compared = now;
+        }
+        self.keep(state).await
+    }
+
+    /// Read our own head back. When it is not the one we wrote last, this profile is a
+    /// copy of another one, or an old copy of itself: it carries on as a new device,
+    /// and the old one is read like any other.
+    async fn recognise(
+        &self,
+        remote: &dyn Remote,
+        key: Option<&Key>,
+        state: &mut State,
+        ctl: &Ctl,
+    ) -> Result<Option<(Head, String)>> {
+        let name = format!("{}.head", state.device);
+        let Some((raw, tag)) = remote.get(&name, ctl).await? else {
+            // Cleared away, or never written: everything has to be sent again.
+            state.settled = false;
+            state.exported = 0;
+            state.next = None;
+            return Ok(None);
+        };
+        let head: Head = small(&raw, key, &name)?;
+        if let Some((seq, token, exported)) = state.next.take()
+            && head.token == token
+        {
+            // Written just before we were interrupted.
+            (state.seq, state.token, state.exported) = (seq, token, exported);
+            state.settled = true;
+        }
+        if head.token == state.token {
+            return Ok(Some((head, tag)));
+        }
+        tracing::info!("another profile uses the identity of this device; taking a new one");
+        state.device = random_name()?;
+        state.seq = 0;
+        state.settled = false;
+        state.exported = 0;
+        state.token = String::new();
+        self.keep(state).await?;
+        Ok(None)
+    }
+
+    /// Take over what another device has written since last time. Returns how many of
+    /// its files have not arrived yet.
+    async fn receive(
+        &self,
+        remote: &dyn Remote,
+        key: Option<&Key>,
+        device: &str,
+        state: &State,
+        sections: &BTreeSet<Section>,
+        touched: &mut Touched,
+        ctl: &Ctl,
+    ) -> Result<u32> {
+        let name = format!("{device}.head");
+        let Some((raw, _)) = remote.get(&name, ctl).await? else {
+            return Ok(0);
+        };
+        let head: Head = small(&raw, key, &name)?;
+        ensure!(head.device == device, Corrupt, "a head with another name");
+        let (id, label, at) = (
+            device.to_owned(),
+            head.name.chars().take(60).collect::<String>(),
+            head.at,
+        );
+        let mut applied: u64 = self
+            .disk(move |i| {
+                i.db.write(|tx| {
+                    Ok(tx.query_row(
+                        "INSERT INTO sync_device(device,name,seen) VALUES(?,?,?)
+                         ON CONFLICT(device) DO UPDATE SET name=excluded.name,seen=excluded.seen RETURNING applied",
+                        params![id, label, at],
+                        |r| r.get::<_, i64>(0),
+                    )? as u64)
+                })
+            })
+            .await?;
+        let mut pieces: Vec<Piece> = Vec::new();
+        if let Some(all) = head.snapshot.filter(|s| applied < s.seq) {
+            applied = 0;
+            pieces.push(all);
+        }
+        pieces.extend(head.changes.into_iter().filter(|c| c.seq > applied));
+        pieces.sort_by_key(|p| p.seq);
+        for (n, piece) in pieces.iter().enumerate() {
+            ctl.check()?;
+            let whole = piece.name.starts_with(&format!("{device}-"));
+            ensure!(whole, Corrupt, "a file of someone else");
+            let raw = remote.get(&piece.name, ctl).await?.map(|f| f.0);
+            // Folders that are copied around may show the head before the files.
+            let Some(raw) = raw.filter(|r| digest(r) == piece.sha256) else {
+                return Ok((pieces.len() - n) as u32);
+            };
+            let mut lines = unpack(&raw, key, &piece.name)?;
+            let mut count = 0;
+            loop {
+                ctl.check()?;
+                let (me, from) = (state.device.clone(), device.to_owned());
+                let (exported, chosen) = (state.exported, sections.clone());
+                let mut so_far = std::mem::take(touched);
+                let (rest, empty, now) = self
+                    .disk(move |i| {
+                        let group = records(&mut lines)?;
+                        let size = group.len();
+                        if size > 0 {
+                            i.db.write(|tx| {
+                                engine(tx, &me, &chosen, exported).absorb(group, &from, &mut so_far)
+                            })?;
+                        }
+                        Ok((lines, size, so_far))
+                    })
+                    .await?;
+                lines = rest;
+                *touched = now;
+                count += empty;
+                ensure!(count <= MAX_RECORDS, Corrupt, "too many records");
+                if empty == 0 {
+                    break;
+                }
+            }
+            let (id, seq) = (device.to_owned(), piece.seq as i64);
+            self.disk(move |i| {
+                i.db.write(|tx| {
+                    tx.execute(
+                        "UPDATE sync_device SET applied=? WHERE device=?",
+                        params![seq, id],
+                    )?;
+                    Ok(())
+                })
+            })
+            .await?;
+        }
+        Ok(0)
+    }
+
+    /// Write what changed here, if anything did.
+    async fn send(
+        &self,
+        remote: &dyn Remote,
+        key: Option<&Key>,
+        state: &mut State,
+        own: Option<(Head, String)>,
+        entries: &[Entry],
+        sections: &BTreeSet<Section>,
+        ctl: &Ctl,
+    ) -> Result<u32> {
+        let until = self.disk(|i| i.db.read(last_serial)).await?;
+        if own.is_some() && state.settled && until <= state.exported {
+            return self.keep(state).await.map(|()| 0);
+        }
+        let (old, expect) = match own {
+            Some((head, tag)) => (head, Expect::Tag(tag)),
+            None => (Head::default(), Expect::Absent),
+        };
+        let small = old.changes.iter().map(|c| c.bytes).sum::<u64>();
+        let whole = !state.settled
+            || old.changes.len() >= MAX_CHANGES
+            || old
+                .snapshot
+                .as_ref()
+                .is_none_or(|s| small > s.bytes.max(1 << 16));
+        let token = random_name()?;
+        let seq = state.seq.max(old.seq) + 1;
+        let name = format!(
+            "{}-{seq}-{token}.{}",
+            state.device,
+            if whole { "all" } else { "log" }
+        );
+        let (data, sent) = self
+            .collect(state, sections, whole, key.cloned(), name.clone())
+            .await?;
+        let piece = Piece {
+            name: name.clone(),
+            seq,
+            bytes: data.len() as u64,
+            sha256: digest(&data),
+        };
+        remote.put(&name, data, Expect::Absent, ctl).await?;
+        let mut head = Head {
+            device: state.device.clone(),
+            name: state.name.clone(),
+            seq,
+            token: token.clone(),
+            at: Timestamp::now().0,
+            ..old
+        };
+        if whole {
+            head.snapshot = Some(piece);
+            head.changes.clear();
+        } else {
+            head.changes.push(piece);
+        }
+        // Noted before it happens, so that an interruption is not mistaken for someone
+        // else writing in our name.
+        state.next = Some((seq, token.clone(), until));
+        self.keep(state).await?;
+        let file = format!("{}.head", state.device);
+        let raw = pack(&serde_json::to_vec(&head)?, key, &file)?;
+        remote.put(&file, raw, expect, ctl).await?;
+        state.next = None;
+        (state.seq, state.token, state.exported) = (seq, token, until);
+        state.settled = true;
+        self.keep(state).await?;
+
+        // Files nobody will ask for any more. A device that reads an old head at this
+        // very moment finds them gone and looks again next time.
+        let used: BTreeSet<&str> = head
+            .snapshot
+            .iter()
+            .chain(&head.changes)
+            .map(|p| p.name.as_str())
+            .collect();
+        let mine = format!("{}-", state.device);
+        for entry in entries {
+            if entry.name.starts_with(&mine)
+                && !used.contains(entry.name.as_str())
+                && let Err(e) = remote.delete(&entry.name, ctl).await
+            {
+                tracing::debug!("old file not deleted: {e}");
+            }
+        }
+        Ok(sent)
+    }
+    async fn collect(
+        &self,
+        state: &State,
+        sections: &BTreeSet<Section>,
+        whole: bool,
+        key: Option<Key>,
+        name: String,
+    ) -> Result<(Vec<u8>, u32)> {
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        let mut count = 0;
+        // In the order they have to be written: titles before their chapters.
+        for kind in Kind::ALL {
+            if !reads(kind, sections) {
+                continue;
+            }
+            let mut after = Some(String::new());
+            while let Some(from) = after {
+                let (device, exported, chosen) =
+                    (state.device.clone(), state.exported, sections.clone());
+                let (rest, last, n) = self
+                    .disk(move |i| {
+                        // A transaction that changes nothing, for the engine's sake.
+                        let group = i.db.write(|tx| {
+                            engine(tx, &device, &chosen, exported).outgoing(
+                                kind,
+                                whole,
+                                &from,
+                                GROUP * 4,
+                            )
+                        })?;
+                        let mut n = 0;
+                        for record in group.iter().filter(|r| !r.fields.is_empty()) {
+                            serde_json::to_writer(&mut gz, record)?;
+                            gz.write_all(b"\n")?;
+                            n += 1;
+                        }
+                        Ok((gz, group.last().map(|r| r.key.clone()), n))
+                    })
+                    .await?;
+                gz = rest;
+                count += n;
+                after = last;
+            }
+        }
+        let data = self
+            .0
+            .exec
+            .cpu(&Ctl::new(Priority::Background), move || {
+                finish(gz, key.as_ref(), &name)
+            })
+            .await?;
+        Ok((data, count))
+    }
+
+    fn announce(&self, touched: &Touched) {
+        let has = |k: &[Kind]| k.iter().any(|k| touched.kinds.contains(k));
+        let mut events = Vec::new();
+        if has(&[Kind::Manga, Kind::Chapter, Kind::Mark, Kind::Session]) {
+            events.push(Event::Library);
+        }
+        if has(&[Kind::Category, Kind::Tag]) {
+            events.push(Event::Categories);
+        }
+        if has(&[Kind::Collection]) {
+            events.push(Event::Collections);
+        }
+        if has(&[Kind::Setting, Kind::Preference]) {
+            events.push(Event::Settings);
+        }
+        for event in events {
+            self.0.exec.emit(event);
+        }
+    }
+
+    /// Remove a device that is not used any more, with its files. What it contributed
+    /// stays, because every other device knows it.
+    pub async fn forget(&self, device: &str, ctl: &Ctl) -> Result<()> {
+        ensure!(is_device(device), Invalid, "device");
+        let _turn = self.0.turn.lock().await;
+        let state = self.state().await?;
+        ensure!(device != state.device, Invalid, "this device is in use");
+        let (remote, _) = self.connect(ctl).await?;
+        // The head goes last: while it is there, someone may still ask for the rest.
+        let mut names: Vec<String> = remote
+            .list(ctl)
+            .await?
+            .into_iter()
+            .map(|e| e.name)
+            .filter(|n| n.starts_with(&format!("{device}-")) || head_of(n) == Some(device))
+            .collect();
+        names.sort_by_key(|n| n.ends_with(".head"));
+        for name in names {
+            remote.delete(&name, ctl).await?;
+        }
+        let id = device.to_owned();
+        self.disk(move |i| {
+            i.db.write(|tx| {
+                tx.execute("DELETE FROM sync_device WHERE device=?", [id])?;
+                Ok(())
+            })
+        })
+        .await
+    }
+}
+
+fn engine<'a>(
+    tx: &'a rusqlite::Transaction<'a>,
+    device: &'a str,
+    sections: &'a BTreeSet<Section>,
+    exported: i64,
+) -> Engine<'a> {
+    Engine {
+        tx,
+        device,
+        sections,
+        now: millis(),
+        exported,
+    }
+}

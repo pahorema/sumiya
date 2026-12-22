@@ -1,0 +1,411 @@
+[
+ {
+  "id": "text",
+  "title": "component-ocr",
+  "version": "1",
+  "files": [
+   {
+    "name": "lines.onnx",
+    "url": "https://huggingface.co/Kellenok/PP-OCRv6_manga/resolve/d65838996a00ef6b1c73ca3a700d7a8c5fbbef8a/det/manga_det.onnx",
+    "sha256": "97c434ae8deaad83513fb132b605d5085a3af8ffac2cb15e2aa096815c206172",
+    "size": 1816958,
+    "format": "plain",
+    "take": [
+     {
+      "from": "",
+      "to": "models-ai/text/lines.onnx"
+     }
+    ]
+   },
+   {
+    "name": "letters-east.onnx",
+    "url": "https://huggingface.co/Kellenok/PP-OCRv6_manga/resolve/d65838996a00ef6b1c73ca3a700d7a8c5fbbef8a/rec/manga_rec_fp16.onnx",
+    "sha256": "ecf4156045b2e87d45158768852afeb210c5f2e8fc4dbfdb4bb4e5836b136c8d",
+    "size": 10715828,
+    "format": "plain",
+    "take": [
+     {
+      "from": "",
+      "to": "models-ai/text/letters-east.onnx"
+     }
+    ]
+   },
+   {
+    "name": "letters-east.txt",
+    "url": "https://huggingface.co/Kellenok/PP-OCRv6_manga/resolve/d65838996a00ef6b1c73ca3a700d7a8c5fbbef8a/ppocrv6_dict.txt",
+    "sha256": "4f0f8971ecb95e3a4d278985d6eaac154413e81fda0b4c941db17389580e9e9b",
+    "size": 76327,
+    "format": "plain",
+    "take": [
+     {
+      "from": "",
+      "to": "models-ai/text/letters-east.txt"
+     }
+    ]
+   },
+   {
+    "name": "letters-latin.onnx",
+    "url": "https://huggingface.co/PaddlePaddle/PP-OCRv6_medium_rec_onnx/resolve/50c7eacafc52fa7bcf4194e8cd08e46f8558504b/inference.onnx",
+    "sha256": "9c09abf0957f7968c7586464b7397b84ad2387a0497a351af40e9acc71b673ba",
+    "size": 76554979,
+    "format": "plain",
+    "take": [
+     {
+      "from": "",
+      "to": "models-ai/text/letters-latin.onnx"
+     }
+    ]
+   },
+   {
+    "name": "letters-latin.yml",
+    "url": "https://huggingface.co/PaddlePaddle/PP-OCRv6_medium_rec_onnx/resolve/50c7eacafc52fa7bcf4194e8cd08e46f8558504b/inference.yml",
+    "sha256": "991b700facf5b50a7de193468207d5f4255b538dde0d312ae3b7c7a9b6873129",
+    "size": 150580,
+    "format": "plain",
+    "take": [
+     {
+      "from": "",
+      "to": "models-ai/text/letters-latin.yml"
+     }
+    ]
+   },
+   {
+    "name": "letters-korean.onnx",
+    "url": "https://huggingface.co/PaddlePaddle/korean_PP-OCRv5_mobile_rec_onnx/resolve/5c6f574b8e2230adf4287b33e736d71b9fabd28e/inference.onnx",
+    "sha256": "92f0b7785e64fc9090106a241cf4c1eb97472824558272751b88a2a4476d3a08",
+    "size": 13418787,
+    "format": "plain",
+    "take": [
+     {
+      "from": "",
+      "to": "models-ai/text/letters-korean.onnx"
+     }
+    ]
+   },
+   {
+    "name": "letters-korean.yml",
+    "url": "https://huggingface.co/PaddlePaddle/korean_PP-OCRv5_mobile_rec_onnx/resolve/5c6f574b8e2230adf4287b33e736d71b9fabd28e/inference.yml",
+    "sha256": "f757fa1c40e99edcf27e9cce879b93eb2a51fa46f5ef39095689b8c37dd75998",
+    "size": 96039,
+    "format": "plain",
+    "take": [
+     {
+      "from": "",
+      "to": "models-ai/text/letters-korean.yml"
+     }
+    ]
+   },
+   {
+    "name": "balloons.onnx",
+    "url": "https://huggingface.co/ogkalu/comic-text-and-bubble-detector/resolve/16e8a622f91fabc6b5b65c96d32d1183f8843546/detector.onnx",
+    "sha256": "065744e91c0594ad8663aa8b870ce3fb27222942eded5a3cc388ce23421bd195",
+    "size": 168481531,
+    "format": "plain",
+    "take": [
+     {
+      "from": "",
+      "to": "models-ai/text/balloons.onnx"
+     }
+    ]
+   }
+  ],
+  "needs": {
+   "directx12": true
+  },
+  "depends": [
+   [
+    "directml",
+    "tensorrt-rtx",
+    "cuda"
+   ]
+  ],
+  "licence": {
+   "name": "Apache-2.0",
+   "url": "https://www.apache.org/licenses/LICENSE-2.0",
+   "bundle": true
+  },
+  "size": 271311029
+ },
+ {
+  "id": "translation",
+  "title": "component-translation",
+  "version": "1",
+  "files": [
+   {
+    "name": "model.safetensors",
+    "url": "https://huggingface.co/tencent/Hy-MT3-1.8B-FP8/resolve/dbb191678ccb915dffcb1405d25429706ebe2895/model.safetensors",
+    "sha256": "491762789f6ac39a145d05a274728fc02d36f3e548e76e817cca31a79ba4e6d9",
+    "size": 2038746952,
+    "format": "plain",
+    "take": [
+     {
+      "from": "",
+      "to": "models-ai/translation/model.safetensors"
+     }
+    ]
+   },
+   {
+    "name": "tokenizer.json",
+    "url": "https://huggingface.co/tencent/Hy-MT3-1.8B-FP8/resolve/dbb191678ccb915dffcb1405d25429706ebe2895/tokenizer.json",
+    "sha256": "3c4fb9a1848b935921efa9c5fc2ca8e89ba5db36fbaf601893882e5546dae551",
+    "size": 9527574,
+    "format": "plain",
+    "take": [
+     {
+      "from": "",
+      "to": "models-ai/translation/tokenizer.json"
+     }
+    ]
+   },
+   {
+    "name": "config.json",
+    "url": "https://huggingface.co/tencent/Hy-MT3-1.8B-FP8/resolve/dbb191678ccb915dffcb1405d25429706ebe2895/config.json",
+    "sha256": "bad874c7f2eb34f44abd4edb7f34b2f254fb8eb8a68aed16af3c4da561e25660",
+    "size": 1997,
+    "format": "plain",
+    "take": [
+     {
+      "from": "",
+      "to": "models-ai/translation/config.json"
+     }
+    ]
+   },
+   {
+    "name": "LICENSE.txt",
+    "url": "https://huggingface.co/tencent/Hy-MT3-1.8B-FP8/resolve/dbb191678ccb915dffcb1405d25429706ebe2895/LICENSE.txt",
+    "sha256": "974b62424d5627567283a4808181293e3ea53894cea7e75341d8e9f5f1b874cc",
+    "size": 9673,
+    "format": "plain",
+    "take": [
+     {
+      "from": "",
+      "to": "models-ai/translation/LICENSE.txt"
+     }
+    ]
+   }
+  ],
+  "key": [
+   "models-ai/translation/config.json",
+   "models-ai/translation/tokenizer.json"
+  ],
+  "needs": {
+   "directx12": true
+  },
+  "depends": [
+   [
+    "directml",
+    "cuda"
+   ]
+  ],
+  "licence": {
+   "name": "Apache-2.0",
+   "url": "https://www.apache.org/licenses/LICENSE-2.0",
+   "bundle": true
+  },
+  "size": 3436545134
+ },
+ {
+  "id": "translation-manga",
+  "title": "component-translation-manga",
+  "version": "1",
+  "files": [
+   {
+    "name": "model.safetensors",
+    "url": "https://huggingface.co/fumetodev/Hy-MT2-1.8B-JP-Manga-Finetune-v3-multilingual-GGUF/resolve/cf9644b7989e37907d6297ee078b440c76580bbb/model.safetensors",
+    "sha256": "e8095a236f3e79afded6e098d8df9f798481f4d285bc27958d63ecbfed03402a",
+    "size": 3582202056,
+    "format": "plain",
+    "take": [
+     {
+      "from": "",
+      "to": "models-ai/translation-manga/model.safetensors"
+     }
+    ]
+   },
+   {
+    "name": "tokenizer.json",
+    "url": "https://huggingface.co/fumetodev/Hy-MT2-1.8B-JP-Manga-Finetune-v5-GGUF/resolve/1cddec54d7770159ccbfa83498cf5e876fe3d4db/tokenizer.json",
+    "sha256": "b475bbef1b0b2fd57dcb865332b546475bd1ede2deb3bb91bafd0c047a8a530a",
+    "size": 9527287,
+    "format": "plain",
+    "take": [
+     {
+      "from": "",
+      "to": "models-ai/translation-manga/tokenizer.json"
+     }
+    ]
+   },
+   {
+    "name": "config.json",
+    "url": "https://huggingface.co/fumetodev/Hy-MT2-1.8B-JP-Manga-Finetune-v5-GGUF/resolve/1cddec54d7770159ccbfa83498cf5e876fe3d4db/config.json",
+    "sha256": "57d2fdba1d31d5f644bf1628c841911a197644cf8a683f9da5efb83252f7c50f",
+    "size": 1342,
+    "format": "plain",
+    "take": [
+     {
+      "from": "",
+      "to": "models-ai/translation-manga/config.json"
+     }
+    ]
+   }
+  ],
+  "key": [
+   "models-ai/translation-manga/config.json",
+   "models-ai/translation-manga/tokenizer.json"
+  ],
+  "needs": {
+   "directx12": true
+  },
+  "depends": [
+   [
+    "directml",
+    "cuda"
+   ]
+  ],
+  "licence": {
+   "name": "Apache-2.0",
+   "url": "https://www.apache.org/licenses/LICENSE-2.0",
+   "bundle": true
+  },
+  "size": 4979989623
+ },
+ {
+  "id": "panels",
+  "title": "component-panels",
+  "version": "1",
+  "files": [
+   {
+    "name": "panels.onnx",
+    "url": "https://huggingface.co/forkger/manga-panel-rfdetr/resolve/4affe8220ac7869e8b0ae9469364147ab9e7d7a5/manga-panel-rfdetr-med-576.onnx",
+    "sha256": "38d42cd9717359914aa40376ec554c7741e4abf37c989ce8a16e6c7c9bc37a29",
+    "size": 120592688,
+    "format": "plain",
+    "take": [
+     {
+      "from": "",
+      "to": "models-ai/panels/panels.onnx"
+     }
+    ]
+   },
+   {
+    "name": "NOTICE",
+    "url": "https://huggingface.co/forkger/manga-panel-rfdetr/resolve/4affe8220ac7869e8b0ae9469364147ab9e7d7a5/NOTICE",
+    "sha256": "07356fec65c96c22b2762cc6c7d965e38ce96c6adc9767dd297c2e82170f5aad",
+    "size": 428,
+    "format": "plain",
+    "take": [
+     {
+      "from": "",
+      "to": "models-ai/panels/NOTICE"
+     }
+    ]
+   },
+   {
+    "name": "LICENSE",
+    "url": "https://huggingface.co/forkger/manga-panel-rfdetr/resolve/4affe8220ac7869e8b0ae9469364147ab9e7d7a5/LICENSE",
+    "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+    "size": 11358,
+    "format": "plain",
+    "take": [
+     {
+      "from": "",
+      "to": "models-ai/panels/LICENSE"
+     }
+    ]
+   }
+  ],
+  "needs": {
+   "directx12": true
+  },
+  "depends": [
+   [
+    "directml",
+    "tensorrt-rtx",
+    "cuda"
+   ]
+  ],
+  "licence": {
+   "name": "Apache-2.0",
+   "url": "https://www.apache.org/licenses/LICENSE-2.0",
+   "bundle": true
+  },
+  "size": 120604474
+ },
+ {
+  "id": "cleaning",
+  "title": "component-cleaning",
+  "version": "1",
+  "files": [
+   {
+    "name": "cleaning.onnx",
+    "url": "https://huggingface.co/ogkalu/lama-manga-onnx-dynamic/resolve/ee4ed4a8447b6730fc41d34f90876b6c48af925a/lama-manga-dynamic.onnx",
+    "sha256": "de31ffa5ba26916b8ea35319f6c12151ff9654d4261bccf0583a69bb095315f9",
+    "size": 206291843,
+    "format": "plain",
+    "take": [
+     {
+      "from": "",
+      "to": "models-ai/cleaning/cleaning.onnx"
+     }
+    ]
+   }
+  ],
+  "needs": {
+   "directx12": true
+  },
+  "depends": [
+   [
+    "directml",
+    "tensorrt-rtx",
+    "cuda"
+   ]
+  ],
+  "licence": {
+   "name": "Apache-2.0",
+   "url": "https://www.apache.org/licenses/LICENSE-2.0",
+   "bundle": true
+  },
+  "size": 206291843
+ },
+ {
+  "id": "dictionary-ja",
+  "title": "component-dictionary",
+  "version": "2026.12.21",
+  "files": [
+   {
+    "name": "jmdict.zip",
+    "url": "https://github.com/scriptin/jmdict-simplified/releases/download/3.6.2%2B20261221203755/jmdict-eng-3.6.2%2B20261221203755.json.zip",
+    "sha256": "7bfab59b86b0cc4a7ee3a81a137a10addd60119046ba916ec1eb34ce55f2c842",
+    "size": 11600917,
+    "format": "plain",
+    "take": [
+     {
+      "from": "",
+      "to": "models-ai/dictionary/jmdict.zip"
+     }
+    ]
+   },
+   {
+    "name": "kanjidic.zip",
+    "url": "https://github.com/scriptin/jmdict-simplified/releases/download/3.6.2%2B20261221203755/kanjidic2-en-3.6.2%2B20261221203755.json.zip",
+    "sha256": "5017ea93c0f911ad5b7b4b143d3415973aad5b87eb3af09700a78d43197e2c9c",
+    "size": 1253440,
+    "format": "plain",
+    "take": [
+     {
+      "from": "",
+      "to": "models-ai/dictionary/kanjidic.zip"
+     }
+    ]
+   }
+  ],
+  "needs": {},
+  "depends": [],
+  "licence": {
+   "name": "EDRDG, CC BY-SA 4.0",
+   "url": "https://www.edrdg.org/edrdg/licence.html",
+   "bundle": true
+  },
+  "size": 73036885
+ }
+]

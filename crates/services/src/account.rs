@@ -1,0 +1,112 @@
+//! Reading trackers, what Discord shows, and what the reader says about chapters.
+use crate::App;
+use std::{sync::Arc, time::Duration};
+use sumiya_core::{ChapterId, Ctl, Event, MangaId, Priority, Result, Timestamp};
+use sumiya_i18n::t;
+use sumiya_library::Mark;
+use sumiya_tracking::{Account, Activity, PageTexts, Service, Tracking};
+
+/// Shows an address in the browser.
+pub type ShowPage = Arc<dyn Fn(&str) -> Result<()> + Send + Sync>;
+
+impl App {
+    pub fn tracking(&self) -> &Tracking {
+        &self.0.tracking
+    }
+    /// Sign in to a tracker through the browser. `open` shows it an address.
+    pub async fn sign_in(&self, service: Service, open: ShowPage, ctl: &Ctl) -> Result<Account> {
+        let texts = PageTexts {
+            title: t("sign-in-page-title").into_owned(),
+            done: t("sign-in-page-done").into_owned(),
+            failed: t("sign-in-page-failed").into_owned(),
+        };
+        self.tracking().sign_in(service, &*open, &texts, ctl).await
+    }
+
+    /// Say what is open in the reader, or that nothing is. Only Discord hears it, and
+    /// only when the reader asked for that.
+    pub fn reading_now(&self, what: Option<(String, String)>) {
+        let shown = what.filter(|_| !self.settings().privacy.incognito);
+        self.0.presence.show(shown.map(|(title, chapter)| Activity {
+            generic: t("presence-reading").into_owned(),
+            title,
+            chapter,
+            since: Some(Timestamp::now()),
+        }));
+    }
+
+    pub async fn mark_read(&self, chapters: Vec<ChapterId>, read: bool) -> Result<()> {
+        let mark = if read { Mark::Read } else { Mark::Unread };
+        self.query(move |library| library.mark(&chapters, mark))
+            .await?;
+        Ok(())
+    }
+    /// The chapter to go on with: the last one left half way, or the next of that title.
+    pub async fn resume_last(&self) -> Result<Option<ChapterId>> {
+        self.query(|library| {
+            let recent = library.continue_reading(1)?;
+            Ok(recent.first().map(|(_, resume)| resume.chapter))
+        })
+        .await
+    }
+
+    /// Trackers hear about what changed here once things settle.
+    pub(crate) fn follow_changes(&self) {
+        let app = self.clone();
+        self.exec().service("trackers", move |stop| async move {
+            let bell = Arc::new(tokio::sync::Notify::new());
+            let ring = bell.clone();
+            let events = app
+                .exec()
+                .bus()
+                .subscribe(Some(Arc::new(move || ring.notify_one())));
+            loop {
+                tokio::select! {
+                    () = stop.cancelled() => return,
+                    () = bell.notified() => {}
+                }
+                tokio::select! {
+                    () = stop.cancelled() => return,
+                    () = tokio::time::sleep(Duration::from_secs(1)) => {}
+                }
+                let mut titles: Vec<MangaId> = Vec::new();
+                for event in events.drain() {
+                    match event {
+                        Event::Manga(ids) => titles.extend(ids),
+                        Event::Chapters(id, _) => titles.push(id),
+                        Event::Settings => app.0.presence.refresh(),
+                        _ => {}
+                    }
+                }
+                titles.sort_unstable();
+                titles.dedup();
+                for id in titles {
+                    if let Err(e) = app.tracking().changed(id).await {
+                        tracing::warn!("noting a change for the trackers: {e:#}");
+                    }
+                }
+            }
+        });
+    }
+    /// Wait, unless the application is closing.
+    pub async fn pause_for(&self, time: Duration) {
+        tokio::select! {
+            () = self.exec().stopping().cancelled() => {}
+            () = tokio::time::sleep(time) => {}
+        }
+    }
+    /// Files in the hands of Windows: recent documents of the taskbar.
+    pub(crate) fn remember_file(&self, path: std::path::PathBuf) {
+        if self.settings().privacy.incognito || !self.settings().windows.jump_list {
+            return;
+        }
+        let exec = self.exec().clone();
+        self.exec().spawn(async move {
+            let _ = exec
+                .disk(&Ctl::new(Priority::Background), move || {
+                    sumiya_platform::remember_file(&path)
+                })
+                .await;
+        });
+    }
+}

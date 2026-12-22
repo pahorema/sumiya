@@ -1,0 +1,40 @@
+[package]
+name = "sumiya-ui"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "The Rune interface"
+
+[features]
+# Command line flags that render screens to files, for tests and screenshots.
+headless = ["rune/devtools"]
+
+[dependencies]
+sumiya-core.workspace = true
+sumiya-diagnostics.workspace = true
+sumiya-downloads.workspace = true
+sumiya-exec.workspace = true
+sumiya-extensions.workspace = true
+sumiya-i18n.workspace = true
+sumiya-inference.workspace = true
+sumiya-platform.workspace = true
+sumiya-library.workspace = true
+sumiya-metadata.workspace = true
+sumiya-reader.workspace = true
+sumiya-renderer.workspace = true
+sumiya-services.workspace = true
+sumiya-tracking.workspace = true
+rune = { workspace = true, features = ["accessibility", "animated-icons", "app-drag", "cpu-boot", "css-grid", "desktop-shell", "embedded-fonts", "icons", "layer-effects", "native-file-dialog", "partial-damage", "png", "retained-paint", "text-edit", "text-selection", "tt-hinting", "virtual-list", "wgsl-compiler"] }
+rune-kit-core.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+image.workspace = true
+tempfile.workspace = true
+zip.workspace = true
+proptest.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

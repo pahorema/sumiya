@@ -1,0 +1,19 @@
+name: Idea
+description: Something that would make Sumiya better
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What you would like to do
+      description: The need before the solution.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: How you imagine it
+  - type: textarea
+    id: other
+    attributes:
+      label: Other programs that do it well

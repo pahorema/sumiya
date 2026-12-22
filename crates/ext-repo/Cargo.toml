@@ -1,0 +1,32 @@
+[package]
+name = "ext-repo"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Extension repositories, and the HTTP client for requests Sumiya makes itself"
+
+[dependencies]
+sumiya-core.workspace = true
+sumiya-database.workspace = true
+sumiya-diagnostics.workspace = true
+sumiya-exec.workspace = true
+prost = "=0.14.6"
+flate2 = "=1.1.11"
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+criterion = "=0.8.2"
+
+[[bench]]
+name = "catalog"
+harness = false
+
+[lints]
+workspace = true

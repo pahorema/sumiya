@@ -1,0 +1,568 @@
+{
+ "format": 1,
+ "parts": [
+  {
+   "id": "java",
+   "title": "component-java",
+   "version": "21.0.13.1+2",
+   "package": true,
+   "files": [],
+   "key": [
+    "jre/bin/server/jvm.dll",
+    "jre/lib/modules"
+   ],
+   "needs": {},
+   "depends": [],
+   "licence": {
+    "name": "GPL-2.0 with Classpath Exception",
+    "url": "https://openjdk.org/legal/gplv2+ce.html",
+    "bundle": true
+   },
+   "size": 120112722
+  },
+  {
+   "id": "suwayomi",
+   "title": "component-suwayomi",
+   "version": "2.4.2373",
+   "files": [
+    {
+     "name": "compat.jar",
+     "url": "https://github.com/Suwayomi/Suwayomi-Server/releases/download/v2.4.2373/Suwayomi-Server-v2.4.2373.jar",
+     "sha256": "dd05d523cc785b7acf90c9feac0bc84c53d5fb3af5ab2a33653646e2076e5217",
+     "size": 182957524,
+     "format": "plain",
+     "take": [
+      {
+       "from": "",
+       "to": "compat.jar"
+      }
+     ]
+    },
+    {
+     "name": "apksig.jar",
+     "url": "https://dl.google.com/dl/android/maven2/com/android/tools/build/apksig/8.13.2/apksig-8.13.2.jar",
+     "sha256": "c070ed1394629d74641aa0906f60b2ffa1ee77e6366a1f93437f59717b1aeb89",
+     "size": 506969,
+     "format": "plain",
+     "take": [
+      {
+       "from": "",
+       "to": "apksig.jar"
+      }
+     ]
+    }
+   ],
+   "needs": {},
+   "depends": [],
+   "licence": {
+    "name": "MPL-2.0, Apache-2.0",
+    "url": "https://github.com/Suwayomi/Suwayomi-Server/blob/master/LICENSE",
+    "bundle": true
+   },
+   "size": 183464493
+  },
+  {
+   "id": "bridge",
+   "title": "component-bridge",
+   "version": "0.3.0",
+   "package": true,
+   "files": [],
+   "key": [
+    "shim/sumiya/Host.class"
+   ],
+   "needs": {},
+   "depends": [
+    [
+     "java"
+    ],
+    [
+     "suwayomi"
+    ]
+   ],
+   "licence": {
+    "name": "Sumiya",
+    "url": "",
+    "bundle": true
+   },
+   "size": 134717
+  },
+  {
+   "id": "directml",
+   "title": "component-directml",
+   "version": "1.24.4",
+   "files": [
+    {
+     "name": "ort-dml.zip",
+     "url": "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.directml/1.24.4/microsoft.ml.onnxruntime.directml.1.24.4.nupkg",
+     "sha256": "57e9f11b73437bef7a309496135d4c1f96b1a8e9ddba60013fa27bfc1d788681",
+     "size": 12458649,
+     "format": "zip",
+     "take": [
+      {
+       "from": "runtimes/win-x64/native/onnxruntime.dll",
+       "to": "dml/onnxruntime.dll"
+      },
+      {
+       "from": "runtimes/win-x64/native/onnxruntime_providers_shared.dll",
+       "to": "dml/onnxruntime_providers_shared.dll"
+      },
+      {
+       "from": "LICENSE",
+       "to": "dml/ORT-LICENSE"
+      },
+      {
+       "from": "ThirdPartyNotices.txt",
+       "to": "dml/ORT-ThirdPartyNotices.txt"
+      }
+     ]
+    },
+    {
+     "name": "dml.zip",
+     "url": "https://api.nuget.org/v3-flatcontainer/microsoft.ai.directml/1.15.4/microsoft.ai.directml.1.15.4.nupkg",
+     "sha256": "4e7cb7ddce8cf837a7a75dc029209b520ca0101470fcdf275c1f49736a3615b9",
+     "size": 202292617,
+     "format": "zip",
+     "take": [
+      {
+       "from": "bin/x64-win/DirectML.dll",
+       "to": "dml/DirectML.dll"
+      },
+      {
+       "from": "LICENSE.txt",
+       "to": "dml/LICENSE.txt"
+      },
+      {
+       "from": "LICENSE-CODE.txt",
+       "to": "dml/LICENSE-CODE.txt"
+      },
+      {
+       "from": "ThirdPartyNotices.txt",
+       "to": "dml/ThirdPartyNotices.txt"
+      }
+     ]
+    }
+   ],
+   "needs": {
+    "directx12": true
+   },
+   "depends": [],
+   "licence": {
+    "name": "MIT, Microsoft DirectML",
+    "url": "https://www.nuget.org/packages/Microsoft.AI.DirectML/1.15.4/License",
+    "bundle": true
+   },
+   "size": 36226346
+  },
+  {
+   "id": "onnxruntime",
+   "title": "component-onnxruntime",
+   "version": "1.31.1",
+   "files": [
+    {
+     "name": "ort.zip",
+     "url": "https://github.com/microsoft/onnxruntime/releases/download/v1.31.1/onnxruntime-win-x64-1.31.1.zip",
+     "sha256": "5869e26bb25314375f2d5ef1877e3ea06b1543d6c710e6e4a1ec2f7177ab4b2c",
+     "size": 82929944,
+     "format": "zip",
+     "take": [
+      {
+       "from": "onnxruntime-win-x64-1.31.1/lib/onnxruntime.dll",
+       "to": "onnxruntime-win-x64-1.31.1/lib/onnxruntime.dll"
+      },
+      {
+       "from": "onnxruntime-win-x64-1.31.1/lib/onnxruntime_providers_shared.dll",
+       "to": "onnxruntime-win-x64-1.31.1/lib/onnxruntime_providers_shared.dll"
+      },
+      {
+       "from": "onnxruntime-win-x64-1.31.1/LICENSE",
+       "to": "onnxruntime-win-x64-1.31.1/LICENSE"
+      },
+      {
+       "from": "onnxruntime-win-x64-1.31.1/ThirdPartyNotices.txt",
+       "to": "onnxruntime-win-x64-1.31.1/ThirdPartyNotices.txt"
+      }
+     ]
+    }
+   ],
+   "needs": {
+    "nvidia": true
+   },
+   "depends": [],
+   "licence": {
+    "name": "MIT",
+    "url": "https://github.com/microsoft/onnxruntime/blob/main/LICENSE",
+    "bundle": true
+   },
+   "size": 17621095
+  },
+  {
+   "id": "tensorrt-rtx",
+   "title": "component-tensorrt-rtx",
+   "version": "0.5.1",
+   "files": [
+    {
+     "name": "nv.zip",
+     "url": "https://github.com/NVIDIA/TensorRT-RTX-EP-ABI/releases/download/v0.5.1/TensorRT-RTX-EP-ABI-v0.5.1-cu13.zip",
+     "sha256": "49f54ecaf29b97b2af942cb3e75c7cc72eb565b558fb608a999b0a607a52b25d",
+     "size": 106651804,
+     "format": "zip",
+     "take": [
+      {
+       "from": "TensorRT-RTX-EP-ABI-v0.5.1-cu13/onnxruntime_providers_nv_tensorrt_rtx.dll",
+       "to": "TensorRT-RTX-EP-ABI-v0.5.1-cu13/onnxruntime_providers_nv_tensorrt_rtx.dll"
+      },
+      {
+       "from": "TensorRT-RTX-EP-ABI-v0.5.1-cu13/tensorrt_rtx_1_8.dll",
+       "to": "TensorRT-RTX-EP-ABI-v0.5.1-cu13/tensorrt_rtx_1_8.dll"
+      },
+      {
+       "from": "TensorRT-RTX-EP-ABI-v0.5.1-cu13/tensorrt_onnxparser_rtx_1_8.dll",
+       "to": "TensorRT-RTX-EP-ABI-v0.5.1-cu13/tensorrt_onnxparser_rtx_1_8.dll"
+      },
+      {
+       "from": "TensorRT-RTX-EP-ABI-v0.5.1-cu13/tensorrt_plugins.dll",
+       "to": "TensorRT-RTX-EP-ABI-v0.5.1-cu13/tensorrt_plugins.dll"
+      },
+      {
+       "from": "TensorRT-RTX-EP-ABI-v0.5.1-cu13/LICENSE",
+       "to": "TensorRT-RTX-EP-ABI-v0.5.1-cu13/LICENSE"
+      },
+      {
+       "from": "TensorRT-RTX-EP-ABI-v0.5.1-cu13/ThirdPartyNotices.txt",
+       "to": "TensorRT-RTX-EP-ABI-v0.5.1-cu13/ThirdPartyNotices.txt"
+      },
+      {
+       "from": "TensorRT-RTX-EP-ABI-v0.5.1-cu13/TRT_RTX_Acknowledgements.txt",
+       "to": "TensorRT-RTX-EP-ABI-v0.5.1-cu13/TRT_RTX_Acknowledgements.txt"
+      },
+      {
+       "from": "TensorRT-RTX-EP-ABI-v0.5.1-cu13/TRT_RTX_README.txt",
+       "to": "TensorRT-RTX-EP-ABI-v0.5.1-cu13/TRT_RTX_README.txt"
+      }
+     ]
+    }
+   ],
+   "needs": {
+    "nvidia": true,
+    "driver": "580.88",
+    "compute": "8.6"
+   },
+   "depends": [
+    [
+     "directml",
+     "onnxruntime"
+    ]
+   ],
+   "licence": {
+    "name": "Apache-2.0, NVIDIA",
+    "url": "https://github.com/NVIDIA/TensorRT-RTX-EP-ABI/blob/main/LICENSE",
+    "bundle": true
+   },
+   "size": 263955983
+  },
+  {
+   "id": "cuda",
+   "title": "component-cuda",
+   "version": "0.4.0",
+   "files": [
+    {
+     "name": "cuda.zip",
+     "url": "https://github.com/microsoft/onnxruntime/releases/download/plugin-ep-cuda/v0.4.0/cuda_ep_cuda13_0.4.0_win-x64.zip",
+     "sha256": "d49409c04f271cbc3a5171edea8da2344794c16e17b31731d7eac222c4a5646a",
+     "size": 153590304,
+     "format": "zip",
+     "take": [
+      {
+       "from": "onnxruntime_providers_cuda.dll",
+       "to": "cuda/onnxruntime_providers_cuda.dll"
+      }
+     ]
+    },
+    {
+     "name": "blas.zip",
+     "url": "https://developer.download.nvidia.com/compute/cuda/redist/libcublas/windows-x86_64/libcublas-windows-x86_64-13.1.0.3-archive.zip",
+     "sha256": "4ac4847bbe4f7709b244956fcfc32197a2954ee70b155cb67eebd9ee26f7e339",
+     "size": 403672823,
+     "format": "zip",
+     "take": [
+      {
+       "from": "libcublas-windows-x86_64-13.1.0.3-archive/bin/x64/cublas64_13.dll",
+       "to": "cuda/cublas64_13.dll"
+      },
+      {
+       "from": "libcublas-windows-x86_64-13.1.0.3-archive/bin/x64/cublasLt64_13.dll",
+       "to": "cuda/cublasLt64_13.dll"
+      },
+      {
+       "from": "libcublas-windows-x86_64-13.1.0.3-archive/LICENSE",
+       "to": "cuda/cuBLAS-LICENSE"
+      }
+     ]
+    },
+    {
+     "name": "nvrtc.zip",
+     "url": "https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvrtc/windows-x86_64/cuda_nvrtc-windows-x86_64-13.1.80-archive.zip",
+     "sha256": "7cafb794c68c11b3cd7d64a1d701638eeda227e031233e3d1e70f4e00f3b51c5",
+     "size": 284698475,
+     "format": "zip",
+     "take": [
+      {
+       "from": "cuda_nvrtc-windows-x86_64-13.1.80-archive/bin/x64/nvrtc-builtins64_131.dll",
+       "to": "cuda/nvrtc-builtins64_131.dll"
+      },
+      {
+       "from": "cuda_nvrtc-windows-x86_64-13.1.80-archive/bin/x64/nvrtc64_130_0.dll",
+       "to": "cuda/nvrtc64_130_0.dll"
+      },
+      {
+       "from": "cuda_nvrtc-windows-x86_64-13.1.80-archive/LICENSE",
+       "to": "cuda/NVRTC-LICENSE"
+      }
+     ]
+    }
+   ],
+   "needs": {
+    "nvidia": true
+   },
+   "depends": [
+    [
+     "directml",
+     "onnxruntime"
+    ],
+    [
+     "cudnn"
+    ]
+   ],
+   "licence": {
+    "name": "MIT, NVIDIA CUDA EULA",
+    "url": "https://docs.nvidia.com/cuda/eula/index.html",
+    "bundle": true
+   },
+   "size": 833527655
+  },
+  {
+   "id": "cudnn",
+   "title": "component-cudnn",
+   "version": "9.15.1.9",
+   "files": [
+    {
+     "name": "cudnn.zip",
+     "url": "https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/windows-x86_64/cudnn-windows-x86_64-9.15.1.9_cuda13-archive.zip",
+     "sha256": "2a5d0b6dbde011f406b501fa66eecab7dd84543c499cd4b4a1599ce680b4911d",
+     "size": 335370987,
+     "format": "zip",
+     "take": [
+      {
+       "from": "cudnn-windows-x86_64-9.15.1.9_cuda13-archive/bin/cudnn64_9.dll",
+       "to": "cudnn-windows-x86_64-9.15.1.9_cuda13-archive/bin/cudnn64_9.dll"
+      },
+      {
+       "from": "cudnn-windows-x86_64-9.15.1.9_cuda13-archive/bin/cudnn_adv64_9.dll",
+       "to": "cudnn-windows-x86_64-9.15.1.9_cuda13-archive/bin/cudnn_adv64_9.dll"
+      },
+      {
+       "from": "cudnn-windows-x86_64-9.15.1.9_cuda13-archive/bin/cudnn_cnn64_9.dll",
+       "to": "cudnn-windows-x86_64-9.15.1.9_cuda13-archive/bin/cudnn_cnn64_9.dll"
+      },
+      {
+       "from": "cudnn-windows-x86_64-9.15.1.9_cuda13-archive/bin/cudnn_engines_precompiled64_9.dll",
+       "to": "cudnn-windows-x86_64-9.15.1.9_cuda13-archive/bin/cudnn_engines_precompiled64_9.dll"
+      },
+      {
+       "from": "cudnn-windows-x86_64-9.15.1.9_cuda13-archive/bin/cudnn_engines_runtime_compiled64_9.dll",
+       "to": "cudnn-windows-x86_64-9.15.1.9_cuda13-archive/bin/cudnn_engines_runtime_compiled64_9.dll"
+      },
+      {
+       "from": "cudnn-windows-x86_64-9.15.1.9_cuda13-archive/bin/cudnn_graph64_9.dll",
+       "to": "cudnn-windows-x86_64-9.15.1.9_cuda13-archive/bin/cudnn_graph64_9.dll"
+      },
+      {
+       "from": "cudnn-windows-x86_64-9.15.1.9_cuda13-archive/bin/cudnn_heuristic64_9.dll",
+       "to": "cudnn-windows-x86_64-9.15.1.9_cuda13-archive/bin/cudnn_heuristic64_9.dll"
+      },
+      {
+       "from": "cudnn-windows-x86_64-9.15.1.9_cuda13-archive/bin/cudnn_ops64_9.dll",
+       "to": "cudnn-windows-x86_64-9.15.1.9_cuda13-archive/bin/cudnn_ops64_9.dll"
+      },
+      {
+       "from": "cudnn-windows-x86_64-9.15.1.9_cuda13-archive/LICENSE",
+       "to": "cudnn-windows-x86_64-9.15.1.9_cuda13-archive/LICENSE"
+      }
+     ]
+    }
+   ],
+   "needs": {
+    "nvidia": true
+   },
+   "depends": [],
+   "licence": {
+    "name": "NVIDIA cuDNN SLA",
+    "url": "https://docs.nvidia.com/deeplearning/cudnn/latest/eula.html",
+    "bundle": true
+   },
+   "size": 418399494
+  },
+  {
+   "id": "models-manga",
+   "title": "component-models-manga",
+   "version": "1.0.0",
+   "files": [
+    {
+     "name": "MangaJaNai_V1_ONNX_fp16.7z",
+     "url": "https://github.com/the-database/MangaJaNai/releases/download/1.0.0/MangaJaNai_V1_ONNX_fp16.7z",
+     "sha256": "2c3809d712e3e96d107e2a59802186c284fac49d91a211435c8c896432ba27ab",
+     "size": 421712283,
+     "format": "seven",
+     "take": [
+      {
+       "from": "2x_MangaJaNai_1200p_V1_ESRGAN_70k_fp16.onnx",
+       "to": "model/2x_MangaJaNai_1200p_V1_ESRGAN_70k_fp16.onnx",
+       "sha256": "4dd1d4a17a7c91414b3c9ac3b1dc724c5d7fbaf413b457ca6fcdf3aa18a3241e"
+      },
+      {
+       "from": "2x_MangaJaNai_1300p_V1_ESRGAN_75k_fp16.onnx",
+       "to": "model/2x_MangaJaNai_1300p_V1_ESRGAN_75k_fp16.onnx",
+       "sha256": "fcb1e5a0b85796f412f55f17b2168f0217e6f8d2e62534b418fab8fdf31c240a"
+      },
+      {
+       "from": "2x_MangaJaNai_1400p_V1_ESRGAN_70k_fp16.onnx",
+       "to": "model/2x_MangaJaNai_1400p_V1_ESRGAN_70k_fp16.onnx",
+       "sha256": "22a72d1afde7005cafa36bbc7e337075ec4182385b1b51ffb0ddabcd51b2354a"
+      },
+      {
+       "from": "2x_MangaJaNai_1500p_V1_ESRGAN_90k_fp16.onnx",
+       "to": "model/2x_MangaJaNai_1500p_V1_ESRGAN_90k_fp16.onnx",
+       "sha256": "f9e153c5d485174870d6190a346bf8cfa2a3130d4fb2e71214879097f737d9df"
+      },
+      {
+       "from": "2x_MangaJaNai_1600p_V1_ESRGAN_90k_fp16.onnx",
+       "to": "model/2x_MangaJaNai_1600p_V1_ESRGAN_90k_fp16.onnx",
+       "sha256": "f06bb093a7c69517baf0b60c90a5fa7fbf2c93183e56d3829716e82534ccd78b"
+      },
+      {
+       "from": "2x_MangaJaNai_1920p_V1_ESRGAN_70k_fp16.onnx",
+       "to": "model/2x_MangaJaNai_1920p_V1_ESRGAN_70k_fp16.onnx",
+       "sha256": "3f9ef3c21c9bf0c44e6521a1f911d8b7ff7b47a72af0ab1012ef3ccc3042bcff"
+      },
+      {
+       "from": "2x_MangaJaNai_2048p_V1_ESRGAN_95k_fp16.onnx",
+       "to": "model/2x_MangaJaNai_2048p_V1_ESRGAN_95k_fp16.onnx",
+       "sha256": "fe45cce48c2d5d9538a5801ed4566b75cc8eaf9f6ce7fdfd10f9ba2cc5388a49"
+      },
+      {
+       "from": "4x_MangaJaNai_1200p_V1_ESRGAN_70k_fp16.onnx",
+       "to": "model/4x_MangaJaNai_1200p_V1_ESRGAN_70k_fp16.onnx",
+       "sha256": "e2f4bf91be6555104377c9c5b7996b85a0037a763ebe2878394f349ae723c0fb"
+      },
+      {
+       "from": "4x_MangaJaNai_1300p_V1_ESRGAN_75k_fp16.onnx",
+       "to": "model/4x_MangaJaNai_1300p_V1_ESRGAN_75k_fp16.onnx",
+       "sha256": "5c8b5f4f65ac27acbfbef19a72b11b4a7e07d3d6d636d2aed15f312971edfb2e"
+      },
+      {
+       "from": "4x_MangaJaNai_1400p_V1_ESRGAN_105k_fp16.onnx",
+       "to": "model/4x_MangaJaNai_1400p_V1_ESRGAN_105k_fp16.onnx",
+       "sha256": "afcaa9d2f8bd0fdb1bc7420bc9a14c69a38066874b20546f2c5507ab3d7e2d62"
+      },
+      {
+       "from": "4x_MangaJaNai_1500p_V1_ESRGAN_105k_fp16.onnx",
+       "to": "model/4x_MangaJaNai_1500p_V1_ESRGAN_105k_fp16.onnx",
+       "sha256": "e971db885c0ffbde1ba577c4f46e3df239981f55488377e0ee45f4ee88f4aaa1"
+      },
+      {
+       "from": "4x_MangaJaNai_1600p_V1_ESRGAN_70k_fp16.onnx",
+       "to": "model/4x_MangaJaNai_1600p_V1_ESRGAN_70k_fp16.onnx",
+       "sha256": "e3c1e31818d0b928779170fa7a15615b0e22e86d89e1fff5f576e04f0a50dc36"
+      },
+      {
+       "from": "4x_MangaJaNai_1920p_V1_ESRGAN_105k_fp16.onnx",
+       "to": "model/4x_MangaJaNai_1920p_V1_ESRGAN_105k_fp16.onnx",
+       "sha256": "738cdf38bb8a3c5f68967b1f4858712e95a14e42475756f5ad1ccd5979eb6e59"
+      },
+      {
+       "from": "4x_MangaJaNai_2048p_V1_ESRGAN_70k_fp16.onnx",
+       "to": "model/4x_MangaJaNai_2048p_V1_ESRGAN_70k_fp16.onnx",
+       "sha256": "83cb47eafc689c7591e248b575b3af47f4396936296014934256898f81e483a7"
+      }
+     ]
+    }
+   ],
+   "needs": {
+    "directx12": true
+   },
+   "depends": [],
+   "licence": {
+    "name": "CC BY-NC 4.0",
+    "url": "https://creativecommons.org/licenses/by-nc/4.0/",
+    "bundle": false
+   },
+   "size": 475226647
+  },
+  {
+   "id": "models-illustration",
+   "title": "component-models-illustration",
+   "version": "3.0.0",
+   "files": [
+    {
+     "name": "IllustrationJaNai_V3_ONNX_fp16.7z",
+     "url": "https://github.com/the-database/MangaJaNai/releases/download/3.0.0/IllustrationJaNai_V3_ONNX_fp16.7z",
+     "sha256": "bd7db0632b37b95b06410e99f95347980010b2ccc54730e2d68501f25bae898c",
+     "size": 112554037,
+     "format": "seven",
+     "take": [
+      {
+       "from": "2x_IllustrationJaNai_V3denoise_FDAT_M_unshuffle_30k_fp16.onnx",
+       "to": "model/2x_IllustrationJaNai_V3denoise_FDAT_M_unshuffle_30k_fp16.onnx",
+       "sha256": "6ddd207c5398287447800583172892d4881825e94b34b00953b8096a244c7d6e"
+      },
+      {
+       "from": "2x_IllustrationJaNai_V3denoise_SPAN_S_30k_fp16.onnx",
+       "to": "model/2x_IllustrationJaNai_V3denoise_SPAN_S_30k_fp16.onnx",
+       "sha256": "732cad426902ba3542e24c2fced545b0deca7dc663ccc2b19f35155a074bcd73"
+      },
+      {
+       "from": "2x_IllustrationJaNai_V3detail_FDAT_M_unshuffle_40k_fp16.onnx",
+       "to": "model/2x_IllustrationJaNai_V3detail_FDAT_M_unshuffle_40k_fp16.onnx",
+       "sha256": "7d4309efb7d7c32e5df36b1b018b92269a83f81e5dbf7b47e8611957091cfb5d"
+      },
+      {
+       "from": "2x_IllustrationJaNai_V3detail_SPAN_S_40k_fp16.onnx",
+       "to": "model/2x_IllustrationJaNai_V3detail_SPAN_S_40k_fp16.onnx",
+       "sha256": "5a6a6ce471d2c5a1e6aa0eb62dcec26f32a70250d093b886d2bb0af368f0cfbe"
+      },
+      {
+       "from": "4x_IllustrationJaNai_V3denoise_FDAT_M_47k_fp16.onnx",
+       "to": "model/4x_IllustrationJaNai_V3denoise_FDAT_M_47k_fp16.onnx",
+       "sha256": "25ce1b78dc4366b5fe08b644d097c7feb0a2bd1f3960048421b54169ef82336e"
+      },
+      {
+       "from": "4x_IllustrationJaNai_V3denoise_FDAT_XL_32k_fp16.onnx",
+       "to": "model/4x_IllustrationJaNai_V3denoise_FDAT_XL_32k_fp16.onnx",
+       "sha256": "0a7027f34fbfb2797a4f0760df6401988d43473b08eff9029c03008fe113c421"
+      },
+      {
+       "from": "4x_IllustrationJaNai_V3detail_FDAT_M_40k_fp16.onnx",
+       "to": "model/4x_IllustrationJaNai_V3detail_FDAT_M_40k_fp16.onnx",
+       "sha256": "3d4ceeccca093097f0b73089d968d0929fddb11f5d1ad843b7a90c18f92b3ce7"
+      },
+      {
+       "from": "4x_IllustrationJaNai_V3detail_FDAT_XL_27k_fp16.onnx",
+       "to": "model/4x_IllustrationJaNai_V3detail_FDAT_XL_27k_fp16.onnx",
+       "sha256": "32a85960b81bee3a1d21e2b181b01be6914aa58c2a87d029ae942ca169c8f1d4"
+      }
+     ]
+    }
+   ],
+   "needs": {
+    "directx12": true
+   },
+   "depends": [],
+   "licence": {
+    "name": "CC BY-NC 4.0",
+    "url": "https://creativecommons.org/licenses/by-nc/4.0/",
+    "bundle": false
+   },
+   "size": 132416092
+  }
+ ]
+}

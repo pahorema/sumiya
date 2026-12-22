@@ -1,0 +1,51 @@
+[package]
+name = "sumiya-services"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "The application without a window: every service wired together"
+
+[features]
+# Made-up sources that answer without a network, for tests and pictures of the screens.
+# Never part of a release.
+fake-sources = []
+
+[dependencies]
+async-trait.workspace = true
+futures-util.workspace = true
+image.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sumiya-ai.workspace = true
+sumiya-cache.workspace = true
+sumiya-components.workspace = true
+sumiya-core.workspace = true
+sumiya-database.workspace = true
+sumiya-diagnostics.workspace = true
+sumiya-downloads.workspace = true
+sumiya-exec.workspace = true
+sumiya-extensions.workspace = true
+sumiya-i18n.workspace = true
+sumiya-inference.workspace = true
+sumiya-jvm.workspace = true
+sumiya-library.workspace = true
+sumiya-metadata.workspace = true
+sumiya-platform.workspace = true
+sumiya-reader.workspace = true
+sumiya-sync.workspace = true
+sumiya-tracking.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+sumiya-library = { workspace = true, features = ["fixture"] }
+proptest.workspace = true
+zip.workspace = true
+
+[[example]]
+name = "online"
+required-features = ["fake-sources"]
+
+[lints]
+workspace = true

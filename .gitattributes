@@ -1,0 +1,14 @@
+* text=auto eol=lf
+*.png binary
+*.ico binary
+*.jpg binary
+*.jxl binary
+*.ttf binary
+*.ttc binary
+*.otf binary
+*.zip binary
+*.jar binary
+*.class binary
+*.cbz binary
+*.cbr binary
+*.avif binary

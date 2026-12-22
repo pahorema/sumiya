@@ -1,0 +1,45 @@
+[package]
+name = "sumiya-reader"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Archives, folders, image decoding, page layout, folder scanning"
+
+[dependencies]
+sumiya-core.workspace = true
+sumiya-database.workspace = true
+sumiya-diagnostics.workspace = true
+bytes = "=1.12.2"
+flate2 = "=1.1.11"
+image = { workspace = true, features = ["bmp", "tiff"] }
+jxl-oxide = { version = "=0.12.6", default-features = false, features = ["rayon"] }
+moxcms = "=0.8.2"
+notify = "=8.2.0"
+percent-encoding = "=2.3.2"
+png = "=0.18.1"
+rars = { version = "=0.13.5", default-features = false }
+roxmltree = "=0.21.3"
+serde.workspace = true
+serde_json.workspace = true
+sevenz-rust2 = { version = "=0.29.0", default-features = false, features = ["deflate", "ppmd"] }
+tar = { version = "=0.4.47", default-features = false }
+tempfile.workspace = true
+tracing.workspace = true
+windows = { workspace = true, features = ["Graphics_Imaging", "Storage_Streams"] }
+zip = { workspace = true, features = ["deflate64", "lzma", "xz"] }
+zune-core = "=0.5.5"
+zune-jpeg = "=0.5.17"
+
+[dev-dependencies]
+criterion.workspace = true
+proptest.workspace = true
+rars = { version = "=0.13.5", default-features = false, features = ["encryption", "write"] }
+sevenz-rust2 = { version = "=0.29.0", default-features = false, features = ["aes256", "compress"] }
+zune-jpegxl = "=0.5.4"
+
+[lints]
+workspace = true
+
+[[bench]]
+name = "reader"
+harness = false

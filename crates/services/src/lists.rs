@@ -1,0 +1,536 @@
+//! What the library, the home page and the page of a title show, asked in one go.
+use crate::App;
+use std::collections::HashMap;
+use sumiya_core::{
+    Category, Chapter, Collection, CollectionId, HomeSection, LibraryQuery, MangaDetails, MangaId,
+    MangaSummary, PageMark, Release, Result, SortKey, Tag, text,
+};
+use sumiya_library::{
+    ActivityDay, Facets, Library, MangaField, Prediction, Resume, StatsRange, Streaks, WorkTime,
+    Zone,
+};
+
+/// The titles of a shelf, ready to be narrowed while someone types.
+#[derive(Clone, Debug, Default)]
+pub struct Shelf {
+    pub titles: Vec<MangaSummary>,
+    /// For each title, every name it can be found by.
+    keys: Vec<String>,
+}
+impl Shelf {
+    fn new(titles: Vec<MangaSummary>, aliases: &HashMap<MangaId, Vec<String>>) -> Self {
+        let keys = titles
+            .iter()
+            .map(|m| {
+                let mut key = String::new();
+                let names =
+                    std::iter::once(&m.title).chain(aliases.get(&m.id).into_iter().flatten());
+                for form in names.flat_map(|name| text::search_forms(name)) {
+                    key.push('\n');
+                    key.push_str(&form);
+                }
+                for name in [&m.author, &m.artist].into_iter().flatten() {
+                    key.push('\n');
+                    key.push_str(&text::title_key(name));
+                }
+                key
+            })
+            .collect();
+        Self { titles, keys }
+    }
+    /// Places of the titles that contain every word of `typed`, in their order.
+    pub fn find(&self, typed: &str) -> Vec<usize> {
+        let forms: Vec<String> = text::search_forms(typed);
+        if forms.is_empty() {
+            return if typed.trim().is_empty() {
+                (0..self.titles.len()).collect()
+            } else {
+                Vec::new()
+            };
+        }
+        let forms: Vec<Vec<&str>> = forms.iter().map(|f| f.split(' ').collect()).collect();
+        (0..self.titles.len())
+            .filter(|i| {
+                forms
+                    .iter()
+                    .any(|words| words.iter().all(|w| self.keys[*i].contains(w)))
+            })
+            .collect()
+    }
+    /// A title changed: its new row takes the place of the old one.
+    pub fn replace(&mut self, at: usize, title: MangaSummary) {
+        self.titles[at] = title;
+    }
+}
+
+/// Groups a title can be put into, for menus and filters.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Shelves {
+    pub categories: Vec<Category>,
+    pub tags: Vec<Tag>,
+    pub collections: Vec<Collection>,
+}
+fn shelves(library: &Library) -> Result<Shelves> {
+    Ok(Shelves {
+        categories: library.categories()?,
+        tags: library.tags()?,
+        collections: library.collections()?,
+    })
+}
+
+/// What a menu over some titles has to know.
+#[derive(Clone, Debug, Default)]
+pub struct Selected {
+    pub titles: Vec<MangaSummary>,
+    pub shelves: Shelves,
+    /// Collections filled by hand, with how many of the titles are inside.
+    pub collected: HashMap<CollectionId, u32>,
+}
+
+/// Everything on the page of a title.
+#[derive(Clone, Debug, Default)]
+pub struct TitlePage {
+    /// The same title as shelves show it.
+    pub title: MangaSummary,
+    pub details: MangaDetails,
+    pub resume: Option<Resume>,
+    pub time: WorkTime,
+    pub marks: Vec<PageMark>,
+    pub next: Option<Prediction>,
+    /// Fields the reader wrote.
+    pub edited: Vec<MangaField>,
+    pub custom_cover: bool,
+    /// Groups whose chapters the reader hid.
+    pub hidden_groups: Vec<String>,
+    /// Services that follow this title.
+    pub tracked: Vec<String>,
+    /// The edition that stands for the work, when there are several.
+    pub preferred: Option<MangaId>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Reading {
+    pub title: MangaSummary,
+    pub resume: Resume,
+    pub chapter: Chapter,
+}
+/// The newest chapter of a title, and how many came with it.
+#[derive(Clone, Debug)]
+pub struct Arrived {
+    pub title: MangaSummary,
+    pub release: Release,
+    pub count: u32,
+}
+#[derive(Clone, Debug)]
+pub struct Suggested {
+    pub title: MangaSummary,
+    /// The title that speaks most for it.
+    pub because: Option<String>,
+    pub shared: Vec<String>,
+}
+#[derive(Clone, Debug)]
+pub struct Gathered {
+    pub collection: Collection,
+    /// The first titles in it.
+    pub titles: Vec<MangaSummary>,
+}
+#[derive(Clone, Debug, Default)]
+pub struct Week {
+    pub seconds: u64,
+    pub chapters: u32,
+    pub pages: u64,
+    /// Oldest first, today last.
+    pub days: Vec<ActivityDay>,
+    pub streak: Streaks,
+}
+#[derive(Clone, Debug, Default)]
+pub struct HomePage {
+    /// How many titles the library holds.
+    pub kept: u32,
+    pub reading: Vec<Reading>,
+    pub releases: Vec<Arrived>,
+    pub added: Vec<MangaSummary>,
+    pub favourites: Vec<MangaSummary>,
+    pub collections: Vec<Gathered>,
+    pub suggestions: Vec<Suggested>,
+    pub week: Option<Week>,
+}
+/// Titles in a row of the home page.
+const ROW: usize = 24;
+/// From this rating on, out of a hundred, a title is a favourite.
+pub const LOVED: u8 = 80;
+
+fn first(library: &Library, query: &LibraryQuery, count: usize) -> Result<Vec<MangaSummary>> {
+    let mut list = ordered(library, query)?;
+    list.truncate(count);
+    Ok(list)
+}
+fn gather(library: &Library, collection: Collection, count: usize) -> Result<Gathered> {
+    let query = LibraryQuery {
+        collection: Some(collection.id),
+        sort: if collection.rule.is_some() {
+            SortKey::Updated
+        } else {
+            SortKey::Manual
+        },
+        descending: collection.rule.is_some(),
+        ..LibraryQuery::default()
+    };
+    Ok(Gathered {
+        titles: first(library, &query, count)?,
+        collection,
+    })
+}
+
+fn home(library: &Library, sections: &[HomeSection]) -> Result<HomePage> {
+    let zone = Zone::local();
+    let mut page = HomePage {
+        kept: library.count(&LibraryQuery::default())?,
+        ..HomePage::default()
+    };
+    for section in sections {
+        match section {
+            HomeSection::Continue => {
+                for (title, resume) in library.continue_reading(9)? {
+                    page.reading.push(Reading {
+                        chapter: library.chapter(resume.chapter)?,
+                        title,
+                        resume,
+                    });
+                }
+            }
+            HomeSection::Releases => {
+                let mut arrived: Vec<(Release, u32)> = Vec::new();
+                for release in library
+                    .releases(None, 240, &zone)?
+                    .into_iter()
+                    .flat_map(|d| d.releases)
+                {
+                    match arrived.iter_mut().find(|(r, _)| r.manga == release.manga) {
+                        Some((_, count)) => *count += 1,
+                        None => arrived.push((release, 1)),
+                    }
+                }
+                arrived.truncate(ROW);
+                let ids: Vec<MangaId> = arrived.iter().map(|(r, _)| r.manga).collect();
+                let mut titles: HashMap<MangaId, MangaSummary> = library
+                    .summaries_of(&ids)?
+                    .into_iter()
+                    .map(|m| (m.id, m))
+                    .collect();
+                page.releases = arrived
+                    .into_iter()
+                    .filter_map(|(release, count)| {
+                        Some(Arrived {
+                            title: titles.remove(&release.manga)?,
+                            release,
+                            count,
+                        })
+                    })
+                    .collect();
+            }
+            HomeSection::Added => {
+                let query = LibraryQuery {
+                    sort: SortKey::Added,
+                    descending: true,
+                    ..LibraryQuery::default()
+                };
+                let mut list = library.summaries(&query)?;
+                // Pinned titles come first everywhere else; here only the date counts.
+                list.sort_by_key(|m| std::cmp::Reverse(m.added));
+                list.truncate(ROW);
+                page.added = list;
+            }
+            HomeSection::Favourites => {
+                let mut list = library.summaries(&LibraryQuery {
+                    sort: SortKey::Rating,
+                    descending: true,
+                    ..LibraryQuery::default()
+                })?;
+                list.retain(|m| m.pinned || m.rating.is_some_and(|r| r >= LOVED));
+                list.truncate(ROW);
+                page.favourites = list;
+            }
+            HomeSection::Collections => {
+                for collection in library.collections()?.into_iter().take(12) {
+                    page.collections.push(gather(library, collection, 4)?);
+                }
+            }
+            HomeSection::Suggestions => {
+                let found = library.suggestions(ROW)?;
+                let ids: Vec<MangaId> = found
+                    .iter()
+                    .filter_map(|s| s.because.first().copied())
+                    .collect();
+                let names: HashMap<MangaId, String> = library
+                    .summaries_of(&ids)?
+                    .into_iter()
+                    .map(|m| (m.id, m.title))
+                    .collect();
+                page.suggestions = found
+                    .into_iter()
+                    .map(|s| Suggested {
+                        because: s.because.first().and_then(|id| names.get(id).cloned()),
+                        title: s.title,
+                        shared: s.shared,
+                    })
+                    .collect();
+            }
+            HomeSection::Statistics => {
+                let today = zone.today();
+                let from = today.plus(-6);
+                let s = library.statistics(StatsRange::days(from, today), &zone)?;
+                page.week = Some(Week {
+                    seconds: s.totals.seconds,
+                    chapters: s.totals.chapters,
+                    pages: s.totals.pages,
+                    days: library.activity(from, today, &zone)?,
+                    streak: s.streaks,
+                });
+            }
+        }
+    }
+    Ok(page)
+}
+
+/// The titles a question finds. The library shows pinned titles before all others, but in
+/// a collection put in order by hand a title moved before a pinned one has to stay there.
+fn ordered(library: &Library, query: &LibraryQuery) -> Result<Vec<MangaSummary>> {
+    let mut titles = library.summaries(query)?;
+    if let (SortKey::Manual, Some(id)) = (query.sort, query.collection) {
+        let places: HashMap<MangaId, i64> = library.database().read(|db| {
+            let mut stmt =
+                db.prepare_cached("SELECT manga,position FROM collection_item WHERE collection=?")?;
+            let rows = stmt.query_map([id.0], |r| Ok((MangaId(r.get(0)?), r.get(1)?)))?;
+            Ok(rows.collect::<std::result::Result<_, _>>()?)
+        })?;
+        titles.sort_by_key(|m| places.get(&m.id).copied().unwrap_or(i64::MAX));
+    }
+    Ok(titles)
+}
+
+impl App {
+    /// The titles a question finds, in order. Its text is left out: use [`Shelf::find`].
+    pub async fn shelf(&self, mut query: LibraryQuery) -> Result<Shelf> {
+        query.text.clear();
+        self.query(move |library| {
+            let titles = ordered(library, &query)?;
+            let mut aliases: HashMap<MangaId, Vec<String>> = HashMap::new();
+            library.database().read(|db| {
+                let mut stmt = db.prepare_cached("SELECT manga,title FROM manga_alias")?;
+                let mut rows = stmt.query([])?;
+                while let Some(r) = rows.next()? {
+                    aliases
+                        .entry(MangaId(r.get(0)?))
+                        .or_default()
+                        .push(r.get(1)?);
+                }
+                Ok(())
+            })?;
+            Ok(Shelf::new(titles, &aliases))
+        })
+        .await
+    }
+    pub async fn shelves(&self) -> Result<Shelves> {
+        self.query(shelves).await
+    }
+    pub async fn filters(&self) -> Result<(Facets, Shelves)> {
+        self.query(|library| Ok((library.facets()?, shelves(library)?)))
+            .await
+    }
+    pub async fn selected(&self, ids: Vec<MangaId>) -> Result<Selected> {
+        self.query(move |library| {
+            let shelves = shelves(library)?;
+            let mut collected = HashMap::new();
+            library.database().read(|db| {
+                let list: Vec<String> = ids.iter().map(ToString::to_string).collect();
+                let mut stmt = db.prepare_cached(
+                    "SELECT collection,count(*) FROM collection_item WHERE manga IN (SELECT value FROM json_each(?)) GROUP BY collection",
+                )?;
+                let mut rows = stmt.query([format!("[{}]", list.join(","))])?;
+                while let Some(r) = rows.next()? {
+                    collected.insert(CollectionId(r.get(0)?), r.get(1)?);
+                }
+                Ok(())
+            })?;
+            Ok(Selected { titles: library.summaries_of(&ids)?, shelves, collected })
+        })
+        .await
+    }
+
+    /// What titles are about, for those that say it.
+    pub async fn synopses(&self, ids: Vec<MangaId>) -> Result<HashMap<MangaId, String>> {
+        self.query(move |library| {
+            let list: Vec<String> = ids.iter().map(ToString::to_string).collect();
+            library.database().read(|db| {
+                let mut stmt = db.prepare_cached(
+                    "SELECT id,description FROM manga WHERE description IS NOT NULL AND id IN (SELECT value FROM json_each(?))",
+                )?;
+                let rows = stmt.query_map([format!("[{}]", list.join(","))], |r| Ok((MangaId(r.get(0)?), r.get(1)?)))?;
+                Ok(rows.collect::<std::result::Result<HashMap<_, _>, _>>()?)
+            })
+        })
+        .await
+    }
+
+    pub async fn title_page(&self, id: MangaId) -> Result<TitlePage> {
+        self.query(move |library| {
+            let zone = Zone::local();
+            let details = library.get(id)?;
+            let tracked = library.database().read(|db| {
+                let mut stmt = db.prepare_cached(
+                    "SELECT service FROM tracking WHERE manga=? ORDER BY service",
+                )?;
+                let rows = stmt.query_map([id.0], |r| r.get(0))?;
+                Ok(rows.collect::<std::result::Result<Vec<String>, _>>()?)
+            })?;
+            let preferred = match details.manga.work.filter(|_| !details.editions.is_empty()) {
+                Some(work) => library.editions(work)?.first().map(|m| m.id),
+                None => None,
+            };
+            Ok(TitlePage {
+                preferred,
+                title: library.summary(id)?.unwrap_or_default(),
+                resume: library.resume(id)?,
+                time: library.title_time(id, &zone)?,
+                marks: library.page_marks(Some(id), None)?,
+                next: library.next_release(id, &zone)?,
+                edited: library.edited(id)?,
+                custom_cover: library.has_custom_cover(id)?,
+                hidden_groups: library.hidden_groups(id)?,
+                tracked,
+                details,
+            })
+        })
+        .await
+    }
+
+    pub async fn home_page(&self, sections: Vec<HomeSection>) -> Result<HomePage> {
+        self.query(move |library| home(library, &sections)).await
+    }
+    /// Every collection with the covers of its first titles.
+    pub async fn gathered(&self, covers: usize) -> Result<Vec<Gathered>> {
+        self.query(move |library| {
+            library
+                .collections()?
+                .into_iter()
+                .map(|c| gather(library, c, covers))
+                .collect()
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Change, testing::Bench};
+    use sumiya_core::Alias;
+
+    #[test]
+    fn a_shelf_is_searched_by_every_name() {
+        let b = Bench::new(3);
+        let library = b.app.library();
+        let alias = |t: &str| Alias {
+            title: t.into(),
+            language: None,
+        };
+        library
+            .set_aliases(b.titles[1], &[alias("ナルト"), alias("Città d’inverno")])
+            .unwrap();
+        let shelf = b.run(b.app.shelf(LibraryQuery::default())).unwrap();
+        let find = |typed: &str| -> Vec<MangaId> {
+            shelf
+                .find(typed)
+                .into_iter()
+                .map(|i| shelf.titles[i].id)
+                .collect()
+        };
+        assert_eq!(find(""), b.titles);
+        assert_eq!(find("  "), b.titles);
+        assert_eq!(find("title 2"), b.titles[2..]);
+        assert_eq!(find("2 TITLE"), b.titles[2..]);
+        for typed in ["naruto", "ナル", "citta", "inverno città"] {
+            assert_eq!(find(typed), b.titles[1..2], "{typed}");
+        }
+        assert_eq!(find("author 0"), b.titles[..1]);
+        assert!(find("nothing like it").is_empty());
+    }
+
+    #[test]
+    fn an_order_made_by_hand_is_kept_even_with_pinned_titles() {
+        let b = Bench::new(3);
+        let library = b.app.library();
+        let id = library.create_collection("By hand", "", None).unwrap();
+        library.add_to_collection(id, &b.titles).unwrap();
+        b.run(b.app.change_titles(vec![b.titles[2]], Change::Pinned(true)))
+            .unwrap();
+        let shown = |sort| {
+            let query = LibraryQuery {
+                collection: Some(id),
+                sort,
+                ..Default::default()
+            };
+            let shelf = b.run(b.app.shelf(query)).unwrap();
+            shelf.titles.iter().map(|m| m.id).collect::<Vec<_>>()
+        };
+        assert_eq!(shown(SortKey::Manual), b.titles);
+        assert_eq!(shown(SortKey::Title)[0], b.titles[2]);
+        let order = [b.titles[1], b.titles[2], b.titles[0]];
+        library.reorder_collection(id, &order).unwrap();
+        assert_eq!(shown(SortKey::Manual), order);
+    }
+
+    #[test]
+    fn home_shows_what_was_asked() {
+        let b = Bench::new(5);
+        let library = b.app.library();
+        let empty = b
+            .run(b.app.home_page(vec![HomeSection::Statistics]))
+            .unwrap();
+        assert_eq!(empty.kept, 5);
+        assert!(empty.added.is_empty());
+        assert_eq!(empty.week.unwrap().days.len(), 7);
+
+        let chapters = library.chapters(b.titles[2]).unwrap();
+        library.progress(sumiya_library::Progress {
+            chapter: chapters[4].id,
+            page: 2,
+            offset: 0.,
+            pages: 9,
+        });
+        b.run(
+            b.app
+                .change_titles(vec![b.titles[3]], Change::Rating(Some(90))),
+        )
+        .unwrap();
+        b.run(b.app.change_titles(vec![b.titles[4]], Change::Pinned(true)))
+            .unwrap();
+        let hand = library.create_collection("Hand", "", None).unwrap();
+        library
+            .add_to_collection(hand, &[b.titles[4], b.titles[0]])
+            .unwrap();
+        let page = b.run(b.app.home_page(HomeSection::ALL.to_vec())).unwrap();
+        assert_eq!(page.reading[0].title.id, b.titles[2]);
+        assert_eq!(
+            (page.reading[0].chapter.id, page.reading[0].resume.page),
+            (chapters[4].id, 2)
+        );
+        assert_eq!(
+            page.favourites.iter().map(|m| m.id).collect::<Vec<_>>(),
+            [b.titles[4], b.titles[3]]
+        );
+        assert_eq!(
+            page.collections[0]
+                .titles
+                .iter()
+                .map(|m| m.id)
+                .collect::<Vec<_>>(),
+            [b.titles[4], b.titles[0]]
+        );
+        assert_eq!(page.added.len(), 5);
+        let title = b.run(b.app.title_page(b.titles[2])).unwrap();
+        assert_eq!(title.resume.unwrap().chapter, chapters[4].id);
+        assert_eq!(title.details.chapters.len(), 6);
+    }
+}

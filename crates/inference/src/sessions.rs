@@ -1,0 +1,521 @@
+//! Open sessions, who may use the card next, and what stays in its memory.
+use crate::{
+    GpuInfo,
+    engine::{Loader, OrtRuntime, SessionSpec, gpu_error},
+    gpu::Gpu,
+    onnx::Element,
+    profiles::{GpuProfile, Profiles},
+};
+use half::f16;
+use ort::{
+    session::{Session, SessionInputValue},
+    value::Tensor as OrtTensor,
+};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError, RwLock,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
+    time::{Duration, Instant},
+};
+use sumiya_core::{Ctl, Error, ErrorKind, Paths, Provider, Result, ensure};
+use sumiya_database::Database;
+use sumiya_diagnostics::{Counter, Gauge, Metric};
+use sumiya_exec::{Exec, Flights, Pool};
+
+/// A session on the card. Only one thread runs it at a time, as ONNX Runtime requires.
+pub(crate) struct Resident {
+    session: Mutex<Session>,
+    pub spec: SessionSpec,
+    vram: u64,
+    used: AtomicU64,
+    /// How long opening took, compilation included.
+    pub opening: Duration,
+}
+impl Resident {
+    pub fn lock(&self) -> MutexGuard<'_, Session> {
+        self.session.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Sessions kept however much memory is free.
+const MAX_RESIDENT: usize = 10;
+/// Guess for a network that was never open: weights, buffers and the provider itself.
+const UNKNOWN_VRAM: u64 = 900 << 20;
+/// Longest time a session of TensorRT-RTX waits for pages on DirectML to end.
+const NEIGHBOUR_WAIT: Duration = Duration::from_secs(30);
+
+struct Shared {
+    exec: Exec,
+    loader: Loader,
+    profiles: Profiles,
+    /// One thread runs tiles. The most urgent page gets the next turn, so a page on
+    /// screen interrupts one prepared ahead after at most one tile.
+    turns: Arc<Pool>,
+    /// Two threads open sessions; the second only for urgent pages, so that a slow
+    /// compilation nobody waits for never holds back the page on screen.
+    opening: Arc<Pool>,
+    residents: Mutex<HashMap<SessionSpec, Arc<Resident>>>,
+    /// Shared by openings on TensorRT-RTX, exclusive for DirectML. See `part_ways`.
+    neighbours: RwLock<()>,
+    flights: Flights<SessionSpec, Arc<Resident>>,
+    /// Memory each session needed when it was opened last.
+    sizes: Mutex<HashMap<SessionSpec, u64>>,
+    clock: AtomicU64,
+}
+impl Drop for Shared {
+    fn drop(&mut self) {
+        // Closing waits for the running job, and compiling a network can take half a
+        // minute. Leaving the application must not wait for that.
+        for pool in [&self.turns, &self.opening] {
+            let pool = pool.clone();
+            std::thread::spawn(move || pool.close());
+        }
+    }
+}
+
+/// The graphics card as every network in Sumiya sees it. Cheap to clone.
+#[derive(Clone)]
+pub struct Engine(Arc<Shared>);
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct ResidentInfo {
+    pub model: String,
+    pub provider: Provider,
+    pub vram: u64,
+}
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct EngineStats {
+    pub gpu: GpuInfo,
+    pub sessions: Vec<ResidentInfo>,
+    /// Tiles waiting for the card, most urgent first.
+    pub waiting: [usize; 5],
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Engine {
+    /// Looks for a graphics card; loads no library until a network is needed.
+    pub fn new(exec: Exec, db: Database, paths: &Paths, runtime: OrtRuntime) -> Result<Self> {
+        Ok(Self(Arc::new(Shared {
+            loader: Loader::new(db.clone(), paths, runtime, Gpu::discover()?),
+            profiles: Profiles::new(db),
+            turns: Arc::new(Pool::new("gpu", 1)?),
+            opening: Arc::new(Pool::new("gpu-open", 2)?),
+            residents: Mutex::default(),
+            neighbours: RwLock::new(()),
+            flights: exec.flights(),
+            sizes: Mutex::default(),
+            clock: AtomicU64::new(0),
+            exec,
+        })))
+    }
+    pub fn exec(&self) -> &Exec {
+        &self.0.exec
+    }
+    pub(crate) fn loader(&self) -> &Loader {
+        &self.0.loader
+    }
+    pub(crate) fn profiles(&self) -> &Profiles {
+        &self.0.profiles
+    }
+    pub fn runtime(&self) -> OrtRuntime {
+        self.0.loader.runtime()
+    }
+    /// Tell the engine about libraries installed or removed since it was made. A
+    /// different build of ONNX Runtime takes effect at the next start.
+    pub fn set_runtime(&self, runtime: OrtRuntime) {
+        self.0.loader.set_runtime(runtime);
+    }
+    /// May take a tenth of a second the first time.
+    pub fn gpu(&self) -> GpuInfo {
+        self.0.loader.gpu.info()
+    }
+    /// Providers this computer can use, or the reason why there is none.
+    pub fn available(&self) -> Result<Vec<Provider>> {
+        let found = self.0.loader.providers();
+        if found.is_empty() {
+            // The reason that matters is the one of the provider that should work.
+            return Err(crate::engine::PROVIDERS
+                .iter()
+                .filter_map(|p| self.0.loader.check(*p).err())
+                .min_by_key(|e| e.kind() == ErrorKind::Component)
+                .unwrap_or_else(|| Error::new(ErrorKind::Component, "no provider")));
+        }
+        Ok(found)
+    }
+    /// What was measured on this card, including remembered failures.
+    pub async fn measurements(&self, ctl: &Ctl) -> Result<Vec<GpuProfile>> {
+        self.prepare(ctl).await?;
+        Ok(self.0.profiles.all())
+    }
+    /// Try again what failed before.
+    pub async fn forget_failures(&self, ctl: &Ctl) -> Result<()> {
+        self.prepare(ctl).await?;
+        let shared = self.0.clone();
+        self.0
+            .exec
+            .disk(ctl, move || shared.profiles.reset(true))
+            .await
+    }
+
+    /// Know the card and what earlier runs measured on it.
+    pub(crate) async fn prepare(&self, ctl: &Ctl) -> Result<()> {
+        let shared = self.0.clone();
+        self.0
+            .exec
+            .disk(ctl, move || {
+                shared.profiles.load(&shared.loader.identity())?;
+                shared.loader.gpu.compute();
+                Ok(())
+            })
+            .await
+    }
+    /// Providers worth trying for a network, in the order to try them.
+    pub(crate) fn candidates(&self, wanted: Provider, model: &str) -> Result<Vec<Provider>> {
+        if wanted != Provider::Auto {
+            self.0.loader.check(wanted)?;
+            return Ok(vec![wanted]);
+        }
+        let (mut usable, mut reason) = (Vec::new(), None);
+        for provider in self.available()? {
+            match self.0.profiles.failure(provider, model) {
+                None => usable.push(provider),
+                Some(text) => reason = reason.or(Some((provider, text))),
+            }
+        }
+        match reason {
+            Some((provider, text)) if usable.is_empty() => Err(Error::new(ErrorKind::Gpu, text)
+                .key("error-gpu-failed")
+                .arg("provider", provider.title())),
+            _ => Ok(usable),
+        }
+    }
+    /// Remember that a provider cannot run a network. Lack of memory and cancelled work
+    /// say nothing about the next time.
+    pub(crate) fn remember_failure(&self, provider: Provider, model: &str, error: &Error) {
+        if error.is_cancelled()
+            || is_memory(error)
+            || matches!(error.kind(), ErrorKind::Component | ErrorKind::NotFound)
+        {
+            return;
+        }
+        if let Some(row) = self.0.profiles.fail(provider, model, error) {
+            self.save_profiles(vec![row]);
+        }
+    }
+    pub(crate) fn save_profiles(&self, rows: Vec<GpuProfile>) {
+        let shared = self.0.clone();
+        let ctl = Ctl::new(sumiya_core::Priority::Background);
+        self.0.exec.spawn(async move {
+            let exec = shared.exec.clone();
+            if let Err(e) = exec.disk(&ctl, move || shared.profiles.store(&rows)).await {
+                tracing::warn!("saving GPU measurements: {e:#}");
+            }
+        });
+    }
+
+    /// Close a session that misbehaved.
+    pub(crate) fn discard(&self, spec: &SessionSpec) {
+        if lock(&self.0.residents).remove(spec).is_some() {
+            Gauge::SessionsOpen.add(-1);
+        }
+    }
+    pub(crate) fn is_resident(&self, spec: &SessionSpec) -> bool {
+        lock(&self.0.residents).contains_key(spec)
+    }
+    /// The open session for `spec`, opening it if needed. Requests for the same one
+    /// wait together.
+    pub(crate) async fn session(&self, spec: &SessionSpec, ctl: &Ctl) -> Result<Arc<Resident>> {
+        if let Some(found) = lock(&self.0.residents).get(spec) {
+            found.used.store(self.0.tick(), Relaxed);
+            Counter::SessionReused.add(1);
+            return Ok(found.clone());
+        }
+        let (shared, wanted) = (self.0.clone(), spec.clone());
+        self.0
+            .flights
+            .run(spec.clone(), ctl, move |inner| async move {
+                let (worker, ctl) = (shared.clone(), inner.clone());
+                shared
+                    .opening
+                    .run(&inner, move || worker.open(wanted, &ctl))
+                    .await?
+            })
+            .await
+    }
+    /// Run something on the card when it is this request's turn.
+    pub(crate) async fn turn<T: Send + 'static>(
+        &self,
+        ctl: &Ctl,
+        resident: Arc<Resident>,
+        work: impl FnOnce(&mut Session) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        resident.used.store(self.0.tick(), Relaxed);
+        let shared = self.0.clone();
+        self.0
+            .turns
+            .run(ctl, move || {
+                let mut session = resident.lock();
+                let _inside = shared.loader.gate.enter()?;
+                work(&mut session)
+            })
+            .await?
+    }
+    /// Close the idle session used longest ago. False if there is none.
+    pub(crate) async fn yield_memory(&self, ctl: &Ctl) -> Result<bool> {
+        let shared = self.0.clone();
+        self.0.opening.run(ctl, move || shared.evict()).await
+    }
+    /// Whether a session that needs this much would stay on the card, after closing the
+    /// ones nobody uses. Windows moves what does not fit to ordinary memory without a
+    /// word, and everything becomes many times slower.
+    pub(crate) fn fits(&self, spec: &SessionSpec, guess: u64) -> bool {
+        let residents = lock(&self.0.residents);
+        if residents.contains_key(spec) {
+            return true;
+        }
+        let idle: u64 = residents
+            .values()
+            .filter(|r| Arc::strong_count(r) == 1)
+            .map(|r| r.vram)
+            .sum();
+        drop(residents);
+        let needed = lock(&self.0.sizes).get(spec).copied().unwrap_or(guess);
+        self.0.loader.gpu.free() + idle >= needed + self.0.reserve()
+    }
+    /// Give back the memory of every session nobody is using, for example when the
+    /// window is hidden for long or a game starts.
+    pub async fn release(&self, ctl: &Ctl) -> Result<()> {
+        let shared = self.0.clone();
+        self.0
+            .opening
+            .run(ctl, move || while shared.evict() {})
+            .await
+    }
+
+    /// Before the process ends: nothing new starts on the card, and what is starting or
+    /// running gets this long to end. False if it did not.
+    pub fn close(&self, limit: Duration) -> bool {
+        self.0.loader.gate.close(limit)
+    }
+
+    pub fn stats(&self) -> EngineStats {
+        let mut sessions: Vec<ResidentInfo> = lock(&self.0.residents)
+            .values()
+            .map(|r| ResidentInfo {
+                model: r
+                    .spec
+                    .file
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                provider: r.spec.provider,
+                vram: r.vram,
+            })
+            .collect();
+        sessions.sort_by(|a, b| (&a.model, a.provider).cmp(&(&b.model, b.provider)));
+        EngineStats {
+            gpu: self.gpu(),
+            sessions,
+            waiting: self.0.turns.stats().queued,
+        }
+    }
+}
+
+impl Shared {
+    fn tick(&self) -> u64 {
+        self.clock.fetch_add(1, Relaxed)
+    }
+    /// Memory Windows, the interface and other programs should keep.
+    fn reserve(&self) -> u64 {
+        (self.loader.gpu.info().vram_total / 12).clamp(256 << 20, 1 << 30)
+    }
+    fn make_room(&self, needed: u64) {
+        loop {
+            let crowded = lock(&self.residents).len() >= MAX_RESIDENT;
+            if !crowded && self.loader.gpu.free() >= needed + self.reserve() {
+                return;
+            }
+            if !self.evict() {
+                return;
+            }
+            // Ask Windows again instead of trusting the last answer.
+            self.loader.gpu.used();
+        }
+    }
+    /// Close the idle session used longest ago.
+    fn evict(&self) -> bool {
+        let gone = {
+            let mut residents = lock(&self.residents);
+            let oldest = residents
+                .iter()
+                .filter(|(_, r)| Arc::strong_count(r) == 1)
+                .min_by_key(|(_, r)| r.used.load(Relaxed))
+                .map(|(spec, _)| spec.clone());
+            oldest.and_then(|spec| residents.remove(&spec))
+        };
+        // Dropped outside the lock: releasing a session takes a moment.
+        let found = gone.is_some();
+        if let Some(gone) = gone {
+            tracing::debug!(model = %gone.spec.file.display(), provider = %gone.spec.provider, "session closed");
+            drop(gone);
+            Gauge::SessionsOpen.add(-1);
+        }
+        found
+    }
+    /// Close the DirectML sessions before one of TensorRT-RTX opens. While they live,
+    /// the driver refuses to start some of its kernels (`cuKernelSetAttribute`: invalid
+    /// argument; TensorRT-RTX 1.8, driver 621.47). In the other order both work, and a
+    /// Direct3D device of the interface does no harm.
+    fn part_ways(&self, ctl: &Ctl) -> Result<()> {
+        let deadline = Instant::now() + NEIGHBOUR_WAIT;
+        loop {
+            let (gone, busy) = {
+                let mut residents = lock(&self.residents);
+                let gone: Vec<_> = residents
+                    .extract_if(|spec, r| {
+                        spec.provider == Provider::Directml && Arc::strong_count(r) == 1
+                    })
+                    .collect();
+                let busy = residents
+                    .keys()
+                    .any(|spec| spec.provider == Provider::Directml);
+                (gone, busy)
+            };
+            Gauge::SessionsOpen.add(-(gone.len() as i64));
+            drop(gone);
+            if !busy {
+                return Ok(());
+            }
+            // A page is being made on DirectML. It ends soon.
+            ctl.check()?;
+            ensure!(
+                Instant::now() < deadline,
+                Busy,
+                "DirectML is still in use, TensorRT-RTX has to wait"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    fn open(&self, spec: SessionSpec, ctl: &Ctl) -> Result<Arc<Resident>> {
+        // Someone else may have finished the same work while this waited.
+        if let Some(found) = lock(&self.residents).get(&spec) {
+            return Ok(found.clone());
+        }
+        let (_shared, _alone);
+        match spec.provider {
+            Provider::Rtx => {
+                _shared = self
+                    .neighbours
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner);
+                self.part_ways(ctl)?;
+            }
+            Provider::Directml => {
+                _alone = self
+                    .neighbours
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            Provider::Auto | Provider::Cuda => {}
+        }
+        let expected = lock(&self.sizes).get(&spec).copied();
+        self.make_room(expected.unwrap_or(UNKNOWN_VRAM));
+        let attempt = || -> Result<(Session, u64, Duration)> {
+            let before = self.loader.gpu.used();
+            let timer = Metric::SessionOpen.timer();
+            let start = Instant::now();
+            let mut session = self.loader.open(&spec)?;
+            // The first run compiles kernels and reserves memory. Better here than
+            // while a page waits for its first tile.
+            warm(&mut session, &spec)?;
+            drop(timer);
+            let vram = self.loader.gpu.used().saturating_sub(before);
+            Ok((session, vram, start.elapsed()))
+        };
+        let mut outcome = attempt();
+        while outcome.as_ref().is_err_and(is_memory) && self.evict() {
+            outcome = attempt();
+        }
+        let (session, vram, opening) = outcome.map_err(|e| {
+            if is_memory(&e) {
+                e.key("error-gpu-memory")
+            } else {
+                e
+            }
+        })?;
+        tracing::info!(
+            model = %spec.file.file_name().unwrap_or_default().display(),
+            provider = %spec.provider,
+            dimensions = ?spec.dimensions,
+            ms = opening.as_millis(),
+            vram_mib = vram >> 20,
+            "session opened"
+        );
+        lock(&self.sizes).insert(spec.clone(), vram);
+        let resident = Arc::new(Resident {
+            session: Mutex::new(session),
+            vram,
+            used: AtomicU64::new(self.tick()),
+            opening,
+            spec: spec.clone(),
+        });
+        lock(&self.residents).insert(spec, resident.clone());
+        Gauge::SessionsOpen.add(1);
+        Ok(resident)
+    }
+}
+
+/// The card refused an allocation.
+pub(crate) fn is_memory(e: &Error) -> bool {
+    let text = e.detail().to_ascii_lowercase();
+    e.kind() == ErrorKind::Gpu
+        && [
+            "out of memory",
+            "out_of_memory",
+            "outofmemory",
+            "failed to allocate",
+            "not enough memory",
+            "8007000e",
+            "memory allocation",
+        ]
+        .iter()
+        .any(|m| text.contains(m))
+}
+
+/// Run once on zeros when every shape is known.
+fn warm(session: &mut Session, spec: &SessionSpec) -> Result<()> {
+    let Some(shapes) = &spec.shapes else {
+        return Ok(());
+    };
+    let mut inputs: Vec<(String, SessionInputValue<'static>)> = Vec::new();
+    for (name, shape) in shapes {
+        let Some(port) = session.inputs().iter().find(|i| i.name() == name) else {
+            return Ok(());
+        };
+        let count = shape.iter().product::<i64>().max(0) as usize;
+        let shape = shape.clone();
+        let element = port.dtype().tensor_type().map(Element::from);
+        let value = match element {
+            Some(Element::F16) => {
+                OrtTensor::from_array((shape, vec![f16::ZERO; count])).map(|t| t.into_dyn())
+            }
+            Some(Element::F32) => {
+                OrtTensor::from_array((shape, vec![0f32; count])).map(|t| t.into_dyn())
+            }
+            Some(Element::I64) => {
+                OrtTensor::from_array((shape, vec![0i64; count])).map(|t| t.into_dyn())
+            }
+            _ => return Ok(()),
+        }
+        .map_err(gpu_error)?;
+        inputs.push((name.clone(), value.into()));
+    }
+    session.run(inputs).map_err(gpu_error)?;
+    Ok(())
+}
