@@ -1,0 +1,29 @@
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Europe/Rome
+    open-pull-requests-limit: 5
+    labels: [dependencies]
+    commit-message:
+      prefix: Dependencies
+    groups:
+      minor:
+        update-types: [minor, patch]
+        exclude-patterns: ["ort*", "windows*", "wry", "tao", "jni*"]
+      windows:
+        patterns: ["windows*", "wry", "tao"]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    labels: [ci]
+    commit-message:
+      prefix: CI
+    groups:
+      actions:
+        patterns: ["*"]

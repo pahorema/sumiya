@@ -1,0 +1,25 @@
+[package]
+name = "sumiya-core"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Domain types, contracts and pure logic shared by every Sumiya crate"
+
+[features]
+# Turns SQLite failures into domain errors, for the crates that talk to the database.
+sqlite = ["dep:rusqlite"]
+
+[dependencies]
+async-trait.workspace = true
+rusqlite = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio-util.workspace = true
+unicode-normalization.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

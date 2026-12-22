@@ -1,0 +1,1417 @@
+//! The reader.
+//!
+//! [`Reader`] is one open book: which chapters are here, what is on screen, what comes
+//! next. [`stage`] turns that into pixels and [`camera`] moves over it; the engine of the
+//! services makes the pages. A frame that only moves touches two numbers and rebuilds
+//! nothing.
+mod bars;
+mod camera;
+mod commands;
+mod compare;
+mod draw;
+mod flow;
+mod gesture;
+mod guided;
+mod input;
+mod marks;
+pub mod measure;
+mod moves;
+mod nav;
+mod options;
+mod overview;
+mod pad;
+mod spread;
+mod stage;
+#[cfg(test)]
+mod tests;
+mod text;
+mod thumbs;
+
+pub use commands::COMMANDS;
+
+use crate::{
+    At, Reading, Ui,
+    screens::Ctx,
+    state::{Desk, Screen},
+};
+use flow::Section;
+use gesture::{Advance, Wheel};
+use nav::{Jumps, Leaf, Sides, Spot};
+use rune::{Cx, El, KeyEvent, Live, TextEdit, Tx};
+use stage::{Keep, Room, Stage};
+use std::{
+    cell::{Cell, RefCell},
+    collections::{BTreeSet, HashMap, HashSet},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use sumiya_core::{
+    AutoMode, Chapter, ChapterId, Ctl, Error, ErrorKind, Event, MangaId, Mode, Noise, PageId,
+    PreferenceScope, Preferences, Priority, Profile, Separator,
+};
+use sumiya_library::{Activity, Progress};
+use sumiya_reader::layout::{PageShape, Plan, Size, Unit};
+use sumiya_renderer::{Kernel, PageTexture, Textures, resample_rows};
+use sumiya_services::{
+    App, OpenChapter,
+    reading::{BAND, Engine, Enhanced, Movement, Neighbour, Pace, Situation, View, Want, plan},
+};
+
+/// Height of the reader's own band at the top.
+pub const TOP: f32 = 46.;
+/// And of the one at the bottom.
+pub const DOCK: f32 = 52.;
+/// How long a zoom or a new window size has to rest before pages are made for it.
+const SETTLE: f64 = 0.12;
+/// Pages this close to the one on screen are not let go once they are ready.
+const KEPT: u32 = 2;
+/// Heights of the cards of a strip, in points.
+const CARD: f32 = 168.;
+const LINE_CARD: f32 = 57.;
+const END_CARD: f32 = 460.;
+
+/// An open chapter.
+struct Book {
+    open: OpenChapter,
+    /// As the chapter came, with every size learned since.
+    shapes: Vec<PageShape>,
+    /// Pages the reader asked to stand alone, to put facing pages back in step.
+    alone: BTreeSet<u32>,
+    plan: Plan,
+}
+impl Book {
+    fn replan(&mut self, prefs: &Preferences) -> bool {
+        let shapes: Vec<PageShape> = (0..)
+            .zip(&self.shapes)
+            .map(|(i, s)| PageShape {
+                double: s.double || self.alone.contains(&i),
+                ..*s
+            })
+            .collect();
+        let plan = Plan::new(&shapes, prefs);
+        let changed = plan != self.plan;
+        self.plan = plan;
+        changed
+    }
+    fn size(&self, page: u32) -> Option<Size> {
+        self.shapes.get(page as usize).and_then(|s| s.size)
+    }
+    fn pages(&self) -> u32 {
+        self.shapes.len() as u32
+    }
+    /// Pages already seen say how large the others probably are.
+    fn usual(&self) -> Option<Size> {
+        let mut sizes: Vec<Size> = self.shapes.iter().filter_map(|s| s.size).collect();
+        if sizes.is_empty() {
+            return None;
+        }
+        let middle = sizes.len() / 2;
+        Some(
+            *sizes
+                .select_nth_unstable_by_key(middle, |s| {
+                    u64::from(s.1) * 1000 / u64::from(s.0.max(1))
+                })
+                .1,
+        )
+    }
+}
+
+/// Where the reader asked to go. The present page stays until the new one is ready.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Goal {
+    chapter: ChapterId,
+    aim: Aim,
+    since: f64,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Aim {
+    /// Where the chapter was left, or its beginning.
+    Resume,
+    First,
+    /// The last page, seen from its end when the reader comes back into the chapter.
+    Last {
+        end: bool,
+    },
+    Page(u32),
+    Spot {
+        page: u32,
+        offset: f32,
+    },
+    Leaf {
+        leaf: Leaf,
+        end: bool,
+    },
+}
+
+/// What the bars and the panels are doing.
+#[derive(Default)]
+struct Chrome {
+    panel: Option<Panel>,
+    /// The pointer is near the top or the bottom edge, and until when that counts.
+    near: [bool; 2],
+    linger: [f64; 2],
+    /// The reader asked for the bars while they are hidden, or the other way round.
+    shown: bool,
+    /// The page under the pointer on the slider, and whether it is being dragged.
+    slider: Option<(u32, bool)>,
+    /// Full screen without anything but the page.
+    present: bool,
+    /// The bars were sent away by a click, until the next one.
+    tucked: bool,
+    /// When the pointer last moved, to hide it.
+    moved: f64,
+    cursor_off: bool,
+    tab: options::Tab,
+    /// The clock on the bar, as last drawn.
+    minute: String,
+    battery: Option<(u8, bool)>,
+    power_asked: f64,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Panel {
+    Options,
+    Chapters,
+    Pages,
+}
+
+pub struct Reader {
+    ctx: Ctx,
+    app: App,
+    desk: Desk,
+    engine: Engine<PageTexture>,
+    books: HashMap<ChapterId, Book>,
+    loading: HashSet<ChapterId>,
+    broken: HashMap<ChapterId, Error>,
+    /// The chapter on screen.
+    chapter: ChapterId,
+    leaf: Leaf,
+    goal: Option<Goal>,
+    prefs: Preferences,
+    /// Where the preferences in use were saved.
+    prefs_from: Option<PreferenceScope>,
+    /// Where changes are saved.
+    scope: PreferenceScope,
+    stage: RefCell<Stage>,
+    jumps: Jumps,
+    movement: Movement,
+    wheel: Wheel,
+    chrome: Chrome,
+    /// The whole list of chapters, once somebody wants to see it.
+    list: Option<Vec<Chapter>>,
+    thumbs: thumbs::Thumbs,
+    advance: Option<Advance>,
+    guided: guided::Guided,
+    lens: input::Lens,
+    compare: Option<compare::Compare>,
+    text: text::Layer,
+    /// Tests bring an engine that needs no graphics card.
+    own_engine: bool,
+    /// What enhanced pages were made with.
+    recipe: Option<(Profile, Noise, Option<String>, Option<String>)>,
+    pad: pad::Pad,
+    /// Pages the reader asked to enhance, or not to.
+    asked: HashMap<PageId, bool>,
+    /// Show pages as they came although a better version is here.
+    original: bool,
+    hand: input::Hand,
+    /// How far a finger has pushed the page aside, in points.
+    pushed: Live<[f32; 2]>,
+    /// The same as a share of the window, for the turn that follows.
+    swiped_from: f64,
+    /// The page number being typed.
+    go_field: Option<TextEdit>,
+    /// Size and power of the lens, as last drawn.
+    glass: Cell<(f32, f32)>,
+    /// The last colour found along the edges of a page.
+    edge: Cell<Option<u32>>,
+    /// Other editions of the same work: which, and what to call them.
+    editions: Vec<(MangaId, String)>,
+    /// Pages chosen in the overview, in the order they were.
+    picked: Vec<u32>,
+    /// What is left of the time of this page, 1 to 0.
+    advance_left: Live<f32>,
+    /// Bars are hidden by the settings.
+    away: bool,
+    /// The page that leaves while another comes in.
+    turn: Option<moves::Turn>,
+
+    /// Seconds, on the clock of the window.
+    clock: f64,
+    moving: bool,
+    /// When the present size on screen may be made exact.
+    settle: Option<f64>,
+    version: u64,
+    drawn: Vec<u64>,
+    wanted: Vec<Want>,
+    bands: Vec<(PageId, u32, u32)>,
+    stale: bool,
+    told: Option<(ChapterId, u32, u32)>,
+    noted: Option<Spot>,
+    touched: f64,
+    /// When the technical figures were last drawn.
+    gauged: f64,
+    focused: bool,
+    /// Another page is on show, or none.
+    closed: bool,
+    /// Colour of the cover, for the accent that follows it.
+    tint: Option<u32>,
+    /// The window was full screen when it was last drawn.
+    full: Cell<bool>,
+    laid_for: Cell<Room>,
+    /// The window the last tick knew about.
+    room: Room,
+}
+
+pub fn open(ui: &mut Ui, reading: Reading, ctx: Ctx) -> Reader {
+    let desk = ui.desk();
+    let bell = desk.clone();
+    let textures = Textures::new(Arc::new(move || bell.wake()));
+    let bell = desk.clone();
+    let engine = ui.app.page_engine(
+        |picture, w, h, rows| {
+            let kernel = Kernel::for_ratio(w as f32 / picture.width() as f32);
+            resample_rows(picture, w, h, rows, kernel)
+        },
+        move |picture| textures.load(picture),
+        move || bell.wake(),
+    );
+    let mut reader = Reader {
+        app: ui.app.clone(),
+        engine,
+        thumbs: thumbs::Thumbs::new(&ui.app, &desk, &ctx.scope),
+        desk,
+        books: HashMap::new(),
+        loading: HashSet::new(),
+        broken: HashMap::new(),
+        chapter: reading.chapter,
+        leaf: Leaf::Unit(0),
+        goal: Some(Goal {
+            chapter: reading.chapter,
+            aim: match reading.at {
+                At::Resume => Aim::Resume,
+                At::Page(page) => Aim::Page(page),
+                At::End => Aim::Last { end: false },
+            },
+            since: 0.,
+        }),
+        prefs: Preferences::default(),
+        prefs_from: None,
+        scope: PreferenceScope::Global,
+        stage: RefCell::default(),
+        jumps: Jumps::default(),
+        movement: Movement::default(),
+        wheel: Wheel::default(),
+        chrome: Chrome::default(),
+        list: None,
+        advance: None,
+        guided: guided::Guided::default(),
+        lens: input::Lens::default(),
+        compare: None,
+        text: text::Layer::default(),
+        own_engine: false,
+        recipe: None,
+        pad: pad::Pad::default(),
+        asked: HashMap::new(),
+        original: false,
+        hand: input::Hand::default(),
+        pushed: Live::new([0.; 2]),
+        swiped_from: 0.,
+        go_field: None,
+        glass: Cell::new((260., 2.5)),
+        edge: Cell::new(None),
+        editions: Vec::new(),
+        picked: Vec::new(),
+        advance_left: Live::new(1.),
+        away: false,
+        turn: None,
+        clock: 0.,
+        moving: false,
+        settle: None,
+        version: 0,
+        drawn: Vec::new(),
+        wanted: Vec::new(),
+        bands: Vec::new(),
+        stale: true,
+        told: None,
+        noted: None,
+        touched: 0.,
+        gauged: 0.,
+        focused: true,
+        closed: false,
+        tint: None,
+        full: Cell::new(false),
+        laid_for: Cell::new(Room::default()),
+        room: Room::default(),
+        ctx,
+    };
+    reader.fetch(ui, reading.chapter, Priority::Visible);
+    reader
+}
+
+/// Run something on the reader on show.
+fn act(ui: &mut Ui, f: impl FnOnce(&mut Reader, &mut Ui)) {
+    ui.with::<Reader, _>(f);
+}
+fn showing(ui: &Ui) -> Option<&Reader> {
+    ui.screen::<Reader>()
+}
+
+// ── Chapters ─────────────────────────────────────────────────────────────────────────
+impl Reader {
+    fn book(&self) -> Option<&Book> {
+        self.books.get(&self.chapter)
+    }
+    fn is_strip(&self) -> bool {
+        self.prefs.layout == Mode::Strip
+    }
+    /// Get a chapter ready. Does nothing when it is here or on its way.
+    fn fetch(&mut self, ui: &Ui, id: ChapterId, priority: Priority) {
+        if self.books.contains_key(&id) || self.broken.contains_key(&id) || !self.loading.insert(id)
+        {
+            return;
+        }
+        let app = self.app.clone();
+        let ctl = Ctl::new(priority).cancel_with(self.ctx.scope.child_token());
+        let page = self.ctx.page;
+        ui.work(
+            &self.ctx.scope,
+            async move { app.open_chapter(id, &ctl).await },
+            move |ui, result, tx| {
+                ui.with_page::<Self, _>(page, |r, ui| r.opened(ui, tx, id, result));
+            },
+        );
+    }
+    fn opened(
+        &mut self,
+        ui: &mut Ui,
+        tx: &mut Tx,
+        id: ChapterId,
+        result: sumiya_core::Result<OpenChapter>,
+    ) {
+        self.loading.remove(&id);
+        let open = match result {
+            Ok(open) => open,
+            Err(e) => {
+                if !e.is_cancelled() {
+                    tracing::warn!(chapter = id.get(), "opening: {e:#}");
+                    if e.kind() == ErrorKind::Challenge {
+                        ui.report(&e);
+                    }
+                    self.broken.insert(id, e);
+                }
+                self.stale = true;
+                return;
+            }
+        };
+        let mine = self.goal.is_some_and(|g| g.chapter == id) || self.chapter == id;
+        if mine
+            && (self.books.is_empty()
+                || matches!(open.preferences_from, Some(PreferenceScope::Chapter(_))))
+        {
+            self.prefs = open.preferences.clone();
+            self.prefs_from = open.preferences_from;
+            self.scope = self
+                .prefs_from
+                .unwrap_or(PreferenceScope::Manga(open.manga.id));
+        }
+        let pages = open.pages;
+        let mut book = Book {
+            shapes: open.shapes.clone(),
+            alone: BTreeSet::new(),
+            plan: Plan::default(),
+            open,
+        };
+        book.replan(&self.prefs);
+        // Sizes that nobody has looked at yet: the layout is better with all of them.
+        if book.shapes.iter().any(|s| s.size.is_none()) && pages > 0 {
+            self.measure(ui, id, pages);
+        }
+        self.books.insert(id, book);
+        self.stale = true;
+        if self.is_strip() && self.stage.get_mut().is_strip() {
+            self.lay(None);
+        }
+        self.arrive(ui, tx);
+    }
+    fn measure(&self, ui: &Ui, id: ChapterId, pages: u32) {
+        let app = self.app.clone();
+        let ctl = Ctl::new(Priority::Prefetch).cancel_with(self.ctx.scope.child_token());
+        let page = self.ctx.page;
+        ui.work(
+            &self.ctx.scope,
+            async move { app.measure_chapter(id, pages, &ctl).await },
+            move |ui, shapes, _| {
+                let Ok(shapes) = shapes else { return };
+                ui.with_page::<Self, _>(page, |r, _| {
+                    let sizes: Vec<_> = (0..)
+                        .zip(shapes)
+                        .filter_map(|(i, s)| s.size.map(|size| (PageId::new(id, i), size)))
+                        .collect();
+                    // With the margins off only the pages themselves know their size.
+                    r.learn(sizes, false);
+                });
+            },
+        );
+    }
+    /// Sizes of pages became known. What is on screen stays in place.
+    fn learn(&mut self, sizes: Vec<(PageId, Size)>, sure: bool) {
+        let mut touched = HashSet::new();
+        for (page, size) in sizes {
+            let Some(book) = self.books.get_mut(&page.chapter) else {
+                continue;
+            };
+            let Some(shape) = book.shapes.get_mut(page.index as usize) else {
+                continue;
+            };
+            if shape.size == Some(size) || (!sure && shape.size.is_some()) {
+                continue;
+            }
+            shape.size = Some(size);
+            touched.insert(page.chapter);
+            if self.prefs.layout == Mode::Strip {
+                self.stage.get_mut().learn(page, size);
+            }
+        }
+        if touched.is_empty() {
+            return;
+        }
+        self.stale = true;
+        let prefs = self.prefs.clone();
+        for chapter in touched {
+            let mine = chapter == self.chapter;
+            let Some(book) = self.books.get_mut(&chapter) else {
+                continue;
+            };
+            let unit = match self.leaf {
+                Leaf::Unit(u) if mine => book.plan.get(u),
+                _ => None,
+            };
+            if book.replan(&prefs)
+                && let Some(unit) = unit
+            {
+                self.leaf = Leaf::Unit(book.plan.find(unit));
+            }
+            if mine && !self.is_strip() && self.goal.is_none_or(|g| g.chapter != chapter) {
+                self.lay(Some(Keep::Place));
+            }
+        }
+        if self.is_strip() {
+            self.stage.get_mut().look();
+        }
+    }
+    fn sides(&self) -> Sides {
+        let Some(book) = self.book() else {
+            return Sides::default();
+        };
+        Sides {
+            next: book.open.next.as_ref().map(|c| c.id),
+            previous: book.open.previous.as_ref().map(|c| c.id),
+            continuous: self.prefs.continuous,
+        }
+    }
+    /// The first page of the plan that is on screen, and the last.
+    fn pages_on_screen(&self) -> Option<(u32, u32)> {
+        if self.is_strip() {
+            let stage = self.stage.borrow();
+            let mut mine = stage
+                .sheet
+                .pages
+                .iter()
+                .filter(|p| p.page.chapter == self.chapter && stage.is_seen(p))
+                .map(|p| p.page.index);
+            let first = mine.next()?;
+            return Some((first, mine.last().unwrap_or(first)));
+        }
+        let unit = self.unit()?;
+        Some((unit.first(), unit.last()))
+    }
+    fn unit(&self) -> Option<Unit> {
+        let book = self.book()?;
+        match self.leaf {
+            Leaf::Unit(u) => book.plan.get(u),
+            Leaf::End => None,
+        }
+    }
+
+    /// Where the reader is, to save it or to come back to it.
+    fn spot(&self) -> Option<Spot> {
+        let book = self.book()?;
+        let last = book.pages().checked_sub(1)?;
+        let stage = self.stage.borrow();
+        if let Some(flow) = &stage.flow {
+            let (_, end) = flow.span(self.chapter)?;
+            let bottom = stage.camera.sheet_point([0., stage.room.area[1]])[1];
+            if bottom >= end - 2. {
+                // The end is in sight: the chapter has been read, however short its last page.
+                return Some(Spot {
+                    chapter: self.chapter,
+                    page: last,
+                    offset: 1.,
+                });
+            }
+            let (page, offset) = flow.page_at(stage.line())?;
+            return Some(Spot {
+                chapter: page.chapter,
+                page: page.index,
+                offset,
+            });
+        }
+        let Some(unit) = self.unit() else {
+            return Some(Spot {
+                chapter: self.chapter,
+                page: last,
+                offset: 1.,
+            });
+        };
+        let height = stage.sheet.size[1] * stage.camera.scale();
+        let down = if stage.camera.overflows(1) {
+            stage.camera.at()[1] / height
+        } else {
+            0.
+        };
+        Some(Spot {
+            chapter: self.chapter,
+            page: unit.last(),
+            offset: spread::offset(unit, down),
+        })
+    }
+}
+
+// ── Layout ───────────────────────────────────────────────────────────────────────────
+impl Reader {
+    /// Lay out what is on screen again.
+    fn lay(&mut self, keep: Option<Keep>) {
+        let mut stage = self.stage.borrow_mut();
+        self.lay_on(&mut stage, keep.unwrap_or(Keep::Place), None);
+        drop(stage);
+        self.stale = true;
+    }
+    fn lay_on(&self, stage: &mut Stage, keep: Keep, to: Option<f64>) {
+        if stage.room.area[0] <= 1. {
+            return;
+        }
+        if self.is_strip() {
+            self.lay_strip(stage, to);
+            return;
+        }
+        let Some(book) = self.book() else { return };
+        let spread = match self.unit() {
+            Some(unit) => {
+                let usual = book.usual();
+                spread::compose(
+                    self.chapter,
+                    unit,
+                    |page| book.size(page).or(usual),
+                    self.frame(stage, stage.camera.zoom()),
+                )
+            }
+            None => spread::Spread {
+                size: stage.room.area,
+                pages: Vec::new(),
+            },
+        };
+        stage.lay_spread(spread, keep, self.prefs.rtl);
+    }
+    fn frame(&self, stage: &Stage, zoom: f64) -> spread::Frame {
+        spread::Frame {
+            view: stage.room.area,
+            fit: self.prefs.fit,
+            zoom,
+            rtl: self.prefs.rtl,
+            gap: (f64::from(self.prefs.gap) * stage.room.scale).round(),
+        }
+    }
+    /// The chapters that make up the strip now: the one on screen and, when chapters run
+    /// on, those beside it that are here.
+    fn sections(&self) -> Vec<Section> {
+        let mut chain = vec![self.chapter];
+        if self.prefs.continuous {
+            let beside = |id: ChapterId, next: bool| {
+                let open = &self.books.get(&id)?.open;
+                let other = if next { &open.next } else { &open.previous };
+                other
+                    .as_ref()
+                    .map(|c| c.id)
+                    .filter(|id| self.books.contains_key(id))
+            };
+            for next in [true, false] {
+                let mut at = self.chapter;
+                // One more forward than back: that is where the reader is going.
+                for _ in 0..if next { 2 } else { 1 } {
+                    let Some(other) = beside(at, next).filter(|c| !chain.contains(c)) else {
+                        break;
+                    };
+                    if next {
+                        chain.push(other)
+                    } else {
+                        chain.insert(0, other)
+                    }
+                    at = other;
+                }
+            }
+        }
+        chain
+            .into_iter()
+            .filter_map(|id| {
+                let book = self.books.get(&id)?;
+                (book.pages() > 0).then(|| Section {
+                    chapter: id,
+                    sizes: book.shapes.iter().map(|s| s.size).collect(),
+                })
+            })
+            .collect()
+    }
+    fn lay_strip(&self, stage: &mut Stage, to: Option<f64>) {
+        let sections = self.sections();
+        if sections.is_empty() {
+            return;
+        }
+        let between = match self.prefs.separator {
+            Separator::Card => CARD,
+            Separator::Line => LINE_CARD,
+            Separator::None => 0.,
+        };
+        let original = self.book().and_then(Book::usual).map(|s| s.0);
+        let measures = stage.measures(
+            &self.prefs,
+            stage.column(&self.prefs, original),
+            between,
+            END_CARD,
+        );
+        stage.lay_flow(sections, measures, to);
+    }
+    /// The window changed: lay everything out for it before it is drawn.
+    fn fit_window(&self, room: Room) {
+        if self.laid_for.get() == room {
+            return;
+        }
+        let mut stage = self.stage.borrow_mut();
+        let first = stage.room == Room::default();
+        stage.room = room;
+        self.laid_for.set(room);
+        let keep = if first { Keep::Start } else { Keep::Place };
+        self.lay_on(&mut stage, keep, None);
+        // What was asked of the engine depends on the window; the next tick sees to it.
+        self.desk.wake();
+    }
+}
+
+// ── Asking for pages ─────────────────────────────────────────────────────────────────
+impl Reader {
+    /// The size a page will have when its turn comes.
+    fn target_of(&self, stage: &Stage, page: PageId) -> Option<(u32, u32)> {
+        let book = self.books.get(&page.chapter)?;
+        let size = book.size(page.index)?;
+        if let Some(flow) = &stage.flow {
+            let width = flow.measures().width;
+            let height = (width * f64::from(size.1) / f64::from(size.0.max(1)))
+                .round()
+                .max(1.);
+            return Some((width as u32, height as u32));
+        }
+        let unit = book.plan.get(book.plan.unit_of(page.index))?;
+        let usual = book.usual();
+        let zoom = if self.prefs.guided {
+            1.
+        } else {
+            stage.camera.zoom()
+        };
+        let spread = spread::compose(
+            page.chapter,
+            unit,
+            |p| book.size(p).or(usual),
+            self.frame(stage, zoom),
+        );
+        spread
+            .pages
+            .iter()
+            .find(|p| p.page == page)
+            .map(|p| p.target())
+    }
+    /// By how much to enlarge a page before it is shown at `target`.
+    fn factor(&self, ui: &Ui, page: PageId, target: Option<(u32, u32)>) -> Option<u8> {
+        if !self.engine.enhances() {
+            return None;
+        }
+        let settings = &ui.settings().upscaling;
+        let size = self.books.get(&page.chapter)?.size(page.index)?;
+        let ratio = target.map_or(1., |t| f64::from(t.0) / f64::from(size.0.max(1)));
+        let wanted = match self.asked.get(&page) {
+            Some(asked) => *asked,
+            None if !ui.app.may_enhance() => false,
+            None => match settings.mode {
+                AutoMode::Off => false,
+                AutoMode::Needed => ratio > 1.001,
+                AutoMode::Always => true,
+            },
+        };
+        wanted.then_some(match settings.factor {
+            f @ (2 | 4) => f,
+            _ if ratio > 2. => 4,
+            _ => 2,
+        })
+    }
+    /// Everything worth having now, the most urgent first.
+    fn wants(&self, ui: &Ui) -> Vec<Want> {
+        let mut out: Vec<Want> = Vec::new();
+        let mut add = |want: Want| {
+            if !out.iter().any(|w| w.page == want.page) {
+                out.push(want);
+            }
+        };
+        let trim = self.prefs.style.crop;
+        let stage = self.stage.borrow();
+        let resting = self.settle.is_none();
+        // While the size changes the whole picture is scaled; it is also what the lens
+        // and the panels look at.
+        let full = !resting || self.lens.on || self.hand.peeking() || self.compare.is_some();
+        if let Some(compare) = &self.compare {
+            for want in compare.wants(&stage.room, trim) {
+                let factor = if want.factor.is_some() {
+                    self.factor(ui, want.page, want.target)
+                } else {
+                    None
+                };
+                add(Want { factor, ..want });
+            }
+        }
+        let mut visible: Vec<PageId> = Vec::new();
+        for p in &stage.sheet.pages {
+            let seen = stage.is_seen(p);
+            if seen {
+                visible.push(p.page);
+            }
+            let target = if resting {
+                Some(p.target())
+            } else {
+                // Keep what was asked for: a new size on every step would be thrown away.
+                self.wanted
+                    .iter()
+                    .find(|w| w.page == p.page)
+                    .and_then(|w| w.target)
+                    .or(Some(p.target()))
+            };
+            let known = self
+                .books
+                .get(&p.page.chapter)
+                .is_some_and(|b| b.size(p.page.index).is_some());
+            let (from, to) = stage.rows(p, 1.);
+            add(Want {
+                page: p.page,
+                priority: if seen {
+                    Priority::Visible
+                } else {
+                    Priority::Adjacent
+                },
+                trim,
+                target: target.filter(|_| known),
+                rows: Some((from / BAND * BAND, to.div_ceil(BAND) * BAND)),
+                full: full && seen,
+                factor: self.factor(ui, p.page, target),
+            });
+        }
+        for page in self.goal_pages() {
+            let target = self.target_of(&stage, page);
+            add(Want {
+                page,
+                priority: Priority::Visible,
+                trim,
+                target,
+                rows: self.goal_rows(&stage, target),
+                full: false,
+                factor: self.factor(ui, page, target),
+            });
+        }
+        let ahead = usize::from(ui.settings().upscaling.ahead);
+        for (n, (page, priority)) in self.plan(ui, &stage, &visible).into_iter().enumerate() {
+            let target = self.target_of(&stage, page);
+            // A tall page is entered from the side the reader comes from.
+            let rows = target.map(|(_, h)| {
+                let span = (stage.room.area[1] * 1.5) as u32;
+                let behind = (page.chapter, page.index)
+                    < visible
+                        .first()
+                        .map_or((page.chapter, 0), |v| (v.chapter, v.index));
+                if behind {
+                    (h.saturating_sub(span), h)
+                } else {
+                    (0, span)
+                }
+            });
+            add(Want {
+                page,
+                priority,
+                trim,
+                target,
+                rows,
+                full: false,
+                factor: if n <= ahead + visible.len() {
+                    self.factor(ui, page, target)
+                } else {
+                    None
+                },
+            });
+        }
+        // What was just looked at stays ready for a while: turning back must not wait,
+        // however fast the pages go by.
+        let near = |page: PageId| {
+            visible
+                .iter()
+                .any(|v| v.chapter == page.chapter && v.index.abs_diff(page.index) <= KEPT)
+        };
+        for old in &self.wanted {
+            if near(old.page)
+                && old.trim == trim
+                && old.target.is_some()
+                && old.target == self.target_of(&stage, old.page)
+                && self.is_ready(old.page)
+                && !out.iter().any(|w| w.page == old.page)
+            {
+                out.push(Want {
+                    priority: Priority::Prefetch,
+                    full: false,
+                    ..*old
+                });
+            }
+        }
+        out.sort_by_key(|w| w.priority);
+        out
+    }
+    fn plan(&self, ui: &Ui, stage: &Stage, visible: &[PageId]) -> Vec<(PageId, Priority)> {
+        let goal = self.goal_pages();
+        let around = goal.first().or(visible.first()).copied();
+        let chapter = around.map_or(self.chapter, |p| p.chapter);
+        let Some(book) = self.books.get(&chapter) else {
+            return Vec::new();
+        };
+        let mut shown: Vec<u32> = if goal.is_empty() { visible } else { &goal }
+            .iter()
+            .filter(|p| p.chapter == chapter)
+            .map(|p| p.index)
+            .collect();
+        if shown.is_empty() {
+            let Some(last) = book.pages().checked_sub(1) else {
+                return Vec::new();
+            };
+            shown.push(last);
+        }
+        shown.sort_unstable();
+        let neighbour = |chapter: &Option<Chapter>| -> Neighbour {
+            let chapter = chapter.as_ref()?;
+            let pages = self
+                .books
+                .get(&chapter.id)
+                .map(Book::pages)
+                .or(chapter.pages);
+            Some((chapter.id, pages))
+        };
+        let budgets = self.app.budgets();
+        let usual = book.usual().unwrap_or(spread::USUAL);
+        let picture = u64::from(usual.0) * u64::from(usual.1) * 4;
+        let area = (stage.room.area[0] * stage.room.area[1]) as u64;
+        // A page on screen with its smaller levels, and never more than a few bands of a
+        // long one.
+        let texture = (area * 4 * 4 / 3).max(1);
+        let capacity = (budgets.ram / picture.max(1))
+            .min(budgets.textures / texture)
+            .clamp(2, 400);
+        plan(&Situation {
+            chapter,
+            pages: book.pages(),
+            visible: shown,
+            next: neighbour(&book.open.next),
+            previous: neighbour(&book.open.previous),
+            pace: if ui.settings().power.always_save {
+                Pace::Searching
+            } else {
+                self.movement.pace(self.clock)
+            },
+            forward: self.movement.forward(),
+            preload: u32::from(self.prefs.preload),
+            cost: self.engine.cost(),
+            capacity: capacity as u32,
+        })
+    }
+    /// Tell the engine what is wanted, when that has changed.
+    fn ask(&mut self, ui: &Ui) {
+        self.stale = false;
+        let wants = self.wants(ui);
+        if wants != self.wanted {
+            self.engine.want(&wants);
+            self.wanted = wants;
+            self.version = self.version.wrapping_sub(1);
+        }
+        self.read_text(ui);
+    }
+    /// Settings changed, or a part was installed: pages may look different now.
+    fn follow_settings(&mut self, ui: &Ui) {
+        self.stale = true;
+        if !self.own_engine {
+            self.engine.set_enhancer(ui.app.enhancer());
+        }
+        let s = &ui.settings().upscaling;
+        let recipe = (
+            s.profile,
+            s.noise,
+            s.gray_model.clone(),
+            s.color_model.clone(),
+        );
+        if self.recipe.as_ref().is_some_and(|r| *r != recipe) {
+            self.engine.forget_better();
+            self.wanted.clear();
+        }
+        self.recipe = Some(recipe);
+    }
+}
+
+// ── What is there to draw ────────────────────────────────────────────────────────────
+impl Reader {
+    fn view_of(&self, page: PageId) -> Option<View<PageTexture>> {
+        self.engine.view(page)
+    }
+    /// Whether a page has something to show in its place, or a reason not to.
+    fn is_ready(&self, page: PageId) -> bool {
+        self.view_of(page)
+            .is_some_and(|v| v.failed.is_some() || (v.size.is_some() && !v.plain.is_empty()))
+    }
+    /// A number that changes whenever a page would be drawn differently.
+    fn look_of(&self, page: PageId) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::hash::DefaultHasher::new();
+        page.hash(&mut h);
+        if let Some(v) = self.view_of(page) {
+            v.size.hash(&mut h);
+            v.failed.is_some().hash(&mut h);
+            for layers in [&v.plain, &v.better] {
+                layers.full.is_some().hash(&mut h);
+                if let Some(f) = &layers.fitted {
+                    f.size.hash(&mut h);
+                    for band in &f.bands {
+                        band.from.hash(&mut h);
+                    }
+                }
+            }
+            match &v.enhanced {
+                Enhanced::None => 0u32.hash(&mut h),
+                Enhanced::Working(done) => (1 + (done * 20.) as u32).hash(&mut h),
+                Enhanced::Ready(f) => (100 + u32::from(*f)).hash(&mut h),
+                Enhanced::Failed(_) => 200u32.hash(&mut h),
+            }
+        }
+        h.finish()
+    }
+}
+
+// ── Time ─────────────────────────────────────────────────────────────────────────────
+impl Reader {
+    /// Something on screen is moving, or is about to.
+    fn wake(&mut self, tx: &mut Tx) {
+        tx.request_poll();
+    }
+    /// Remember where the reader is, and say so to whoever keeps count. A page that is
+    /// not on show any more has nothing to say: the place may have been changed since.
+    fn note(&mut self) {
+        if !self.closed {
+            self.write_place();
+        }
+    }
+    fn write_place(&mut self) {
+        let Some(book) = self.book() else { return };
+        let (manga, pages) = (book.open.manga.id, book.pages());
+        if let Some(spot) = self.spot()
+            && self.noted != Some(spot)
+        {
+            self.noted = Some(spot);
+            self.app.library().progress(Progress {
+                chapter: spot.chapter,
+                page: spot.page,
+                offset: spot.offset,
+                pages,
+            });
+        }
+        if let Some((first, last)) = self.pages_on_screen()
+            && self.told != Some((self.chapter, first, last))
+        {
+            self.told = Some((self.chapter, first, last));
+            self.app.library().track(Activity::View {
+                manga,
+                chapter: self.chapter,
+                pages: first..=last,
+                count: pages,
+            });
+        }
+    }
+    /// The reader did something: they are still there.
+    fn touch(&mut self) {
+        if self.clock - self.touched > 2. {
+            self.touched = self.clock;
+            self.app.library().track(Activity::Input);
+        }
+    }
+    /// The strip moved: the chapter on screen may be another one, and chapters further on
+    /// may be needed. Returns whether something has to be drawn anew.
+    fn follow_strip(&mut self, ui: &mut Ui) -> bool {
+        let (at, first, height) = {
+            let stage = self.stage.get_mut();
+            let Some(flow) = &stage.flow else {
+                return false;
+            };
+            (
+                flow.page_at(stage.line()),
+                stage.camera.at()[1],
+                stage.room.area[1],
+            )
+        };
+        let mut dirty = false;
+        if let Some((page, _)) = at {
+            if page.chapter != self.chapter {
+                self.leave_chapter(page.chapter);
+                self.chapter = page.chapter;
+                self.entered(ui);
+                self.lay(None);
+                dirty = true;
+            }
+            let unit = Leaf::Unit(page.index);
+            if self.leaf != unit {
+                if let Leaf::Unit(old) = self.leaf {
+                    self.movement
+                        .turned(self.clock, i64::from(old), i64::from(page.index));
+                }
+                self.leaf = unit;
+                self.stale = true;
+                dirty = true;
+            }
+        }
+        if self.prefs.continuous {
+            let sides = self.sides();
+            let stage = self.stage.get_mut();
+            let Some(flow) = &stage.flow else {
+                return dirty;
+            };
+            let span = flow.span(self.chapter);
+            let left = span.map_or(0., |(_, end)| end - first / stage.camera.scale() - height);
+            let above = span.map_or(0., |(top, _)| first / stage.camera.scale() - top);
+            if (left < height * 6. || self.leaf_near_end())
+                && let Some(next) = sides.next
+            {
+                self.fetch(ui, next, Priority::Adjacent);
+            }
+            if above < height * 3.
+                && let Some(previous) = sides.previous
+            {
+                self.fetch(ui, previous, Priority::Prefetch);
+            }
+        }
+        dirty
+    }
+    fn leaf_near_end(&self) -> bool {
+        let Some(book) = self.book() else {
+            return false;
+        };
+        match self.leaf {
+            Leaf::Unit(u) => u + u32::from(self.prefs.preload).max(3) >= book.plan.len(),
+            Leaf::End => true,
+        }
+    }
+    /// The chapter on screen changed.
+    fn entered(&mut self, ui: &mut Ui) {
+        let Some(book) = self.book() else { return };
+        let names = (
+            book.open.manga.title.clone(),
+            book.open.chapter.title.clone(),
+        );
+        self.app.reading_now(Some(names));
+        self.broken.retain(|id, _| *id == self.chapter);
+        self.told = None;
+        self.picked.clear();
+        self.load_editions(ui);
+        self.load_tint(ui);
+        // Far chapters leave: a strip can go on for days.
+        let near: HashSet<ChapterId> = self
+            .sections()
+            .iter()
+            .map(|s| s.chapter)
+            .chain(self.goal.map(|g| g.chapter))
+            .chain(
+                self.compare
+                    .iter()
+                    .flat_map(|c| c.pages_shown().map(|p| p.chapter)),
+            )
+            .collect();
+        self.books.retain(|id, _| near.contains(id));
+        self.stale = true;
+        if self.chrome.panel == Some(Panel::Chapters) {
+            self.load_list(ui);
+        }
+    }
+    /// Going on into the next chapter means the present one has been read to its end.
+    fn leave_chapter(&mut self, to: ChapterId) {
+        let Some(book) = self.book() else { return };
+        if book.open.next.as_ref().is_some_and(|c| c.id == to) && book.pages() > 0 {
+            self.app.library().progress(Progress {
+                chapter: self.chapter,
+                page: book.pages() - 1,
+                offset: 1.,
+                pages: book.pages(),
+            });
+        }
+    }
+}
+
+impl Screen for Reader {
+    fn title(&self, _: &Ui) -> String {
+        self.book()
+            .map_or_else(String::new, |b| b.open.manga.title.clone())
+    }
+    fn immersive(&self) -> bool {
+        true
+    }
+    fn keeps_awake(&self, ui: &Ui) -> bool {
+        ui.settings().reader.keep_awake && self.focused && self.book().is_some()
+    }
+    fn view(&self, ui: &Ui, cx: &mut Cx<Ui>) -> El {
+        ui.use_tint(self.tint);
+        // A press on a button must not take the keys away from the pages.
+        cx.keyboard_focus_only();
+        self.draw(ui, cx)
+    }
+
+    fn event(&mut self, ui: &mut Ui, event: &Event) {
+        match event {
+            Event::Settings => self.follow_settings(ui),
+            Event::Chapters(manga, _) if self.book().is_some_and(|b| b.open.manga.id == *manga) => {
+                self.load_marks(ui);
+                if self.list.is_some() {
+                    self.load_list(ui);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn key(&mut self, ui: &mut Ui, key: &KeyEvent, tx: &mut Tx) -> bool {
+        self.pressed_key(ui, key, tx)
+    }
+    fn key_up(&mut self, _: &mut Ui, key: &KeyEvent, tx: &mut Tx) -> bool {
+        self.released_key(key, tx)
+    }
+
+    fn tick(&mut self, ui: &mut Ui, tx: &mut Tx) -> bool {
+        let now = tx.clock();
+        let passed = (now - self.clock).max(0.);
+        let mut dt = passed;
+        if !self.moving {
+            // The first step of a motion: the time before it does not count.
+            dt = dt.min(1. / 120.);
+        }
+        self.clock = now;
+        let mut dirty = false;
+        let room = self.laid_for.get();
+        if room != self.room {
+            if self.room != Room::default() {
+                self.resized();
+            }
+            self.room = room;
+            self.stale = true;
+        }
+
+        let focused = ui.window().focused && tx.window_visible();
+        if focused != self.focused {
+            self.focused = focused;
+            self.app.library().track(if focused {
+                Activity::Visible
+            } else {
+                Activity::Hidden
+            });
+            self.pad.set_active(focused);
+        }
+        self.pad.start(ui);
+        self.away = ui.settings().reader.immersive;
+
+        if self.engine.version() != self.version {
+            self.version = self.engine.version();
+            dirty |= self.news(ui);
+        }
+        dirty |= self.thumbs.poll();
+        dirty |= self.arrive(ui, tx);
+        dirty |= self.timers(ui, tx, dt, passed);
+        dirty |= self.guided_tick(ui);
+
+        let stage = self.stage.get_mut();
+        let was_zooming = stage.camera.is_stretched();
+        let moved = stage.camera.step(dt);
+        let still = !stage.camera.is_moving();
+        if moved {
+            stage.hold = None;
+        }
+        if moved || self.moving {
+            stage.publish();
+            if stage.is_strip() {
+                dirty |= stage.look();
+                stage.publish();
+                dirty |= self.follow_strip(ui);
+            }
+            let stage = self.stage.get_mut();
+            if stage.camera.is_stretched() && (stage.camera.is_zooming() || !was_zooming) {
+                self.settle = Some(now + SETTLE);
+                self.stale = true;
+            }
+            if !self.stale && !stage.bands().eq(self.bands.iter().copied()) {
+                self.stale = true;
+            }
+            if still {
+                self.note();
+            }
+            self.lens_follow();
+        }
+        self.moving = !still;
+        dirty |= self.turning(dt);
+
+        if let Some(due) = self.settle {
+            if now >= due && still {
+                self.settle = None;
+                self.settled();
+                dirty = true;
+            } else {
+                tx.wake_after(Duration::from_secs_f64((due - now).max(0.001)));
+            }
+        }
+        if self.stale && self.laid_for.get() != Room::default() {
+            self.bands = self.stage.get_mut().bands().collect();
+            self.ask(ui);
+            self.make_renditions(ui);
+        }
+        self.polish_lens(ui);
+        if self.moving || self.turn.is_some() {
+            tx.wake_after(Duration::ZERO);
+        }
+        if dirty {
+            // Everything here lands at once; only the bars move by themselves.
+            tx.instant();
+        }
+        dirty
+    }
+    fn shown(&mut self, ui: &mut Ui) {
+        self.closed = false;
+        self.stale = true;
+        self.wanted.clear();
+        self.noted = None;
+        self.told = None;
+        self.pad.set_active(true);
+        self.entered(ui);
+        if !ui.headless {
+            let app = ui.app.clone();
+            ui.act(
+                async move { app.offer_enhancement().await },
+                |ui, now, _| {
+                    if now {
+                        ui.overlays().toast_with(
+                            sumiya_core::NoticeLevel::Info,
+                            sumiya_i18n::t("upscaling-offer"),
+                            sumiya_i18n::t("upscaling-offer-look"),
+                            |ui, _| ui.go(crate::Route::Settings(Some("upscaling"))),
+                        );
+                    }
+                },
+            );
+        }
+    }
+    fn hidden(&mut self, _: &mut Ui) {
+        self.close();
+    }
+}
+
+impl Reader {
+    fn close(&mut self) {
+        if std::mem::replace(&mut self.closed, true) {
+            return;
+        }
+        self.noted = None;
+        self.write_place();
+        self.app.library().track(Activity::Closed);
+        self.app.reading_now(None);
+        self.pad.set_active(false);
+        self.advance = None;
+        self.engine.clear();
+        self.wanted.clear();
+    }
+    /// The engine has something new. True when that shows.
+    fn news(&mut self, _: &mut Ui) -> bool {
+        let trimmed = self.prefs.style.crop;
+        let mut sizes = Vec::new();
+        for want in &self.wanted {
+            if want.trim == trimmed
+                && let Some(size) = self.engine.view(want.page).and_then(|v| v.size)
+            {
+                sizes.push((want.page, size));
+            }
+        }
+        let before = self.stage.get_mut().sheet.clone();
+        if let Some(compare) = &mut self.compare {
+            for (page, size) in &sizes {
+                compare.learn(*page, *size);
+            }
+        }
+        self.learn(sizes, true);
+        let stage = self.stage.get_mut();
+        if stage.sheet != before {
+            stage.publish();
+        }
+        let mut drawn: Vec<u64> = self
+            .stage
+            .borrow()
+            .sheet
+            .pages
+            .iter()
+            .map(|p| self.look_of(p.page))
+            .collect();
+        if let Some(compare) = &self.compare {
+            drawn.extend(compare.pages_shown().map(|p| self.look_of(p)));
+        }
+        let changed = drawn != self.drawn || self.stage.get_mut().sheet != before;
+        self.drawn = drawn;
+        changed
+    }
+    /// A zoom or a resize has come to rest: lay out for the size it ended at.
+    fn settled(&mut self) {
+        let stage = self.stage.get_mut();
+        if stage.camera.is_stretched() {
+            let framing = stage.camera.framing();
+            let at = stage.camera.at();
+            if stage.is_strip() {
+                self.lay(None);
+            } else {
+                stage.camera.settle();
+                let keep = if self.guided.is_framed() {
+                    Keep::Framing(framing)
+                } else {
+                    Keep::Place
+                };
+                self.lay(Some(keep));
+                let stage = self.stage.get_mut();
+                if !self.guided.is_framed() {
+                    // The very pixel, not only the middle.
+                    stage.camera.jump(at);
+                    stage.publish();
+                }
+            }
+        }
+        self.stale = true;
+    }
+    /// The window is another size: its pages are made for it once it rests.
+    fn resized(&mut self) {
+        self.settle = Some(self.clock + SETTLE);
+        self.stale = true;
+    }
+}
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// A page was turned: the frame that shows it ends the measure of [`Metric::PageTurn`].
+///
+/// [`Metric::PageTurn`]: sumiya_diagnostics::Metric::PageTurn
+fn turned(ui: &Ui, input: Option<Instant>) {
+    ui.turned.set(Some(input.unwrap_or_else(Instant::now)));
+}

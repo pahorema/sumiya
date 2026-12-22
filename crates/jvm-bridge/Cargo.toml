@@ -1,0 +1,42 @@
+[package]
+name = "sumiya-jvm"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Persistent JVM worker processes and their protocol"
+
+[dependencies]
+sumiya-core.workspace = true
+sumiya-exec.workspace = true
+sumiya-diagnostics.workspace = true
+jni = { version = "=0.22.5", features = ["invocation"] }
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+tokio.workspace = true
+tempfile.workspace = true
+tracing.workspace = true
+zip.workspace = true
+windows = { workspace = true, features = [
+    "Win32_Security_Authorization",
+    "Win32_Security_Isolation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_JobObjects",
+    "Win32_System_Memory",
+    "Win32_System_Pipes",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tracing-subscriber.workspace = true
+
+[[bin]]
+name = "jvm-worker"
+path = "src/bin/jvm-worker.rs"
+test = false
+bench = false
+
+[lints]
+workspace = true

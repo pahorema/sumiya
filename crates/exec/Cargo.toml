@@ -1,0 +1,17 @@
+[package]
+name = "sumiya-exec"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "One Tokio runtime, prioritised worker pools, request sharing, events and orderly shutdown"
+
+[dependencies]
+sumiya-core.workspace = true
+sumiya-diagnostics.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+serde.workspace = true
+
+[lints]
+workspace = true

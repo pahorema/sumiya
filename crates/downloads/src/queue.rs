@@ -1,0 +1,787 @@
+//! The queue as rows of the database. One statement claims a job, so any number of
+//! workers, windows and processes can share it.
+use serde::{Deserialize, Serialize};
+use sumiya_core::{
+    ChapterId, Download, DownloadState, Error, ErrorKind, MangaId, Result, SourceId, Timestamp,
+    ensure,
+};
+use sumiya_database::{Connection, OptionalExtension, Transaction, params, rusqlite, types::Value};
+
+/// A worker that does not renew its claim for this long has died.
+pub(crate) const LEASE: i64 = 45;
+const MAX_ENQUEUE: usize = 20_000;
+
+/// Which chapters to save. Chapters already saved are always left out.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Pick {
+    Chapters(Vec<ChapterId>),
+    /// Every chapter whose number lies in this range, both ends included.
+    Range {
+        manga: MangaId,
+        from: f64,
+        to: f64,
+    },
+    Volume {
+        manga: MangaId,
+        volume: f64,
+    },
+    /// The whole title. Failed and paused chapters start again.
+    Title(MangaId),
+    /// Whatever is neither saved nor in the queue already.
+    Missing(MangaId),
+    Unread(MangaId),
+    /// The first unread chapters after the last one read, one per number.
+    NextUnread {
+        manga: MangaId,
+        count: u32,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Place {
+    /// Before everything else: "download now".
+    Top,
+    #[default]
+    Bottom,
+}
+
+/// Which jobs a control applies to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Target {
+    Chapters(Vec<ChapterId>),
+    Title(MangaId),
+    Source(SourceId),
+    All,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Control {
+    Pause,
+    /// Also gives failed chapters another chance.
+    Resume,
+    /// Leave the queue. Pages already here stay as cache.
+    Cancel,
+    Top,
+    Bottom,
+    /// Forget finished jobs. The chapters stay saved.
+    ClearDone,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Claim {
+    pub chapter: ChapterId,
+    pub manga: MangaId,
+    pub upscale: bool,
+    pub attempts: u32,
+}
+
+impl Target {
+    /// A condition on `download` with one parameter.
+    fn filter(&self) -> (&'static str, Value) {
+        match self {
+            Self::Chapters(ids) => (
+                "chapter IN (SELECT value FROM json_each(?1))",
+                Value::Text(json(ids)),
+            ),
+            Self::Title(id) => (
+                "chapter IN (SELECT id FROM chapter WHERE manga=?1)",
+                Value::Integer(id.0),
+            ),
+            Self::Source(id) => (
+                "chapter IN (SELECT c.id FROM chapter c JOIN manga m ON m.id=c.manga WHERE m.source=?1)",
+                Value::Integer(id.0),
+            ),
+            Self::All => ("?1=1", Value::Integer(1)),
+        }
+    }
+}
+fn json(ids: &[ChapterId]) -> String {
+    let list: Vec<String> = ids.iter().map(ToString::to_string).collect();
+    format!("[{}]", list.join(","))
+}
+
+/// The chapters a [`Pick`] means, first to be read first.
+pub(crate) fn select(db: &Connection, pick: &Pick) -> Result<Vec<ChapterId>> {
+    let run = |filter: &str, manga: MangaId, a: f64, b: f64| -> Result<Vec<ChapterId>> {
+        let sql = format!(
+            "SELECT id FROM chapter WHERE manga=?1 AND NOT offline AND ({filter}) AND ?2 IS NOT NULL AND ?3 IS NOT NULL
+             ORDER BY position DESC,id LIMIT {MAX_ENQUEUE}"
+        );
+        Ok(db
+            .prepare_cached(&sql)?
+            .query_map(params![manga.0, a, b], |r| Ok(ChapterId(r.get(0)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    };
+    Ok(match pick {
+        Pick::Chapters(ids) => {
+            ensure!(ids.len() <= MAX_ENQUEUE, Invalid, "{} chapters", ids.len());
+            let saved: std::collections::HashSet<i64> = db
+                .prepare_cached(
+                    "SELECT id FROM chapter WHERE id IN (SELECT value FROM json_each(?)) AND NOT offline",
+                )?
+                .query_map([json(ids)], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut out: Vec<ChapterId> = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for id in ids {
+                if saved.contains(&id.0) && seen.insert(*id) {
+                    out.push(*id);
+                }
+            }
+            out
+        }
+        Pick::Range { manga, from, to } => {
+            ensure!(from.is_finite() && to.is_finite(), Invalid, "chapter range");
+            run(
+                "number BETWEEN ?2 AND ?3",
+                *manga,
+                from.min(*to),
+                from.max(*to),
+            )?
+        }
+        Pick::Volume { manga, volume } => {
+            ensure!(volume.is_finite(), Invalid, "volume number");
+            run("volume=?2", *manga, *volume, 0.)?
+        }
+        Pick::Title(manga) | Pick::Missing(manga) => run("1", *manga, 0., 0.)?,
+        Pick::Unread(manga) => run("NOT finished", *manga, 0., 0.)?,
+        Pick::NextUnread { manga, count } => next_unread(db, *manga, *count, false)?,
+    })
+}
+
+/// The next `count` unread chapters after the last one read, one per number, from the
+/// group the reader has been following when there is a choice. Those already saved
+/// count towards the total only when `counting_saved`.
+pub(crate) fn next_unread(
+    db: &Connection,
+    manga: MangaId,
+    count: u32,
+    counting_saved: bool,
+) -> Result<Vec<ChapterId>> {
+    struct Row {
+        id: ChapterId,
+        number: Option<f64>,
+        group: Option<String>,
+        finished: bool,
+        offline: bool,
+        visited: Option<i64>,
+        skipped: bool,
+    }
+    let rows: Vec<Row> = db
+        .prepare_cached(
+            "SELECT id,number,scanlator,finished,offline,visited,
+                EXISTS(SELECT 1 FROM excluded_scanlator x WHERE x.manga=chapter.manga AND x.name=chapter.scanlator)
+             FROM chapter WHERE manga=? ORDER BY position DESC,id",
+        )?
+        .query_map([manga.0], |r| {
+            Ok(Row {
+                id: ChapterId(r.get(0)?),
+                number: r.get(1)?,
+                group: r.get(2)?,
+                finished: r.get(3)?,
+                offline: r.get(4)?,
+                visited: r.get(5)?,
+                skipped: r.get(6)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let last = rows.iter().rposition(|r| r.finished);
+    let group = rows
+        .iter()
+        .filter(|r| r.visited.is_some())
+        .max_by_key(|r| r.visited)
+        .and_then(|r| r.group.clone());
+    let read: Vec<f64> = rows
+        .iter()
+        .filter(|r| r.finished)
+        .filter_map(|r| r.number)
+        .collect();
+    let mut chosen: Vec<&Row> = Vec::new();
+    for row in &rows[last.map_or(0, |n| n + 1)..] {
+        if row.skipped || row.number.is_some_and(|n| read.contains(&n)) {
+            continue;
+        }
+        let twin = chosen
+            .iter()
+            .position(|c| c.number.is_some() && c.number == row.number);
+        match twin {
+            // A copy already on disk wins, then the usual group.
+            Some(at) => {
+                let better = |r: &Row| (r.offline, r.group.is_some() && r.group == group);
+                if better(row) > better(chosen[at]) {
+                    chosen[at] = row;
+                }
+            }
+            None => chosen.push(row),
+        }
+    }
+    let wanted = count as usize;
+    Ok(if counting_saved {
+        chosen
+            .iter()
+            .take(wanted)
+            .filter(|r| !r.offline)
+            .map(|r| r.id)
+            .collect()
+    } else {
+        chosen
+            .iter()
+            .filter(|r| !r.offline)
+            .take(wanted)
+            .map(|r| r.id)
+            .collect()
+    })
+}
+
+/// Put chapters in the queue in the given order. `restart` also revives paused and
+/// failed ones. Returns how many rows changed.
+pub(crate) fn insert(
+    tx: &Transaction<'_>,
+    chapters: &[ChapterId],
+    place: Place,
+    upscale: bool,
+    restart: bool,
+) -> Result<usize> {
+    if chapters.is_empty() {
+        return Ok(0);
+    }
+    let (low, high): (i64, i64) = tx.query_row(
+        "SELECT coalesce(min(priority),0),coalesce(max(priority),0) FROM download WHERE state!='done'",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let count = chapters.len() as i64;
+    let first = match place {
+        Place::Top => high + count,
+        Place::Bottom => low - 1,
+    };
+    // Something the reader asked for by name also moves when it is waiting already.
+    let conflict = if restart {
+        "DO UPDATE SET state='queued',priority=excluded.priority,upscale=excluded.upscale,attempts=0,ready=0,
+            owner=NULL,message=NULL,completed=CASE state WHEN 'done' THEN 0 ELSE completed END,finished=NULL
+         WHERE state!='active' AND (state!='queued' OR excluded.priority>priority)"
+    } else {
+        // A finished job whose chapter was deleted since does not stand in the way.
+        "DO UPDATE SET state='queued',priority=excluded.priority,upscale=excluded.upscale,attempts=0,ready=0,
+            owner=NULL,message=NULL,completed=0,finished=NULL WHERE state='done'"
+    };
+    let sql = format!(
+        "INSERT INTO download(chapter,state,priority,upscale,added)
+         SELECT c.id,'queued',?2,?3,unixepoch() FROM chapter c JOIN manga m ON m.id=c.manga
+         WHERE c.id=?1 AND NOT c.offline AND m.source!=0 ON CONFLICT(chapter) {conflict}"
+    );
+    let mut stmt = tx.prepare_cached(&sql)?;
+    let mut changed = 0;
+    for (n, chapter) in chapters.iter().enumerate() {
+        changed += stmt.execute(params![chapter.0, first - n as i64, upscale])?;
+    }
+    Ok(changed)
+}
+
+/// Take the next job allowed by the limits, or one whose worker died.
+pub(crate) fn claim(
+    tx: &Transaction<'_>,
+    owner: &str,
+    workers: u32,
+    per_source: u32,
+    now: Timestamp,
+) -> Result<Option<Claim>> {
+    let found = tx
+        .prepare_cached(
+            "UPDATE download SET state='active',owner=?1,lease=?2+?5,message=NULL
+             WHERE chapter=(SELECT q.chapter FROM download q JOIN chapter c ON c.id=q.chapter JOIN manga m ON m.id=c.manga
+                WHERE ((q.state='queued' AND q.ready<=?2) OR (q.state='active' AND q.lease<?2))
+                AND (SELECT count(*) FROM download b WHERE b.state='active' AND b.lease>=?2)<?3
+                AND (SELECT count(*) FROM download b JOIN chapter bc ON bc.id=b.chapter JOIN manga bm ON bm.id=bc.manga
+                    WHERE b.state='active' AND b.lease>=?2 AND bm.source=m.source)<?4
+                ORDER BY q.priority DESC,q.chapter LIMIT 1)
+             RETURNING chapter,(SELECT manga FROM chapter WHERE id=download.chapter),upscale,attempts",
+        )?
+        .query_row(params![owner, now.0, workers, per_source, LEASE], |r| {
+            Ok(Claim {
+                chapter: ChapterId(r.get(0)?),
+                manga: MangaId(r.get(1)?),
+                upscale: r.get(2)?,
+                attempts: r.get(3)?,
+            })
+        })
+        .optional()?;
+    Ok(found)
+}
+
+/// Keep a claim alive and save its progress. False when the job is no longer ours.
+pub(crate) fn renew(
+    tx: &Transaction<'_>,
+    chapter: ChapterId,
+    owner: &str,
+    completed: u32,
+    bytes: u64,
+    now: Timestamp,
+) -> Result<bool> {
+    Ok(tx
+        .prepare_cached(
+            "UPDATE download SET lease=?3+?6,completed=?4,bytes=?5 WHERE chapter=?1 AND owner=?2 AND state='active'",
+        )?
+        .execute(params![
+            chapter.0,
+            owner,
+            now.0,
+            completed,
+            bytes as i64,
+            LEASE
+        ])?
+        == 1)
+}
+
+/// How a job ended.
+pub(crate) enum Outcome<'a> {
+    Done {
+        pages: u32,
+        bytes: u64,
+    },
+    /// Interrupted through no fault of its own: back in line, nothing counted.
+    Released,
+    Failed(&'a Error),
+}
+const MAX_ATTEMPTS: u32 = 5;
+
+/// Seconds before attempt `n + 2`.
+pub(crate) fn backoff(kind: ErrorKind, attempts: u32) -> i64 {
+    let base = if kind == ErrorKind::RateLimited {
+        60
+    } else {
+        5
+    };
+    (base << attempts.min(8)).min(1800)
+}
+/// Whether the same request may work later without the reader doing anything.
+fn worth_retrying(kind: ErrorKind) -> bool {
+    kind.is_transient() || matches!(kind, ErrorKind::Corrupt | ErrorKind::Conflict)
+}
+
+/// Returns the new state, or nothing when the reader took the job away meanwhile.
+pub(crate) fn settle(
+    tx: &Transaction<'_>,
+    claim: &Claim,
+    owner: &str,
+    outcome: Outcome<'_>,
+    now: Timestamp,
+) -> Result<Option<DownloadState>> {
+    let (state, attempts, ready, message) = match &outcome {
+        Outcome::Done { .. } => (DownloadState::Done, 0, 0, None),
+        Outcome::Released => (DownloadState::Queued, claim.attempts, 0, None),
+        Outcome::Failed(e) => {
+            let again = worth_retrying(e.kind()) && claim.attempts + 1 < MAX_ATTEMPTS;
+            // First line: localisation key. The rest: technical detail.
+            let text = format!("{}\n{e}", e.message_key());
+            let text: String = text.chars().take(600).collect();
+            if again {
+                let ready = now.0 + backoff(e.kind(), claim.attempts);
+                (DownloadState::Queued, claim.attempts + 1, ready, Some(text))
+            } else {
+                (DownloadState::Failed, claim.attempts + 1, 0, Some(text))
+            }
+        }
+    };
+    let changed = tx
+        .prepare_cached(
+            "UPDATE download SET state=?3,ready=?4,finished=CASE ?3 WHEN 'done' THEN ?5 END,message=?6,attempts=?7,
+                owner=NULL,lease=NULL
+             WHERE chapter=?1 AND owner=?2 AND state='active'",
+        )?
+        .execute(params![
+            claim.chapter.0,
+            owner,
+            state.as_str(),
+            ready,
+            now.0,
+            message,
+            attempts
+        ])?;
+    if let Outcome::Done { pages, bytes } = outcome {
+        tx.execute(
+            "UPDATE download SET completed=?2,bytes=?3 WHERE chapter=?1",
+            params![claim.chapter.0, pages, bytes as i64],
+        )?;
+    }
+    Ok((changed == 1).then_some(state))
+}
+
+/// Apply a control and return the chapters it touched.
+pub(crate) fn control(
+    tx: &Transaction<'_>,
+    target: &Target,
+    control: Control,
+) -> Result<Vec<ChapterId>> {
+    let (filter, value) = target.filter();
+    let sql = match control {
+        Control::Pause => format!(
+            "UPDATE download SET state='paused',owner=NULL WHERE state IN ('queued','active') AND {filter} RETURNING chapter"
+        ),
+        Control::Resume => format!(
+            "UPDATE download SET state='queued',owner=NULL,attempts=0,ready=0,message=NULL
+             WHERE (state IN ('paused','failed') OR (state='queued' AND ready>0)) AND {filter} RETURNING chapter"
+        ),
+        Control::Cancel => {
+            format!("DELETE FROM download WHERE state!='done' AND {filter} RETURNING chapter")
+        }
+        Control::ClearDone => {
+            format!("DELETE FROM download WHERE state='done' AND {filter} RETURNING chapter")
+        }
+        Control::Top | Control::Bottom => {
+            let touched: Vec<ChapterId> = tx
+                .prepare(&format!(
+                    "SELECT chapter FROM download WHERE state!='done' AND {filter} ORDER BY priority DESC,chapter"
+                ))?
+                .query_map([value], |r| Ok(ChapterId(r.get(0)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut order = order(tx)?;
+            order.retain(|c| !touched.contains(c));
+            let at = if control == Control::Top { 0 } else { order.len() };
+            order.splice(at..at, touched.iter().copied());
+            renumber(tx, &order)?;
+            return Ok(touched);
+        }
+    };
+    Ok(tx
+        .prepare(&sql)?
+        .query_map([value], |r| Ok(ChapterId(r.get(0)?)))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+fn order(tx: &Transaction<'_>) -> Result<Vec<ChapterId>> {
+    Ok(tx
+        .prepare_cached(
+            "SELECT chapter FROM download WHERE state!='done' ORDER BY priority DESC,chapter",
+        )?
+        .query_map([], |r| Ok(ChapterId(r.get(0)?)))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+fn renumber(tx: &Transaction<'_>, order: &[ChapterId]) -> Result<()> {
+    let mut stmt =
+        tx.prepare_cached("UPDATE download SET priority=?2 WHERE chapter=?1 AND priority!=?2")?;
+    for (n, chapter) in order.iter().enumerate() {
+        stmt.execute(params![chapter.0, (order.len() - n) as i64])?;
+    }
+    Ok(())
+}
+/// Give the listed jobs the listed order. They share out the places they already hold,
+/// so jobs that are not mentioned stay where they are.
+pub(crate) fn arrange(tx: &Transaction<'_>, wanted: &[ChapterId]) -> Result<()> {
+    let mut order = order(tx)?;
+    let mut seen = std::collections::HashSet::new();
+    let mut next = wanted
+        .iter()
+        .filter(|c| order.contains(c) && seen.insert(**c))
+        .copied()
+        .collect::<Vec<_>>()
+        .into_iter();
+    for slot in &mut order {
+        if wanted.contains(slot)
+            && let Some(chapter) = next.next()
+        {
+            *slot = chapter;
+        }
+    }
+    renumber(tx, &order)
+}
+
+/// Every job, running and waiting ones first, in the order they will be done.
+pub(crate) fn list(db: &Connection) -> Result<Vec<Download>> {
+    let rows = db
+        .prepare_cached(
+            "SELECT q.chapter,c.manga,m.source,m.title,c.title,q.state,q.priority,q.attempts,q.ready,q.completed,
+                c.pages,q.bytes,q.upscale,q.message,c.progress
+             FROM download q JOIN chapter c ON c.id=q.chapter JOIN manga m ON m.id=c.manga
+             ORDER BY q.state='done',CASE WHEN q.state='done' THEN -coalesce(q.finished,0) END,q.priority DESC,q.chapter",
+        )?
+        .query_map([], |r| {
+            let ready: i64 = r.get(8)?;
+            Ok((
+                r.get::<_, String>(5)?,
+                Download {
+                    chapter: ChapterId(r.get(0)?),
+                    manga: MangaId(r.get(1)?),
+                    source: SourceId(r.get(2)?),
+                    title: r.get(3)?,
+                    chapter_title: r.get(4)?,
+                    state: DownloadState::Queued,
+                    priority: r.get(6)?,
+                    attempts: r.get(7)?,
+                    ready: (ready > 0).then_some(Timestamp(ready)),
+                    completed: r.get(9)?,
+                    pages: r.get(10)?,
+                    bytes: r.get::<_, i64>(11)? as u64,
+                    upscale: r.get(12)?,
+                    error: r.get(13)?,
+                    progress: r.get(14)?,
+                },
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.into_iter()
+        .map(|(state, mut row)| {
+            row.state = state.parse()?;
+            Ok(row)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+    use sumiya_database::Database;
+
+    /// Title 1 of source 41 with chapters 1 to 4 (4 is the oldest), title 2 of source
+    /// 42 with chapter 5.
+    fn profile() -> (tempfile::TempDir, Database) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("reader.sqlite")).unwrap();
+        db.write(|tx| {
+            tx.execute_batch(
+                "INSERT INTO manga(id,package,source,url,title) VALUES(1,'a',41,'a','A'),(2,'b',42,'b','B'),(3,'local',0,'c:/x','L');
+                 INSERT INTO chapter(id,manga,url,title,position,finished,offline,number,volume) VALUES
+                    (1,1,'a','4',0,0,0,4,2),(2,1,'b','3',1,0,1,3,2),(3,1,'c','2',2,0,0,2,1),(4,1,'d','1',3,1,0,1,1),
+                    (5,2,'e','1',0,0,0,1,NULL),(6,3,'c:/x','L',0,0,1,NULL,NULL);",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        (dir, db)
+    }
+    fn ids(list: &[i64]) -> Vec<ChapterId> {
+        list.iter().map(|n| ChapterId(*n)).collect()
+    }
+    fn add(db: &Database, pick: &Pick, place: Place) -> usize {
+        let restart = !matches!(
+            pick,
+            Pick::Missing(_) | Pick::Unread(_) | Pick::NextUnread { .. }
+        );
+        let chapters = db.read(|c| select(c, pick)).unwrap();
+        db.write(|tx| insert(tx, &chapters, place, false, restart))
+            .unwrap()
+    }
+    fn next(db: &Database, owner: &str) -> Option<i64> {
+        db.write(|tx| claim(tx, owner, 8, 1, Timestamp::now()))
+            .unwrap()
+            .map(|c| c.chapter.0)
+    }
+    fn act(db: &Database, target: Target, what: Control) -> Vec<i64> {
+        let done = db.write(|tx| control(tx, &target, what)).unwrap();
+        done.into_iter().map(|c| c.0).collect()
+    }
+    fn waiting(db: &Database) -> Vec<i64> {
+        db.write(order).unwrap().into_iter().map(|c| c.0).collect()
+    }
+
+    #[test]
+    fn picks() {
+        let (_dir, db) = profile();
+        let manga = MangaId(1);
+        for (pick, expected) in [
+            (Pick::Title(manga), vec![4, 3, 1]),
+            (Pick::Unread(manga), vec![3, 1]),
+            (
+                Pick::Range {
+                    manga,
+                    from: 4.,
+                    to: 1.5,
+                },
+                vec![3, 1],
+            ),
+            (Pick::Volume { manga, volume: 2. }, vec![1]),
+            (Pick::NextUnread { manga, count: 1 }, vec![3]),
+            (Pick::Chapters(ids(&[1, 2, 1, 4, 99])), vec![1, 4]),
+        ] {
+            assert_eq!(
+                db.read(|c| select(c, &pick)).unwrap(),
+                ids(&expected),
+                "{pick:?}"
+            );
+        }
+        // Local chapters have nothing to download.
+        assert_eq!(add(&db, &Pick::Chapters(ids(&[6])), Place::Top), 0);
+    }
+
+    #[test]
+    fn one_group_per_number() {
+        let (_dir, db) = profile();
+        db.write(|tx| {
+            tx.execute_batch(
+                "DELETE FROM chapter;
+                 INSERT INTO chapter(id,manga,url,position,number,scanlator,finished,visited,offline) VALUES
+                    (10,1,'1x',9,1,'X',1,5,0),(11,1,'1y',8,1,'Y',0,NULL,0),
+                    (12,1,'2x',7,2,'X',0,NULL,0),(13,1,'2y',6,2,'Y',0,NULL,0),
+                    (14,1,'3y',5,3,'Y',0,NULL,1),(15,1,'3x',4,3,'X',0,NULL,0),
+                    (16,1,'4z',3,4,'Z',0,NULL,0),(17,1,'extra',2,NULL,NULL,0,NULL,0),(18,1,'5x',1,5,'X',0,NULL,0);
+                 INSERT INTO excluded_scanlator VALUES(1,'Z');",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let next = |count, saved| {
+            db.read(|c| next_unread(c, MangaId(1), count, saved))
+                .unwrap()
+        };
+        // 1 was read from another group, 3 is saved, 4 comes from a group left out.
+        assert_eq!(next(3, false), ids(&[12, 17, 18]));
+        // Keeping three ahead: 2, 3 (here already) and the extra.
+        assert_eq!(next(3, true), ids(&[12, 17]));
+    }
+
+    #[test]
+    fn unread_batch_and_controls_preserve_offline_files() {
+        let (_dir, db) = profile();
+        assert_eq!(add(&db, &Pick::Unread(MangaId(1)), Place::Bottom), 2);
+        assert_eq!(next(&db, "first"), Some(3));
+        act(&db, Target::All, Control::Pause);
+        assert_eq!(add(&db, &Pick::Unread(MangaId(1)), Place::Bottom), 0);
+        assert_eq!(next(&db, "second"), None);
+        act(&db, Target::All, Control::Resume);
+        assert_eq!(next(&db, "second"), Some(3));
+        db.write(|tx| {
+            tx.execute_batch("UPDATE download SET state='done',completed=3 WHERE chapter=3; UPDATE chapter SET offline=1,pages=3 WHERE id=3;")?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(act(&db, Target::All, Control::ClearDone), [3]);
+        assert_eq!(waiting(&db), [1]);
+        let saved: i64 = db
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT count(*) FROM chapter WHERE offline AND manga=1",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(saved, 2);
+    }
+
+    #[test]
+    fn queue_persists_and_serializes_a_source() {
+        let (dir, db) = profile();
+        add(&db, &Pick::Chapters(ids(&[1, 3, 5])), Place::Bottom);
+        act(&db, Target::Chapters(ids(&[3])), Control::Top);
+        act(&db, Target::Chapters(ids(&[5])), Control::Pause);
+        let other = Database::open(&dir.path().join("reader.sqlite")).unwrap();
+        assert_eq!(next(&other, "first"), Some(3));
+        assert_eq!(next(&db, "second"), None);
+        act(&db, Target::Source(SourceId(42)), Control::Resume);
+        assert_eq!(next(&db, "second"), Some(5));
+        // The worker called "first" has died.
+        db.write(|tx| Ok(tx.execute("UPDATE download SET lease=0 WHERE owner='first'", [])?))
+            .unwrap();
+        assert_eq!(next(&db, "third"), Some(3));
+        let late = db
+            .write(|tx| renew(tx, ChapterId(3), "first", 9, 9, Timestamp::now()))
+            .unwrap();
+        assert!(!late);
+        act(&db, Target::Title(MangaId(1)), Control::Cancel);
+        assert_eq!(next(&other, "last"), None);
+        add(&db, &Pick::Chapters(ids(&[1])), Place::Bottom);
+        assert_eq!(next(&other, "last"), Some(1));
+    }
+
+    #[test]
+    fn limits() {
+        let (_dir, db) = profile();
+        add(&db, &Pick::Chapters(ids(&[1, 3, 4, 5])), Place::Bottom);
+        let take = |workers, per_source| {
+            db.write(|tx| claim(tx, "w", workers, per_source, Timestamp::now()))
+                .unwrap()
+                .map(|c| c.chapter.0)
+        };
+        assert_eq!(take(8, 2), Some(1));
+        assert_eq!(take(8, 2), Some(3));
+        // The third of the same source gives way to another source.
+        assert_eq!(take(8, 2), Some(5));
+        assert_eq!(take(3, 9), None);
+        assert_eq!(take(4, 9), Some(4));
+    }
+
+    #[test]
+    fn failures_wait_longer_and_give_up() {
+        let (_dir, db) = profile();
+        add(&db, &Pick::Chapters(ids(&[1])), Place::Bottom);
+        let mut now = Timestamp::now();
+        let e = Error::new(ErrorKind::Network, "no answer");
+        let mut waits = Vec::new();
+        loop {
+            let job = db.write(|tx| claim(tx, "w", 1, 1, now)).unwrap().unwrap();
+            let state = db
+                .write(|tx| settle(tx, &job, "w", Outcome::Failed(&e), now))
+                .unwrap()
+                .unwrap();
+            if state == DownloadState::Failed {
+                break;
+            }
+            let row = db.read(list).unwrap().remove(0);
+            assert!(db.write(|tx| claim(tx, "w", 1, 1, now)).unwrap().is_none());
+            waits.push(row.ready.unwrap().0 - now.0);
+            now = row.ready.unwrap();
+        }
+        assert_eq!(waits, [5, 10, 20, 40]);
+        let row = db.read(list).unwrap().remove(0);
+        assert_eq!(row.error.as_deref(), Some("error-network\nno answer"));
+        assert_eq!(act(&db, Target::All, Control::Resume), [1]);
+        // What will not change by waiting fails at once.
+        let job = db.write(|tx| claim(tx, "w", 1, 1, now)).unwrap().unwrap();
+        assert_eq!(job.attempts, 0);
+        let gone = Error::new(ErrorKind::NotFound, "gone");
+        let state = db
+            .write(|tx| settle(tx, &job, "w", Outcome::Failed(&gone), now))
+            .unwrap();
+        assert_eq!(state, Some(DownloadState::Failed));
+        // An interruption is not a failure.
+        act(&db, Target::All, Control::Resume);
+        let job = db.write(|tx| claim(tx, "w", 1, 1, now)).unwrap().unwrap();
+        db.write(|tx| settle(tx, &job, "w", Outcome::Released, now))
+            .unwrap();
+        let row = db.read(list).unwrap().remove(0);
+        assert_eq!((row.state, row.attempts), (DownloadState::Queued, 0));
+    }
+
+    #[test]
+    fn asking_again() {
+        let (_dir, db) = profile();
+        add(&db, &Pick::Title(MangaId(1)), Place::Bottom);
+        assert_eq!(waiting(&db), [4, 3, 1]);
+        // "Download now" moves what is waiting already; asking politely does not.
+        add(&db, &Pick::Chapters(ids(&[1])), Place::Top);
+        assert_eq!(waiting(&db), [1, 4, 3]);
+        assert_eq!(add(&db, &Pick::Chapters(ids(&[1])), Place::Bottom), 0);
+        add(&db, &Pick::Chapters(ids(&[5])), Place::Top);
+        assert_eq!(waiting(&db), [5, 1, 4, 3]);
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(24))]
+        #[test]
+        fn moving_never_loses_a_job(moves in proptest::collection::vec((0..4u8, proptest::sample::subsequence(vec![1i64, 3, 4, 5], 1..=4)), 1..8)) {
+            let (_dir, db) = profile();
+            add(&db, &Pick::Chapters(ids(&[1, 3, 4, 5])), Place::Bottom);
+            let mut model = vec![1i64, 3, 4, 5];
+            for (kind, chosen) in moves {
+                match kind {
+                    0 | 1 => {
+                        let what = if kind == 0 { Control::Top } else { Control::Bottom };
+                        act(&db, Target::Chapters(ids(&chosen)), what);
+                        let (mut moved, rest): (Vec<i64>, Vec<i64>) = model.iter().partition(|c| chosen.contains(c));
+                        model = if kind == 0 { moved.extend(rest); moved } else { [rest, moved].concat() };
+                    }
+                    _ => {
+                        let mut wanted = chosen.clone();
+                        if kind == 3 { wanted.reverse(); }
+                        db.write(|tx| arrange(tx, &ids(&wanted))).unwrap();
+                        let mut next = wanted.iter();
+                        for slot in &mut model {
+                            if chosen.contains(slot) { *slot = *next.next().unwrap(); }
+                        }
+                    }
+                }
+                prop_assert_eq!(waiting(&db), model.clone());
+            }
+        }
+    }
+}

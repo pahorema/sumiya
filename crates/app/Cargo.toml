@@ -1,0 +1,35 @@
+[package]
+name = "sumiya"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Sumiya: the desktop program, its command line and its hidden workers"
+
+[features]
+default = []
+# Command line flags that render screens to files, for tests and screenshots, and sources
+# that do not exist to fill them. Never part of a release.
+headless = ["sumiya-ui/headless", "sumiya-services/fake-sources"]
+
+[dependencies]
+sumiya-cli.workspace = true
+sumiya-core.workspace = true
+sumiya-diagnostics.workspace = true
+sumiya-i18n.workspace = true
+sumiya-platform.workspace = true
+sumiya-services.workspace = true
+sumiya-ui.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+image.workspace = true
+serde_json.workspace = true
+sumiya-library = { workspace = true, features = ["fixture"] }
+tempfile.workspace = true
+zip.workspace = true
+
+[build-dependencies]
+winresource = "=0.1.34"
+
+[lints]
+workspace = true

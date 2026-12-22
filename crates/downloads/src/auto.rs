@@ -1,0 +1,103 @@
+//! What happens without being asked: new chapters, chapters kept ahead of the reader.
+use crate::{Downloads, Pick, Place, fetch::settled, queue};
+use sumiya_core::{ChapterId, MangaId, ReadingState, Result};
+use sumiya_database::{Connection, OptionalExtension, rusqlite};
+
+/// Titles the reader is in the middle of: said so, or in the library with something
+/// read and nothing said.
+fn being_read(db: &Connection, manga: MangaId) -> Result<bool> {
+    Ok(db
+        .prepare_cached(
+            "SELECT m.state=?2 OR (m.state=?3 AND m.favorite AND s.visited IS NOT NULL)
+             FROM manga m JOIN manga_stat s ON s.manga=m.id WHERE m.id=?1 AND m.source!=0",
+        )?
+        .query_row(
+            rusqlite::params![
+                manga.0,
+                ReadingState::Reading.code(),
+                ReadingState::Unset.code()
+            ],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(false))
+}
+
+impl Downloads {
+    /// Called after an update found `chapters` new for a title. Queues them when the
+    /// reader wants that, and fills the stock of chapters kept ahead.
+    pub async fn after_update(&self, manga: MangaId, chapters: Vec<ChapterId>) -> Result<usize> {
+        let settings = (self.0.settings)();
+        let mut added = 0;
+        if settings.downloads.new_chapters && !chapters.is_empty() {
+            let wanted = self
+                .disk(&settled(), move |i| {
+                    i.db.read(|db| {
+                        if !being_read(db, manga)? {
+                            return Ok(Vec::new());
+                        }
+                        // Not those of groups the reader left out, nor chapters
+                        // already read from another group.
+                        let next = queue::next_unread(db, manga, u32::MAX, false)?;
+                        Ok(next.into_iter().filter(|c| chapters.contains(c)).collect())
+                    })
+                })
+                .await?;
+            added += self.add_quietly(wanted).await?;
+        }
+        Ok(added + self.keep_ahead(manga).await?)
+    }
+
+    /// Called when a chapter has been read to its end.
+    pub async fn after_finish(&self, manga: MangaId) -> Result<usize> {
+        let added = self.keep_ahead(manga).await?;
+        if let Some(days) = (self.0.settings)().downloads.remove_read_days {
+            self.expire(days).await?;
+        }
+        Ok(added)
+    }
+
+    /// Make sure the next few unread chapters of a title are saved or on their way.
+    pub async fn keep_ahead(&self, manga: MangaId) -> Result<usize> {
+        let count = u32::from((self.0.settings)().downloads.keep_ahead);
+        if count == 0 {
+            return Ok(0);
+        }
+        let wanted = self
+            .disk(&settled(), move |i| {
+                i.db.read(|db| {
+                    if being_read(db, manga)? {
+                        queue::next_unread(db, manga, count, true)
+                    } else {
+                        Ok(Vec::new())
+                    }
+                })
+            })
+            .await?;
+        self.add_quietly(wanted).await
+    }
+
+    /// Never revives what the reader paused or gave up on.
+    async fn add_quietly(&self, chapters: Vec<ChapterId>) -> Result<usize> {
+        if chapters.is_empty() {
+            return Ok(0);
+        }
+        let upscale = (self.0.settings)().upscaling.downloads;
+        let count = self
+            .disk(&settled(), move |i| {
+                i.db.write(|tx| queue::insert(tx, &chapters, Place::Bottom, upscale, false))
+            })
+            .await?;
+        if count > 0 {
+            self.0.exec.emit(sumiya_core::Event::Queue);
+            self.nudge();
+        }
+        Ok(count)
+    }
+
+    /// Shorthand for "download now".
+    pub async fn now(&self, chapters: Vec<ChapterId>, upscale: bool) -> Result<usize> {
+        self.enqueue(Pick::Chapters(chapters), Place::Top, upscale)
+            .await
+    }
+}

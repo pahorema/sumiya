@@ -1,0 +1,23 @@
+[package]
+name = "sumiya-i18n"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Localised messages, plurals, dates, numbers and sizes"
+
+[dependencies]
+sumiya-core.workspace = true
+rustc-hash = "=2.1.5"
+time.workspace = true
+tracing.workspace = true
+windows-registry.workspace = true
+windows = { workspace = true, features = ["Foundation_Collections", "System_UserProfile"] }
+
+[dev-dependencies]
+fluent-syntax = "=0.12.0"
+proptest.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,24 @@
+[package]
+name = "sumiya-renderer"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Page textures, resampling, colour adjustments and GPU residency on top of Rune"
+
+[dependencies]
+sumiya-core.workspace = true
+sumiya-diagnostics.workspace = true
+fast_image_resize.workspace = true
+rune = { workspace = true, features = ["full-runtime", "text-full"] }
+tracing.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+proptest.workspace = true
+
+[[bench]]
+name = "resample"
+harness = false
+
+[lints]
+workspace = true

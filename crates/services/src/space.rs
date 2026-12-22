@@ -1,0 +1,448 @@
+//! Room on the disk: saved chapters, what is kept only to be quick, the database itself.
+use crate::{App, TaskKind};
+use std::time::Duration;
+use sumiya_core::{ChapterId, Ctl, MangaId, Priority, Result};
+use sumiya_database::Health;
+use sumiya_downloads::{ChapterHealth, Export, ExportReport, MoveReport, Target};
+
+/// Files and answers that can always be made or asked for again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CacheKind {
+    Covers,
+    /// Pages read online and not saved.
+    Online,
+    /// Pages made better on the graphics card.
+    Results,
+    /// What is inside the archives of the reader.
+    Archives,
+    /// Answers of sites, asked again only when they changed.
+    Answers,
+}
+impl CacheKind {
+    pub const ALL: [Self; 5] = [
+        Self::Covers,
+        Self::Online,
+        Self::Results,
+        Self::Archives,
+        Self::Answers,
+    ];
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CacheUse {
+    pub kind: CacheKind,
+    pub files: u64,
+    pub bytes: u64,
+    /// What it may grow to, where there is a limit.
+    pub limit: Option<u64>,
+}
+
+/// A saved chapter that lacks something.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Damaged {
+    pub chapter: ChapterId,
+    pub manga: MangaId,
+    pub title: String,
+    pub chapter_title: String,
+    pub health: ChapterHealth,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SavedCheck {
+    pub checked: u32,
+    pub damaged: Vec<Damaged>,
+}
+/// Saved chapters that were read to the end.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Finished {
+    pub chapters: Vec<ChapterId>,
+    pub bytes: u64,
+    /// Left out: bookmarked, or with a marked page.
+    pub kept: u32,
+}
+
+impl App {
+    pub async fn cache_usage(&self) -> Result<Vec<CacheUse>> {
+        let budgets = self.budgets();
+        let (files, bytes) = self.downloads().online_usage().await?;
+        let app = self.clone();
+        self.exec()
+            .disk(&Ctl::new(Priority::Visible), move || {
+                let covers = app.cover_cache().usage()?;
+                let results = app.results().usage()?;
+                let count = |sql: &str| {
+                    app.database().read(|db| {
+                        Ok(db.query_row(sql, [], |r| {
+                            Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64))
+                        })?)
+                    })
+                };
+                let archives =
+                    count("SELECT count(*),coalesce(sum(length(data)),0) FROM archive_index")?;
+                let answers =
+                    count("SELECT count(*),coalesce(sum(length(body)),0) FROM http_cache")?;
+                let of = |kind, (files, bytes): (u64, u64), limit| CacheUse {
+                    kind,
+                    files,
+                    bytes,
+                    limit,
+                };
+                Ok(vec![
+                    of(
+                        CacheKind::Covers,
+                        (covers.files, covers.bytes),
+                        Some(budgets.covers),
+                    ),
+                    of(CacheKind::Online, (files, bytes), Some(budgets.online)),
+                    of(
+                        CacheKind::Results,
+                        (results.files, results.bytes),
+                        Some(budgets.results),
+                    ),
+                    of(CacheKind::Archives, archives, None),
+                    of(CacheKind::Answers, answers, None),
+                ])
+            })
+            .await
+    }
+    /// Empty one of them. Returns the bytes given back.
+    pub async fn clear_cache(&self, kind: CacheKind) -> Result<u64> {
+        if kind == CacheKind::Online {
+            return self.downloads().trim_online(0).await;
+        }
+        let app = self.clone();
+        self.exec()
+            .disk(&Ctl::new(Priority::Visible), move || {
+                let table = match kind {
+                    CacheKind::Covers => return app.cover_cache().clear(),
+                    CacheKind::Results => return app.results().clear(),
+                    CacheKind::Archives => ("archive_index", "data"),
+                    _ => ("http_cache", "body"),
+                };
+                app.database().write(|tx| {
+                    let (name, column) = table;
+                    let sql = format!("SELECT coalesce(sum(length({column})),0) FROM {name}");
+                    let bytes: i64 = tx.query_row(&sql, [], |r| r.get(0))?;
+                    tx.execute(&format!("DELETE FROM {name}"), [])?;
+                    Ok(bytes as u64)
+                })
+            })
+            .await
+    }
+    /// Keep results in another folder from the next start on. Those made so far are
+    /// removed: they can be made again.
+    pub async fn move_results(&self, folder: Option<std::path::PathBuf>) -> Result<()> {
+        let app = self.clone();
+        let target = folder.clone();
+        self.exec()
+            .disk(&Ctl::new(Priority::Visible), move || {
+                if let Some(folder) = &target {
+                    // Better to hear now that nothing can be written there.
+                    let own = folder.join("Sumiya");
+                    std::fs::create_dir_all(&own)?;
+                    tempfile::NamedTempFile::new_in(&own)?;
+                }
+                app.results().clear()
+            })
+            .await?;
+        self.change_settings(|s| s.cache.folder = folder);
+        Ok(())
+    }
+    /// The last thing before the end, for those who want it.
+    pub(crate) fn clear_on_exit(&self) {
+        if !self.settings().privacy.clear_cache_on_exit {
+            return;
+        }
+        let work = async {
+            tokio::time::timeout(Duration::from_secs(5), self.downloads().trim_online(0)).await
+        };
+        match self.exec().block_on(work) {
+            Ok(Ok(freed)) => tracing::info!(freed, "pages read online removed"),
+            Ok(Err(e)) => tracing::warn!("removing pages read online: {e:#}"),
+            Err(_) => tracing::warn!("removing pages read online took too long"),
+        }
+    }
+
+    async fn saved(&self, target: Target) -> Result<Vec<(ChapterId, MangaId, String, String)>> {
+        self.query(move |library| {
+            library.database().read(|db| {
+                let mut stmt = db.prepare(
+                    "SELECT c.id,c.manga,m.title,c.title,m.source FROM chapter c JOIN manga m ON m.id=c.manga
+                     WHERE c.offline AND m.source!=0 ORDER BY m.sort_key,m.id,c.position DESC",
+                )?;
+                let rows = stmt.query_map([], |r| {
+                    let one = (ChapterId(r.get(0)?), MangaId(r.get(1)?), r.get(2)?, r.get(3)?);
+                    Ok((one, sumiya_core::SourceId(r.get(4)?)))
+                })?;
+                let mut out = Vec::new();
+                for row in rows {
+                    let (one, source) = row?;
+                    let wanted = match &target {
+                        Target::All => true,
+                        Target::Title(id) => one.1 == *id,
+                        Target::Source(id) => source == *id,
+                        Target::Chapters(ids) => ids.contains(&one.0),
+                    };
+                    if wanted {
+                        out.push(one);
+                    }
+                }
+                Ok(out)
+            })
+        })
+        .await
+    }
+    /// Look at every page of the saved chapters.
+    pub async fn check_saved(&self, target: Target) -> Result<SavedCheck> {
+        let app = self.clone();
+        self.run_task(TaskKind::Verify, |ctl, step| async move {
+            let list = app.saved(target).await?;
+            let mut out = SavedCheck::default();
+            let total = list.len() as u32;
+            for (n, (chapter, manga, title, chapter_title)) in list.into_iter().enumerate() {
+                ctl.check()?;
+                match app.downloads().verify(chapter, &ctl).await {
+                    Ok(health) => {
+                        out.checked += 1;
+                        if !health.is_sound() {
+                            out.damaged.push(Damaged {
+                                chapter,
+                                manga,
+                                title,
+                                chapter_title,
+                                health,
+                            });
+                        }
+                    }
+                    Err(e) if e.is_cancelled() => return Err(e),
+                    // Removed while the others were being looked at.
+                    Err(e) => tracing::warn!(chapter = chapter.0, "checking: {e:#}"),
+                }
+                step(n as u32 + 1, total);
+            }
+            Ok(out)
+        })
+        .await
+    }
+    /// Fetch what is missing or damaged. Returns the chapters that are whole again; the
+    /// others say why.
+    pub async fn repair_saved(
+        &self,
+        list: Vec<Damaged>,
+    ) -> Result<(u32, Vec<(Damaged, sumiya_core::Error)>)> {
+        let app = self.clone();
+        self.run_task(TaskKind::Repair, |ctl, step| async move {
+            let (mut whole, mut failed) = (0, Vec::new());
+            let total = list.len() as u32;
+            for (n, one) in list.into_iter().enumerate() {
+                ctl.check()?;
+                match app.downloads().repair(one.chapter, &ctl).await {
+                    Ok(_) => whole += 1,
+                    Err(e) if e.is_cancelled() => return Err(e),
+                    Err(e) => failed.push((one, e)),
+                }
+                step(n as u32 + 1, total);
+            }
+            Ok((whole, failed))
+        })
+        .await
+    }
+    /// Saved chapters nobody needs any more. Bookmarks and marked pages keep theirs.
+    pub async fn finished_saved(&self) -> Result<Finished> {
+        self.query(|library| {
+            library.flush_progress()?;
+            library.database().read(|db| {
+                let mut stmt = db.prepare(
+                    "SELECT c.id,c.bytes,c.bookmark OR EXISTS(SELECT 1 FROM page_mark p WHERE p.chapter=c.id)
+                     FROM chapter c JOIN manga m ON m.id=c.manga
+                     WHERE c.offline AND c.finished AND m.source!=0 ORDER BY c.id",
+                )?;
+                let mut rows = stmt.query([])?;
+                let mut out = Finished::default();
+                while let Some(r) = rows.next()? {
+                    if r.get(2)? {
+                        out.kept += 1;
+                    } else {
+                        out.chapters.push(ChapterId(r.get(0)?));
+                        out.bytes += r.get::<_, i64>(1)?.max(0) as u64;
+                    }
+                }
+                Ok(out)
+            })
+        })
+        .await
+    }
+    /// The saved chapters of one title.
+    pub async fn saved_of(&self, manga: MangaId) -> Result<Vec<ChapterId>> {
+        Ok(self
+            .saved(Target::Title(manga))
+            .await?
+            .into_iter()
+            .map(|(id, ..)| id)
+            .collect())
+    }
+    /// Bring every saved chapter to the folder the settings name.
+    pub async fn move_saved(&self) -> Result<MoveReport> {
+        let app = self.clone();
+        self.run_task(TaskKind::Move, |ctl, step| async move {
+            app.downloads()
+                .relocate(&Target::All, &ctl, Some(step))
+                .await
+        })
+        .await
+    }
+    pub async fn export_saved(&self, job: Export) -> Result<ExportReport> {
+        let app = self.clone();
+        self.run_task(TaskKind::Export, |ctl, step| async move {
+            app.downloads().export(job, &ctl, Some(step)).await
+        })
+        .await
+    }
+
+    pub async fn database_sizes(&self) -> Result<Health> {
+        let db = self.database().clone();
+        self.exec()
+            .disk(&Ctl::new(Priority::Visible), move || db.sizes())
+            .await
+    }
+    /// Read every page of the database and compare every index with its table.
+    pub async fn check_database(&self) -> Result<Health> {
+        let app = self.clone();
+        self.run_task(TaskKind::Database, |ctl, _| async move {
+            let db = app.database().clone();
+            app.exec().disk(&ctl, move || db.check()).await
+        })
+        .await
+    }
+    /// Give the free space inside the database back to the disk. Returns the bytes.
+    pub async fn compact_database(&self) -> Result<u64> {
+        let app = self.clone();
+        self.run_task(TaskKind::Database, |ctl, _| async move {
+            let db = app.database().clone();
+            app.exec()
+                .disk(&ctl, move || {
+                    let before = db.sizes()?;
+                    db.compact()?;
+                    let after = db.sizes()?;
+                    Ok((before.bytes + before.wal_bytes)
+                        .saturating_sub(after.bytes + after.wal_bytes))
+                })
+                .await
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::Bench;
+    use sumiya_core::MarkKind;
+    use sumiya_library::Mark;
+
+    /// Save chapters without a source: real pages where the downloads keep them.
+    fn save(b: &Bench, chapter: ChapterId, pages: u32) {
+        let mut png = Vec::new();
+        let encoder = image::codecs::png::PngEncoder::new(&mut png);
+        image::ImageEncoder::write_image(
+            encoder,
+            &[90; 8 * 12 * 3],
+            8,
+            12,
+            image::ExtendedColorType::Rgb8,
+        )
+        .unwrap();
+        let folder = b.app.paths().chapter(chapter);
+        std::fs::create_dir_all(&folder).unwrap();
+        for n in 0..pages {
+            std::fs::write(folder.join(format!("{n}.img")), &png).unwrap();
+        }
+        let bytes = png.len() as i64 * i64::from(pages);
+        b.app
+            .database()
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE chapter SET offline=1,pages=?,bytes=? WHERE id=?",
+                    [i64::from(pages), bytes, chapter.0],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn saved_chapters_are_checked_and_read_ones_found() {
+        let b = Bench::new(2);
+        let library = b.app.library();
+        let (first, second) = (
+            library.chapters(b.titles[0]).unwrap(),
+            library.chapters(b.titles[1]).unwrap(),
+        );
+        for c in [&first[0], &first[1], &first[2], &second[0]] {
+            save(&b, c.id, 3);
+        }
+        std::fs::remove_file(b.app.paths().page(first[1].id, 1)).unwrap();
+        std::fs::write(b.app.paths().page(second[0].id, 0), b"not a picture").unwrap();
+        let check = b.run(b.app.check_saved(Target::All)).unwrap();
+        assert_eq!(check.checked, 4);
+        let found: Vec<_> = check
+            .damaged
+            .iter()
+            .map(|d| (d.chapter, d.health.missing.len(), d.health.damaged.len()))
+            .collect();
+        assert_eq!(found, [(first[1].id, 1, 0), (second[0].id, 0, 1)]);
+        assert_eq!(
+            b.run(b.app.check_saved(Target::Title(b.titles[0])))
+                .unwrap()
+                .checked,
+            3
+        );
+        // Without a source nothing can be fetched again, and that is said.
+        let (whole, failed) = b.run(b.app.repair_saved(check.damaged)).unwrap();
+        assert_eq!((whole, failed.len()), (0, 2));
+
+        library
+            .mark(&[first[0].id, first[1].id, second[0].id], Mark::Read)
+            .unwrap();
+        library.mark(&[second[0].id], Mark::Bookmark).unwrap();
+        library
+            .add_page_mark(first[1].id, 0, MarkKind::Favourite, "")
+            .unwrap();
+        let done = b.run(b.app.finished_saved()).unwrap();
+        assert_eq!((done.chapters, done.kept), (vec![first[0].id], 2));
+        assert!(done.bytes > 0);
+        assert_eq!(b.run(b.app.saved_of(b.titles[0])).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn caches_are_measured_and_emptied() {
+        let b = Bench::new(1);
+        b.app
+            .database()
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO archive_index VALUES('C:/a.cbz',1,1,1,'12345',1)",
+                    [],
+                )?;
+                tx.execute(
+                    "INSERT INTO http_cache VALUES('https://example.org',NULL,NULL,1,1,x'010203')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        b.app.cover_cache().put("1-1", &[7; 100]).unwrap();
+        let sizes = || {
+            b.run(b.app.cache_usage())
+                .unwrap()
+                .iter()
+                .map(|u| (u.files, u.bytes))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(sizes(), [(1, 100), (0, 0), (0, 0), (1, 5), (1, 3)]);
+        for (kind, freed) in CacheKind::ALL.into_iter().zip([100, 0, 0, 5, 3]) {
+            assert_eq!(b.run(b.app.clear_cache(kind)).unwrap(), freed, "{kind:?}");
+        }
+        assert_eq!(sizes(), [(0, 0); 5]);
+        assert!(b.run(b.app.check_database()).unwrap().ok);
+        b.run(b.app.compact_database()).unwrap();
+    }
+}

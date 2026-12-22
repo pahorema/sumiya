@@ -1,0 +1,17 @@
+[graph]
+targets = ["x86_64-pc-windows-msvc"]
+
+[licenses]
+allow = [
+    "Apache-2.0", "MIT", "MIT-0", "BSD-2-Clause",
+    "BSD-3-Clause", "ISC", "0BSD", "Unicode-3.0", "OFL-1.1", "CC0-1.0", "Zlib", "Unlicense"
+]
+private = { ignore = true }
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-git = ["https://github.com/anomalyco/rune"]
+
+[bans]
+multiple-versions = "allow"
