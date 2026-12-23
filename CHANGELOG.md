@@ -16,6 +16,7 @@
 - On Linux online sources start. The first files published for Linux looked for Java where Windows keeps it, and the page of the extensions never got past
   the first step.
 - Alternative titles that come from sync or from a tracking service are found by the search.
+- A translation no longer disappears when one of its words is wider than the balloon.
 
 ## 0.3.2
 

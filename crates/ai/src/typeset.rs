@@ -493,12 +493,18 @@ pub fn letter(
     };
     let crowded = found.is_none();
     let (size, lines) = found.unwrap_or_else(|| {
-        // Better too long than unreadable: as wide as the place, as high as it needs.
+        // Better too long than unreadable: as wide as the place, or as the longest word that
+        // cannot be divided, and as high as it needs.
+        let pieces = pieces(text, language, font, true);
+        let word = pieces
+            .iter()
+            .map(|p| p.width + if p.hyphen { dash } else { 0. })
+            .fold(0., f32::max);
         let width = room
             .rows
             .iter()
             .map(|(l, r)| r - l)
-            .fold(own * 4., f32::max);
+            .fold((own * 4.).max(word * least + 1.), f32::max);
         let height = page.1 as f32;
         let open = Room::rectangle(Rect::new(
             middle.0 - width / 2.,
@@ -506,7 +512,6 @@ pub fn letter(
             width,
             height * 2.,
         ));
-        let pieces = pieces(text, language, font, true);
         (
             least,
             fit(&pieces, &open, middle, least, dash).unwrap_or_default(),
@@ -611,6 +616,29 @@ mod tests {
             assert!(l.width / 2. <= half + 0.5, "{l:?}");
         }
         assert!(out.lines[0].width < 290.);
+    }
+    #[test]
+    fn a_long_word_in_a_small_place_stays() {
+        let fonts = Fonts::default();
+        let font = fonts.get("", Language::English).unwrap();
+        let area = Rect::new(50., 60., 30., 30.);
+        let mut region = region(area);
+        region.lines[0].area.h = 24.;
+        for text in ["umdemqkumdba", "MMMMMMM1MMMMMMM no"] {
+            let out = letter(
+                text,
+                Language::English,
+                &region,
+                &plain(area),
+                &Room::rectangle(area),
+                &font,
+                1.98,
+                (900, 1300),
+            );
+            let lines: Vec<&str> = out.lines.iter().map(|l| l.text.as_str()).collect();
+            assert_eq!(lines.join(" ").replace("- ", ""), text);
+            assert!(out.crowded);
+        }
     }
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(40))]
