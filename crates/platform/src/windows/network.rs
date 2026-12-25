@@ -1,5 +1,6 @@
 use super::sys::Win;
 use crate::Connection;
+use std::sync::{Arc, Mutex, PoisonError};
 use sumiya_core::Result;
 use windows::Networking::Connectivity::{
     NetworkConnectivityLevel, NetworkCostType, NetworkInformation, NetworkStatusChangedEventHandler,
@@ -25,13 +26,20 @@ pub fn connection() -> Connection {
 pub struct Watch(i64);
 impl Watch {
     pub fn new(changed: impl Fn(Connection) + Send + 'static) -> Result<Self> {
+        // Serialise the initial reading with callbacks: an older, slower lookup must
+        // not overwrite the state of a network we have just switched to.
+        let changed = Arc::new(Mutex::new(changed));
+        let listener = changed.clone();
         let handler = NetworkStatusChangedEventHandler::new(move |_| {
-            changed(connection());
+            let report = listener.lock().unwrap_or_else(PoisonError::into_inner);
+            report(connection());
             Ok(())
         });
-        NetworkInformation::NetworkStatusChanged(&handler)
-            .note("network notifications")
-            .map(Self)
+        let watch =
+            Self(NetworkInformation::NetworkStatusChanged(&handler).note("network notifications")?);
+        let report = changed.lock().unwrap_or_else(PoisonError::into_inner);
+        report(connection());
+        Ok(watch)
     }
 }
 impl Drop for Watch {

@@ -10,7 +10,7 @@ struct Entry<V> {
     value: V,
     weight: u64,
     used: u64,
-    hits: u32,
+    hit: bool,
 }
 struct State<K, V> {
     entries: HashMap<K, Entry<V>>,
@@ -52,11 +52,13 @@ impl<K: Eq + Hash + Clone, V: Clone> RamCache<K, V> {
             Counter::RamMiss.add(1);
             return None;
         };
-        state.clock += 1;
-        state.order.remove(&entry.used);
-        entry.used = state.clock;
-        entry.hits = entry.hits.saturating_add(1);
-        state.order.insert(entry.used, key.clone());
+        if entry.used != state.clock {
+            let stored = state.order.remove(&entry.used).expect("cache entry in LRU");
+            state.clock += 1;
+            entry.used = state.clock;
+            state.order.insert(entry.used, stored);
+        }
+        entry.hit = true;
         Counter::RamHit.add(1);
         Some(entry.value.clone())
     }
@@ -74,9 +76,10 @@ impl<K: Eq + Hash + Clone, V: Clone> RamCache<K, V> {
         let mut guard = self.state();
         let state = &mut *guard;
         let mut gone = Vec::new();
-        if let Some(old) = state.entries.remove(&key) {
+        if let Some((old_key, old)) = state.entries.remove_entry(&key) {
             state.order.remove(&old.used);
             state.weight -= old.weight;
+            gone.push((old_key, old.value));
         }
         if weight > state.budget {
             gone.push((key, value));
@@ -92,7 +95,7 @@ impl<K: Eq + Hash + Clone, V: Clone> RamCache<K, V> {
                 value,
                 weight,
                 used: state.clock,
-                hits: 0,
+                hit: false,
             },
         );
         gone
@@ -121,7 +124,7 @@ impl<K: Eq + Hash + Clone, V: Clone> RamCache<K, V> {
             if !stay {
                 order.remove(&e.used);
                 *weight -= e.weight;
-                unused += usize::from(e.hits == 0);
+                unused += usize::from(!e.hit);
             }
             stay
         });
@@ -149,8 +152,9 @@ impl<K: Eq + Hash + Clone, V: Clone> RamCache<K, V> {
         }
     }
 }
-fn make_room<K: Eq + Hash + Clone, V>(state: &mut State<K, V>, extra: u64, gone: &mut Vec<(K, V)>) {
-    while state.weight + extra > state.budget {
+fn make_room<K: Eq + Hash, V>(state: &mut State<K, V>, extra: u64, gone: &mut Vec<(K, V)>) {
+    let available = state.budget - extra;
+    while state.weight > available {
         let Some((_, key)) = state.order.pop_first() else {
             break;
         };
@@ -188,6 +192,26 @@ mod tests {
         );
         assert_eq!(cache.set_budget(10).len(), 1);
     }
+    #[test]
+    fn replacement_returns_the_displaced_handle_and_counts_only_the_new_value() {
+        let cache = RamCache::new(8);
+        cache.insert("page", 1, 6);
+        cache.insert("cover", 2, 2);
+        assert_eq!(cache.insert("page", 3, 5), [("page", 1)]);
+        assert_eq!(cache.stats().bytes, 7);
+        assert_eq!(cache.get(&"page"), Some(3));
+        assert_eq!(cache.set_budget(5), [("cover", 2)]);
+        assert_eq!(cache.retain(|_, _| false), 0);
+    }
+
+    #[test]
+    fn large_weights_cannot_wrap_past_the_budget() {
+        let cache = RamCache::new(u64::MAX);
+        cache.insert(1, (), u64::MAX);
+        assert_eq!(cache.insert(2, (), 1), [(1, ())]);
+        assert_eq!(cache.stats().bytes, 1);
+    }
+
     proptest! {
         #[test]
         fn never_over_budget(ops in proptest::collection::vec((0..20u8, 0..60u64, any::<bool>()), 1..200)) {

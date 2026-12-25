@@ -45,16 +45,21 @@ impl Budgets {
     ) -> Self {
         let mib = |v: u32| u64::from(v) * MIB;
         // An eighth of the memory, but never more than half of what is free right now.
-        let ram = (m.ram_total / 8)
-            .min(m.ram_free / 2)
-            .clamp(192 * MIB, 4096 * MIB);
+        // An unknown machine is different from one with no headroom left.
+        let ram = if m.ram_total == 0 {
+            192 * MIB
+        } else {
+            (m.ram_total / 8)
+                .clamp(192 * MIB, 4096 * MIB)
+                .min(m.ram_free / 2)
+        };
         let vram = if m.vram_total == 0 {
             384 * MIB
         } else {
             (m.vram_total / 8).clamp(256 * MIB, 2048 * MIB)
         };
         Self {
-            ram: s.ram_mib.map_or(ram, mib).max(64 * MIB),
+            ram: s.ram_mib.map_or(ram, |v| mib(v).max(64 * MIB)),
             textures: textures
                 .or(s.texture_mib)
                 .map_or(vram, mib)
@@ -69,6 +74,30 @@ impl Budgets {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn automatic_ram_respects_pressure_even_below_the_usual_minimum() {
+        let mut settings = CacheSettings::default();
+        for free in [0, 40 * MIB, 300 * MIB] {
+            let machine = MachineMemory {
+                ram_total: 8 << 30,
+                ram_free: free,
+                ..MachineMemory::default()
+            };
+            assert_eq!(
+                Budgets::resolve(&settings, machine, None, None).ram,
+                free / 2
+            );
+        }
+        let unknown = MachineMemory::default();
+        assert!(Budgets::resolve(&settings, unknown, None, None).ram > 0);
+        settings.ram_mib = Some(256);
+        let full = MachineMemory {
+            ram_total: 8 << 30,
+            ..unknown
+        };
+        assert_eq!(Budgets::resolve(&settings, full, None, None).ram, 256 * MIB);
+    }
+
     #[test]
     fn follows_the_machine_and_the_reader() {
         let big = MachineMemory {

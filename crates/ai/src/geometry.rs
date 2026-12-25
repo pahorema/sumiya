@@ -130,6 +130,23 @@ impl Leaning {
             side(f32::max, |p| p.1, f32::MIN),
         )
     }
+    /// The two rectangles must overlap along both axes of each of them.
+    pub fn intersects(&self, other: &Self) -> bool {
+        let (u, v) = self.along;
+        let (s, t) = other.along;
+        let cos = (u * s + v * t).abs();
+        let sin = (u * t - v * s).abs();
+        let (x, y) = (
+            other.center.0 - self.center.0,
+            other.center.1 - self.center.1,
+        );
+        let overlap = |a: &Self, b: &Self| {
+            let (ux, uy) = a.along;
+            (x * ux + y * uy).abs() < a.half.0 + cos * b.half.0 + sin * b.half.1
+                && (y * ux - x * uy).abs() < a.half.1 + sin * b.half.0 + cos * b.half.1
+        };
+        overlap(self, other) && overlap(other, self)
+    }
     pub fn is_upright(&self) -> bool {
         self.along.1.abs() < 0.05
     }

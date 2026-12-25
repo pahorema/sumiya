@@ -61,7 +61,7 @@ struct Hello<'a> {
 struct Command<'a> {
     cmd: &'static str,
     args: Args<'a>,
-    nonce: String,
+    nonce: &'a str,
 }
 #[derive(Serialize)]
 struct Args<'a> {
@@ -91,6 +91,7 @@ struct Times {
 #[derive(Deserialize)]
 struct Reply {
     evt: Option<String>,
+    nonce: Option<String>,
 }
 
 /// Discord refuses texts shorter than 2 and longer than 128 characters.
@@ -180,6 +181,14 @@ impl Presence {
     }
 }
 
+struct Session {
+    line: Line,
+    client: String,
+    text: String,
+    named: bool,
+    next: Instant,
+}
+
 async fn serve(
     mut wanted: watch::Receiver<Option<Activity>>,
     settings: &SettingsSource,
@@ -187,18 +196,15 @@ async fn serve(
     stop: &sumiya_core::CancellationToken,
     tell: impl Fn(Link),
 ) {
-    let mut line: Option<Line> = None;
-    let mut failed: Option<Instant> = None;
-    let mut shown_text = String::new();
+    let mut session: Option<Session> = None;
+    let mut retry: Option<Instant> = None;
     loop {
-        let now = settings();
-        let closing = stop.is_cancelled();
+        // Consume the wake-up before reading the settings. Otherwise a refresh
+        // between those two reads could leave a private title on display.
         let activity = wanted.borrow_and_update().clone();
+        let closing = stop.is_cancelled() || wanted.has_changed().is_err();
+        let now = settings();
         let shown = allowed(activity.as_ref().filter(|_| !closing), &now);
-        let text = shown
-            .as_ref()
-            .and_then(|s| serde_json::to_string(s).ok())
-            .unwrap_or_default();
         let client = now
             .tracking
             .clients
@@ -206,14 +212,63 @@ async fn serve(
             .map(|c| c.trim())
             .filter(|c| !c.is_empty())
             .unwrap_or(APPLICATION);
-        let quiet = text.is_empty();
-        if text != shown_text || line.is_none() && shown.is_some() {
-            let due = failed.is_none_or(|t| t.elapsed() >= RETRY);
-            if line.is_none() && shown.is_some() && due {
+        if session
+            .as_ref()
+            .is_some_and(|s| shown.is_none() || s.client != client)
+            && let Some(mut old) = session.take()
+        {
+            if !old.text.is_empty() {
+                let _ = set(&mut old.line, None).await;
+            }
+            let _ = send(&mut old.line, CLOSE, b"{}").await;
+            tell(Link::Quiet);
+        }
+        let mut wake = None;
+        if let Some(shown) = shown {
+            if let Some(open) = &mut session {
+                let text = serde_json::to_string(&shown).unwrap_or_default();
+                if text != open.text {
+                    // Coalesce chapter changes, but never delay hiding the title.
+                    if open.next > Instant::now() && (!open.named || now.privacy.discord_title) {
+                        wake = Some(open.next);
+                    } else {
+                        match set(&mut open.line, Some(shown)).await {
+                            Ok(true) => {
+                                open.text = text;
+                                open.named = now.privacy.discord_title;
+                                open.next = Instant::now() + BETWEEN;
+                                tell(Link::Shown);
+                            }
+                            result => {
+                                // A rejected replacement must not leave the old title up.
+                                let status = match result {
+                                    Err(e) => {
+                                        tracing::debug!("Discord went away: {e}");
+                                        Link::Absent
+                                    }
+                                    Ok(_) => Link::Refused,
+                                };
+                                session = None;
+                                retry = Some(Instant::now() + RETRY);
+                                tell(status);
+                                continue;
+                            }
+                        }
+                    }
+                }
+            } else if retry.is_some_and(|t| t > Instant::now()) {
+                wake = retry;
+            } else {
                 match connect(places, client).await {
-                    Ok(open) => {
-                        line = Some(open);
-                        failed = None;
+                    Ok(line) => {
+                        session = Some(Session {
+                            line,
+                            client: client.to_owned(),
+                            text: String::new(),
+                            named: false,
+                            next: Instant::now(),
+                        });
+                        retry = None;
                     }
                     Err(e) => {
                         tracing::debug!("Discord not reached: {e}");
@@ -221,72 +276,36 @@ async fn serve(
                             io::ErrorKind::NotFound | io::ErrorKind::TimedOut => Link::Absent,
                             _ => Link::Refused,
                         });
-                        failed = Some(Instant::now());
+                        retry = Some(Instant::now() + RETRY);
                     }
                 }
-            }
-            if let Some(open) = &mut line {
-                let some = shown.is_some();
-                match set(open, shown).await {
-                    Ok(taken) => {
-                        shown_text = text;
-                        tell(match (some, taken) {
-                            (false, _) => Link::Quiet,
-                            (true, true) => Link::Shown,
-                            (true, false) => Link::Refused,
-                        });
-                    }
-                    Err(e) => {
-                        tracing::debug!("Discord went away: {e}");
-                        line = None;
-                        shown_text.clear();
-                        failed = Some(Instant::now());
-                    }
-                }
-            }
-            if quiet {
-                tell(Link::Quiet);
-            }
-            // Nothing to show: leave Discord alone altogether.
-            if shown_text.is_empty()
-                && let Some(mut open) = line.take()
-            {
-                let _ = send(&mut open, CLOSE, b"{}").await;
-            }
-        }
-        if closing {
-            return;
-        }
-        let retry = line.is_none() && allowed(activity.as_ref(), &now).is_some();
-        tokio::select! {
-            changed = wanted.changed() => if changed.is_err() {
-                // The last handle is gone: only the farewell is left.
-                stop.cancelled().await;
+                // The handshake can take seconds. Never send the activity from
+                // before it: the reader may have closed it or gone incognito.
                 continue;
-            },
-            () = stop.cancelled() => continue,
-            () = tokio::time::sleep(RETRY), if retry => continue,
-            // Closed and opened again meanwhile, Discord has forgotten everything.
-            heard = stir(line.as_ref()), if line.is_some() => {
-                let left = match (heard, &mut line) {
-                    (Ok((head, got)), Some(open)) => heed(open, head, got).await.err(),
+            }
+        } else {
+            retry = None;
+            tell(Link::Quiet);
+            if closing {
+                return;
+            }
+        }
+        tokio::select! {
+            _ = wanted.changed() => {}
+            () = stop.cancelled() => {}
+            () = tokio::time::sleep_until(wake.unwrap_or_else(Instant::now)), if wake.is_some() => {}
+            heard = stir(session.as_ref().map(|s| &s.line)), if session.is_some() => {
+                let left = match (heard, &mut session) {
+                    (Ok((head, got)), Some(open)) => heed(&mut open.line, head, got).await.err(),
                     (Err(e), _) => Some(e),
                     (Ok(_), None) => None,
                 };
                 if let Some(e) = left {
                     tracing::debug!("Discord went away: {e}");
-                    (line, failed) = (None, None);
-                    shown_text.clear();
+                    session = None;
                     tell(Link::Absent);
                 }
-                continue;
             }
-        }
-        // Several changes in a row become one.
-        tokio::select! {
-            () = tokio::time::sleep(BETWEEN) , if line.is_some() => {}
-            () = std::future::ready(()), if line.is_none() => {}
-            () = stop.cancelled() => {}
         }
     }
 }
@@ -305,7 +324,9 @@ async fn connect(places: &[String], client: &str) -> io::Result<Line> {
                 })?;
                 send(&mut open, HANDSHAKE, &hello).await?;
                 // Answers with READY, or closes when the identifier is unknown.
-                receive(&mut open).await?;
+                if !receive(&mut open, None).await? {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
                 return Ok(open);
             }
             Err(e) => last = e,
@@ -351,11 +372,10 @@ async fn set(open: &mut Line, activity: Option<Shown<'_>>) -> io::Result<bool> {
             pid: std::process::id(),
             activity,
         },
-        nonce,
+        nonce: &nonce,
     })?;
     send(open, FRAME, &command).await?;
-    let reply = receive(open).await?;
-    let taken = reply.evt.as_deref() != Some("ERROR");
+    let taken = receive(open, Some(&nonce)).await?;
     if !taken {
         tracing::warn!("Discord refused the status");
     }
@@ -385,16 +405,31 @@ async fn body(open: &mut Line, head: [u8; 8]) -> io::Result<(u32, Vec<u8>)> {
     tokio::time::timeout(ANSWER, open.read_exact(&mut body)).await??;
     Ok((kind, body))
 }
-/// The answer to a command.
-async fn receive(open: &mut Line) -> io::Result<Reply> {
-    loop {
-        match hear(open).await? {
-            (FRAME, body) => return Ok(serde_json::from_slice(&body)?),
-            (PING, body) => send(open, PONG, &body).await?,
-            (CLOSE, _) => return Err(io::Error::from(io::ErrorKind::ConnectionAborted)),
-            _ => {}
+/// Wait for READY or the answer to this command. Dispatches and pings neither
+/// acknowledge a command nor extend its deadline.
+async fn receive(open: &mut Line, nonce: Option<&str>) -> io::Result<bool> {
+    tokio::time::timeout(ANSWER, async {
+        loop {
+            match hear(open).await? {
+                (FRAME, body) => {
+                    let reply: Reply = serde_json::from_slice(&body)?;
+                    if reply.nonce.as_deref() != nonce {
+                        continue;
+                    }
+                    if reply.evt.as_deref() == Some("ERROR") {
+                        return Ok(false);
+                    }
+                    if nonce.is_some() || reply.evt.as_deref() == Some("READY") {
+                        return Ok(true);
+                    }
+                }
+                (PING, body) => send(open, PONG, &body).await?,
+                (CLOSE, _) => return Err(io::Error::from(io::ErrorKind::ConnectionAborted)),
+                _ => {}
+            }
         }
-    }
+    })
+    .await?
 }
 
 /// The named pipe of Windows.
@@ -457,7 +492,13 @@ mod tests {
         pub type Server = NamedPipeServer;
         pub struct Place(String);
         pub fn place() -> (Place, String) {
-            let name = format!(r"\\.\pipe\sumiya-test-{}-", std::process::id());
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let name = format!(
+                r"\\.\pipe\sumiya-test-{}-{}-",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            );
             (Place(format!("{name}0")), name)
         }
         /// Listens at once; the answer comes when somebody connects.
@@ -504,6 +545,10 @@ mod tests {
         out.extend((body.len() as u32).to_le_bytes());
         out.extend(body.as_bytes());
         server.write_all(&out).await.unwrap();
+    }
+    async fn accept(server: &mut Server, command: &serde_json::Value) {
+        let reply = serde_json::json!({"cmd":"SET_ACTIVITY","evt":null,"nonce":command["nonce"]});
+        answer(server, &reply.to_string()).await;
     }
     fn reading() -> Activity {
         Activity {
@@ -566,10 +611,10 @@ mod tests {
                 assert_eq!(set["cmd"], "SET_ACTIVITY");
                 assert_eq!(set["args"]["activity"]["details"], "Berserk");
                 assert_eq!(set["args"]["activity"]["timestamps"]["start"], 100);
-                answer(&mut server, r#"{"cmd":"SET_ACTIVITY","evt":null}"#).await;
-                while presence.link() != Link::Shown {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
+                answer(&mut server, r#"{"evt":"ERROR","nonce":"unrelated"}"#).await;
+                accept(&mut server, &set).await;
+                let mut link = presence.link.clone();
+                link.wait_for(|s| *s == Link::Shown).await.unwrap();
                 // Discord has nothing to say for hours, and that is no reason to leave.
                 let quiet = tokio::time::timeout(ANSWER * 4, frame(&mut server)).await;
                 assert!(quiet.is_err(), "{quiet:?}");
@@ -588,7 +633,7 @@ mod tests {
                 answer(&mut server, r#"{"cmd":"DISPATCH","evt":"READY"}"#).await;
                 let (_, again) = frame(&mut server).await;
                 assert_eq!(again["args"]["activity"]["details"], "Berserk");
-                answer(&mut server, r#"{"cmd":"SET_ACTIVITY","evt":null}"#).await;
+                accept(&mut server, &again).await;
                 // Incognito takes the status away without anyone calling `show`.
                 let mut hidden = Settings::clone(&settings.lock().unwrap());
                 hidden.privacy.incognito = true;
@@ -596,15 +641,59 @@ mod tests {
                 presence.refresh();
                 let (_, clear) = frame(&mut server).await;
                 assert!(clear["args"]["activity"].is_null(), "{clear}");
-                answer(&mut server, r#"{"cmd":"SET_ACTIVITY","evt":null}"#).await;
+                accept(&mut server, &clear).await;
                 assert_eq!(frame(&mut server).await.0, CLOSE);
-                assert_eq!(presence.link(), Link::Quiet);
+                link.wait_for(|s| *s == Link::Quiet).await.unwrap();
             };
             tokio::time::timeout(Duration::from_secs(20), talk)
                 .await
                 .unwrap();
         });
         assert!(exec.shutdown(Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn privacy_during_handshake_and_last_handle_closing() {
+        let exec = Exec::new(ExecConfig {
+            async_threads: 1,
+            cpu_threads: 1,
+            disk_threads: 1,
+        })
+        .unwrap();
+        let mut start = Settings::default();
+        start.privacy.discord = true;
+        start.privacy.discord_title = true;
+        let settings = Arc::new(Mutex::new(Arc::new(start)));
+        let shared = settings.clone();
+        let source: SettingsSource = Arc::new(move || shared.lock().unwrap().clone());
+        let (place, name) = discord::place();
+        exec.block_on(async {
+            let talk = async {
+                let waiting = discord::listen(&place);
+                let presence = Presence::on(&exec, source, vec![name]);
+                presence.show(Some(reading()));
+                let mut server = waiting.await;
+                assert_eq!(frame(&mut server).await.0, HANDSHAKE);
+                Arc::make_mut(&mut *settings.lock().unwrap())
+                    .privacy
+                    .discord_title = false;
+                presence.refresh();
+                answer(&mut server, r#"{"cmd":"DISPATCH","evt":"READY"}"#).await;
+                let (_, set) = frame(&mut server).await;
+                assert_eq!(set["args"]["activity"]["details"], "Legge un manga");
+                assert!(set["args"]["activity"].get("state").is_none());
+                accept(&mut server, &set).await;
+                drop(presence);
+                let (_, clear) = frame(&mut server).await;
+                assert!(clear["args"]["activity"].is_null());
+                accept(&mut server, &clear).await;
+                assert_eq!(frame(&mut server).await.0, CLOSE);
+            };
+            tokio::time::timeout(Duration::from_secs(3), talk)
+                .await
+                .unwrap();
+        });
+        assert!(exec.shutdown(Duration::from_secs(3)));
     }
 
     #[test]
@@ -631,8 +720,16 @@ mod tests {
         for _ in 0..100 {
             presence.show(Some(reading()));
         }
-        std::thread::sleep(Duration::from_millis(100));
-        assert_eq!(presence.link(), Link::Absent);
+        exec.block_on(async {
+            let mut link = presence.link.clone();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                link.wait_for(|s| *s == Link::Absent).await.unwrap();
+                presence.show(None);
+                link.wait_for(|s| *s == Link::Quiet).await.unwrap();
+            })
+            .await
+            .unwrap();
+        });
         assert!(exec.shutdown(Duration::from_secs(3)));
     }
 }

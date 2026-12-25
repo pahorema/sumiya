@@ -131,8 +131,10 @@ impl Check {
             then: Rc::new(then),
         });
         let app = ui.app.clone();
-        ui.act(async move { app.site_of(id).await }, |ui, site, _| {
-            if let Some(d) = ui.overlays().dialog_mut::<Self>() {
+        ui.act(async move { app.site_of(id).await }, move |ui, site, _| {
+            if let Some(d) = ui.overlays().dialog_mut::<Self>()
+                && d.source.id == id
+            {
                 d.site = site;
             }
         });
@@ -155,10 +157,14 @@ impl Check {
         let app = ui.app.clone();
         let ctl = Ctl::new(Priority::Visible).cancel_with(cancel.clone());
         ui.work(
-            &cancel,
+            &cancel.clone(),
             async move { app.check_site(id, texts, &ctl).await },
-            |ui, result, tx| {
-                let Some(d) = ui.overlays().dialog_mut::<Self>() else {
+            move |ui, result, tx| {
+                let Some(d) = ui
+                    .overlays()
+                    .dialog_mut::<Self>()
+                    .filter(|d| d.source.id == id && !cancel.is_cancelled())
+                else {
                     return;
                 };
                 d.open = None;
@@ -250,12 +256,13 @@ impl Dialog for Check {
         });
         dialog("web-check", t("dialog-challenge"), 500., content, actions)
     }
-    fn dismiss(&mut self, _: &mut Ui) -> bool {
-        // Closes the browser window too.
+}
+impl Drop for Check {
+    fn drop(&mut self) {
+        // Closes the browser window even when navigation dismisses all dialogs.
         if let Some(open) = &self.open {
             open.cancel();
         }
-        true
     }
 }
 
@@ -292,10 +299,14 @@ impl Preferences {
         let app = ui.app.clone();
         let ctl = Ctl::new(Priority::Visible).cancel_with(scope.clone());
         ui.work(
-            &scope,
+            &scope.clone(),
             async move { app.source_preferences(id, &ctl).await },
-            |ui, result, _| {
-                let Some(d) = ui.overlays().dialog_mut::<Self>() else {
+            move |ui, result, _| {
+                let Some(d) = ui
+                    .overlays()
+                    .dialog_mut::<Self>()
+                    .filter(|d| d.source.id == id && !scope.is_cancelled())
+                else {
                     return;
                 };
                 match result {
@@ -309,23 +320,29 @@ impl Preferences {
         let Some(d) = ui.overlays().dialog_mut::<Self>() else {
             return;
         };
+        if d.saving {
+            return;
+        }
         let Some(edits) = d.form.as_ref().map(Form::changes).filter(|e| !e.is_empty()) else {
             ui.overlays().close_dialog();
             return;
         };
         d.saving = true;
         d.failed = None;
-        let id = d.source.id;
+        let (id, scope) = (d.source.id, d.scope.clone());
         let app = ui.app.clone();
-        // Not tied to the dialog: what was asked to be saved is saved.
+        // A dismissed dialog's save still completes, but cannot close a new dialog.
         ui.work(
             &CancellationToken::new(),
             async move {
                 app.set_source_preferences(id, edits, &Ctl::new(Priority::Visible))
                     .await
             },
-            |ui, result, _| {
-                let open = ui.overlays().dialog_mut::<Self>();
+            move |ui, result, _| {
+                let open = ui
+                    .overlays()
+                    .dialog_mut::<Self>()
+                    .filter(|d| d.source.id == id && !scope.is_cancelled());
                 match (result, open) {
                     (Ok(_), open) => {
                         if open.is_some() {
@@ -361,9 +378,10 @@ impl Dialog for Preferences {
         content = match &self.form {
             Some(form) if form.is_useful() => {
                 useful = true;
+                let fields = form.sheet(ui, "pref", FORM, Self::save).pr(8.);
                 content.child(dialog_scroll(
                     "preferences",
-                    form.sheet(ui, "pref", FORM, Self::save).pr(8.),
+                    if self.saving { fields.inert() } else { fields },
                 ))
             }
             Some(_) => content.child(words(t("sources-no-preferences"))),
@@ -415,9 +433,10 @@ impl Dialog for Preferences {
             actions,
         )
     }
-    fn dismiss(&mut self, _: &mut Ui) -> bool {
+}
+impl Drop for Preferences {
+    fn drop(&mut self) {
         self.scope.cancel();
-        true
     }
 }
 

@@ -7,8 +7,8 @@ use crate::{
     overlay::{Dialog, dialog, dialog_scroll},
 };
 use rune::{Family, Image, SurfaceFit, TextEdit};
-use std::collections::{HashMap, HashSet};
-use sumiya_core::{Ctl, NoticeLevel, PageId, Priority};
+use std::collections::HashMap;
+use sumiya_core::{AiSettings, CancellationToken, Ctl, NoticeLevel, PageId, Priority};
 use sumiya_i18n::t;
 use sumiya_services::{
     reading::{Area, Lettered, PageWords, TextRegion},
@@ -34,7 +34,8 @@ pub struct Layer {
     mode: Mode,
     pages: HashMap<PageId, Shown>,
     /// Being read right now.
-    busy: HashSet<PageId>,
+    busy: HashMap<PageId, CancellationToken>,
+    recipe: Option<(AiSettings, String, bool)>,
 }
 impl Layer {
     pub fn mode(&self) -> Mode {
@@ -44,22 +45,34 @@ impl Layer {
     pub fn set(&mut self, mode: Mode) {
         if self.mode != mode {
             self.mode = mode;
-            self.pages.clear();
-            self.busy.clear();
+            self.forget(|_| false);
         }
     }
-    /// Whether somebody has to read this page now. It counts as being read from here on.
-    pub fn begin(&mut self, page: PageId) -> bool {
-        !self.pages.contains_key(&page) && self.busy.insert(page)
+    /// A cropped page has different coordinates. A change of language or font also
+    /// invalidates both the overlays and requests that have not come back yet.
+    pub fn follow(&mut self, ai: &AiSettings, language: &str, crop: bool) {
+        if self
+            .recipe
+            .as_ref()
+            .is_none_or(|(a, l, c)| a != ai || l != language || *c != crop)
+        {
+            self.forget(|_| false);
+            self.recipe = Some((ai.clone(), language.to_owned(), crop));
+        }
+    }
+    pub fn begin(&mut self, page: PageId, scope: &CancellationToken) -> Option<CancellationToken> {
+        if self.pages.contains_key(&page) || self.busy.contains_key(&page) {
+            return None;
+        }
+        let cancel = scope.child_token();
+        self.busy.insert(page, cancel.clone());
+        Some(cancel)
     }
     pub fn is_busy(&self) -> bool {
         self.mode != Mode::Off && !self.busy.is_empty()
     }
-    pub fn put(&mut self, ui: &Ui, page: PageId, mode: Mode, words: PageWords) {
+    pub fn put(&mut self, ui: &Ui, page: PageId, words: PageWords) {
         self.busy.remove(&page);
-        if mode != self.mode {
-            return;
-        }
         let images = words
             .sheet
             .iter()
@@ -70,7 +83,13 @@ impl Layer {
     }
     pub fn forget(&mut self, keep: impl Fn(PageId) -> bool) {
         self.pages.retain(|p, _| keep(*p));
-        self.busy.retain(|p| keep(*p));
+        self.busy.retain(|p, token| {
+            let wanted = keep(*p);
+            if !wanted {
+                token.cancel();
+            }
+            wanted
+        });
     }
     /// Read a page again, because its text was corrected.
     fn drop_page(&mut self, page: PageId) {
@@ -106,20 +125,25 @@ pub fn overlay(r: &Reader, stage: &Stage) -> Vec<El> {
             continue;
         };
         let from = placed.columns.map_or(0., |c| c.0);
-        let left = placed.x - from;
         let top = placed.y - stage.origin();
+        // Clip the lettering as well as the replacement patches and hit targets.
+        // On a split spread the other half must never appear in the margin.
+        let split = placed.columns.is_some();
+        let start = out.len();
+        let left = if split { -from } else { placed.x };
+        let y = if split { 0. } else { top };
         let name = |what: &str, i: usize| {
             format!("{what}-{}-{}-{i}", placed.page.chapter, placed.page.index)
         };
         // Half of a page cut in two shows only its own half.
         let visible = |a: &Area| {
-            let x = left + f64::from(a.x) * placed.w;
-            x + f64::from(a.w) * placed.w >= placed.x && x <= placed.x + placed.shown()
+            let x = f64::from(a.x) * placed.w - from;
+            x + f64::from(a.w) * placed.w > 0. && x < placed.shown()
         };
         let place = |a: &Area| {
             el().absolute(
                 point(left + f64::from(a.x) * placed.w),
-                point(top + f64::from(a.y) * placed.h),
+                point(y + f64::from(a.y) * placed.h),
             )
             .size(
                 point(f64::from(a.w) * placed.w),
@@ -143,7 +167,7 @@ pub fn overlay(r: &Reader, stage: &Stage) -> Vec<El> {
             out.extend(lettering(
                 sheet,
                 placed.w,
-                |x, y| (point(left + x), point(top + y)),
+                |x, dy| (point(left + x), point(y + dy)),
                 stage,
                 &name,
             ));
@@ -189,6 +213,14 @@ pub fn overlay(r: &Reader, stage: &Stage) -> Vec<El> {
                     )
                     .on_press(move |ui: &mut Ui, _: &mut Tx| open(ui, page, &one, japanese)),
             );
+        }
+        if split && out.len() > start {
+            let half = el()
+                .absolute(point(placed.x), point(top))
+                .size(point(placed.shown()), point(placed.h))
+                .clip_rounded(0.)
+                .children(out.drain(start..));
+            out.push(half);
         }
     }
     out
@@ -249,15 +281,18 @@ fn open(ui: &mut Ui, page: PageId, region: &TextRegion, japanese: bool) {
         words: None,
     });
     if japanese {
-        look_up(ui, region.text.clone());
+        look_up(ui, page, region.id, region.text.clone());
     }
 }
-fn look_up(ui: &mut Ui, sentence: String) {
+fn look_up(ui: &mut Ui, page: PageId, region: i64, sentence: String) {
     let app = ui.app.clone();
     ui.act(
         async move { app.text().words(sentence).await },
-        |ui, words, _| {
-            if let Some(d) = ui.overlays().dialog_mut::<Balloon>() {
+        move |ui, words, _| {
+            if let Some(d) = ui.overlays().dialog_mut::<Balloon>()
+                && d.page == page
+                && d.region.id == region
+            {
                 d.words = Some(words);
             }
         },
@@ -452,13 +487,27 @@ mod tests {
         let page = |i| PageId::new(ChapterId(1), i);
         let mut layer = Layer::default();
         layer.set(Mode::Words);
-        assert!(layer.begin(page(1)) && !layer.begin(page(1)) && layer.is_busy());
+        let scope = CancellationToken::new();
+        let first = layer.begin(page(1), &scope).unwrap();
+        assert!(layer.begin(page(1), &scope).is_none() && layer.is_busy());
         layer.forget(|p| p.index != 1);
-        assert!(layer.begin(page(1)));
+        assert!(first.is_cancelled());
+        let next = layer.begin(page(1), &scope).unwrap();
         layer.set(Mode::Translation);
-        assert!(layer.begin(page(1)));
+        assert!(next.is_cancelled());
+        let ai = AiSettings::default();
+        layer.follow(&ai, "en", false);
+        let work = layer.begin(page(1), &scope).unwrap();
+        layer.follow(&ai, "en", false);
+        assert!(!work.is_cancelled());
+        layer.follow(&ai, "it", false);
+        assert!(work.is_cancelled());
+        let other = layer.begin(page(1), &scope).unwrap();
+        layer.follow(&ai, "it", true);
+        assert!(other.is_cancelled());
+        let last = layer.begin(page(1), &scope).unwrap();
         layer.set(Mode::Off);
-        assert!(!layer.is_busy());
+        assert!(last.is_cancelled() && !scope.is_cancelled() && !layer.is_busy());
     }
     #[test]
     fn words_fit_their_balloon() {

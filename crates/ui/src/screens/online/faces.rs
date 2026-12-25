@@ -102,9 +102,11 @@ pub fn tile(
     let mut spoken = vec![m.title.clone()];
     spoken.extend((!line.is_empty()).then(|| line.to_string()));
     spoken.extend(kept.then(|| t("library-in").into_owned()));
-    frame_of(key, w, spoken.join(", "))
-        .child(face)
-        .child(words(m.title.clone(), line))
+    let mut tile = frame_of(key, w, spoken.join(", "));
+    if let Some(on) = chosen {
+        tile = tile.a11y_selected(on);
+    }
+    tile.child(face).child(words(m.title.clone(), line))
 }
 /// The same for an entry of the public catalogue.
 pub fn entry_tile(

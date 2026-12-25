@@ -2,13 +2,13 @@
 use super::{
     ImageFormat, canvas,
     color::{Samples, converter},
-    probe::{ImageHead, admit, probe},
-    scale::{Reducer, shrink, thumbnail_size},
+    probe::{admit, probe},
+    scale::{Reducer, shrink_to, thumbnail_size},
     system,
 };
 use crate::{
     book::too_large,
-    limits::{DECODING_BYTES, MAX_PAGE_BYTES, MAX_PIXELS},
+    limits::{DECODING_BYTES, MAX_HEIGHT, MAX_PAGE_BYTES, MAX_PIXELS},
     source::lock,
 };
 use image::{ColorType, DynamicImage, ImageDecoder, metadata::Orientation};
@@ -92,47 +92,84 @@ pub fn decode_scaled(bytes: &[u8], max_side: u32) -> Result<Picture> {
     run(bytes, &DecodeOptions::default(), Some(max_side.max(1)))
 }
 
+// For a JPEG whose height comes after the scan the decoder must reserve the
+// largest possible output up front.
+const MAX_DNL_PIXELS: u64 = 40_000_000;
+
 fn run(bytes: &[u8], options: &DecodeOptions, side: Option<u32>) -> Result<Picture> {
     if bytes.len() as u64 > MAX_PAGE_BYTES {
         return Err(too_large(bytes.len() as u64));
     }
-    let head = probe(bytes)?;
-    // A JPEG may leave its height to the end of the data.
-    if !(head.format == ImageFormat::Jpeg && head.height == 0) {
-        admit(head.width, head.height, options.max_pixels)?;
+    if options.cancel.is_cancelled() {
+        return Err(Error::cancelled());
     }
-    let pixels = u64::from(head.width) * u64::from(head.height);
-    // The picture and what the decoder keeps next to it.
-    let pass = GATE.enter(pixels * if side.is_some() { 4 } else { 8 }, &options.cancel)?;
+    let head = probe(bytes)?;
+    let stored = if swaps(head.orientation) {
+        (head.height, head.width)
+    } else {
+        head.size()
+    };
+    let delayed = head.format == ImageFormat::Jpeg && stored.1 == 0;
+    let pixels = if delayed {
+        admit(stored.0, 1, options.max_pixels)?;
+        options.max_pixels.min(MAX_DNL_PIXELS)
+    } else {
+        admit(head.width, head.height, options.max_pixels)?;
+        u64::from(head.width) * u64::from(head.height)
+    };
+    // A thumbnail still needs the entire image unless the codec can reduce it.
+    // JPEG XL keeps its render planes alive while writing the RGBA canvas.
+    let per_pixel = match head.format {
+        ImageFormat::Jxl => 16 + 4,
+        ImageFormat::Png if side.is_some() => 4,
+        _ => 8,
+    };
+    let pass = GATE.enter(pixels * per_pixel, &options.cancel)?;
     if options.cancel.is_cancelled() {
         return Err(Error::cancelled());
     }
     let timer = Metric::Decode.timer();
     let picture = match head.format {
-        ImageFormat::Jpeg => jpeg(bytes, &head, options, side),
+        ImageFormat::Jpeg => jpeg(bytes, stored, options, side),
         ImageFormat::Png => png(bytes, options, side),
         ImageFormat::Webp => {
+            // VP8L's alpha_is_used bit is advisory (RFC 9649 §3.4). Asking for RGBA
+            // avoids a second full canvas, packing it to RGB and expanding it again.
+            // Copy only when the compressed input is smaller than the canvas saved.
+            let mut hinted;
+            let data = if bytes.get(12..16) == Some(b"VP8L")
+                && bytes.get(24).is_some_and(|b| b & 0x10 == 0)
+                && (bytes.len() as u64) < pixels * 4
+            {
+                hinted = bytes.to_vec();
+                hinted[24] |= 0x10;
+                &hinted[..]
+            } else {
+                bytes
+            };
             let decoder =
-                image::codecs::webp::WebPDecoder::new(Cursor::new(bytes)).map_err(damaged)?;
-            through_image(decoder)
+                image::codecs::webp::WebPDecoder::new(Cursor::new(data)).map_err(damaged)?;
+            through_image(decoder, pixels)
         }
         ImageFormat::Gif => {
             let decoder =
                 image::codecs::gif::GifDecoder::new(Cursor::new(bytes)).map_err(damaged)?;
-            through_image(decoder)
+            through_image(decoder, pixels)
         }
         ImageFormat::Bmp => {
             let decoder =
                 image::codecs::bmp::BmpDecoder::new(Cursor::new(bytes)).map_err(damaged)?;
-            through_image(decoder)
+            through_image(decoder, pixels)
         }
         ImageFormat::Tiff => {
             let decoder =
                 image::codecs::tiff::TiffDecoder::new(Cursor::new(bytes)).map_err(damaged)?;
-            through_image(decoder)
+            through_image(decoder, pixels)
         }
-        ImageFormat::Jxl => jxl(bytes, options.max_pixels),
-        ImageFormat::Avif | ImageFormat::Heic => system::decode(bytes, head.format, side),
+        ImageFormat::Jxl => jxl(bytes, options),
+        ImageFormat::Avif | ImageFormat::Heic => {
+            system::decode(bytes, head.format, side, options.max_pixels)
+        }
     };
     let picture = match picture {
         Ok(picture) => picture,
@@ -141,9 +178,20 @@ fn run(bytes: &[u8], options: &DecodeOptions, side: Option<u32>) -> Result<Pictu
             return Err(e.context(format!("decoding {}", head.format.name())));
         }
     };
-    let picture = match side {
-        Some(side) => shrink(&picture, side)?,
-        None => picture,
+    if options.cancel.is_cancelled() {
+        return Err(Error::cancelled());
+    }
+    let picture = if let Some(side) = side {
+        // JPEG rounds both reduced dimensions up independently. The final
+        // thumbnail must have the aspect ratio of the original, not that preview.
+        let source = if head.format == ImageFormat::Jpeg && !delayed {
+            stored
+        } else {
+            picture.size()
+        };
+        shrink_to(&picture, thumbnail_size(source, side))?
+    } else {
+        picture
     };
     let picture = match head.format {
         // These decoders turn the picture by themselves.
@@ -166,25 +214,18 @@ fn jpeg_error(e: DecodeErrors) -> Error {
 
 fn jpeg(
     bytes: &[u8],
-    head: &ImageHead,
+    (width, height): (u32, u32),
     options: &DecodeOptions,
     side: Option<u32>,
 ) -> Result<Picture> {
-    // Stored size: `head` has it as shown.
-    let turned = swaps(head.orientation);
-    let (width, height) = if turned {
-        (head.height, head.width)
-    } else {
-        head.size()
-    };
-    // For a height that is not known yet, the most that could be accepted.
     let room = if height == 0 {
-        (options.max_pixels.min(40_000_000) / u64::from(width.max(1))).min(65_535) as usize
+        (options.max_pixels.min(MAX_DNL_PIXELS) / u64::from(width)).min(u64::from(MAX_HEIGHT))
+            as usize
     } else {
         height as usize
     };
     let settings = DecoderOptions::new_fast()
-        .set_max_width(65_535)
+        .set_max_width(width as usize)
         .set_max_height(room)
         .jpeg_set_max_scans(200)
         .jpeg_set_out_colorspace(ColorSpace::RGBA);
@@ -242,9 +283,10 @@ fn jpeg(
         let mut pixels = canvas(w as u32, h as u32);
         if let Some(out) = Arc::get_mut(&mut pixels) {
             if plain {
-                let mut raw = vec![0; w * h * 3];
-                decoder.decode_into(&mut raw).map_err(jpeg_error)?;
-                widen(png::ColorType::Rgb, &raw, out);
+                decoder
+                    .decode_into(&mut out[..w * h * 3])
+                    .map_err(jpeg_error)?;
+                widen_in_place(png::ColorType::Rgb, out);
             } else {
                 decoder.decode_into(out).map_err(jpeg_error)?;
             }
@@ -296,13 +338,35 @@ fn widen(color: png::ColorType, row: &[u8], out: &mut [u8]) {
     }
 }
 
+/// Expand packed samples in the front of the canvas without another page-sized
+/// allocation. Work backwards in disjoint spans so `widen` can still use whole
+/// slices. Only the first three pixels can overlap their own source.
+fn widen_in_place(color: png::ColorType, out: &mut [u8]) {
+    let samples = color.samples();
+    if samples == 4 {
+        return;
+    }
+    let mut end = out.len() / 4;
+    while end > 3 {
+        let start = (end * samples).div_ceil(4);
+        let (raw, rgba) = out.split_at_mut(start * 4);
+        widen(
+            color,
+            &raw[start * samples..end * samples],
+            &mut rgba[..(end - start) * 4],
+        );
+        end = start;
+    }
+    let mut first = [0; 9];
+    let raw = &mut first[..end * samples];
+    raw.copy_from_slice(&out[..raw.len()]);
+    widen(color, raw, &mut out[..end * 4]);
+}
+
 fn png(bytes: &[u8], options: &DecodeOptions, side: Option<u32>) -> Result<Picture> {
-    let mut decoder = png::Decoder::new_with_limits(
-        Cursor::new(bytes),
-        png::Limits {
-            bytes: (options.max_pixels as usize).saturating_mul(8),
-        },
-    );
+    // The decoder's default allocation limit covers row buffers and metadata,
+    // not the canvas. A palette or profile can dwarf the pixels of a tiny image.
+    let mut decoder = png::Decoder::new(Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::normalize_to_color8());
     decoder.set_ignore_text_chunk(true);
     decoder.ignore_checksums(true);
@@ -347,14 +411,8 @@ fn png(bytes: &[u8], options: &DecodeOptions, side: Option<u32>) -> Result<Pictu
     if let Some(out) = Arc::get_mut(&mut pixels) {
         let stride = width as usize * 4;
         if reader.info().interlaced {
-            let mut raw = vec![0; reader.output_buffer_size().unwrap_or_default()];
-            let info = reader.next_frame(&mut raw).map_err(png_error)?;
-            for (row, out) in raw
-                .chunks(info.line_size.max(1))
-                .zip(out.chunks_mut(stride))
-            {
-                widen(color, row, out);
-            }
+            reader.next_frame(out).map_err(png_error)?;
+            widen_in_place(color, out);
         } else {
             for (y, out) in (0..).zip(out.chunks_mut(stride)) {
                 let row = reader
@@ -371,47 +429,53 @@ fn png(bytes: &[u8], options: &DecodeOptions, side: Option<u32>) -> Result<Pictu
             convert.apply(out, samples);
         }
     }
-    let opaque = !alpha || pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 255);
+    let opaque = !alpha || Picture::all_opaque(&pixels);
     Picture::new(width, height, pixels, opaque, gray)
 }
 
 /// Formats the `image` crate decodes well enough.
-fn through_image(mut decoder: impl ImageDecoder) -> Result<Picture> {
-    let icc = decoder.icc_profile().ok().flatten();
+fn through_image(mut decoder: impl ImageDecoder, pixels: u64) -> Result<Picture> {
     let (width, height) = decoder.dimensions();
+    admit(width, height, pixels)?;
     let color = decoder.color_type();
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(MAX_PIXELS * 8);
     decoder.set_limits(limits).map_err(damaged)?;
-
-    let mut pixels = canvas(width, height);
+    let icc = decoder.icc_profile().ok().flatten();
     let gray = matches!(
         color,
         ColorType::L8 | ColorType::L16 | ColorType::La8 | ColorType::La16
     );
     let alpha = color.has_alpha();
-    if let Some(out) = Arc::get_mut(&mut pixels) {
-        match color {
-            ColorType::Rgba8 => decoder.read_image(out).map_err(damaged)?,
-            ColorType::Rgb8 => {
-                let mut raw = vec![0; decoder.total_bytes() as usize];
-                decoder.read_image(&mut raw).map_err(damaged)?;
-                widen(png::ColorType::Rgb, &raw, out);
-            }
-            _ => {
-                let full = DynamicImage::from_decoder(decoder).map_err(damaged)?;
-                out.copy_from_slice(&full.into_rgba8());
-            }
+    let packed = match color {
+        ColorType::Rgba8 => Some(png::ColorType::Rgba),
+        ColorType::Rgb8 => Some(png::ColorType::Rgb),
+        ColorType::L8 => Some(png::ColorType::Grayscale),
+        ColorType::La8 => Some(png::ColorType::GrayscaleAlpha),
+        _ => None,
+    };
+    let mut pixels = if let Some(packed) = packed {
+        let mut pixels = canvas(width, height);
+        if let Some(out) = Arc::get_mut(&mut pixels) {
+            let len = decoder.total_bytes() as usize;
+            decoder.read_image(&mut out[..len]).map_err(damaged)?;
+            widen_in_place(packed, out);
         }
-        let samples = if gray { Samples::Gray } else { Samples::Rgb };
-        if let Some(convert) = icc.and_then(|icc| converter(&icc, samples)) {
-            convert.apply(out, samples);
-            if gray && !convert.keeps_gray() {
-                return Picture::inspect(width, height, pixels);
-            }
+        pixels
+    } else {
+        let full = DynamicImage::from_decoder(decoder).map_err(damaged)?;
+        full.into_rgba8().into_raw().into()
+    };
+    let samples = if gray { Samples::Gray } else { Samples::Rgb };
+    if let Some(convert) = icc.and_then(|icc| converter(&icc, samples))
+        && let Some(out) = Arc::get_mut(&mut pixels)
+    {
+        convert.apply(out, samples);
+        if gray && !convert.keeps_gray() {
+            return Picture::inspect(width, height, pixels);
         }
     }
-    let opaque = !alpha || pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 255);
+    let opaque = !alpha || Picture::all_opaque(&pixels);
     Picture::new(width, height, pixels, opaque, gray)
 }
 
@@ -425,7 +489,8 @@ fn jxl_pool() -> JxlThreadPool {
     .clone()
 }
 
-fn jxl(bytes: &[u8], max_pixels: u64) -> Result<Picture> {
+fn jxl(bytes: &[u8], options: &DecodeOptions) -> Result<Picture> {
+    let max_pixels = options.max_pixels.min(MAX_PIXELS);
     let failed = |e: Box<dyn std::error::Error + Send + Sync>| {
         Error::new(ErrorKind::Corrupt, e.to_string()).key("error-page-damaged")
     };
@@ -450,32 +515,56 @@ fn jxl(bytes: &[u8], max_pixels: u64) -> Result<Picture> {
     let render = image.render_frame(0).map_err(failed)?;
     let mut stream = render.stream();
     let channels = stream.channels() as usize;
-    let mut raw = vec![0u8; width as usize * height as usize * channels];
-    stream.write_to_buffer(&mut raw);
-
-    let mut pixels = canvas(width, height);
+    if channels != format.channels() {
+        return Err(
+            Error::new(ErrorKind::Corrupt, "inconsistent JPEG XL channels")
+                .key("error-page-damaged"),
+        );
+    }
     let (gray, alpha) = (format.is_grayscale(), format.has_alpha());
     let samples = if gray { Samples::Gray } else { Samples::Rgb };
+    let mut pixels = canvas(width, height);
     if let Some(out) = Arc::get_mut(&mut pixels) {
+        // The render already holds all the planes. Interleave straight into
+        // the canvas, with at most a row of scratch space for CMYK plus alpha.
         if format.has_black() {
-            // Stored as the light each ink lets through.
-            for (o, p) in out
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(raw.chunks_exact(channels))
-            {
-                let mix = |v: u8| (u16::from(v) * u16::from(p[3]) / 255) as u8;
-                *o = [mix(p[0]), mix(p[1]), mix(p[2]), 255];
+            let mut inks = vec![0u8; width as usize * channels];
+            for (y, row) in out.chunks_exact_mut(width as usize * 4).enumerate() {
+                if y.is_multiple_of(256) && options.cancel.is_cancelled() {
+                    return Err(Error::cancelled());
+                }
+                stream.write_to_buffer(&mut inks);
+                // Stored as the light each ink lets through, followed by alpha.
+                for (o, p) in row
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(inks.chunks_exact(channels))
+                {
+                    let mix = |v: u8| (u16::from(v) * u16::from(p[3]) / 255) as u8;
+                    *o = [
+                        mix(p[0]),
+                        mix(p[1]),
+                        mix(p[2]),
+                        if alpha { p[4] } else { 255 },
+                    ];
+                }
             }
         } else {
+            let packed = out.len() / 4 * channels;
+            for block in out[..packed].chunks_mut((64 << 10) * channels) {
+                if options.cancel.is_cancelled() {
+                    return Err(Error::cancelled());
+                }
+                stream.write_to_buffer(block);
+            }
             let kind = match channels {
                 1 => png::ColorType::Grayscale,
                 2 => png::ColorType::GrayscaleAlpha,
                 3 => png::ColorType::Rgb,
                 _ => png::ColorType::Rgba,
             };
-            widen(kind, &raw, out);
+            widen_in_place(kind, out);
             if image.original_icc().is_some()
                 && let Some(convert) = converter(&image.rendered_icc(), samples)
             {
@@ -486,7 +575,7 @@ fn jxl(bytes: &[u8], max_pixels: u64) -> Result<Picture> {
     if gray && image.original_icc().is_some() {
         return Picture::inspect(width, height, pixels);
     }
-    let opaque = !alpha || pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 255);
+    let opaque = !alpha || Picture::all_opaque(&pixels);
     Picture::new(width, height, pixels, opaque, gray)
 }
 

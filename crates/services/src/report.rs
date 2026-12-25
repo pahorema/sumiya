@@ -127,9 +127,10 @@ impl App {
         ));
         for a in machine.adapters.iter().filter(|a| !a.software) {
             line(format!(
-                "Graphics: {}, {} MiB, budget {} MiB, used {} MiB",
+                "Graphics: {}, dedicated {} MiB, shared {} MiB, budget {} MiB, used {} MiB",
                 a.name,
                 a.dedicated >> 20,
+                a.shared >> 20,
                 a.budget >> 20,
                 a.used >> 20
             ));

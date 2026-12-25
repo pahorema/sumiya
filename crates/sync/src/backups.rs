@@ -2,7 +2,8 @@
 use crate::{
     BackupContents, BackupOptions, Choice, MihonContents, MihonExport, RestoreFiles, RestoreReport,
     SettingsSource, Step, create_backup, export_mihon, import_mihon, inspect_backup, inspect_mihon,
-    native::EXTENSION, restore_backup, verify_backup,
+    native::{EXTENSION, publish},
+    restore_backup, verify_backup,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -33,8 +34,24 @@ pub(crate) fn stamp(now: Timestamp) -> String {
         here.second()
     )
 }
+/// A second backup in the same second must never reuse the previous safety copy.
+pub(crate) fn next_path(
+    folder: &Path,
+    prefix: &str,
+    suffix: &str,
+    now: Timestamp,
+) -> Result<PathBuf> {
+    let base = format!("{prefix}{}", stamp(now));
+    let mut path = folder.join(format!("{base}{suffix}"));
+    let mut n = 1u32;
+    while path.try_exists()? {
+        n += 1;
+        path = folder.join(format!("{base}-{n}{suffix}"));
+    }
+    Ok(path)
+}
 /// Whether a name is one that [`stamp`] makes between these two ends.
-fn ours<'a>(name: &'a str, prefix: &str, suffix: &str) -> Option<&'a str> {
+fn ours<'a>(name: &'a str, prefix: &str, suffix: &str) -> Option<(&'a str, u32)> {
     let middle = name.strip_prefix(prefix)?.strip_suffix(suffix)?;
     // A second file in the same second carries a number after the date.
     let date = middle.get(..17)?;
@@ -46,11 +63,41 @@ fn ours<'a>(name: &'a str, prefix: &str, suffix: &str) -> Option<&'a str> {
         }
     });
     let rest = &middle[17..];
-    let counted = rest.is_empty()
-        || rest
-            .strip_prefix('-')
-            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-    (shape && counted).then_some(middle)
+    let count = if rest.is_empty() {
+        1
+    } else {
+        let digits = rest.strip_prefix('-')?;
+        if digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        digits.parse::<u32>().ok().filter(|n| *n >= 2)?
+    };
+    shape.then_some((date, count))
+}
+fn managed(
+    folder: &Path,
+    prefix: &str,
+    suffix: &str,
+    newest: Option<&Path>,
+) -> Result<Vec<PathBuf>> {
+    let entries = match fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut found: Vec<_> = entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter_map(|e| {
+            let name = e.file_name();
+            let (date, count) = ours(name.to_str()?, prefix, suffix)?;
+            let path = e.path();
+            // The clock may have gone back since the previous backup.
+            Some((Some(path.as_path()) == newest, date.to_owned(), count, path))
+        })
+        .collect();
+    found.sort_unstable_by(|a, b| b.cmp(a));
+    Ok(found.into_iter().map(|f| f.3).collect())
 }
 /// Delete all but the newest files with names we gave. Everything else in the folder
 /// belongs to the reader.
@@ -59,21 +106,17 @@ pub(crate) fn keep_newest(
     prefix: &str,
     suffix: &str,
     keep: usize,
-) -> Result<Vec<PathBuf>> {
-    let mut found: Vec<(String, PathBuf)> = fs::read_dir(folder)?
-        .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-        .filter_map(|e| {
-            let name = e.file_name().to_str()?.to_owned();
-            Some((ours(&name, prefix, suffix)?.to_owned(), e.path()))
-        })
-        .collect();
-    found.sort_unstable_by(|a, b| b.cmp(a));
-    let old: Vec<PathBuf> = found.into_iter().skip(keep.max(1)).map(|f| f.1).collect();
-    for path in &old {
+    newest: &Path,
+) -> Result<()> {
+    let found = managed(folder, prefix, suffix, Some(newest))?;
+    if found.first().is_none_or(|path| path != newest) {
+        // The new copy disappeared or could not be enumerated. Don't rotate.
+        return Ok(());
+    }
+    for path in found.into_iter().skip(keep.max(1)) {
         fs::remove_file(path)?;
     }
-    Ok(old)
+    Ok(())
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -194,20 +237,14 @@ impl Backups {
     /// Automatic backups in the folder, newest first.
     pub async fn automatic(&self, ctl: &Ctl) -> Result<Vec<PathBuf>> {
         let folder = self.folder();
-        self.work(ctl, move |_, _| {
-            let mut found: Vec<PathBuf> = fs::read_dir(folder)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter(|e| {
-                    e.file_name()
-                        .to_str()
-                        .is_some_and(|n| ours(n, AUTO, &format!(".{EXTENSION}")).is_some())
-                })
-                .map(|e| e.path())
-                .collect();
-            found.sort_unstable_by(|a, b| b.cmp(a));
-            Ok(found)
+        self.work(ctl, move |i, _| {
+            let state: AutomaticBackup = i.db.get(STATE)?.unwrap_or_default();
+            managed(
+                &folder,
+                AUTO,
+                &format!(".{EXTENSION}"),
+                state.path.as_deref(),
+            )
         })
         .await
     }
@@ -234,22 +271,13 @@ impl Backups {
         let keep = usize::from(settings.backup.keep);
         let result = self
             .work(ctl, move |i, ctl| {
-                let base = format!("{AUTO}{}", stamp(now));
-                let target = (1..100)
-                    .map(|n| {
-                        let count = if n == 1 {
-                            String::new()
-                        } else {
-                            format!("-{n}")
-                        };
-                        folder.join(format!("{base}{count}.{EXTENSION}"))
-                    })
-                    .find(|p| !p.exists())
-                    .unwrap_or_else(|| folder.join(format!("{base}.{EXTENSION}")));
+                let suffix = format!(".{EXTENSION}");
+                let target = next_path(&folder, AUTO, &suffix, now)?;
                 let options = BackupOptions::default();
-                create_backup(&i.db, &i.paths, &target, &options, ctl, None)?;
-                verify_backup(&target, ctl)?;
-                keep_newest(&folder, AUTO, &format!(".{EXTENSION}"), keep)?;
+                publish(&i.db, &i.paths, &target, &options, ctl, None, |path| {
+                    verify_backup(path, ctl)
+                })?;
+                keep_newest(&folder, AUTO, &suffix, keep, &target)?;
                 Ok(target)
             })
             .await;
@@ -314,8 +342,18 @@ mod tests {
         ] {
             fs::write(dir.path().join(name), b"").unwrap();
         }
-        let gone = keep_newest(dir.path(), AUTO, ".sumiya", 2).unwrap();
-        assert_eq!(gone.len(), 2);
+        let latest = dir.path().join("sumiya-auto-2026-01-03-000000.sumiya");
+        keep_newest(dir.path(), AUTO, ".sumiya", 2, &latest).unwrap();
+        assert!(
+            !dir.path()
+                .join("sumiya-auto-2026-01-02-000000.sumiya")
+                .exists()
+        );
+        assert!(
+            !dir.path()
+                .join("sumiya-auto-2026-01-01-000000.sumiya")
+                .exists()
+        );
         assert!(
             dir.path()
                 .join("sumiya-auto-2026-01-03-000000.sumiya")
@@ -333,6 +371,22 @@ mod tests {
             ours(&format!("{AUTO}{now}.sumiya"), AUTO, ".sumiya").is_some(),
             "{now}"
         );
+    }
+
+    #[test]
+    fn a_clock_change_cannot_discard_the_newest_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("sumiya-auto-2099-01-01-000000.sumiya");
+        fs::write(&old, b"future").unwrap();
+        let now = Timestamp(1_750_000_000);
+        let first = next_path(dir.path(), AUTO, ".sumiya", now).unwrap();
+        fs::write(&first, b"first").unwrap();
+        let second = next_path(dir.path(), AUTO, ".sumiya", now).unwrap();
+        fs::write(&second, b"second").unwrap();
+        keep_newest(dir.path(), AUTO, ".sumiya", 1, &second).unwrap();
+        assert_eq!(fs::read(second).unwrap(), b"second");
+        assert!(!first.exists());
+        assert!(!old.exists());
     }
 
     #[test]

@@ -34,16 +34,8 @@ impl LibraryScreen {
                 "shelf-select",
                 &icons::SELECT,
                 t("select"),
-                self.selection.mode,
-                |ui, _| {
-                    screen(ui, |s, _| {
-                        if s.selection.is_active() {
-                            s.selection.clear();
-                        } else {
-                            s.selection.mode = true;
-                        }
-                    });
-                },
+                self.selection.is_active(),
+                |ui, _| screen(ui, |s, _| s.toggle_selection()),
             ));
             tools.push(tool(
                 "shelf-random",
@@ -64,7 +56,7 @@ impl LibraryScreen {
         if any && room() < 620. {
             more.push(
                 Item::new("menu-select", t("select"), |ui, _| {
-                    screen(ui, |s, _| s.selection.mode = true)
+                    screen(ui, |s, _| s.toggle_selection())
                 })
                 .glyph(&icons::SELECT),
             );
@@ -78,10 +70,7 @@ impl LibraryScreen {
         if any {
             more.push(
                 Item::new("menu-all", t("select-all"), |ui, _| {
-                    screen(ui, |s, _| {
-                        let all = s.everyone();
-                        s.selection.all(all);
-                    });
+                    screen(ui, |s, _| s.select_all());
                 })
                 .glyph(&icons::CHECK_ALL)
                 .hint("Ctrl+A"),
@@ -148,6 +137,25 @@ impl LibraryScreen {
         tools
     }
 
+    fn toggle_selection(&mut self) {
+        self.preview.close();
+        if self.selection.is_active() {
+            self.selection.clear();
+        } else {
+            self.selection.mode = true;
+        }
+    }
+
+    fn toggle_filters(ui: &mut Ui, tx: &mut Tx) {
+        screen(ui, |s, _| {
+            s.preview.close();
+            s.panel.open = !s.panel.open;
+            if s.panel.open {
+                tx.focus_when_shown("filter-search", true);
+            }
+        });
+    }
+
     /// Under the title: search, filters, order, view.
     pub(super) fn controls(&self, ui: &Ui) -> Vec<El> {
         let Order {
@@ -163,9 +171,7 @@ impl LibraryScreen {
                 &icons::FILTER,
                 t("filters"),
                 self.panel.open || on > 0,
-                |ui, _| {
-                    screen(ui, |s, _| s.panel.open = !s.panel.open);
-                },
+                Self::toggle_filters,
             ))
         } else {
             let title = if on > 0 {
@@ -175,9 +181,7 @@ impl LibraryScreen {
             };
             button("filters-toggle", title)
                 .glyph(&icons::FILTER)
-                .on(|ui, _| {
-                    screen(ui, |s, _| s.panel.open = !s.panel.open);
-                })
+                .on(Self::toggle_filters)
         };
         if !narrow && (self.panel.open || on > 0) {
             filter = filter.fill(p().accent_soft);
@@ -284,7 +288,7 @@ impl LibraryScreen {
                 ("detailed", &icons::ROW_TALL, t("view-detailed")),
             ],
             VIEWS.iter().position(|v| *v == view),
-            |ui, i| set_view(ui, VIEWS[i]),
+            |ui, i| ui.change(|s| s.library.view = VIEWS[i]),
         );
         let look = tool_state(
             "shelf-look",
@@ -368,7 +372,17 @@ impl LibraryScreen {
                 },
             ));
         }
-        line
+        // Long sets of chips must leave room for the titles, even in a short window.
+        let rows = (frame().h / frame().text / 220.).floor().clamp(1., 3.);
+        scrolling(
+            col()
+                .key("filter-chips")
+                .w_full()
+                .max_h(rows * ((26. * frame().text).round() + 6.) + 6.)
+                .scroll(ScrollSpec::default())
+                .child(line),
+        )
+        .w_full()
     }
 
     /// Names of the columns of the list; most of them sort it.
@@ -460,9 +474,8 @@ impl LibraryScreen {
     /// What can be done to the chosen titles.
     pub(super) fn bulk(&self, ui: &Ui, width: f32) -> El {
         let c = p();
-        let ids = self.chosen();
-        let n = ids.len();
-        let slim = width < 900.;
+        let n = self.selection.len();
+        let slim = width < 900. * frame().text.max(1.);
         let act_on = |run: fn(&mut Ui, &mut Tx, Vec<MangaId>)| {
             move |ui: &mut Ui, tx: &mut Tx| {
                 let ids = ui.screen::<Self>().map(Self::chosen).unwrap_or_default();
@@ -488,8 +501,30 @@ impl LibraryScreen {
             };
         let toggle =
             |key: &'static str| Box::new(move |ui: &mut Ui, _: &mut Tx| ui.overlays().toggle(key));
-        overlay::menu(ui, "bulk-state", Align::Start, act::states(&ids, None));
-        overlay::menu(ui, "bulk-rating", Align::Start, act::ratings(&ids, None));
+        // Each menu item owns its targets. Only materialize the one open menu.
+        let overlays = &ui.window().overlays;
+        if overlays.is_open("bulk-state") {
+            overlay::menu(
+                ui,
+                "bulk-state",
+                Align::Start,
+                act::states(&self.chosen(), None),
+            );
+        } else if overlays.is_open("bulk-rating") {
+            overlay::menu(
+                ui,
+                "bulk-rating",
+                Align::Start,
+                act::ratings(&self.chosen(), None),
+            );
+        } else if overlays.is_open("bulk-download") {
+            overlay::menu(
+                ui,
+                "bulk-download",
+                Align::Start,
+                act::downloads(&self.chosen()),
+            );
+        }
         bar = bar
             .child(entry(
                 "bulk-state",
@@ -525,66 +560,67 @@ impl LibraryScreen {
                     Assign::open(ui, tx, ids, Kind::Collection)
                 })),
             ));
-        let one = |key: &'static str,
-                   title: Cow<'static, str>,
-                   glyph: &'static Icon,
-                   run: fn(&mut Ui, &mut Tx, Vec<MangaId>)| {
-            Item::new(key, title, act_on(run)).glyph(glyph)
-        };
-        let mut more = vec![
-            one(
-                "bulk-read",
-                t("chapter-mark-read"),
-                &icons::CHECK_ALL,
-                |ui, _, ids| act::change(ui, ids, Change::Read(true)),
-            ),
-            one(
-                "bulk-unread",
-                t("chapter-mark-unread"),
-                &icons::RESTORE,
-                |ui, _, ids| act::change(ui, ids, Change::Read(false)),
-            ),
-            one("bulk-pin", t("title-pin"), &icons::PIN, |ui, _, ids| {
-                act::change(ui, ids, Change::Pinned(true))
-            }),
-            one(
-                "bulk-update",
-                t("library-update"),
-                &icons::REFRESH,
-                |ui, _, ids| act::update(ui, UpdateScope::Titles(ids)),
-            ),
-            one("bulk-edit", t("title-edit"), &icons::EDIT, |ui, _, ids| {
-                crate::screens::title::edit::open(ui, ids)
-            }),
-            Item::rule(),
-        ];
-        if let Some((id, _)) = self
-            .collection
-            .zip(self.about.as_ref().filter(|c| c.rule.is_none()))
-        {
+        if overlays.is_open("bulk-more") {
+            let one = |key: &'static str,
+                       title: Cow<'static, str>,
+                       glyph: &'static Icon,
+                       run: fn(&mut Ui, &mut Tx, Vec<MangaId>)| {
+                Item::new(key, title, act_on(run)).glyph(glyph)
+            };
+            let mut more = vec![
+                one(
+                    "bulk-read",
+                    t("chapter-mark-read"),
+                    &icons::CHECK_ALL,
+                    |ui, _, ids| act::change(ui, ids, Change::Read(true)),
+                ),
+                one(
+                    "bulk-unread",
+                    t("chapter-mark-unread"),
+                    &icons::RESTORE,
+                    |ui, _, ids| act::change(ui, ids, Change::Read(false)),
+                ),
+                one("bulk-pin", t("title-pin"), &icons::PIN, |ui, _, ids| {
+                    act::change(ui, ids, Change::Pinned(true))
+                }),
+                one(
+                    "bulk-update",
+                    t("library-update"),
+                    &icons::REFRESH,
+                    |ui, _, ids| act::update(ui, UpdateScope::Titles(ids)),
+                ),
+                one("bulk-edit", t("title-edit"), &icons::EDIT, |ui, _, ids| {
+                    crate::screens::title::edit::open(ui, ids)
+                }),
+                Item::rule(),
+            ];
+            if let Some((id, _)) = self
+                .collection
+                .zip(self.about.as_ref().filter(|c| c.rule.is_none()))
+            {
+                more.push(
+                    Item::new(
+                        "bulk-uncollect",
+                        t("collection-remove-from"),
+                        move |ui, _| {
+                            let ids = ui.screen::<Self>().map(Self::chosen).unwrap_or_default();
+                            act::change(ui, ids, Change::Collection(id, false));
+                        },
+                    )
+                    .glyph(&icons::MINUS),
+                );
+            }
             more.push(
-                Item::new(
-                    "bulk-uncollect",
-                    t("collection-remove-from"),
-                    move |ui, _| {
-                        let ids = ui.screen::<Self>().map(Self::chosen).unwrap_or_default();
-                        act::change(ui, ids, Change::Collection(id, false));
-                    },
+                one(
+                    "bulk-remove",
+                    t("library-remove"),
+                    &icons::TRASH,
+                    |ui, _, ids| remove_many(ui, ids),
                 )
-                .glyph(&icons::MINUS),
+                .danger(),
             );
+            overlay::menu(ui, "bulk-more", Align::End, more);
         }
-        more.push(
-            one(
-                "bulk-remove",
-                t("library-remove"),
-                &icons::TRASH,
-                |ui, _, ids| remove_many(ui, ids),
-            )
-            .danger(),
-        );
-        overlay::menu(ui, "bulk-more", Align::End, more);
-        overlay::menu(ui, "bulk-download", Align::Start, act::downloads(&ids));
         bar = bar
             .child(entry(
                 "bulk-download",
@@ -622,7 +658,7 @@ impl LibraryScreen {
             .role("toolbar")
             .label(t_args("selected-count", &[("count", &n.to_string())]))
             .max_w(width - 24.)
-            .h(48.)
+            .min_h(48.)
             .px(8.)
             .center_y()
             .radius(6.)
@@ -750,15 +786,6 @@ const VIEWS: [LibraryView; 4] = [
     LibraryView::List,
     LibraryView::Detailed,
 ];
-fn set_view(ui: &mut Ui, view: LibraryView) {
-    // The desk has the `Tx` this needs.
-    ui.desk().put(move |ui, tx| {
-        screen(ui, |s, ui| {
-            s.version += 1;
-            s.reshape(ui, tx, |ui| ui.change(|s| s.library.view = view));
-        });
-    });
-}
 /// Many titles at once deserve a question, even with a way back.
 fn remove_many(ui: &mut Ui, ids: Vec<MangaId>) {
     if ids.len() < 20 {
@@ -820,10 +847,8 @@ fn look_panel(ui: &Ui) -> El {
         ui.settings().library.view,
         LibraryView::Grid | LibraryView::Compact
     );
-    let mut panel = popover("shelf-look-menu")
-        .w((frame().w - 24.).min(372.))
-        .padding(14.)
-        .gap(2.);
+    let width = (frame().w - 24.).min(372.);
+    let mut panel = col().w_full().gap(2.);
     if grid {
         let size = f32::from(look.cover_width);
         panel = panel.child(line(
@@ -842,34 +867,31 @@ fn look_panel(ui: &Ui) -> El {
                 |ui, v| {
                     ui.desk().put(move |ui, tx| {
                         tx.instant();
-                        screen(ui, |s, ui| {
-                            s.reshape(ui, tx, |ui| {
-                                ui.change(|s| s.appearance.cover_width = v as u16)
-                            })
-                        });
+                        ui.change(|s| s.appearance.cover_width = v as u16);
                     });
                 },
             ),
         ));
     }
+    let density = segmented(
+        "shelf-density",
+        &[t("density-airy"), t("density-normal"), t("density-tight")],
+        Some(usize::from(look.density)),
+        ((width - 36.) / (3. * frame().text)).min(78.),
+        |ui, i| ui.change(|s| s.appearance.density = i as u8),
+    );
+    let title = t("set-appearance-density");
     panel = panel
-        .child(line(
-            t("set-appearance-density"),
-            segmented(
-                "shelf-density",
-                &[t("density-airy"), t("density-normal"), t("density-tight")],
-                Some(usize::from(look.density)),
-                78.,
-                |ui, i| {
-                    ui.desk().put(move |ui, tx| {
-                        screen(ui, |s, ui| {
-                            s.version += 1;
-                            s.reshape(ui, tx, |ui| ui.change(|s| s.appearance.density = i as u8));
-                        });
-                    });
-                },
-            ),
-        ))
+        .child(if frame().text > 1.1 {
+            col()
+                .w_full()
+                .gap(6.)
+                .py(6.)
+                .child(label(title, body(13., 520.), c.ink))
+                .child(density)
+        } else {
+            line(title, density)
+        })
         .child(rule().my(8.))
         .child(label(t("library-on-covers"), body(12., 620.), c.ink3).pb(4.));
     type Set = fn(&mut sumiya_core::Appearance, bool);
@@ -894,5 +916,18 @@ fn look_panel(ui: &Ui) -> El {
             }),
         ));
     }
-    panel
+    popover("shelf-look-menu").w(width).padding(14.).child(
+        scrolling(
+            col()
+                .key("shelf-look-scroll")
+                .w_full()
+                .shrink()
+                .min_h(0.)
+                .scroll(ScrollSpec::default())
+                .child(panel),
+        )
+        .w_full()
+        .shrink()
+        .min_h(0.),
+    )
 }

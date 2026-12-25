@@ -336,20 +336,8 @@ impl App {
         .await
     }
 
-    /// The titles an update is about to look at, to know later which problems are old.
-    pub(crate) async fn update_targets(&self, scope: UpdateScope) -> HashSet<MangaId> {
-        let settings = self.settings();
-        self.query(move |library| library.update_plan(&scope, &settings.updates))
-            .await
-            .map(|plan| plan.into_iter().map(|t| t.manga).collect())
-            .unwrap_or_default()
-    }
     /// Remember how an update went. Problems of titles it did not look at stay.
-    pub(crate) async fn keep_report(
-        &self,
-        looked: HashSet<MangaId>,
-        report: &UpdateReport,
-    ) -> Result<()> {
+    pub(crate) async fn keep_report(&self, report: UpdateReport) -> Result<UpdateReport> {
         let failed = report.failed.iter().map(|(title, e)| Problem {
             manga: title.manga,
             source: title.source,
@@ -380,14 +368,28 @@ impl App {
             let db = library.database();
             let old = db.get::<LastUpdate>(LAST)?.unwrap_or_default();
             last.problems = new;
-            let known: HashSet<MangaId> = last.problems.iter().map(|p| p.manga).collect();
-            last.problems.extend(
-                old.problems
-                    .into_iter()
-                    .filter(|p| !looked.contains(&p.manga) && !known.contains(&p.manga)),
-            );
+            if !old.problems.is_empty() {
+                // The old list is bounded, the number of successful titles is not.
+                let mut unresolved: HashSet<_> = old.problems.iter().map(|p| p.manga).collect();
+                for id in report
+                    .checked_titles
+                    .iter()
+                    .chain(last.problems.iter().map(|p| &p.manga))
+                {
+                    unresolved.remove(id);
+                    if unresolved.is_empty() {
+                        break;
+                    }
+                }
+                last.problems.extend(
+                    old.problems
+                        .into_iter()
+                        .filter(|p| unresolved.contains(&p.manga)),
+                );
+            }
             last.problems.truncate(PROBLEMS);
-            db.set(LAST, &last)
+            db.set(LAST, &last)?;
+            Ok(report)
         })
         .await
     }
@@ -549,13 +551,6 @@ mod tests {
             title: format!("Title {n}"),
         };
         let bad = |n: usize| (due(n), Error::new(ErrorKind::Timeout, "late"));
-        let all: HashSet<MangaId> = b.titles.iter().copied().collect();
-        let report = |failed: Vec<(DueTitle, Error)>, skipped: Vec<DueTitle>| UpdateReport {
-            checked: 3,
-            failed,
-            skipped,
-            ..UpdateReport::default()
-        };
         let problems = || {
             let last = b.run(b.app.update_overview()).unwrap().last.unwrap();
             last.problems
@@ -564,10 +559,11 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(b.run(b.app.update_overview()).unwrap().last, None);
-        b.run(
-            b.app
-                .keep_report(all.clone(), &report(vec![bad(0), bad(1)], vec![due(2)])),
-        )
+        b.run(b.app.keep_report(UpdateReport {
+            failed: vec![bad(0), bad(1)],
+            skipped: vec![due(2)],
+            ..UpdateReport::default()
+        }))
         .unwrap();
         assert_eq!(
             problems(),
@@ -577,12 +573,22 @@ mod tests {
                 ("Title 2".into(), false)
             ]
         );
-        // Only the second title was looked at, and it answered.
-        b.run(
-            b.app
-                .keep_report(HashSet::from([b.titles[1]]), &report(vec![], vec![])),
-        )
+        // A whole-library update stopped after the second title answered with
+        // no new chapters. The other two errors must survive cancellation.
+        b.run(b.app.keep_report(UpdateReport {
+            checked: 1,
+            checked_titles: vec![b.titles[1]],
+            cancelled: true,
+            ..UpdateReport::default()
+        }))
         .unwrap();
+        assert!(
+            b.run(b.app.update_overview())
+                .unwrap()
+                .last
+                .unwrap()
+                .stopped
+        );
         assert_eq!(
             problems(),
             [("Title 0".into(), true), ("Title 2".into(), false)]

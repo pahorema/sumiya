@@ -332,7 +332,8 @@ impl<'a> Tables<'a> {
         OR EXISTS(SELECT 1 FROM membership x WHERE x.manga=m.id) OR EXISTS(SELECT 1 FROM manga_tag x WHERE x.manga=m.id)
         OR EXISTS(SELECT 1 FROM tracking x WHERE x.manga=m.id) OR EXISTS(SELECT 1 FROM manga_override x WHERE x.manga=m.id)
         OR EXISTS(SELECT 1 FROM collection_item x WHERE x.manga=m.id)
-        OR EXISTS(SELECT 1 FROM chapter c WHERE c.manga=m.id AND c.finished))";
+        OR EXISTS(SELECT 1 FROM chapter c WHERE c.manga=m.id AND (c.finished OR c.progress>0 OR c.offset>0))
+        OR m.id IN (SELECT c.manga FROM page_mark p JOIN chapter c ON c.id=p.chapter))";
 
     fn titles(&self, want: &Want<'_>) -> Result<Vec<Row>> {
         const COLUMNS: &str = "SELECT m.id,m.source,m.url,m.title,m.author,m.artist,m.description,m.genres,m.publication,m.kind,
@@ -378,7 +379,7 @@ impl<'a> Tables<'a> {
                     since: if modified > 0 {
                         modified
                     } else {
-                        added.unwrap_or(0) * 1000
+                        added.unwrap_or(0).saturating_mul(1000)
                     },
                 },
                 info,
@@ -522,7 +523,9 @@ impl<'a> Tables<'a> {
     fn chapters(&self, want: &Want<'_>) -> Result<Vec<Row>> {
         const COLUMNS: &str = "SELECT c.id,m.source,m.url,c.url,c.title,c.number,c.volume,c.scanlator,c.language,c.uploaded,c.fetched,
             c.position,c.pages,c.memo,c.progress,c.offset,c.finished,c.visited,c.bookmark,c.modified";
-        const TOUCHED: &str = "(c.progress>0 OR c.finished OR c.bookmark OR c.visited IS NOT NULL)";
+        const TOUCHED: &str =
+            "(c.progress>0 OR c.offset>0 OR c.finished OR c.bookmark OR c.visited IS NOT NULL
+            OR c.id IN (SELECT chapter FROM page_mark))";
         let scope = &self.scope;
         let row = |r: &SqlRow<'_>, print: Option<String>| -> rusqlite::Result<(Row, ChapterInfo)> {
             let source: i64 = r.get(1)?;
@@ -564,7 +567,7 @@ impl<'a> Tables<'a> {
                     since: if modified > 0 {
                         modified
                     } else {
-                        reading.visited * 1000
+                        reading.visited.saturating_mul(1000)
                     },
                 },
                 info,
@@ -676,7 +679,7 @@ impl<'a> Tables<'a> {
                 fields,
                 info: None,
                 modified: 0,
-                since: created * 1000,
+                since: created.saturating_mul(1000),
             }))
         };
         if let Want::Keys(keys) = want {
@@ -858,7 +861,7 @@ impl<'a> Tables<'a> {
                 fields,
                 info,
                 modified: 0,
-                since: data.started * 1000,
+                since: data.started.saturating_mul(1000),
             })
         };
         if let Want::Keys(keys) = want {
@@ -1051,7 +1054,10 @@ impl<'a> Tables<'a> {
                 let Some(name) = name.as_str().filter(|n| n.eq_ignore_ascii_case(key)) else {
                     return Ok(false);
                 };
-                self.run("INSERT OR IGNORE INTO category(name) VALUES(?)", [name])?;
+                self.run(
+                    "INSERT INTO category(name) VALUES(?) ON CONFLICT(name) DO UPDATE SET name=excluded.name",
+                    [name],
+                )?;
             }
             None => {}
         }
@@ -1077,7 +1083,10 @@ impl<'a> Tables<'a> {
                 let Some(name) = name.as_str().filter(|n| n.eq_ignore_ascii_case(key)) else {
                     return Ok(false);
                 };
-                self.run("INSERT OR IGNORE INTO tag(name) VALUES(?)", [name])?;
+                self.run(
+                    "INSERT INTO tag(name) VALUES(?) ON CONFLICT(name) DO UPDATE SET name=excluded.name",
+                    [name],
+                )?;
             }
             None => {}
         }
@@ -1486,7 +1495,10 @@ impl<'a> Tables<'a> {
                 let Some(name) = name.as_str().filter(|n| n.eq_ignore_ascii_case(key)) else {
                     return Ok(false);
                 };
-                self.run("INSERT OR IGNORE INTO collection(name) VALUES(?)", [name])?;
+                self.run(
+                    "INSERT INTO collection(name) VALUES(?) ON CONFLICT(name) DO UPDATE SET name=excluded.name",
+                    [name],
+                )?;
             }
             None => {}
         }
@@ -1631,14 +1643,17 @@ impl<'a> Tables<'a> {
         };
         map.insert(key.to_owned(), value);
         let mut next = Settings::from_saved(&document);
-        // A backup may come from a computer with other disks.
-        for folder in [
-            &mut next.downloads.folder,
-            &mut next.cache.folder,
-            &mut next.backup.folder,
-        ] {
-            if folder.as_ref().is_some_and(|f| !f.is_dir()) {
-                *folder = None;
+        // Only a backup can bring paths from another computer. A portable
+        // preference must not unset local folders on a disconnected drive.
+        if self.scope.files {
+            for folder in [
+                &mut next.downloads.folder,
+                &mut next.cache.folder,
+                &mut next.backup.folder,
+            ] {
+                if folder.as_ref().is_some_and(|f| !f.is_dir()) {
+                    *folder = None;
+                }
             }
         }
         self.run(

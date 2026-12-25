@@ -33,11 +33,6 @@ impl Parts {
             },
         );
     }
-    pub fn event(&mut self, ui: &Ui, ctx: &Ctx) {
-        if self.list.is_some() {
-            self.load(ui, ctx);
-        }
-    }
 }
 fn reload(ui: &mut Ui) {
     screen(ui, |s, ui| {
@@ -50,7 +45,7 @@ fn install(ui: &mut Ui, id: String) {
     let app = ui.app.clone();
     ui.act(
         async move { app.install_component(&id).await },
-        |ui, (), _| reload(ui),
+        |_, (), _| {},
     );
 }
 fn remove(ui: &mut Ui, id: String, name: &str, size: u64) {
@@ -60,16 +55,17 @@ fn remove(ui: &mut Ui, id: String, name: &str, size: u64) {
         body,
         t("remove"),
         move |ui, _| {
-            let (app, id) = (ui.app.clone(), id.clone());
+            let app = ui.app.clone();
             ui.act(
                 async move { app.remove_component(&id).await },
-                |ui, (), _| reload(ui),
+                |_, (), _| {},
             );
         },
     );
     ui.confirm(question.danger());
 }
 fn verify(ui: &mut Ui, id: String) {
+    let page = ui.page().key;
     screen(ui, |s, _| s.parts.checking = Some(id.clone()));
     let (app, desk) = (ui.app.clone(), ui.desk());
     ui.app.exec().spawn(async move {
@@ -78,7 +74,7 @@ fn verify(ui: &mut Ui, id: String) {
             .verify(&id, &Ctl::new(Priority::Visible))
             .await;
         desk.put(move |ui, _| {
-            screen(ui, |s, _| s.parts.checking = None);
+            ui.with_page::<SettingsScreen, _>(page, |s, _| s.parts.checking = None);
             match result {
                 Ok(found) if found.damaged.is_empty() => {
                     ui.overlays().toast(
@@ -104,20 +100,44 @@ fn verify(ui: &mut Ui, id: String) {
     });
 }
 
+pub(super) fn settled(phase: &ComponentPhase) -> bool {
+    matches!(
+        phase,
+        ComponentPhase::Ready | ComponentPhase::Removed | ComponentPhase::Failed(_)
+    )
+}
+/// A byte count only makes sense during a download of known size.
+pub(super) fn progress(phase: &ComponentPhase) -> Option<(Cow<'static, str>, Option<f32>)> {
+    Some(match phase {
+        ComponentPhase::Downloading { total: 0, .. } => (t("online-preparing"), None),
+        ComponentPhase::Downloading { bytes: done, total } => (
+            t_args(
+                "component-downloading",
+                &[("done", &bytes(*done)), ("total", &bytes(*total))],
+            )
+            .into(),
+            Some(*done as f32 / *total as f32),
+        ),
+        ComponentPhase::Verifying => (t("component-verifying"), None),
+        ComponentPhase::Installing => (t("component-installing"), None),
+        _ => return None,
+    })
+}
+/// The size of a signed package may not be known until its list arrives.
+pub(super) fn install_label(download: u64) -> Cow<'static, str> {
+    if download == 0 {
+        t("install")
+    } else {
+        t_args("component-install-now", &[("size", &bytes(download))]).into()
+    }
+}
+
 fn part(s: &SettingsScreen, ui: &Ui, x: &PartStatus) -> El {
     let c = p();
     let id = &x.id;
     let name = t(&x.title).into_owned();
     let phase = ui.app.component_phase(id);
-    let busy = matches!(
-        phase,
-        Some(
-            ComponentPhase::Downloading { .. }
-                | ComponentPhase::Verifying
-                | ComponentPhase::Installing
-        )
-    );
-    let here = matches!(x.state, PartState::Installed | PartState::Bundled);
+    let running = phase.as_ref().and_then(progress);
     let (mark, ink, mut state) = match (&phase, &x.state) {
         (Some(ComponentPhase::Failed(e)), PartState::Missing | PartState::Outdated) => {
             (&icons::WARNING, c.danger, sumiya_i18n::error(e))
@@ -151,11 +171,13 @@ fn part(s: &SettingsScreen, ui: &Ui, x: &PartStatus) -> El {
     if let Some(version) = &x.installed {
         state = format!("{state} · {version}");
     }
-    let mut actions = row().gap(6.).center_y();
-    if busy {
+    let mut actions = row().gaps(6., 6.).flex_wrap().center_y();
+    if running.is_some() {
         actions = actions.child(spinner(18., c.accent_ink));
     } else {
-        if here && x.installed.is_some() {
+        // An older version, or a part left after changing graphics cards, still
+        // belongs to the reader and can be removed. Bundled files do not.
+        if x.installed.is_some() {
             let checking = s.parts.checking.as_deref() == Some(id.as_str());
             let (check, gone, called, size) = (id.clone(), id.clone(), name.clone(), x.size);
             actions = actions
@@ -163,22 +185,21 @@ fn part(s: &SettingsScreen, ui: &Ui, x: &PartStatus) -> El {
                     button(format!("{id}-verify"), t("component-check"))
                         .quiet()
                         .busy(checking)
+                        .disabled(s.parts.checking.is_some())
                         .on(move |ui, _| verify(ui, check.clone())),
                 )
                 .child(
                     button(format!("{id}-remove"), t("remove"))
                         .quiet()
+                        .disabled(checking)
                         .on(move |ui, _| remove(ui, gone.clone(), &called, size)),
                 );
         }
         if matches!(x.state, PartState::Missing | PartState::Outdated) {
             let wanted = id.clone();
-            let size = if x.download > 0 { x.download } else { x.size };
-            let face = button(
-                format!("{id}-install"),
-                t_args("component-install-now", &[("size", &bytes(size))]),
-            )
-            .glyph(&icons::DOWNLOAD);
+            let face = button(format!("{id}-install"), install_label(x.download))
+                .glyph(&icons::DOWNLOAD)
+                .disabled(s.parts.checking.as_deref() == Some(id.as_str()));
             let face = if x.recommended { face.primary() } else { face };
             actions = actions.child(face.on(move |ui, _| install(ui, wanted.clone())));
         }
@@ -214,30 +235,10 @@ fn part(s: &SettingsScreen, ui: &Ui, x: &PartStatus) -> El {
                     )
                 })),
         );
-    match phase {
-        Some(ComponentPhase::Downloading { bytes: done, total }) if total > 0 => {
-            words = words
-                .child(
-                    el().w_full()
-                        .pt(5.)
-                        .child(meter(done as f32 / total as f32)),
-                )
-                .child(label(
-                    t_args(
-                        "component-downloading",
-                        &[("done", &bytes(done)), ("total", &bytes(total))],
-                    ),
-                    figures(12.5, 500.),
-                    c.ink2,
-                ));
-        }
-        Some(ComponentPhase::Verifying) => {
-            words = words.child(label(t("component-verifying"), body(12.5, 500.), c.ink2))
-        }
-        Some(ComponentPhase::Installing) => {
-            words = words.child(label(t("component-installing"), body(12.5, 500.), c.ink2))
-        }
-        _ => {}
+    if let Some((text, fraction)) = running {
+        words = words
+            .children(fraction.map(|f| el().w_full().pt(5.).child(meter(f))))
+            .child(label(text, figures(12.5, 500.), c.ink2).wrap());
     }
     row()
         .key(format!("part-{id}"))
@@ -313,4 +314,27 @@ pub fn view(s: &SettingsScreen, ui: &Ui) -> El {
         ));
     }
     block
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_known_download_reports_a_fraction() {
+        let _turn = crate::speak("en");
+        let download = |total| progress(&ComponentPhase::Downloading { bytes: 32, total }).unwrap();
+        assert_eq!(download(128).1, Some(0.25));
+        assert_eq!(download(0), (t("online-preparing"), None));
+        assert_eq!(
+            progress(&ComponentPhase::Verifying),
+            Some((t("component-verifying"), None))
+        );
+        assert_eq!(
+            progress(&ComponentPhase::Installing),
+            Some((t("component-installing"), None))
+        );
+        assert_eq!(progress(&ComponentPhase::Ready), None);
+        assert_eq!(install_label(0), t("install"));
+    }
 }

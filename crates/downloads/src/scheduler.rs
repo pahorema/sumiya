@@ -1,7 +1,7 @@
 //! Decides what runs and when, and sees every job through to its end.
 use crate::{
     Downloads,
-    fetch::settled,
+    fetch::{MAX_PAGES, settled},
     lock,
     progress::{Hold, QueueProgress, summarise},
     queue::{self, Claim, Control, Outcome, Pick, Place, Target},
@@ -13,8 +13,9 @@ use std::{
     time::{Duration, Instant},
 };
 use sumiya_core::{
-    CancellationToken, ChapterId, Ctl, Download, DownloadProgress, Error, ErrorKind, Event,
-    MangaId, Notice, NoticeLevel, PageId, Priority, Result, Settings, Timestamp, ensure,
+    CancellationToken, ChapterId, Context, Ctl, Download, DownloadProgress, DownloadState, Error,
+    ErrorKind, Event, MangaId, Notice, NoticeLevel, PageId, Priority, Result, Settings, Timestamp,
+    ensure,
 };
 use sumiya_diagnostics::Gauge;
 use tokio::task::JoinSet;
@@ -29,7 +30,7 @@ const SAVE_EVERY: Duration = Duration::from_secs(2);
 const LOOK_EVERY: Duration = Duration::from_secs(5);
 const TIDY_EVERY: Duration = Duration::from_secs(3600);
 
-/// Work done on pages after a chapter is saved, such as enhancement on the GPU.
+/// Work done on complete page files before publication, such as enhancement on the GPU.
 #[async_trait::async_trait]
 pub trait PageProcessor: Send + Sync + 'static {
     async fn process(&self, page: PageId, file: PathBuf, ctl: &Ctl) -> Result<()>;
@@ -69,6 +70,9 @@ impl Downloads {
 
     /// Run the queue until the application closes.
     pub fn start(&self) {
+        if self.0.started.swap(true, Ordering::Relaxed) {
+            return;
+        }
         let me = self.clone();
         self.0.exec.service("downloads", move |stop| async move {
             if let Err(e) = me.reconcile().await {
@@ -113,24 +117,20 @@ impl Downloads {
     async fn fill(&self, jobs: &mut JoinSet<()>, stop: &CancellationToken) -> Result<()> {
         loop {
             while jobs.try_join_next().is_some() {}
-            let settings = (self.0.settings)();
-            if stop.is_cancelled() || jobs.len() >= usize::from(settings.downloads.workers) {
-                return Ok(());
-            }
-            if self.look_for_hold().await?.is_some() {
+            // A change of hours, power or network applies to running jobs too.
+            if stop.is_cancelled()
+                || self.look_for_hold().await?.is_some()
+                || jobs.len() >= usize::from((self.0.settings)().downloads.workers)
+            {
                 return Ok(());
             }
             let Some((claim, owner)) = self.take().await? else {
-                // Whatever the reader forced to start now has been served.
-                if jobs.is_empty() {
-                    self.0.forced.store(false, Ordering::Relaxed);
-                }
                 return Ok(());
             };
             let me = self.clone();
             let token = stop.child_token();
             lock(&self.0.jobs).insert(claim.chapter, token.clone());
-            lock(&self.0.live).start(claim.chapter, claim.manga);
+            lock(&self.0.live).start(claim.chapter, claim.manga, claim.completed, claim.bytes);
             Gauge::DownloadsActive.add(1);
             self.0.exec.emit(Event::Queue);
             jobs.spawn_on(
@@ -142,7 +142,7 @@ impl Downloads {
             );
         }
     }
-    pub(crate) async fn take(&self) -> Result<Option<(Claim, String)>> {
+    async fn take(&self) -> Result<Option<(Claim, String)>> {
         static SERIAL: AtomicU64 = AtomicU64::new(0);
         let owner = format!(
             "{}-{}-{}",
@@ -158,7 +158,24 @@ impl Downloads {
         let name = owner.clone();
         let claim = self
             .disk(&settled(), move |i| {
-                i.db.write(|tx| queue::claim(tx, &name, workers, per_source, Timestamp::now()))
+                let running: Vec<_> = lock(&i.jobs).keys().copied().collect();
+                i.db.write(|tx| {
+                    let claim = queue::claim(tx, &name, workers, per_source, Timestamp::now(), &running)?;
+                    // A retry that isn't due yet, or a job in another process, still
+                    // belongs to the queue the reader asked us to finish.
+                    if claim.is_none()
+                        && i.forced.load(Ordering::Relaxed)
+                        && !tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM download WHERE state IN ('queued','active'))",
+                            [],
+                            |r| r.get::<_, bool>(0),
+                        )?
+                    {
+                        i.forced.store(false, Ordering::Relaxed);
+                        i.wake.notify_one();
+                    }
+                    Ok(claim)
+                })
             })
             .await?;
         Ok(claim.map(|c| (c, owner)))
@@ -223,45 +240,57 @@ impl Downloads {
     async fn run(&self, claim: Claim, owner: String, token: CancellationToken) {
         let ctl = Ctl::new(Priority::Background).cancel_with(token);
         let result = self.supervise(&claim, &owner, &ctl).await;
-        let final_progress = lock(&self.0.live).progress(claim.chapter, Instant::now());
-        lock(&self.0.jobs).remove(&claim.chapter);
-        lock(&self.0.live).jobs.remove(&claim.chapter);
         let chapter = claim.chapter;
         let manga = claim.manga;
-        let done = result.is_ok();
-        if let Err(e) = &result
-            && !e.is_cancelled()
-        {
-            tracing::warn!(chapter = chapter.0, "download: {e:#}");
-        }
-        let settle = self
-            .disk(&settled(), move |i| {
-                let outcome = match &result {
-                    Ok((pages, bytes)) => Outcome::Done {
-                        pages: *pages,
-                        bytes: *bytes,
-                    },
-                    Err(e) if e.is_cancelled() || e.message_key() == "error-download-space" => {
-                        Outcome::Released
+        let mut progress = lock(&self.0.live).progress(chapter, Instant::now());
+        let state = match result {
+            // Publication committed both the chapter and the queue row.
+            Ok((pages, bytes)) => {
+                if let Some(p) = &mut progress {
+                    (p.pages, p.completed, p.bytes) = (Some(pages), pages, bytes);
+                }
+                self.changed(&[(manga, chapter)]);
+                Some(DownloadState::Done)
+            }
+            Err(e) => {
+                let released = ctl.cancel.is_cancelled()
+                    || e.is_cancelled()
+                    || e.message_key() == "error-download-space"
+                    || (e.kind() == ErrorKind::Offline && (self.0.settings)().network.offline);
+                if !released {
+                    tracing::warn!(chapter = chapter.0, "download: {e:#}");
+                }
+                let counts = progress
+                    .as_ref()
+                    .map_or((claim.completed, claim.bytes), |p| (p.completed, p.bytes));
+                let settled = self
+                    .disk(&settled(), move |i| {
+                        let outcome = if released {
+                            Outcome::Released
+                        } else {
+                            Outcome::Failed(&e)
+                        };
+                        i.db.write(|tx| {
+                            queue::settle(tx, &claim, &owner, outcome, counts, Timestamp::now())
+                        })
+                    })
+                    .await;
+                match settled {
+                    Ok(state) => state,
+                    Err(e) => {
+                        tracing::warn!("download not settled: {e:#}");
+                        None
                     }
-                    Err(e) => Outcome::Failed(e),
-                };
-                i.db.write(|tx| queue::settle(tx, &claim, &owner, outcome, Timestamp::now()))
-            })
-            .await;
-        match settle {
-            Ok(state) => {
-                if let (Some(state), Some(mut p)) = (state, final_progress) {
-                    p.state = state;
-                    p.bytes_per_second = 0;
-                    p.seconds_left = None;
-                    self.0.exec.emit(Event::Download(p));
                 }
             }
-            Err(e) => tracing::warn!("download not settled: {e:#}"),
-        }
-        if done {
-            self.changed(&[(manga, chapter)]);
+        };
+        lock(&self.0.live).jobs.remove(&chapter);
+        lock(&self.0.jobs).remove(&chapter);
+        if let (Some(state), Some(mut p)) = (state, progress) {
+            p.state = state;
+            p.bytes_per_second = 0;
+            p.seconds_left = None;
+            self.0.exec.emit(Event::Download(p));
         }
         self.0.exec.emit(Event::Queue);
         self.0.wake.notify_one();
@@ -303,16 +332,40 @@ impl Downloads {
         let chapter = claim.chapter;
         let _guard = self.guard(chapter);
         let mut before = None;
-        let pages = loop {
-            let (total, first, run, here) = self
+        let (pages, saved) = loop {
+            let (total, first, run, here, saved) = self
                 .disk(ctl, move |i| {
-                    let row = i.db.read(|db| storage::placed(db, &i.paths, chapter))?;
+                    let (total, offline, bytes) = i.db.read(|db| {
+                        Ok(db.query_row(
+                            "SELECT pages,offline,bytes FROM chapter WHERE id=?",
+                            [chapter.0],
+                            |r| {
+                                Ok((
+                                    r.get::<_, Option<u32>>(0)?,
+                                    r.get::<_, bool>(1)?,
+                                    r.get::<_, i64>(2)? as u64,
+                                ))
+                            },
+                        )?)
+                    })?;
+                    ensure!(
+                        total.is_none_or(|n| (1..=MAX_PAGES).contains(&n)),
+                        Corrupt,
+                        "invalid length for chapter {chapter}"
+                    );
+                    // An older version could have been interrupted between saving
+                    // the chapter and finishing the queue entry.
+                    if offline {
+                        let pages =
+                            total.or_kind(ErrorKind::Corrupt, "saved chapter without a length")?;
+                        return Ok((total, pages, 0, (pages, bytes), Some(bytes)));
+                    }
                     let saved = storage::saved_pages(&i.paths.chapter(chapter));
                     let have = |n: u32| saved.binary_search_by_key(&n, |p| p.0).is_ok();
                     let first = (0..).find(|n| !have(*n)).unwrap_or(0);
                     let run = (first..first + BATCH).take_while(|n| !have(*n)).count() as u32;
                     let here: (u32, u64) = (saved.len() as u32, saved.iter().map(|p| p.1).sum());
-                    Ok((row.pages, first, run, here))
+                    Ok((total, first, run, here, None))
                 })
                 .await?;
             if let Some(job) = lock(&self.0.live).jobs.get_mut(&chapter) {
@@ -322,7 +375,7 @@ impl Downloads {
             if let Some(total) = total
                 && first >= total
             {
-                break total;
+                break (total, saved);
             }
             ensure!(
                 before.replace((first, total)) != Some((first, total)),
@@ -357,10 +410,8 @@ impl Downloads {
             let limit = run.min(batch_size(rate, average));
             self.obtain(chapter, first, limit, ctl).await?;
         };
-        let (name, inner) = (owner.to_owned(), ctl.clone());
-        let saved = self
-            .disk(ctl, move |i| storage::publish(i, chapter, &name, &inner))
-            .await?;
+        // Every page still has a file here, even if the destination is a CBZ.
+        // On interruption the next attempt can use the same files.
         if claim.upscale {
             let processor = lock(&self.0.processor).clone();
             let Some(processor) = processor else {
@@ -371,14 +422,46 @@ impl Downloads {
             };
             for index in 0..pages {
                 ctl.check()?;
-                if let crate::PageData::File(file) = self.page(chapter, index, ctl).await? {
+                let page = PageId::new(chapter, index);
+                if saved.is_none() {
                     processor
-                        .process(PageId::new(chapter, index), file, ctl)
+                        .process(page, self.0.paths.page(chapter, index), ctl)
                         .await?;
+                    continue;
+                }
+                match self.page(chapter, index, ctl).await? {
+                    crate::PageData::File(file) => processor.process(page, file, ctl).await?,
+                    crate::PageData::Bytes(raw) => {
+                        let file = self
+                            .disk(ctl, move |i| {
+                                std::fs::create_dir_all(i.paths.temp())?;
+                                let file = tempfile::NamedTempFile::new_in(i.paths.temp())?;
+                                std::fs::write(file.path(), &*raw)?;
+                                Ok(file)
+                            })
+                            .await?;
+                        processor.process(page, file.path().to_owned(), ctl).await?;
+                    }
                 }
             }
         }
-        Ok(saved)
+        let (claim, name, inner) = (claim.clone(), owner.to_owned(), ctl.clone());
+        // Once the disk operation starts, wait for its commit or rollback even
+        // when cancellation races the final rename.
+        self.disk(&settled(), move |i| {
+            if let Some(bytes) = saved {
+                return i.db.write(|tx| {
+                    inner.check()?;
+                    let counts = (pages, bytes);
+                    let done =
+                        queue::settle(tx, &claim, &name, Outcome::Done, counts, Timestamp::now())?;
+                    ensure!(done.is_some(), Cancelled, "the download was taken away");
+                    Ok(counts)
+                });
+            }
+            storage::publish(i, &claim, &name, pages, &inner)
+        })
+        .await
     }
 
     pub(crate) fn announce(&self, chapter: ChapterId) {
@@ -433,14 +516,30 @@ impl Downloads {
 
     /// Pause, resume, move or cancel one job, a title, a source or everything.
     pub async fn control(&self, target: Target, action: Control) -> Result<usize> {
+        let me = self.clone();
         let touched = self
             .disk(&Ctl::new(Priority::Adjacent), move |i| {
-                i.db.write(|tx| queue::control(tx, &target, action))
+                i.db.write(|tx| {
+                    let touched = queue::control(tx, &target, action)?;
+                    if matches!(action, Control::Pause | Control::Cancel) {
+                        // Don't cancel a replacement claimed after this transaction.
+                        me.stop_jobs(&touched);
+                    }
+                    if action == Control::Pause {
+                        let live = lock(&i.live);
+                        let mut save = tx.prepare_cached(
+                            "UPDATE download SET completed=?2,bytes=?3 WHERE chapter=?1 AND state='paused'",
+                        )?;
+                        for chapter in &touched {
+                            if let Some(job) = live.jobs.get(chapter) {
+                                save.execute(sumiya_database::params![chapter.0, job.completed, job.bytes as i64])?;
+                            }
+                        }
+                    }
+                    Ok(touched)
+                })
             })
             .await?;
-        if matches!(action, Control::Pause | Control::Cancel) {
-            self.stop_jobs(&touched);
-        }
         if !touched.is_empty() {
             self.0.exec.emit(Event::Queue);
         }
@@ -458,29 +557,30 @@ impl Downloads {
         Ok(())
     }
 
+    async fn rows(&self) -> Result<Vec<Download>> {
+        self.disk(&Ctl::new(Priority::Adjacent), |i| i.db.read(queue::list))
+            .await
+    }
+
     /// Every job, in the order it will be done, finished ones last. `error` starts with
     /// a line holding the localisation key; technical detail follows.
     pub async fn list(&self) -> Result<Vec<Download>> {
-        let mut rows = self
-            .disk(&Ctl::new(Priority::Adjacent), |i| i.db.read(queue::list))
-            .await?;
-        let live = lock(&self.0.live);
-        for row in &mut rows {
-            if let Some(job) = live.jobs.get(&row.chapter) {
-                row.completed = job.completed;
-                row.bytes = job.bytes;
-                row.pages = job.pages.or(row.pages);
-            }
-        }
+        let mut rows = self.rows().await?;
+        lock(&self.0.live).update(&mut rows);
         Ok(rows)
     }
-    pub async fn progress(&self) -> Result<QueueProgress> {
-        let rows = self
-            .disk(&Ctl::new(Priority::Adjacent), |i| i.db.read(queue::list))
-            .await?;
-        let mut all = summarise(&rows, &mut lock(&self.0.live), Instant::now());
+
+    /// The list and totals from the same queue and progress snapshot.
+    pub async fn snapshot(&self) -> Result<(Vec<Download>, QueueProgress)> {
+        let mut rows = self.rows().await?;
+        let mut live = lock(&self.0.live);
+        live.update(&mut rows);
+        let mut all = summarise(&rows, &mut live, Instant::now());
         all.hold = *lock(&self.0.hold);
-        Ok(all)
+        Ok((rows, all))
+    }
+    pub async fn progress(&self) -> Result<QueueProgress> {
+        Ok(self.snapshot().await?.1)
     }
     /// The figures of one running chapter, without touching the database.
     pub fn progress_of(&self, chapter: ChapterId) -> Option<DownloadProgress> {
@@ -503,6 +603,119 @@ mod tests {
         assert!(!within(night, 360) && !within(night, 12 * 60));
         assert!(within((0, 0), 700));
     }
+    #[test]
+    fn full_queue_honours_a_hold_and_force_survives_backoff() {
+        use std::sync::{Arc, atomic::AtomicU32};
+
+        struct Processor {
+            started: tokio::sync::Notify,
+            calls: AtomicU32,
+        }
+        #[async_trait::async_trait]
+        impl PageProcessor for Processor {
+            async fn process(&self, page: PageId, file: PathBuf, ctl: &Ctl) -> Result<()> {
+                assert_eq!(page, PageId::new(ChapterId(1), 0));
+                assert!(file.ends_with("0.img"));
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    self.started.notify_one();
+                    ctl.cancel.cancelled().await;
+                }
+                ctl.check()
+            }
+        }
+
+        let profile = crate::TestProfile::new(true);
+        let d = &profile.downloads;
+        let processor = Arc::new(Processor {
+            started: tokio::sync::Notify::new(),
+            calls: AtomicU32::new(0),
+        });
+        d.set_processor(Some(processor.clone()));
+        d.0.exec.block_on(async {
+            let stop = CancellationToken::new();
+            let mut jobs = JoinSet::new();
+            let chapter = ChapterId(1);
+            d.now(vec![chapter], true).await.unwrap();
+            d.fill(&mut jobs, &stop).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), processor.started.notified())
+                .await
+                .unwrap();
+            d.hold(Some(Hold::Metered));
+            d.fill(&mut jobs, &stop).await.unwrap();
+            assert_eq!(d.progress().await.unwrap().hold, Some(Hold::Metered));
+            jobs.join_next().await.unwrap().unwrap();
+            let (rows, totals) = d.snapshot().await.unwrap();
+            assert_eq!(
+                (rows[0].state, rows[0].attempts, rows[0].completed),
+                (DownloadState::Queued, 0, 1)
+            );
+            assert_eq!(totals.all.pages_done, 1);
+            assert_eq!(d.usage().await.unwrap().chapters, 0);
+            assert!(d.0.paths.page(chapter, 0).is_file());
+
+            d.0.db
+                .write(|tx| Ok(tx.execute("UPDATE download SET ready=unixepoch()+3600", [])?))
+                .unwrap();
+            d.force();
+            d.fill(&mut jobs, &stop).await.unwrap();
+            assert!(jobs.is_empty());
+            d.control(Target::All, Control::Resume).await.unwrap();
+            d.fill(&mut jobs, &stop).await.unwrap();
+            while let Some(done) = jobs.join_next().await {
+                done.unwrap();
+            }
+            assert_eq!(processor.calls.load(Ordering::SeqCst), 2);
+            let (rows, totals) = d.snapshot().await.unwrap();
+            assert_eq!((rows[0].state, totals.all.done), (DownloadState::Done, 1));
+            assert_eq!(d.usage().await.unwrap().bytes, rows[0].bytes);
+            assert!(!d.0.paths.page(chapter, 0).exists());
+        });
+    }
+
+    #[test]
+    fn publication_rolls_back_if_the_queue_cannot_commit() {
+        let profile = crate::TestProfile::new(true);
+        let d = &profile.downloads;
+        let chapter = ChapterId(1);
+        let folder = (d.0.settings)().downloads.folder.clone().unwrap();
+        let execute = |sql: &str| d.0.db.write(|tx| Ok(tx.execute_batch(sql)?)).unwrap();
+        execute(
+            "CREATE TRIGGER refuse BEFORE UPDATE OF state ON download
+                 WHEN new.state='done' BEGIN SELECT raise(ABORT,'cannot commit'); END;",
+        );
+        d.0.exec.block_on(async {
+            let mut jobs = JoinSet::new();
+            let stop = CancellationToken::new();
+            d.now(vec![chapter], false).await.unwrap();
+            d.fill(&mut jobs, &stop).await.unwrap();
+            while let Some(done) = jobs.join_next().await {
+                done.unwrap();
+            }
+            let row = d.list().await.unwrap().remove(0);
+            assert_eq!((row.state, row.attempts), (DownloadState::Queued, 1));
+            assert_eq!(d.usage().await.unwrap().chapters, 0);
+            assert_eq!(d.online_usage().await.unwrap().0, 1);
+            assert!(d.0.paths.page(chapter, 0).is_file());
+            assert!(!folder.join("B.cbz").exists());
+
+            execute("DROP TRIGGER refuse");
+            d.control(Target::All, Control::Resume).await.unwrap();
+            d.fill(&mut jobs, &stop).await.unwrap();
+            while let Some(done) = jobs.join_next().await {
+                done.unwrap();
+            }
+            assert_eq!(d.list().await.unwrap()[0].state, DownloadState::Done);
+            assert_eq!(d.online_usage().await.unwrap(), (0, 0));
+            assert_eq!(d.usage().await.unwrap().chapters, 1);
+            assert_eq!(
+                sumiya_reader::Book::open(&folder.join("B.cbz"))
+                    .unwrap()
+                    .len(),
+                1
+            );
+        });
+    }
+
     #[test]
     fn small_allowances_ask_for_fewer_pages() {
         assert_eq!(batch_size(0, 400_000), BATCH);

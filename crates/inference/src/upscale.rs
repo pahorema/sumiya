@@ -7,7 +7,7 @@ use crate::{
     models::{Model, ModelChoice, Overrides, Use, missing, select},
     onnx::{self, Dimension, Element},
     plan::{Tiling, choose},
-    sessions::{Resident, is_memory},
+    sessions::{Resident, io_half, is_memory},
     store::{Layout, Part, ROWS, Saved, Segment, assemble, encode, squeeze},
     tiles::{Area, Canvas, Plan, Samples, bleed, pack},
 };
@@ -29,8 +29,8 @@ use std::{
 };
 use sumiya_cache::{DiskCache, RamCache};
 use sumiya_core::{
-    CancellationToken, ContentHash, Context, Ctl, Error, ErrorKind, Event, Noise, PageId, Picture,
-    Priority, Profile, Provider, Result, UpscaleProgress, Urgency, ensure,
+    CancellationToken, ContentHash, Context, Ctl, Error, ErrorKind, Noise, Picture, Priority,
+    Profile, Provider, Result, Urgency, ensure,
 };
 use sumiya_diagnostics::Metric;
 use tokio::sync::Notify;
@@ -53,8 +53,6 @@ const DEPTH: usize = 3;
 
 #[derive(Clone, Debug)]
 pub struct UpscaleRequest {
-    /// Only used to name the page in progress events.
-    pub page: Option<PageId>,
     /// Digest of the file the picture was decoded from.
     pub content: ContentHash,
     pub picture: Picture,
@@ -149,6 +147,23 @@ impl Upscaled {
         }
         Picture::new(self.width, count, pixels, opaque, gray)
     }
+    /// Write an interoperable PNG without joining bands into a second full-size image.
+    pub fn write_png(&self, out: &mut impl Write) -> Result<()> {
+        match &self.pixels {
+            Pixels::Disk(saved) => saved.copy_to(out),
+            Pixels::Memory(bands) => {
+                let layout = Layout {
+                    width: self.width,
+                    height: self.height,
+                    gray: bands.iter().all(Picture::is_gray),
+                    opaque: bands.iter().all(Picture::is_opaque),
+                };
+                let segments = crate::store::compress(layout, bands)?;
+                let parts: Vec<_> = segments.iter().map(Part::Memory).collect();
+                assemble(layout, &parts, out)
+            }
+        }
+    }
     /// Memory this value holds.
     pub fn bytes(&self) -> u64 {
         self.bands().iter().map(Picture::bytes).sum()
@@ -181,7 +196,22 @@ pub struct Timing {
     pub total: f64,
 }
 
-type Listener = Arc<dyn Fn(TileUpdate) + Send + Sync>;
+/// Intermediate results are opt-in. Most consumers need only the finished page:
+/// even progress on the reader's toolbar does not require copying tile pixels.
+pub enum Updates {
+    None,
+    Progress(tokio::sync::watch::Sender<f32>),
+    Tiles(Box<dyn Fn(TileUpdate) + Send + Sync>),
+}
+type Listener = Arc<Updates>;
+
+#[derive(Clone)]
+struct Subscription {
+    listener: Listener,
+    /// Also cancelled when the request future is dropped, even if a worker
+    /// already has a snapshot of the listeners.
+    cancel: CancellationToken,
+}
 
 /// A page being worked on. Several requests for it share the work.
 struct Live {
@@ -193,20 +223,27 @@ struct Live {
 }
 #[derive(Default)]
 struct LiveState {
-    listeners: Vec<Listener>,
+    listeners: Vec<Subscription>,
     focus: Option<Area>,
     waiting: usize,
     canvas: Option<Arc<Mutex<Canvas>>>,
     result: Option<Result<Arc<Upscaled>>>,
 }
 /// Leaving counts, so that work nobody waits for any more stops.
-struct Seat(Arc<Live>);
+struct Seat {
+    live: Arc<Live>,
+    subscription: Subscription,
+}
 impl Drop for Seat {
     fn drop(&mut self) {
-        let mut state = lock(&self.0.state);
+        self.subscription.cancel.cancel();
+        let mut state = lock(&self.live.state);
+        state
+            .listeners
+            .retain(|s| !Arc::ptr_eq(&s.listener, &self.subscription.listener));
         state.waiting -= 1;
         if state.waiting == 0 {
-            self.0.cancel.cancel();
+            self.live.cancel.cancel();
         }
     }
 }
@@ -245,10 +282,11 @@ impl Gate {
         });
         let pass = Pass { gate: self, serial };
         loop {
+            ctl.check()?;
             let changed = self.changed.notified();
+            let mine = ctl.priority();
             {
                 let mut runners = lock(&self.runners);
-                let mine = ctl.priority();
                 let blocked = runners.iter().any(|r| {
                     let other = r.urgency.get();
                     r.serial != serial
@@ -265,10 +303,9 @@ impl Gate {
                     return Ok(pass);
                 }
             }
-            // The urgency of a waiting page can rise without a signal.
             tokio::select! {
                 () = changed => {}
-                () = tokio::time::sleep(Duration::from_millis(40)) => {}
+                _ = ctl.urgency.raised(mine), if mine != Priority::Visible => {}
                 () = ctl.cancel.cancelled() => return Err(Error::cancelled()),
             }
         }
@@ -455,25 +492,24 @@ impl Upscaler {
             .await
     }
 
-    /// Enlarge a page, or return the stored result. `on_tiles` receives finished parts
-    /// while the rest is still being made, from a worker thread, the part in `focus`
-    /// first. Returns as soon as the pixels are ready; the file is written afterwards.
+    /// Enlarge a page, or return the stored result. Requested updates come from a
+    /// worker thread, the part in `focus` first. The file is written afterwards.
     pub async fn upscale(
         &self,
         request: &UpscaleRequest,
         ctl: &Ctl,
-        on_tiles: impl Fn(TileUpdate) + Send + Sync + 'static,
+        updates: Updates,
     ) -> Result<Arc<Upscaled>> {
-        self.work(request, ctl, Arc::new(on_tiles), false).await
+        self.work(request, ctl, Arc::new(updates), false).await
     }
     /// Like [`Self::upscale`], making the result again even if it is stored.
     pub async fn refresh(
         &self,
         request: &UpscaleRequest,
         ctl: &Ctl,
-        on_tiles: impl Fn(TileUpdate) + Send + Sync + 'static,
+        updates: Updates,
     ) -> Result<Arc<Upscaled>> {
-        self.work(request, ctl, Arc::new(on_tiles), true).await
+        self.work(request, ctl, Arc::new(updates), true).await
     }
 
     async fn work(
@@ -495,8 +531,12 @@ impl Upscaler {
         if !again && let Some(found) = self.read(key, &choice, request, ctl).await? {
             return Ok(found);
         }
-        let (live, _seat) = self.join(key, request, choice, ctl, listener).await?;
+        let seat = self.join(key, request, choice, ctl, listener).await?;
+        let live = &seat.live;
+        let mut priority = ctl.priority();
+        live.urgency.raise(priority);
         loop {
+            ctl.check()?;
             let finished = live.finished.notified();
             if let Some(result) = lock(&live.state).result.clone() {
                 return result;
@@ -505,8 +545,9 @@ impl Upscaler {
                 () = finished => {}
                 () = ctl.cancel.cancelled() => return Err(Error::cancelled()),
                 // Pass a risen urgency on to the shared work.
-                () = tokio::time::sleep(Duration::from_millis(40)) => {
-                    live.urgency.raise(ctl.priority());
+                next = ctl.urgency.raised(priority), if priority != Priority::Visible => {
+                    priority = next;
+                    live.urgency.raise(next);
                 }
             }
         }
@@ -520,7 +561,8 @@ impl Upscaler {
         choice: ModelChoice,
         ctl: &Ctl,
         listener: Listener,
-    ) -> Result<(Arc<Live>, Seat)> {
+    ) -> Result<Seat> {
+        ctl.check()?;
         let (live, fresh) = {
             let mut table = lock(&self.0.live);
             let existing = table.get(&key).cloned().filter(|live| {
@@ -547,15 +589,27 @@ impl Upscaler {
             });
             (live, fresh)
         };
-        let seat = Seat(live.clone());
         live.urgency.raise(ctl.priority());
+        let seat = Seat {
+            live: live.clone(),
+            subscription: Subscription {
+                listener,
+                cancel: ctl.cancel.child_token(),
+            },
+        };
         let canvas = {
             let mut state = lock(&live.state);
-            state.listeners.push(listener.clone());
             if request.focus.is_some() {
                 state.focus = request.focus;
             }
-            state.canvas.clone()
+            match &*seat.subscription.listener {
+                Updates::None => None,
+                Updates::Tiles(_) if state.canvas.is_some() => state.canvas.clone(),
+                _ => {
+                    state.listeners.push(seat.subscription.clone());
+                    None
+                }
+            }
         };
         if fresh {
             let (this, live, request) = (self.clone(), live.clone(), request.clone());
@@ -575,18 +629,38 @@ impl Upscaler {
                 drop(state);
                 live.finished.notify_waiters();
             });
-        } else if let Some(canvas) = canvas {
-            // Whoever joins late gets what is already there.
+        } else if let Some(mut sheet) = canvas {
+            // Register under the same canvas lock as merge and replay. A tile
+            // that finishes while this job waits is replayed, not sent twice.
+            let subscription = seat.subscription.clone();
             self.0
                 .engine
                 .exec()
                 .cpu(ctl, move || {
-                    let canvas = lock(&canvas);
-                    tell(&canvas, &canvas.done(), &[listener])
+                    loop {
+                        let canvas = lock(&sheet);
+                        let mut state = lock(&live.state);
+                        if subscription.cancel.is_cancelled() {
+                            return Err(Error::cancelled());
+                        }
+                        // A retry can have replaced the canvas in the meantime.
+                        if let Some(current) = &state.canvas
+                            && !Arc::ptr_eq(current, &sheet)
+                        {
+                            drop(canvas);
+                            sheet = current.clone();
+                            continue;
+                        }
+                        if state.result.is_none() {
+                            state.listeners.push(subscription.clone());
+                        }
+                        drop(state);
+                        return tell(&canvas, &canvas.done(), &[subscription]);
+                    }
                 })
                 .await?;
         }
-        Ok((live, seat))
+        Ok(seat)
     }
     /// Look at another part of a page that is being made.
     pub fn refocus(&self, content: ContentHash, focus: Area) {
@@ -734,11 +808,11 @@ impl Upscaler {
             opaque: request.picture.is_opaque(),
         };
         let (band, to_disk) = shape(layout.width, layout.height);
-        let (picture, sheet) = (request.picture.clone(), plan.clone());
+        let (picture, sheet, arch) = (request.picture.clone(), plan.clone(), model.arch);
         let (source, canvas) = exec
             .cpu(ctl, move || {
                 let source = bleed(&picture)?;
-                let canvas = Canvas::new(source.clone(), sheet, gray, tinted, band);
+                let canvas = Canvas::new(source.clone(), sheet, gray, tinted, band, arch);
                 Ok((source, Arc::new(Mutex::new(canvas))))
             })
             .await?;
@@ -759,7 +833,7 @@ impl Upscaler {
         let early = canvas.clone();
         let _ = exec.cpu_pool().post(ctl, move || lock(&early).reserve());
         let mut spare = std::mem::take(&mut *lock(&self.0.stock));
-        spare.retain(|b| network.fits(b, plan.side));
+        spare.retain(|b| network.fits(b, plan.side, resident.io_half));
         let mut running = FuturesUnordered::new();
         let mut finished: Vec<(usize, Picture)> = Vec::new();
         loop {
@@ -796,11 +870,6 @@ impl Upscaler {
             }
             spare.push(done.buffers);
             finished.extend(done.bands);
-            exec.emit(Event::Upscale(UpscaleProgress {
-                page: request.page,
-                done: count as u32 - waiting.len() as u32 - running.len() as u32,
-                tiles: count as u32,
-            }));
         }
         timing.total = ms(start.elapsed());
         *lock(&self.0.last) = timing;
@@ -866,11 +935,12 @@ impl Upscaler {
         let engine = &self.0.engine;
         let exec = engine.exec();
         let (sheet, net) = (plan.clone(), network.clone());
+        let precision = resident.io_half;
         let (buffers, packing) = exec
             .cpu(ctl, move || {
                 let start = Instant::now();
                 let _timer = Metric::TilePack.timer();
-                let mut buffers = buffers.unwrap_or_else(|| net.buffers(sheet.side));
+                let mut buffers = buffers.unwrap_or_else(|| net.buffers_for(sheet.side, precision));
                 pack(
                     &source,
                     &sheet,
@@ -896,6 +966,9 @@ impl Upscaler {
         let (buffers, bands, blending) = exec
             .cpu(ctl, move || {
                 let mut canvas = lock(&merging);
+                if live.cancel.is_cancelled() {
+                    return Err(Error::cancelled());
+                }
                 let start = Instant::now();
                 let bands = Metric::TileBlend
                     .time(|| canvas.merge(tile, &buffers.output, network.output_channels))?;
@@ -965,14 +1038,35 @@ impl Upscaler {
 }
 
 /// Hand finished tiles to everyone who waits for the page.
-fn tell(canvas: &Canvas, tiles: &[usize], listeners: &[Listener]) -> Result<()> {
-    if listeners.is_empty() {
+fn tell(canvas: &Canvas, tiles: &[usize], listeners: &[Subscription]) -> Result<()> {
+    let mut pixels = false;
+    for s in listeners {
+        if !s.cancel.is_cancelled() {
+            match &*s.listener {
+                Updates::None => {}
+                Updates::Progress(sender) => {
+                    sender.send_replace(canvas.finished() as f32 / canvas.tiles().max(1) as f32);
+                }
+                Updates::Tiles(_) => pixels = true,
+            }
+        }
+    }
+    if !pixels {
         return Ok(());
     }
     for tile in tiles {
+        if listeners.iter().all(|s| s.cancel.is_cancelled()) {
+            break;
+        }
         for (area, picture) in canvas.view(*tile)? {
-            for listener in listeners {
-                listener(TileUpdate {
+            for subscription in listeners {
+                let Updates::Tiles(callback) = &*subscription.listener else {
+                    continue;
+                };
+                if subscription.cancel.is_cancelled() {
+                    continue;
+                }
+                callback(TileUpdate {
                     area,
                     picture: picture.clone(),
                     done: canvas.finished() as u32,
@@ -1000,7 +1094,11 @@ pub(crate) fn ms(d: Duration) -> f64 {
 /// less than anyone can see.
 fn result_key(request: &UpscaleRequest, choice: &ModelChoice) -> ContentHash {
     ContentHash::of_parts([
-        b"upscaled-3".as_slice(),
+        if choice.model.arch == crate::Arch::Esrgan {
+            b"upscaled-4".as_slice()
+        } else {
+            b"upscaled-3".as_slice()
+        },
         request.content.bytes(),
         choice.model.sha.bytes(),
         &[choice.model.factor, u8::from(choice.gray)],
@@ -1149,32 +1247,31 @@ impl TileNetwork {
         }
     }
     pub fn buffers(&self, side: usize) -> Buffers {
+        self.buffers_for(side, [self.input_half, self.output_half])
+    }
+    /// Pack in the session's precision from the first tile. Converting after
+    /// packing would round only the first few tiles of a promoted network.
+    pub fn buffers_for(&self, side: usize, [input, output]: [bool; 2]) -> Buffers {
         let factor = usize::from(self.model.factor);
         let area = side * side;
         Buffers {
-            input: Samples::new(self.input_half, self.input_channels * area),
-            output: Samples::new(
-                self.output_half,
-                self.output_channels * area * factor * factor,
-            ),
+            input: Samples::new(input, self.input_channels * area),
+            output: Samples::new(output, self.output_channels * area * factor * factor),
         }
     }
-    fn fits(&self, buffers: &Buffers, side: usize) -> bool {
+    fn fits(&self, buffers: &Buffers, side: usize, [input, output]: [bool; 2]) -> bool {
         let factor = usize::from(self.model.factor);
-        buffers.input.len() == self.input_channels * side * side
+        buffers.input.is_half() == input
+            && buffers.output.is_half() == output
+            && buffers.input.len() == self.input_channels * side * side
             && buffers.output.len() == self.output_channels * side * side * factor * factor
     }
-    /// The precision the session works in. It is not that of the file where the card has no
-    /// half precision; see `precision`.
+    /// Trials can still start with the precision declared by the file.
     fn agree(session: &Session, buffers: &mut Buffers) {
-        let half = |port: &ort::value::Outlet| {
-            port.dtype().tensor_type().map(Element::from) == Some(Element::F16)
-        };
-        if let ([input, ..], [output, ..]) = (session.inputs(), session.outputs()) {
-            buffers.input.convert(half(input));
-            if buffers.output.is_half() != half(output) {
-                buffers.output = Samples::new(half(output), buffers.output.len());
-            }
+        let [input, output] = io_half(session);
+        buffers.input.convert(input);
+        if buffers.output.is_half() != output {
+            buffers.output = Samples::new(output, buffers.output.len());
         }
     }
     /// Run one tile without knowing how large the result is. Returns its shape and its
@@ -1432,4 +1529,107 @@ struct Recent {
     model: String,
     tile: u32,
     provider: Provider,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tiles::Margins;
+
+    #[test]
+    fn exported_bands_keep_the_last_rows_and_transparency() {
+        let first = Picture::solid(16, 4096, [64, 64, 64, 255]).unwrap();
+        let last = Picture::solid(16, 9, [8, 41, 90, 17]).unwrap();
+        let result = Upscaled {
+            key: ContentHash::of(b"bands"),
+            width: 16,
+            height: 4105,
+            factor: 2,
+            model: "test".into(),
+            provider: Provider::Auto,
+            pixels: Pixels::Memory(vec![first, last]),
+        };
+        let mut out = Vec::new();
+        result.write_png(&mut out).unwrap();
+        let decoded = image::load_from_memory(&out).unwrap().into_rgba8();
+        assert_eq!(decoded.dimensions(), (16, 4105));
+        assert_eq!(decoded.get_pixel(0, 4095).0, [64, 64, 64, 255]);
+        assert_eq!(decoded.get_pixel(15, 4104).0, [8, 41, 90, 17]);
+    }
+
+    #[test]
+    fn leaving_during_replay_stops_only_that_subscription() {
+        let source = Picture::solid(128, 16, [0, 0, 0, 255]).unwrap();
+        let plan = Plan::new(
+            128,
+            16,
+            96,
+            Margins {
+                border: 16,
+                edge: 16,
+            },
+            2,
+        );
+        let mut canvas = Canvas::new(source, plan, true, false, 16, crate::Arch::Custom);
+        let output = Samples::new(false, 192 * 192);
+        for tile in 0..canvas.tiles() {
+            canvas.merge(tile, &output, 1).unwrap();
+        }
+        let live = Arc::new(Live {
+            content: ContentHash::of(b"page"),
+            cancel: CancellationToken::new(),
+            urgency: Urgency::new(Priority::Visible),
+            state: Mutex::new(LiveState {
+                waiting: 2,
+                ..LiveState::default()
+            }),
+            finished: Notify::new(),
+        });
+        let subscribe = |cancel: CancellationToken, leave: bool| {
+            let updates = Arc::new(Mutex::new(Vec::new()));
+            let sink = updates.clone();
+            let subscription = Subscription {
+                cancel: cancel.child_token(),
+                listener: Arc::new(Updates::Tiles(Box::new(move |u| {
+                    lock(&sink).push(u.area);
+                    if leave {
+                        cancel.cancel();
+                    }
+                }))),
+            };
+            lock(&live.state).listeners.push(subscription.clone());
+            (
+                Seat {
+                    live: live.clone(),
+                    subscription,
+                },
+                updates,
+            )
+        };
+        let (early, one) = subscribe(CancellationToken::new(), true);
+        let (late, all) = subscribe(CancellationToken::new(), false);
+        let listeners = lock(&live.state).listeners.clone();
+        let tiles = canvas.done();
+        let (progress, received) = tokio::sync::watch::channel(0.);
+        tell(
+            &canvas,
+            &tiles,
+            &[Subscription {
+                listener: Arc::new(Updates::Progress(progress)),
+                cancel: CancellationToken::new(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(*received.borrow(), 1.);
+        tell(&canvas, &tiles, &listeners).unwrap();
+        assert_eq!(lock(&one).len(), 1);
+        assert_eq!(lock(&all).len(), 4);
+        drop(early);
+        assert!(!live.cancel.is_cancelled());
+        drop(late);
+        assert!(live.cancel.is_cancelled());
+        // A worker holding the old snapshot must not deliver after a drop.
+        tell(&canvas, &tiles, &listeners).unwrap();
+        assert_eq!(lock(&all).len(), 4);
+    }
 }

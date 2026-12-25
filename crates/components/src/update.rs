@@ -10,11 +10,12 @@ use crate::{
     fetch::Fetcher,
     packages::files_below,
     signed::{PublicKey, SecretKey},
-    unpack::{digest_file, runnable, safe},
+    unpack::{digest_file, directory, document, regular, runnable, safe},
 };
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashSet,
     fs,
     io::ErrorKind as Io,
     path::{Path, PathBuf},
@@ -37,6 +38,7 @@ const MAX_MANIFEST: usize = 8 << 20;
 /// Lives in the application's own folder: renames only work on one disk.
 const FOLDER: &str = ".update";
 const STATE: &str = "state.json";
+const MAX_STATE: usize = 32 << 20;
 /// Starts a new version gets to prove itself.
 const TRIES: u32 = 3;
 
@@ -80,18 +82,30 @@ impl UpdateManifest {
             "an update without files"
         );
         let names = manifest.files.iter().map(|f| &f.path);
+        let mut seen = HashSet::new();
         for name in names.chain(&manifest.remove) {
-            let path = safe(name)?;
-            ensure!(
-                !path.starts_with(FOLDER),
-                Integrity,
-                "{name} is not part of the application"
-            );
+            application_path(name)?;
+            #[cfg(windows)]
+            let name = name.to_lowercase();
+            ensure!(seen.insert(name), Integrity, "a file is listed twice");
         }
         Ok(manifest)
     }
 }
 
+fn application_path(name: &str) -> Result<PathBuf> {
+    let path = safe(name)?;
+    ensure!(
+        !name.ends_with('/')
+            && !name
+                .split('/')
+                .next()
+                .is_some_and(|p| p.eq_ignore_ascii_case(FOLDER)),
+        Integrity,
+        "{name} is not part of the application"
+    );
+    Ok(path)
+}
 /// The application on this computer.
 #[derive(Clone, Debug)]
 pub struct Installation {
@@ -130,6 +144,12 @@ struct State {
     step: Step,
     /// Files to exchange, in order.
     files: Vec<Exchange>,
+    /// Alternate backup folders so a failed update cannot destroy the last rollback.
+    #[serde(default)]
+    alternate: bool,
+    /// Only present while the next swap is in progress.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    before: Option<Box<State>>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Step {
@@ -138,12 +158,16 @@ enum Step {
     /// Done, but the new version has not said that it works.
     Trying(u32),
     Confirmed,
+    RollingBack,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Exchange {
     path: String,
     /// The old version had this file.
     old: bool,
+    /// Older installations recorded only whether there was a file.
+    #[serde(default)]
+    digest: Option<ContentHash>,
 }
 
 impl Installation {
@@ -182,18 +206,26 @@ impl Installation {
         }
         let (folder, inner) = (self.folder.clone(), ctl.clone());
         exec.disk(ctl, move || {
-            let skipped = fs::read_to_string(folder.join(FOLDER).join("skip")).unwrap_or_default();
-            if skipped.trim() == manifest.version.to_string() {
+            let skipped =
+                document(&folder.join(FOLDER).join("skip"), MAX_MANIFEST).unwrap_or_default();
+            if skipped.trim_ascii() == manifest.version.to_string().as_bytes() {
                 return Ok(None);
             }
             let mut changed = Vec::new();
+            let mut seen = HashSet::new();
+            let mut size = 0u64;
             for file in &manifest.files {
-                if !same(&folder.join(safe(&file.path)?), file, &inner)? {
+                if !same(&folder, &safe(&file.path)?, file, &inner)? {
+                    if seen.insert(file.sha256) {
+                        size = size
+                            .checked_add(file.size)
+                            .or_kind(ErrorKind::Corrupt, "update too large")?;
+                    }
                     changed.push(file.clone());
                 }
             }
             Ok(Some(Available {
-                size: changed.iter().map(|f| f.size).sum(),
+                size,
                 changed,
                 manifest,
                 raw,
@@ -218,6 +250,8 @@ impl Installation {
         let store = root.join("files");
         let create = store.clone();
         exec.disk(ctl, move || {
+            directory(create.parent().unwrap())?;
+            directory(&create)?;
             fs::create_dir_all(create).map_err(|e| {
                 Error::from(e)
                     .key("error-update-folder")
@@ -226,7 +260,11 @@ impl Installation {
         })
         .await?;
         let mut before = 0;
+        let mut seen = HashSet::new();
         for file in &update.changed {
+            if !seen.insert(file.sha256) {
+                continue;
+            }
             let url = format!("{}/{}", update.feed, file.sha256);
             fetcher
                 .file(exec, &url, file.sha256, file.size, &store, ctl, |bytes| {
@@ -246,13 +284,9 @@ impl Installation {
     }
 }
 
-fn same(path: &Path, file: &UpdateFile, ctl: &Ctl) -> Result<bool> {
-    match path.metadata() {
-        Ok(meta) if meta.is_file() && meta.len() == file.size => {
-            Ok(digest_file(path, ctl)?.0 == file.sha256)
-        }
-        _ => Ok(false),
-    }
+fn same(root: &Path, path: &Path, file: &UpdateFile, ctl: &Ctl) -> Result<bool> {
+    Ok(regular(root, path)?.is_some_and(|m| m.len() == file.size)
+        && digest_file(&root.join(path), ctl)? == (file.sha256, file.size))
 }
 fn write(path: &Path, bytes: &[u8]) -> Result<()> {
     let folder = path
@@ -279,6 +313,31 @@ fn clear(folder: &Path) -> Result<()> {
     }
 }
 
+/// On Unix, keep a link to the old executable and replace its name atomically.
+/// A stop between two renames must not leave the reader without a way to start.
+fn replace(current: &Path, backup: &Path, had: bool, source: Option<&Path>) -> Result<()> {
+    #[cfg(unix)]
+    if had && let Some(source) = source {
+        let parent = backup.parent().unwrap();
+        fs::create_dir_all(parent)?;
+        if fs::hard_link(current, backup).is_err() {
+            // Portable copies can live on a filesystem without hard links.
+            let temp = tempfile::NamedTempFile::new_in(parent)?;
+            fs::copy(current, temp.path())?;
+            temp.as_file().sync_all()?;
+            temp.persist_noclobber(backup).map_err(|e| e.error)?;
+        }
+        fs::rename(source, current)?;
+        return Ok(());
+    }
+    if had {
+        shift(current, backup)?;
+    }
+    if let Some(source) = source {
+        shift(source, current)?;
+    }
+    Ok(())
+}
 struct Swap {
     folder: PathBuf,
     root: PathBuf,
@@ -291,25 +350,71 @@ impl Swap {
         }
     }
     fn state(&self) -> Option<State> {
-        serde_json::from_slice(&fs::read(self.root.join(STATE)).ok()?).ok()
+        serde_json::from_slice(&document(&self.root.join(STATE), MAX_STATE).ok()?).ok()
     }
     fn save(&self, state: &State) -> Result<()> {
-        write(&self.root.join(STATE), &serde_json::to_vec_pretty(state)?)
+        let raw = serde_json::to_vec_pretty(state)?;
+        ensure!(raw.len() <= MAX_STATE, Corrupt, "update receipt too large");
+        write(&self.root.join(STATE), &raw)
+    }
+    fn backup(&self, state: &State) -> PathBuf {
+        self.root.join(if state.alternate {
+            "alternate"
+        } else {
+            "previous"
+        })
+    }
+    /// Check the entire receipt before moving anything. A missing backup is only
+    /// normal in an interrupted transaction, where the old file is still in place.
+    fn inspect(&self, state: &State) -> Result<()> {
+        let backup = self.backup(state);
+        directory(&backup)?;
+        let interrupted = matches!(state.step, Step::Swapping | Step::RollingBack);
+        let ctl = Ctl::new(Priority::Visible);
+        for file in &state.files {
+            let path = application_path(&file.path)?;
+            let current = regular(&self.folder, &path)?.is_some();
+            if file.old {
+                let saved = regular(&backup, &path)?.is_some();
+                ensure!(
+                    saved || (interrupted && current),
+                    Integrity,
+                    "no backup of {}",
+                    file.path
+                );
+                if let Some(digest) = file.digest {
+                    let root = if saved { &backup } else { &self.folder };
+                    ensure!(
+                        digest_file(&root.join(&path), &ctl)?.0 == digest,
+                        Integrity,
+                        "damaged backup of {}",
+                        file.path
+                    );
+                }
+            }
+        }
+        Ok(())
     }
     /// Put the old files back. Works from any point an exchange stopped at, and can be
     /// repeated if it is interrupted itself.
     fn undo(&self, state: &State) -> Result<()> {
         let undone = self.root.join("undone");
         clear(&undone)?;
+        let backup = self.backup(state);
         for file in state.files.iter().rev() {
-            let path = safe(&file.path)?;
+            let path = application_path(&file.path)?;
             let current = self.folder.join(&path);
-            let old = self.root.join("previous").join(&path);
+            let old = backup.join(&path);
             // An old file that never moved is still in place, and must stay there.
-            if file.old && !old.exists() {
+            if file.old && !old.try_exists()? {
                 continue;
             }
-            if current.exists() {
+            if current.try_exists()? {
+                #[cfg(unix)]
+                if file.old {
+                    fs::rename(&old, &current)?;
+                    continue;
+                }
                 shift(&current, &undone.join(&path))?;
             }
             if file.old {
@@ -318,9 +423,25 @@ impl Swap {
         }
         Ok(())
     }
-    /// Return to the old version and do not offer the new one again.
-    fn go_back(&self, state: &State) -> Result<Applied> {
+    fn abort(&self, state: &State) -> Result<()> {
         self.undo(state)?;
+        self.forget_pending();
+        if let Some(before) = &state.before {
+            self.save(before)?;
+        } else {
+            fs::remove_file(self.root.join(STATE))?;
+        }
+        Ok(())
+    }
+    /// Return to the old version and do not offer the new one again.
+    fn go_back(&self, state: &mut State) -> Result<Applied> {
+        self.inspect(state)?;
+        if state.step != Step::RollingBack {
+            state.step = Step::RollingBack;
+            self.save(state)?;
+        }
+        self.undo(state)?;
+        self.forget_pending();
         write(&self.root.join("skip"), state.to.as_bytes())?;
         fs::remove_file(self.root.join(STATE))?;
         Ok(Applied {
@@ -345,18 +466,28 @@ pub fn swap_pending(
     key: Option<&PublicKey>,
 ) -> Result<Option<Applied>> {
     let swap = Swap::new(&installation.folder);
-    if !swap.root.is_dir() {
+    if !directory(&swap.root)? {
         return Ok(None);
     }
-    if let Some(mut state) = swap.state() {
+    let mut previous = swap.state();
+    if let Some(state) = &mut previous {
         match state.step {
             Step::Swapping => {
                 tracing::warn!(to = state.to, "an update was interrupted, going back");
-                swap.undo(&state)?;
-                fs::remove_file(swap.root.join(STATE))?;
+                swap.inspect(state)?;
+                swap.abort(state)?;
+                // The executable may already have changed when the swap stopped.
+                return Ok(
+                    (installation.version.to_string() != state.from).then(|| Applied {
+                        from: state.to.clone(),
+                        to: state.from.clone(),
+                        gave_up: true,
+                    }),
+                );
             }
-            Step::Trying(n) if n + 1 >= TRIES => {
-                let back = swap.go_back(&state)?;
+            Step::RollingBack => return swap.go_back(state).map(Some),
+            Step::Trying(n) if n >= TRIES - 1 => {
+                let back = swap.go_back(state)?;
                 return Ok(Some(Applied {
                     gave_up: true,
                     ..back
@@ -364,15 +495,16 @@ pub fn swap_pending(
             }
             Step::Trying(n) => {
                 state.step = Step::Trying(n + 1);
-                swap.save(&state)?;
+                swap.save(state)?;
             }
             Step::Confirmed => {}
         }
     }
-    let Ok(raw) = fs::read(swap.root.join(MANIFEST)) else {
-        return Ok(None);
+    let outcome = match document(&swap.root.join(MANIFEST), MAX_MANIFEST) {
+        Ok(raw) => exchange(&swap, installation, key, &raw, previous),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => Err(e),
     };
-    let outcome = exchange(&swap, installation, key, &raw);
     if outcome.is_err() {
         // A broken download must not fail again at every start.
         swap.forget_pending();
@@ -385,90 +517,134 @@ fn exchange(
     installation: &Installation,
     key: Option<&PublicKey>,
     raw: &[u8],
+    previous: Option<State>,
 ) -> Result<Option<Applied>> {
     // The folder may be writable by others, so nothing in it is trusted blindly.
-    let signature = fs::read_to_string(swap.root.join(format!("{MANIFEST}.sig")))?;
+    let signature = document(&swap.root.join(format!("{MANIFEST}.sig")), 1024)?;
     key.or_kind(ErrorKind::Integrity, "no key to check updates with")?
-        .verify(raw, &signature)?;
+        .verify(raw, &String::from_utf8_lossy(&signature))?;
     let manifest = UpdateManifest::parse(raw)?;
     if manifest.version <= installation.version {
         swap.forget_pending();
         return Ok(None);
     }
     let ctl = Ctl::new(Priority::Visible);
+    let store = swap.root.join("files");
+    directory(&store)?;
     let mut files = Vec::new();
+    let mut record = |name: &str, file: Option<&UpdateFile>| -> Result<()> {
+        let path = safe(name)?;
+        let current = swap.folder.join(&path);
+        let original = regular(&swap.folder, &path)?;
+        let old = original.is_some();
+        let digest = if old {
+            Some(digest_file(&current, &ctl)?.0)
+        } else {
+            None
+        };
+        let source = match file {
+            Some(file)
+                if digest == Some(file.sha256)
+                    && original.is_some_and(|m| m.len() == file.size) =>
+            {
+                if !cfg!(unix) || is_program(&current)? == file.program {
+                    return Ok(());
+                }
+                // A mode-only change needs a separate inode but no download.
+                Some(current)
+            }
+            Some(file) => {
+                let staged = PathBuf::from(file.sha256.to_string());
+                ensure!(
+                    same(&store, &staged, file, &ctl)?,
+                    Integrity,
+                    "{} was not downloaded completely",
+                    name
+                );
+                Some(store.join(staged))
+            }
+            None if !old => return Ok(()),
+            None => None,
+        };
+        let program = file.is_some_and(|f| f.program);
+        files.push((
+            (path, source, program),
+            Exchange {
+                path: name.to_owned(),
+                old,
+                digest,
+            },
+        ));
+        Ok(())
+    };
     for file in &manifest.files {
-        let path = safe(&file.path)?;
-        if same(&swap.folder.join(&path), file, &ctl)? {
-            continue;
-        }
-        let staged = swap.root.join("files").join(file.sha256.to_string());
-        ensure!(
-            same(&staged, file, &ctl)?,
-            Integrity,
-            "{} was not downloaded completely",
-            file.path
-        );
-        if file.program {
-            runnable(&staged)?;
-        }
-        files.push((path, Some(staged), file.path.clone()));
+        record(&file.path, Some(file))?;
     }
     for name in &manifest.remove {
-        let path = safe(name)?;
-        if swap.folder.join(&path).is_file() {
-            files.push((path, None, name.clone()));
-        }
+        record(name, None)?;
     }
     // Programs last: as long as they are untouched, the old version still starts.
-    let program = |name: &str| {
-        let listed = manifest.files.iter().any(|f| f.program && f.path == name);
-        listed || name.to_ascii_lowercase().ends_with(".exe")
-    };
-    files.sort_by_key(|(_, _, name)| program(name));
-    clear(&swap.root.join("previous"))?;
+    files.sort_by_key(|((_, _, program), entry)| {
+        *program
+            || entry
+                .path
+                .rsplit_once('.')
+                .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("exe"))
+    });
+    let (moves, files): (Vec<_>, Vec<_>) = files.into_iter().unzip();
     let mut state = State {
         from: installation.version.to_string(),
         to: manifest.version.to_string(),
         step: Step::Swapping,
-        files: files
-            .iter()
-            .map(|(path, _, name)| Exchange {
-                path: name.clone(),
-                old: swap.folder.join(path).exists(),
-            })
-            .collect(),
+        files,
+        alternate: previous.as_ref().is_some_and(|s| !s.alternate),
+        before: previous.map(Box::new),
     };
+    let backup = swap.backup(&state);
+    clear(&backup)?;
     swap.save(&state)?;
     let work = || -> Result<()> {
-        for (i, (path, staged, _)) in files.iter().enumerate() {
+        for (i, (path, staged, program)) in moves.iter().enumerate() {
             let current = swap.folder.join(path);
-            // Equal files are downloaded once: all but the last one get a copy. Made
-            // before the old file moves, to keep the gap without a file short.
-            let source = match staged {
-                Some(s) if files[i + 1..].iter().any(|(_, o, _)| o.as_ref() == Some(s)) => {
-                    let copy = swap.root.join("copy");
+            // Equal bytes may have different permissions. Set them on each final
+            // source, not on the shared download before making the copies.
+            let copy;
+            let source = if let Some(s) = staged {
+                let source = if s == &current
+                    || moves[i + 1..].iter().any(|(_, o, _)| o.as_ref() == Some(s))
+                {
+                    copy = tempfile::NamedTempFile::new_in(&swap.root)?.into_temp_path();
                     fs::copy(s, &copy)?;
-                    Some(copy)
+                    copy.as_ref()
+                } else {
+                    s.as_path()
+                };
+                if *program {
+                    runnable(source)?;
                 }
-                other => other.clone(),
+                #[cfg(unix)]
+                if !program && is_program(source)? {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(source, fs::Permissions::from_mode(0o644))?;
+                }
+                Some(source)
+            } else {
+                None
             };
-            if current.exists() {
-                shift(&current, &swap.root.join("previous").join(path))?;
-            }
-            if let Some(source) = source {
-                shift(&source, &current)?;
-            }
+            replace(&current, &backup.join(path), state.files[i].old, source)?;
         }
         Ok(())
     };
-    if let Err(e) = work() {
-        swap.undo(&state)?;
-        fs::remove_file(swap.root.join(STATE))?;
+    let before = state.before.take();
+    state.step = Step::Trying(0);
+    if let Err(e) = work().and_then(|_| swap.save(&state)) {
+        state.before = before;
+        swap.abort(&state)?;
         return Err(e.key("error-update-swap"));
     }
-    state.step = Step::Trying(0);
-    swap.save(&state)?;
+    if let Some(before) = before {
+        let _ = clear(&swap.backup(&before));
+    }
     swap.forget_pending();
     Ok(Some(Applied {
         from: state.from,
@@ -480,7 +656,8 @@ fn exchange(
 /// The new version works: call once the window is up. The previous one is kept.
 pub fn confirm(folder: &Path) -> Result<()> {
     let swap = Swap::new(folder);
-    if let Some(mut state) = swap.state()
+    if directory(&swap.root)?
+        && let Some(mut state) = swap.state()
         && matches!(state.step, Step::Trying(_))
     {
         state.step = Step::Confirmed;
@@ -492,12 +669,13 @@ pub fn confirm(folder: &Path) -> Result<()> {
 /// to start again afterwards.
 pub fn rollback(folder: &Path) -> Result<Applied> {
     let swap = Swap::new(folder);
-    let state = swap
+    directory(&swap.root)?;
+    let mut state = swap
         .state()
-        .filter(|s| s.step != Step::Swapping && swap.root.join("previous").is_dir())
+        .filter(|s| s.step != Step::Swapping)
         .or_kind(ErrorKind::NotFound, "there is no previous version")
         .map_err(|e| e.key("error-no-previous-version"))?;
-    swap.go_back(&state)
+    swap.go_back(&mut state)
 }
 
 fn is_program(path: &Path) -> Result<bool> {

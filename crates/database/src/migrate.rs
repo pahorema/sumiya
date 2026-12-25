@@ -4,7 +4,7 @@ use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use std::path::{Path, PathBuf};
 use sumiya_core::{Result, Settings, digest, ensure, text};
 
-pub const LATEST: u32 = 8;
+pub const LATEST: u32 = 9;
 const STEPS: [&str; LATEST as usize] = [
     include_str!("../migrations/001.sql"),
     include_str!("../migrations/002.sql"),
@@ -14,10 +14,17 @@ const STEPS: [&str; LATEST as usize] = [
     include_str!("../migrations/006.sql"),
     include_str!("../migrations/007.sql"),
     include_str!("../migrations/008.sql"),
+    include_str!("../migrations/009.sql"),
 ];
 
-fn version(db: &Connection) -> Result<u32> {
-    Ok(db.pragma_query_value(None, "user_version", |r| r.get(0))?)
+pub(super) fn version(db: &Connection) -> Result<u32> {
+    let found = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    ensure!(
+        found <= LATEST,
+        Unsupported,
+        "the profile was written by a newer version (schema {found}, this one knows {LATEST})"
+    );
+    Ok(found)
 }
 
 /// Where the copy made before leaving schema `from` goes.
@@ -28,24 +35,25 @@ pub fn snapshot_before_upgrade(database: &Path, from: u32) -> PathBuf {
 }
 
 pub(crate) fn upgrade(db: &mut Connection, path: &Path) -> Result<()> {
-    let found = version(db)?;
-    ensure!(
-        found <= LATEST,
-        Unsupported,
-        "the profile was written by a newer version (schema {found}, this one knows {LATEST})"
-    );
-    if found == LATEST {
-        return Ok(());
-    }
-    if found > 0 {
-        let copy = snapshot_before_upgrade(path, found);
-        if !copy.exists() {
-            maintenance::copy(db, &copy)?;
-        }
-    }
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // Another instance may have upgraded the file while we waited for the lock.
     let current = version(&tx)?;
+    if current == LATEST {
+        return Ok(());
+    }
+    if current > 0 {
+        // A failed attempt can leave a snapshot of a now older state. Keep both.
+        let mut copy = snapshot_before_upgrade(path, current);
+        let mut attempt = 0;
+        while copy.try_exists()? {
+            attempt += 1;
+            copy =
+                snapshot_before_upgrade(path, current).with_extension(format!("{attempt}.sqlite"));
+        }
+        // Keep the write lock from snapshot through commit. SQLite's backup API
+        // needs a separate reader while this connection holds a write transaction.
+        maintenance::copy(&crate::reopen(path)?, &copy)?;
+    }
     for step in current..LATEST {
         tx.execute_batch(STEPS[step as usize])?;
         if step + 1 == 7 {
@@ -53,7 +61,7 @@ pub(crate) fn upgrade(db: &mut Connection, path: &Path) -> Result<()> {
         }
     }
     tx.commit()?;
-    tracing::info!(from = found, to = LATEST, "database upgraded");
+    tracing::info!(from = current, to = LATEST, "database upgraded");
     Ok(())
 }
 
@@ -126,9 +134,10 @@ fn fill_columns(tx: &Transaction<'_>) -> Result<()> {
                 id
             ])?;
     }
-    if let Some(raw) = settings::get::<serde_json::Value>(tx, "settings")? {
-        let mut next = Settings::from_saved(&raw);
-        keep_reader_keys(tx, &mut next)?;
+    let raw = settings::get::<serde_json::Value>(tx, "settings")?;
+    let mut next = raw.as_ref().map(Settings::from_saved).unwrap_or_default();
+    keep_reader_keys(tx, &mut next)?;
+    if raw.is_some() || !next.shortcuts.0.is_empty() {
         settings::set(tx, "settings", &next)?;
     }
     // The upgrade itself is not a change made by the reader.
@@ -296,6 +305,48 @@ mod tests {
     }
 
     #[test]
+    fn local_paths_keep_the_last_spelling_and_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reader.sqlite");
+        let old = crate::connect(&path).unwrap();
+        for step in &STEPS[..8] {
+            old.execute_batch(step).unwrap();
+        }
+        old.execute_batch(
+            r"INSERT INTO library_root(id,path,enabled,scanned) VALUES(7,'/Books',0,123);
+              INSERT INTO manga(id,package,source,url,title) VALUES(1,'local',0,'/Books/a.cbz','a');
+              INSERT INTO chapter(id,manga,url,position,progress) VALUES(10,1,'/Books/a.cbz',0,5);
+              INSERT INTO local_file VALUES('/Books/A.cbz',10,7,30,40,'read',1);
+              INSERT INTO archive_index VALUES('/Books/A.cbz',30,40,1,'{}',1),('D:\Books\A.cbz',30,40,1,'{}',1);",
+        )
+        .unwrap();
+        drop(old);
+        let db = Database::open(&path).unwrap();
+        db.write(|tx| {
+            let progress: i64 = tx.query_row(
+                "SELECT c.progress FROM local_file f JOIN chapter c ON c.id=f.chapter JOIN library_root r ON r.id=f.root
+                 WHERE f.path='/Books/a.cbz' AND c.id=10 AND f.size=30 AND f.modified=40 AND f.fingerprint='read'
+                 AND f.missing AND r.id=7 AND NOT r.enabled AND r.scanned=123",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(progress, 5);
+            tx.execute_batch(
+                r"INSERT INTO library_root(path) VALUES('/books'),('D:\Books');
+                  INSERT INTO chapter(id,manga,url,position) VALUES(11,1,'/Books/A.cbz',1),(12,1,'D:\Books\A.cbz',2);
+                  INSERT INTO local_file VALUES('/Books/A.cbz',11,7,30,40,'copy',0),('D:\Books\A.cbz',12,NULL,30,40,'win',0);",
+            )?;
+            assert_eq!(tx.execute(r"INSERT OR IGNORE INTO library_root(path) VALUES('d:\books')", [])?, 0);
+            assert_eq!(tx.execute(r"INSERT OR IGNORE INTO local_file VALUES('d:\books\a.cbz',12,NULL,30,40,'win',0)", [])?, 0);
+            let cached: String = tx.query_row("SELECT path FROM archive_index", [], |r| r.get(0))?;
+            assert_eq!(cached, r"d:\books\a.cbz");
+            Ok(())
+        })
+        .unwrap();
+        assert!(db.check().unwrap().ok);
+    }
+
+    #[test]
     fn every_older_schema_upgrades() {
         for from in 0..LATEST as usize {
             let dir = tempfile::tempdir().unwrap();
@@ -311,6 +362,48 @@ mod tests {
     }
 
     #[test]
+    fn a_retry_snapshots_the_current_profile_without_replacing_the_previous_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reader.sqlite");
+        old_profile(&path);
+        let previous = snapshot_before_upgrade(&path, 6);
+        let backups = dir.path().join("backups");
+        std::fs::create_dir(&backups).unwrap();
+        std::fs::copy(&path, &previous).unwrap();
+        Connection::open(&path)
+            .unwrap()
+            .execute("INSERT INTO category(name) VALUES('Recently added')", [])
+            .unwrap();
+        Database::open(&path).unwrap();
+        let fresh = backups
+            .read_dir()
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|p| p != &previous)
+            .unwrap();
+        let count = |path: &Path| {
+            let db = Connection::open(path).unwrap();
+            assert_eq!(version(&db).unwrap(), 6);
+            db.query_row("SELECT count(*) FROM category", [], |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+        assert_eq!((count(&previous), count(&fresh)), (1, 2));
+    }
+
+    #[test]
+    fn reader_keys_survive_without_global_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reader.sqlite");
+        old_profile(&path);
+        Connection::open(&path)
+            .unwrap()
+            .execute("DELETE FROM setting WHERE key='settings'", [])
+            .unwrap();
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.settings().unwrap().shortcuts.0["page-next"], ["n"]);
+    }
+
+    #[test]
     fn a_newer_profile_is_left_alone() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("reader.sqlite");
@@ -319,6 +412,11 @@ mod tests {
         drop(db);
         let e = Database::open(&path).err().unwrap();
         assert_eq!(e.kind(), sumiya_core::ErrorKind::Unsupported);
+        let mode: String = Connection::open(&path)
+            .unwrap()
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, "delete");
     }
 
     #[test]

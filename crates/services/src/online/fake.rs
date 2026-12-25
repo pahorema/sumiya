@@ -1,7 +1,7 @@
 //! Sources that do not exist. They answer after a moment, slowly, or not at all, always
 //! the same way, so that the screens can be tried and drawn without a network. Compiled
 //! only with the feature `fake-sources`, in use only when `MANGA_FAKE` is set.
-use super::install::Step;
+use super::install::{Intent, Step};
 use crate::App;
 use std::{
     collections::HashMap,
@@ -408,11 +408,12 @@ impl Fake {
         })
     }
     /// Every phase of an installation, and the rows it would leave.
-    pub async fn install(
+    pub(super) async fn install(
         &self,
         db: &Database,
         repo: RepoId,
         package: &PackageName,
+        intent: Intent,
         tell: &Step,
         ctl: &Ctl,
     ) -> Result<()> {
@@ -433,6 +434,18 @@ impl Fake {
             return Err(Error::new(ErrorKind::Load, "made up"));
         }
         db.write(|tx| {
+            ctl.check()?;
+            if matches!(intent, Intent::Update) {
+                let pending: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM install i JOIN catalog_entry c ON i.repo=c.repo AND i.package=c.package
+                     WHERE i.repo=? AND i.package=? AND NOT i.pinned AND i.version<c.version)",
+                    params![repo.0, package.as_str()],
+                    |r| r.get(0),
+                )?;
+                if !pending {
+                    return Err(Error::new(ErrorKind::Conflict, "no pending update"));
+                }
+            }
             tx.execute(
                 "INSERT INTO install(package,repo,version,hash,classes,sources,name,version_name,lib,warning,installed)
                  SELECT package,repo,version,?3||version,'X','[]',name,version_name,lib,warning,unixepoch() FROM catalog_entry

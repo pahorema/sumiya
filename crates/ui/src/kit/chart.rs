@@ -622,7 +622,6 @@ pub struct Part {
 }
 /// Names with a bar each, compared with the longest. The first is the one to look at.
 pub fn parts(key: &str, title: String, list: Vec<Part>) -> El {
-    let c = p();
     let most = list
         .iter()
         .map(|x| x.amount)
@@ -633,68 +632,74 @@ pub fn parts(key: &str, title: String, list: Vec<Part>) -> El {
         .label(title)
         .w_full()
         .gap(dense(12., 9., 6.));
-    for (i, part) in list.into_iter().enumerate() {
-        let share = (part.amount / most) as f32;
-        let mut words = row().w_full().gap(8.).items_baseline().child(
-            label(part.name.clone(), body(13., 560.), c.ink)
-                .truncate()
-                .shrink()
-                .help_when_truncated(part.name.clone()),
-        );
-        if !part.detail.is_empty() {
-            words = words.child(
-                label(part.detail.clone(), body(12., 450.), c.ink3)
-                    .truncate()
-                    .shrink(),
-            );
-        }
-        words = words
-            .child(el().grow(1.).min_w(4.))
-            .child(label(part.value.clone(), figures(14., 550.), c.ink2).nowrap());
-        let bar = el()
-            .w_full()
-            .h(4.)
-            .radius(2.)
-            .fill(c.raised)
-            .a11y_hidden()
-            .child(
-                el().h(4.)
-                    .w_frac(share.clamp(0.004, 1.))
-                    .radius(2.)
-                    .fill(if i == 0 { c.accent } else { c.ink3 })
-                    .border(if i == 0 && !c.dark { 0.5 } else { 0. }, c.accent_ink),
-            );
-        let mut line = row()
-            .key(part.key.clone())
-            .w_full()
-            .gap(11.)
-            .center_y()
-            .role("listitem")
-            .label(if part.detail.is_empty() {
-                format!("{}, {}", part.name, part.value)
-            } else {
-                format!("{}, {}, {}", part.name, part.detail, part.value)
-            });
-        line = line.children(part.lead).child(
-            col()
-                .grow(1.)
-                .shrink()
-                .min_w(0.)
-                .gap(5.)
-                .child(words)
-                .child(bar),
-        );
-        if let Some(press) = part.press {
-            line = line
-                .role("link")
-                .focusable(true)
-                .radius(3.)
-                .cursor(Cursor::Pointer)
-                .on_press(move |ui: &mut crate::Ui, tx: &mut Tx| press(ui, tx));
-        }
-        face = face.child(line);
+    for (i, entry) in list.into_iter().enumerate() {
+        face = face.child(part(entry, most, i == 0));
     }
     face
+}
+
+/// One row, also used to build only the visible rows of a long chart.
+pub fn part(part: Part, most: f64, first: bool) -> El {
+    let c = p();
+    let share = (part.amount / most.max(f64::MIN_POSITIVE)) as f32;
+    let mut words = row().w_full().gap(8.).items_baseline().child(
+        label(part.name.clone(), body(13., 560.), c.ink)
+            .truncate()
+            .shrink()
+            .help_when_truncated(part.name.clone()),
+    );
+    if !part.detail.is_empty() {
+        words = words.child(
+            label(part.detail.clone(), body(12., 450.), c.ink3)
+                .truncate()
+                .shrink(),
+        );
+    }
+    words = words
+        .child(el().grow(1.).min_w(4.))
+        .child(label(part.value.clone(), figures(14., 550.), c.ink2).nowrap());
+    let bar = el()
+        .w_full()
+        .h(4.)
+        .radius(2.)
+        .fill(c.raised)
+        .a11y_hidden()
+        .child(
+            el().h(4.)
+                .w_frac(share.clamp(0.004, 1.))
+                .radius(2.)
+                .fill(if first { c.accent } else { c.ink3 })
+                .border(if first && !c.dark { 0.5 } else { 0. }, c.accent_ink),
+        );
+    let mut line = row()
+        .key(part.key.clone())
+        .w_full()
+        .gap(11.)
+        .center_y()
+        .role("listitem")
+        .label(if part.detail.is_empty() {
+            format!("{}, {}", part.name, part.value)
+        } else {
+            format!("{}, {}, {}", part.name, part.detail, part.value)
+        });
+    line = line.children(part.lead).child(
+        col()
+            .grow(1.)
+            .shrink()
+            .min_w(0.)
+            .gap(5.)
+            .child(words)
+            .child(bar),
+    );
+    if let Some(press) = part.press {
+        line = line
+            .role("link")
+            .focusable(true)
+            .radius(3.)
+            .cursor(Cursor::Pointer)
+            .on_press(move |ui: &mut crate::Ui, tx: &mut Tx| press(ui, tx));
+    }
+    line
 }
 
 /// A whole cut in pieces, each named under it.

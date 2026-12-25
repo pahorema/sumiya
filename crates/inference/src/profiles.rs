@@ -3,8 +3,8 @@ use std::{
     collections::HashMap,
     sync::{Mutex, MutexGuard, PoisonError},
 };
-use sumiya_core::{Error, Provider, Result, Timestamp};
-use sumiya_database::{Database, params};
+use sumiya_core::{Context, Ctl, Error, ErrorKind, Provider, Result, Timestamp};
+use sumiya_database::{Database, Transaction, params};
 
 /// One measured combination.
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
@@ -25,7 +25,43 @@ pub struct GpuProfile {
     pub measured: Timestamp,
 }
 
+impl GpuProfile {
+    /// A busy card, a cancelled job or a missing component says nothing about the
+    /// next attempt. This applies to calibration as well as ordinary pages.
+    pub(crate) fn failure(
+        device: &str,
+        provider: Provider,
+        model: &str,
+        error: &Error,
+    ) -> Option<Self> {
+        if error.is_cancelled()
+            || error.kind().is_transient()
+            || crate::sessions::is_memory(error)
+            || matches!(error.kind(), ErrorKind::Component | ErrorKind::NotFound)
+        {
+            return None;
+        }
+        Some(Self {
+            device: device.to_owned(),
+            provider,
+            model: model.to_owned(),
+            tile: 0,
+            open_ms: 0.,
+            tile_ms: 0.,
+            error: Some(error.report().chars().take(600).collect()),
+            measured: Timestamp::now(),
+        })
+    }
+}
+
 type Key = (Provider, String, u32);
+
+fn indexed(rows: Vec<GpuProfile>) -> HashMap<Key, GpuProfile> {
+    rows.into_iter()
+        .filter(|p| p.provider != Provider::Auto)
+        .map(|p| ((p.provider, p.model.clone(), p.tile), p))
+        .collect()
+}
 
 pub(crate) struct Profiles {
     db: Database,
@@ -66,13 +102,18 @@ impl Profiles {
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
         })?;
-        let map = rows
-            .into_iter()
-            .filter(|p| p.provider != Provider::Auto)
-            .map(|p| ((p.provider, p.model.clone(), p.tile), p))
-            .collect();
-        *self.lock() = Some((device.to_owned(), map));
+        // Another worker may already have loaded this card and learned something.
+        let mut known = self.lock();
+        if known.as_ref().is_none_or(|(d, _)| d != device) {
+            *known = Some((device.to_owned(), indexed(rows)));
+        }
         Ok(())
+    }
+    pub fn device(&self) -> Result<String> {
+        self.lock()
+            .as_ref()
+            .map(|(device, _)| device.clone())
+            .or_kind(ErrorKind::Internal, "GPU profiles not loaded")
     }
     pub fn all(&self) -> Vec<GpuProfile> {
         let mut rows: Vec<GpuProfile> = self
@@ -137,16 +178,7 @@ impl Profiles {
     pub fn fail(&self, provider: Provider, model: &str, error: &Error) -> Option<GpuProfile> {
         let mut known = self.lock();
         let (device, map) = known.as_mut()?;
-        let row = GpuProfile {
-            device: device.clone(),
-            provider,
-            model: model.to_owned(),
-            tile: 0,
-            open_ms: 0.,
-            tile_ms: 0.,
-            error: Some(error.report().chars().take(600).collect()),
-            measured: Timestamp::now(),
-        };
+        let row = GpuProfile::failure(device, provider, model, error)?;
         map.insert((provider, model.to_owned(), 0), row.clone());
         Some(row)
     }
@@ -155,51 +187,84 @@ impl Profiles {
         if rows.is_empty() {
             return Ok(());
         }
+        // Disk jobs can finish in any order, even after a reset. Once we have the
+        // writer, save the current values of these keys, never an old snapshot.
         self.db.write(|tx| {
-            let mut stmt = tx.prepare_cached(
-                "INSERT INTO gpu_profile(device,provider,model,tile,open_ms,tile_ms,error,measured)
-                 VALUES(?,?,?,?,?,?,?,?)
-                 ON CONFLICT(device,provider,model,tile) DO UPDATE SET open_ms=excluded.open_ms,
-                    tile_ms=excluded.tile_ms,error=excluded.error,measured=excluded.measured",
-            )?;
-            for p in rows {
-                stmt.execute(params![
-                    p.device,
-                    p.provider.as_str(),
-                    p.model,
-                    p.tile,
-                    p.open_ms,
-                    p.tile_ms,
-                    p.error,
-                    p.measured.0
-                ])?;
-            }
-            Ok(())
+            let known = self.lock();
+            let Some((device, map)) = known.as_ref() else {
+                return Ok(());
+            };
+            let current = rows
+                .iter()
+                .filter(|p| &p.device == device)
+                .filter_map(|p| map.get(&(p.provider, p.model.clone(), p.tile)));
+            persist(tx, current)
         })
     }
-    /// Forget failures, or everything, about the current card; also drops what was
-    /// measured with drivers and libraries that are gone.
-    pub fn reset(&self, only_failures: bool) -> Result<()> {
-        let mut known = self.lock();
-        let Some((device, map)) = known.as_mut() else {
-            return Ok(());
-        };
-        self.db.write(|tx| {
-            tx.execute(
-                "DELETE FROM gpu_profile WHERE device<>?1 OR error IS NOT NULL OR ?2",
-                params![*device, !only_failures],
-            )?;
-            Ok(())
+
+    /// Publish a complete calibration in one transaction. Until it commits, pages
+    /// still use the previous measurements and cancellation leaves them intact.
+    pub fn replace(&self, device: String, rows: Vec<GpuProfile>, ctl: &Ctl) -> Result<()> {
+        let mut known = self.db.write(|tx| {
+            let known = self.lock();
+            if known.as_ref().is_none_or(|(d, _)| *d != device) {
+                return Err(Error::cancelled());
+            }
+            ctl.check()?;
+            tx.execute("DELETE FROM gpu_profile", [])?;
+            persist(tx, &rows)?;
+            ctl.check()?;
+            Ok(known)
         })?;
-        map.retain(|_, p| only_failures && p.error.is_none());
+        *known = Some((device, indexed(rows)));
         Ok(())
     }
+
+    /// Drop failures and measurements from drivers and libraries that are gone.
+    pub fn forget_failures(&self) -> Result<()> {
+        let mut known = self.db.write(|tx| {
+            let known = self.lock();
+            if let Some((device, _)) = known.as_ref() {
+                tx.execute(
+                    "DELETE FROM gpu_profile WHERE device<>? OR error IS NOT NULL",
+                    [device],
+                )?;
+            }
+            Ok(known)
+        })?;
+        if let Some((_, map)) = known.as_mut() {
+            map.retain(|_, p| p.error.is_none());
+        }
+        Ok(())
+    }
+}
+
+fn persist<'a>(tx: &Transaction<'_>, rows: impl IntoIterator<Item = &'a GpuProfile>) -> Result<()> {
+    let mut stmt = tx.prepare_cached(
+        "INSERT INTO gpu_profile(device,provider,model,tile,open_ms,tile_ms,error,measured)
+         VALUES(?,?,?,?,?,?,?,?)
+         ON CONFLICT(device,provider,model,tile) DO UPDATE SET open_ms=excluded.open_ms,
+            tile_ms=excluded.tile_ms,error=excluded.error,measured=excluded.measured",
+    )?;
+    for p in rows {
+        stmt.execute(params![
+            p.device,
+            p.provider.as_str(),
+            p.model,
+            p.tile,
+            p.open_ms,
+            p.tile_ms,
+            p.error,
+            p.measured.0
+        ])?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sumiya_core::ErrorKind;
+    use sumiya_core::Priority;
 
     #[test]
     fn failures_belong_to_one_driver() {
@@ -242,7 +307,68 @@ mod tests {
         assert!(again.failure(Provider::Cuda, "a").is_none());
         assert!(again.all().is_empty());
         again.load("card · 621.47").unwrap();
-        again.reset(true).unwrap();
+        again.forget_failures().unwrap();
         assert_eq!(again.all().len(), 1);
+    }
+
+    #[test]
+    fn cancelled_calibration_keeps_previous_measurements() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("reader.sqlite")).unwrap();
+        let profiles = Profiles::new(db.clone());
+        profiles.load("card").unwrap();
+        let old = profiles
+            .learn(Provider::Webgpu, "span", 256, None, Some(40.))
+            .unwrap();
+        profiles.store(std::slice::from_ref(&old)).unwrap();
+        let mut new = old.clone();
+        new.tile_ms = 25.;
+        let ctl = Ctl::new(Priority::Background);
+        ctl.cancel.cancel();
+        assert!(
+            profiles
+                .replace(profiles.device().unwrap(), vec![new], &ctl)
+                .unwrap_err()
+                .is_cancelled()
+        );
+        assert_eq!(profiles.all(), std::slice::from_ref(&old));
+        let reopened = Profiles::new(db);
+        reopened.load("card").unwrap();
+        assert_eq!(reopened.all(), [old]);
+    }
+
+    #[test]
+    fn delayed_saves_cannot_undo_calibration_or_restore_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("reader.sqlite")).unwrap();
+        let profiles = Profiles::new(db.clone());
+        profiles.load("card").unwrap();
+        let old = profiles
+            .learn(Provider::Rtx, "span", 512, None, Some(40.))
+            .unwrap();
+        let mut new = old.clone();
+        new.tile_ms = 25.;
+        let ctl = Ctl::new(Priority::Background);
+        profiles
+            .replace(profiles.device().unwrap(), vec![new.clone()], &ctl)
+            .unwrap();
+        let failure = profiles
+            .fail(
+                Provider::Cuda,
+                "span",
+                &Error::new(ErrorKind::Gpu, "no kernel"),
+            )
+            .unwrap();
+        profiles.forget_failures().unwrap();
+        profiles.store(&[old, failure]).unwrap();
+        let reopened = Profiles::new(db);
+        reopened.load("card").unwrap();
+        assert_eq!(reopened.all(), [new]);
+    }
+
+    #[test]
+    fn contention_does_not_disable_a_provider() {
+        let busy = Error::new(ErrorKind::Busy, "DirectML is still in use");
+        assert!(GpuProfile::failure("card", Provider::Rtx, "span", &busy).is_none());
     }
 }

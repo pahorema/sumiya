@@ -1,5 +1,8 @@
 //! EPUB made of pictures: pages in the order of the spine, contents, metadata.
-use super::{FoundEntry, TocEntry, index::PageEntry, span::Spans};
+use super::{
+    FoundEntry, MAX_HEADER_BYTES, TocEntry, charge_headers, ensure_pages, index::PageEntry,
+    span::Spans,
+};
 use crate::{
     image::is_page_name,
     info::{ComicInfo, MangaFlag, damaged, xml_text},
@@ -22,6 +25,8 @@ struct Files<'a> {
     /// Some producers disagree with themselves about upper case.
     folded: HashMap<String, &'a FoundEntry>,
     budget: u64,
+    paths_left: u64,
+    ctl: &'a Ctl,
 }
 impl<'a> Files<'a> {
     fn find(&self, name: &str) -> Option<&'a FoundEntry> {
@@ -41,7 +46,13 @@ impl<'a> Files<'a> {
             );
         }
         self.budget -= entry.size;
-        xml_text(&self.spans.read(&entry.page(), None)?)
+        xml_text(&self.spans.read(&entry.page(), None, self.ctl)?)
+    }
+    fn push_page(&mut self, pages: &mut Vec<PageEntry>, entry: &FoundEntry) -> Result<()> {
+        ensure_pages(pages.len() + 1)?;
+        charge_headers(&mut self.paths_left, entry.name.len())?;
+        pages.push(entry.page());
+        Ok(())
     }
 }
 
@@ -61,9 +72,14 @@ fn without_entities(text: &str) -> String {
     while let Some(at) = rest.find('&') {
         out.push_str(&rest[..at]);
         rest = &rest[at..];
-        let end = rest.find(';').filter(|end| {
-            (2..12).contains(end) && rest[1..*end].chars().all(char::is_alphanumeric)
-        });
+        let end = rest
+            .as_bytes()
+            .iter()
+            .take(12)
+            .position(|&b| b == b';')
+            .filter(|end| {
+                (2..12).contains(end) && rest[1..*end].chars().all(char::is_alphanumeric)
+            });
         match end {
             Some(end) if !matches!(&rest[1..end], "amp" | "lt" | "gt" | "quot" | "apos") => {
                 out.push(' ');
@@ -132,6 +148,8 @@ pub(super) fn read(entries: &[FoundEntry], spans: &Spans, ctl: &Ctl) -> Result<E
         entries: entries.iter().map(|e| (e.name.as_str(), e)).collect(),
         folded: entries.iter().map(|e| (e.name.to_lowercase(), e)).collect(),
         budget: MAX_XML_TOTAL,
+        paths_left: MAX_HEADER_BYTES,
+        ctl,
     };
     let container = files.text("META-INF/container.xml")?;
     let opf = Document::parse(&container)
@@ -150,29 +168,36 @@ pub(super) fn read(entries: &[FoundEntry], spans: &Spans, ctl: &Ctl) -> Result<E
         kind: String,
         properties: String,
     }
-    let manifest: HashMap<&str, Item> = package
+    let mut manifest = HashMap::new();
+    for node in package
         .descendants()
         .filter(|n| n.tag_name().name() == "item")
-        .filter_map(|n| {
-            let get = |name| n.attribute(name).unwrap_or_default().to_owned();
-            Some((
-                n.attribute("id")?,
-                Item {
-                    file: file(&opf, n.attribute("href")?)?,
-                    kind: get("media-type"),
-                    properties: get("properties"),
-                },
-            ))
-        })
-        .collect();
+    {
+        let Some(id) = node.attribute("id") else {
+            continue;
+        };
+        let Some(path) = node.attribute("href").and_then(|href| file(&opf, href)) else {
+            continue;
+        };
+        charge_headers(&mut files.paths_left, path.capacity())?;
+        let get = |name| node.attribute(name).unwrap_or_default().to_owned();
+        manifest.insert(
+            id,
+            Item {
+                file: path,
+                kind: get("media-type"),
+                properties: get("properties"),
+            },
+        );
+    }
     let spine = package
         .descendants()
         .find(|n| n.tag_name().name() == "spine");
 
     let mut pages: Vec<PageEntry> = Vec::new();
     // Where each document starts, and each anchor inside it.
-    let mut starts: HashMap<String, u32> = HashMap::new();
-    let mut anchors: HashMap<(String, String), u32> = HashMap::new();
+    let mut starts: HashMap<&str, u32> = HashMap::new();
+    let mut anchors: HashMap<&str, HashMap<String, u32>> = HashMap::new();
     let mut letters = 0;
     let mut broken = None;
     for item in spine
@@ -183,9 +208,11 @@ pub(super) fn read(entries: &[FoundEntry], spans: &Spans, ctl: &Ctl) -> Result<E
     {
         ctl.check()?;
         let here = pages.len() as u32;
-        starts.entry(item.file.clone()).or_insert(here);
+        starts.entry(&item.file).or_insert(here);
         if is_page_name(&item.file) {
-            pages.extend(files.find(&item.file).map(FoundEntry::page));
+            if let Some(entry) = files.find(&item.file) {
+                files.push_page(&mut pages, entry)?;
+            }
             continue;
         }
         let html = files.text(&item.file).map(|t| without_entities(&t));
@@ -208,7 +235,10 @@ pub(super) fn read(entries: &[FoundEntry], spans: &Spans, ctl: &Ctl) -> Result<E
                 letters += text.chars().filter(|c| c.is_alphanumeric()).count();
             }
             if let Some(id) = node.attribute("id") {
-                anchors.insert((item.file.clone(), id.to_owned()), pages.len() as u32);
+                anchors
+                    .entry(&item.file)
+                    .or_default()
+                    .insert(id.to_owned(), pages.len() as u32);
             }
             if !matches!(node.tag_name().name(), "img" | "image") {
                 continue;
@@ -222,14 +252,9 @@ pub(super) fn read(entries: &[FoundEntry], spans: &Spans, ctl: &Ctl) -> Result<E
             if let Some(entry) = found {
                 // The same picture twice in a row is one drawing shown by two layers.
                 if pages.last().is_none_or(|last| last.name != entry.name) {
-                    pages.push(entry.page());
+                    files.push_page(&mut pages, entry)?;
                 }
             }
-        }
-        if pages.len() > MAX_PAGES {
-            return Err(Error::new(ErrorKind::Invalid, "too many pages in an EPUB")
-                .key("error-book-too-many")
-                .arg("count", pages.len()));
         }
     }
     if pages.is_empty() && letters == 0 {
@@ -246,8 +271,9 @@ pub(super) fn read(entries: &[FoundEntry], spans: &Spans, ctl: &Ctl) -> Result<E
     let place = |document: &str, link: &str| {
         let (name, anchor) = target(document, link)?;
         let page = anchors
-            .get(&(name.clone(), anchor))
-            .or_else(|| starts.get(&name))
+            .get(name.as_str())
+            .and_then(|ids| ids.get(&anchor))
+            .or_else(|| starts.get(name.as_str()))
             .copied()
             .or_else(|| page_of(&name))?;
         ((page as usize) < pages.len()).then_some(page)
@@ -315,7 +341,7 @@ pub(super) fn read(entries: &[FoundEntry], spans: &Spans, ctl: &Ctl) -> Result<E
                 .attribute("content")?;
             manifest.get(id)
         })
-        .and_then(|i| page_of(&i.file).or_else(|| starts.get(&i.file).copied()));
+        .and_then(|i| page_of(&i.file).or_else(|| starts.get(i.file.as_str()).copied()));
     let mut info = metadata(&package);
     if let Some(direction) = spine.and_then(|s| s.attribute("page-progression-direction")) {
         info.manga = match direction {

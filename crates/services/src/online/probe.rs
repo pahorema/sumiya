@@ -30,14 +30,19 @@ impl App {
         tell: impl Fn(Step) + Send + Sync,
         ctl: &Ctl,
     ) {
-        // An answer remembered from before would prove nothing.
-        self.extensions().forget_answers(Some(source));
         let gateway = self.gateway();
         let mut first = None;
         for probe in Probe::ALL {
+            if ctl.cancel.is_cancelled() {
+                return;
+            }
             let start = Instant::now();
             let result: Result<()> = match probe {
-                Probe::Start => gateway.filters(source, ctl).await.map(drop),
+                Probe::Start => {
+                    // An answer remembered from before would prove nothing.
+                    self.extensions().forget_answers(Some(source));
+                    gateway.filters(source, ctl).await.map(drop)
+                }
                 Probe::List => {
                     gateway
                         .list(source, &Feed::Popular, 1, ctl)

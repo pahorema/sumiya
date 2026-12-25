@@ -17,10 +17,7 @@ use std::{
     fs,
     path::Path,
     process::Child,
-    sync::{
-        Arc, Mutex, OnceLock, PoisonError,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
     time::{Duration, Instant},
 };
 use sumiya_core::{Error, ErrorKind, Result};
@@ -31,21 +28,32 @@ const FRESH: Duration = Duration::from_secs(5);
 /// Few batteries tell when their charge changes by one percent.
 const LOOK: Duration = Duration::from_secs(60);
 
-/// The energy saver, as last seen by a [`Watch`]: asking for it takes a service.
-static SAVER: AtomicBool = AtomicBool::new(false);
+/// While a watch is reporting, the reader's battery display can use its readings
+/// without asking the kernel on the interface thread.
+struct Readings {
+    last: Option<(Instant, Power)>,
+    watches: usize,
+}
+
+fn readings() -> MutexGuard<'static, Readings> {
+    static READINGS: Mutex<Readings> = Mutex::new(Readings {
+        last: None,
+        watches: 0,
+    });
+    READINGS.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 pub fn power() -> Power {
-    static LAST: Mutex<Option<(Instant, Power)>> = Mutex::new(None);
-    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut now = match *last {
-        Some((at, power)) if at.elapsed() < FRESH => power,
-        _ => {
-            let power = supplies(Path::new(SUPPLIES));
-            *last = Some((Instant::now(), power));
-            power
-        }
-    };
-    now.saver = SAVER.load(Ordering::Relaxed);
+    let mut readings = readings();
+    if let Some((at, power)) = readings.last
+        && (readings.watches > 0 || at.elapsed() < FRESH)
+    {
+        return power;
+    }
+    let mut now = supplies(Path::new(SUPPLIES));
+    // The energy saver, as last seen by a watch: asking for it takes a service.
+    now.saver = readings.last.is_some_and(|(_, p)| p.saver);
+    readings.last = Some((Instant::now(), now));
     now
 }
 
@@ -53,15 +61,17 @@ pub fn power() -> Power {
 struct Supply<'a>(&'a Path);
 impl Supply<'_> {
     fn text(&self, name: &str) -> Option<String> {
-        let text = fs::read_to_string(self.0.join(name)).ok()?;
-        Some(text.trim().to_owned())
+        fs::read_to_string(self.0.join(name)).ok()
     }
-    /// Some drivers write what flows out as a negative number.
     fn number(&self, name: &str) -> Option<f64> {
-        self.text(name)?.parse::<f64>().ok().map(f64::abs)
+        self.text(name)?
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite())
     }
     fn is(&self, name: &str, value: &str) -> bool {
-        self.text(name).is_some_and(|text| text == value)
+        self.text(name).is_some_and(|text| text.trim() == value)
     }
 }
 
@@ -71,7 +81,7 @@ fn supplies(folder: &Path) -> Power {
     let (mut plugs, mut plugged) = (false, false);
     let (mut percent, mut weight, mut lone) = (0., 0., None);
     let (mut left, mut flow) = (0., 0.);
-    let (mut charging, mut discharging) = (false, false);
+    let (mut present, mut charging, mut discharging) = (false, false, false);
     for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
         let path = entry.path();
         let supply = Supply(&path);
@@ -88,25 +98,42 @@ fn supplies(folder: &Path) -> Power {
         if supply.is("present", "0") {
             continue;
         }
+        present = true;
         let status = supply.text("status").unwrap_or_default();
-        charging |= status == "Charging";
-        discharging |= status == "Discharging";
+        charging |= status.trim() == "Charging";
+        discharging |= status.trim() == "Discharging";
         // In watt-hours where possible, or else in ampere-hours.
-        let (now, full, rate) = if supply.number("energy_full").is_some() {
-            ("energy_now", "energy_full", "power_now")
+        let (now, full, rate) = if let Some(full) = supply.number("energy_full") {
+            ("energy_now", full, "power_now")
         } else {
-            ("charge_now", "charge_full", "current_now")
+            (
+                "charge_now",
+                supply.number("charge_full").unwrap_or(0.),
+                "current_now",
+            )
         };
-        let full = supply.number(full).unwrap_or(0.);
-        if let Some(capacity) = supply.number("capacity").filter(|c| *c <= 100.) {
+        let full = full.max(0.);
+        let remaining = supply.number(now).filter(|n| *n >= 0.);
+        // Not every driver publishes a percentage. A battery without a gauge
+        // still powers the laptop, even if it cannot tell us how much is left.
+        let capacity = supply
+            .number("capacity")
+            .filter(|c| (0.0..=100.0).contains(c))
+            .or_else(|| {
+                remaining
+                    .filter(|_| full > 0.)
+                    .map(|n| (100. * n / full).min(100.))
+            });
+        if let Some(capacity) = capacity {
             percent += capacity * full;
             weight += full;
             lone = Some(capacity);
         }
-        left += supply.number(now).unwrap_or(0.);
-        flow += supply.number(rate).unwrap_or(0.);
+        left += remaining.unwrap_or(0.);
+        // Some drivers write what flows out as a negative number.
+        flow += supply.number(rate).unwrap_or(0.).abs();
     }
-    let on_battery = lone.is_some() && !plugged && (discharging || plugs);
+    let on_battery = present && !plugged && (discharging || plugs && !charging);
     let hours = if on_battery && flow > 0. {
         left / flow
     } else {
@@ -180,20 +207,26 @@ impl Watch {
         };
         let mut last = None;
         let listener = Listener::new("power", Bus::System, sources, move || {
-            SAVER.store(saver(), Ordering::Relaxed);
             let mut now = supplies(Path::new(SUPPLIES));
-            now.saver = SAVER.load(Ordering::Relaxed);
+            now.saver = saver();
+            readings().last = Some((Instant::now(), now));
             if last != Some(now) {
                 last = Some(now);
                 changed(now);
             }
         })?;
+        readings().watches += 1;
         Ok(Self {
             _listener: listener,
         })
     }
     pub fn current(&self) -> Power {
         power()
+    }
+}
+impl Drop for Watch {
+    fn drop(&mut self) {
+        readings().watches -= 1;
     }
 }
 
@@ -366,6 +399,32 @@ mod tests {
         supply(dir.path(), "BAT0", &[("status", "Charging")]);
         let now = supplies(dir.path());
         assert!(!now.on_battery && now.charging && now.seconds_left.is_none());
+    }
+    #[test]
+    fn missing_percentage_does_not_disable_saving_on_battery() {
+        let dir = tempfile::tempdir().unwrap();
+        supply(
+            dir.path(),
+            "BAT0",
+            &[("type", "Battery"), ("status", "Discharging")],
+        );
+        let now = supplies(dir.path());
+        assert!(now.on_battery && now.battery.is_none());
+        supply(
+            dir.path(),
+            "BAT0",
+            &[
+                ("capacity", "-1"),
+                ("charge_full", "4000000"),
+                ("charge_now", "1500000"),
+                ("current_now", "-500000"),
+            ],
+        );
+        let now = supplies(dir.path());
+        assert_eq!((now.battery, now.seconds_left), (Some(38), Some(10800)));
+        assert!(now.on_battery);
+        supply(dir.path(), "AC", &[("type", "Mains"), ("online", "1")]);
+        assert!(!supplies(dir.path()).on_battery);
     }
     #[test]
     fn a_desktop_computer_with_a_mouse() {

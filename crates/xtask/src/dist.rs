@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
 };
-use sumiya_components::{PLATFORM, SecretKey, pack_folder, pack_update, write_packages};
+use sumiya_components::{PLATFORM, PublicKey, SecretKey, pack_folder, pack_update, write_packages};
 use sumiya_core::{ContentHash, Context, ErrorKind, Result, ensure};
 
 /// Parts of the archive that needs no downloads. The networks for enhancement are only
@@ -265,8 +265,21 @@ struct Published {
     sha256: ContentHash,
 }
 
-pub fn dist(full: bool, notes: Option<PathBuf>, no_build: bool, target: &Target) -> Result<()> {
-    let (root, out, key) = (root()?, output()?, key()?);
+pub fn dist(
+    full: bool,
+    notes: Option<PathBuf>,
+    no_build: bool,
+    public_key: Option<PublicKey>,
+    target: &Target,
+) -> Result<()> {
+    let (root, out) = (root()?, output()?);
+    let (public, signing) = match public_key {
+        Some(public) => (public, None),
+        None => {
+            let key = key()?;
+            (key.public(), Some(key))
+        }
+    };
     ensure!(
         !(full && target.foreign),
         Unsupported,
@@ -280,7 +293,7 @@ pub fn dist(full: bool, notes: Option<PathBuf>, no_build: bool, target: &Target)
         runtime::run(
             Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
                 .current_dir(&root)
-                .env("SUMIYA_PUBLIC_KEY", key.public().to_string())
+                .env("SUMIYA_PUBLIC_KEY", public.to_string())
                 .env("CARGO_ENCODED_RUSTFLAGS", nameless(&root)?)
                 .args(build)
                 .args(PACKAGES.map(|name| format!("--package={name}"))),
@@ -322,16 +335,18 @@ pub fn dist(full: bool, notes: Option<PathBuf>, no_build: bool, target: &Target)
 
     // What an installed copy updates to: the same files, without the mark of the portable
     // version, so that both kinds can use them.
-    let update = out.join("update");
-    if target.foreign {
-        // Beside those of this computer: the files are named after their content.
-        fs::create_dir_all(&update)?;
-    } else {
-        empty(&update)?;
+    if let Some(key) = signing {
+        let update = out.join("update");
+        if target.foreign {
+            // Beside those of this computer: the files are named after their content.
+            fs::create_dir_all(&update)?;
+        } else {
+            empty(&update)?;
+        }
+        let notes = notes.map(fs::read_to_string).transpose()?;
+        let version = VERSION.parse().or_kind(ErrorKind::Internal, "version")?;
+        pack_update(platform, &base, version, notes, None, &update, &key)?;
     }
-    let notes = notes.map(fs::read_to_string).transpose()?;
-    let version = VERSION.parse().or_kind(ErrorKind::Internal, "version")?;
-    pack_update(platform, &base, version, notes, None, &update, &key)?;
 
     fs::write(base.join("portable.flag"), "")?;
     fs::write(base.join("SHA256SUMS"), checksums(&base, "SHA256SUMS")?)?;

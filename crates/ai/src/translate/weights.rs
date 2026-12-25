@@ -64,7 +64,9 @@ impl Weights {
                 .iter()
                 .try_fold(width, |n: i64, d| (*d > 0).then(|| n.checked_mul(*d))?);
             ensure!(
-                from <= to && start + to <= total && count == Some((to - from) as i64),
+                from <= to
+                    && to <= total.saturating_sub(start)
+                    && count == Some((to - from) as i64),
                 Corrupt,
                 "{key} does not fit its place"
             );
@@ -111,6 +113,8 @@ mod tests {
         );
         assert!(weights.get("b").is_err());
         assert!(Weights::parse(header, "w", total - 1).is_err());
+        let wrapped = br#"{"x":{"dtype":"BF16","shape":[1],"data_offsets":[18446744073709551613,18446744073709551615]}}"#;
+        assert!(Weights::parse(wrapped, "w", total).is_err());
         assert!(
             Weights::parse(
                 b"{\"a\":{\"dtype\":\"F32\",\"shape\":[9],\"data_offsets\":[0,12]}}",

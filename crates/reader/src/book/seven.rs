@@ -2,7 +2,7 @@
 use super::{
     FoundEntry, encrypted,
     index::Place,
-    solid::{Solid, Walk},
+    solid::{Solid, Walk, threaded},
     span::ensure_count,
 };
 use crate::{
@@ -11,7 +11,7 @@ use crate::{
 };
 use bytes::Bytes;
 use sevenz_rust2::{Archive, BlockDecoder, Password};
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 use sumiya_core::{Ctl, Error, ErrorKind, Result};
 
 const MEMORY_KIB: usize = (MAX_DICTIONARY >> 10) as usize;
@@ -92,16 +92,13 @@ impl Seven {
             .flatten()
             .ok_or_else(|| Error::new(ErrorKind::Corrupt, "the entry has no data"))?;
         self.walked
-            .read(entry, block as u32, ctl, || Ok(self.walk(block)))
+            .read(entry, block as u32, ctl, || self.walk(block))
     }
 
-    /// The decoder borrows what it reads from, so it lives on a thread of its own that
-    /// stays one entry ahead and ends when nobody listens any more.
-    fn walk(&self, block: usize) -> Walk {
-        let (send, receive) = mpsc::sync_channel(1);
+    fn walk(&self, block: usize) -> Result<Walk> {
         let archive = self.archive.clone();
         let mut source = Cursor::new(&self.source);
-        let run = move || {
+        threaded("7z", move |send| {
             let mut entry = archive.stream_map.block_first_file_index[block];
             let password = Password::empty();
             let decoder = BlockDecoder::new_with_memory_limit(
@@ -118,9 +115,9 @@ impl Seven {
                 if !file.has_stream() {
                     return Ok(true);
                 }
-                // Too large for a page: walked over without being kept.
+                // BlockDecoder drains unread data when we continue. Ask the
+                // listener before walking over a potentially enormous entry.
                 let item = if file.size() > MAX_PAGE_BYTES {
-                    std::io::copy(data, &mut std::io::sink())?;
                     Vec::new()
                 } else {
                     let mut out = Vec::with_capacity(file.size() as usize);
@@ -129,15 +126,7 @@ impl Seven {
                 };
                 Ok(send.send(Ok((number, item))).is_ok())
             });
-            if let Err(e) = done {
-                // The listener may be gone, and then nobody cares.
-                let _ = send.send(Err(seven_error(e)));
-            }
-        };
-        let spawned = std::thread::Builder::new().name("7z".to_owned()).spawn(run);
-        match spawned {
-            Ok(_) => Box::new(receive.into_iter()),
-            Err(e) => Box::new(std::iter::once(Err(Error::from(e)))),
-        }
+            done.map(|_| ()).map_err(seven_error)
+        })
     }
 }

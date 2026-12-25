@@ -3,11 +3,9 @@
 //! title was added and the place in a collection come back as they were.
 use crate::App;
 use std::{collections::BTreeMap, sync::Arc};
-use sumiya_core::{
-    ChapterId, CollectionId, Event, MangaId, MarkId, PageMark, ReadingState, Result, TagId,
-};
+use sumiya_core::{ChapterId, CollectionId, Event, MangaId, PageMark, ReadingState, Result, TagId};
 use sumiya_database::params;
-use sumiya_library::{Library, Mark};
+use sumiya_library::{Library, Mark, MarkKey};
 
 type Back = dyn Fn(&Library) -> Result<()> + Send + Sync;
 
@@ -350,23 +348,8 @@ impl App {
     }
     pub async fn remove_marks(&self, marks: Vec<PageMark>) -> Result<Undo> {
         self.query(move |library| {
-            for mark in &marks {
-                library.remove_page_mark(mark.id)?;
-            }
-            Ok(Undo::new(move |l| {
-                for mark in &marks {
-                    let id: MarkId =
-                        l.add_page_mark(mark.chapter, mark.page, mark.kind, &mark.note)?;
-                    l.database().write(|tx| {
-                        tx.execute(
-                            "UPDATE page_mark SET created=? WHERE id=?",
-                            [mark.created.0, id.0],
-                        )?;
-                        Ok(())
-                    })?;
-                }
-                Ok(())
-            }))
+            let removed = library.remove_page_marks(marks.iter().map(MarkKey::from))?;
+            Ok(Undo::new(move |l| l.restore_page_marks(&removed)))
         })
         .await
     }

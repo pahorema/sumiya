@@ -1,5 +1,5 @@
 //! What the name of a file says about the book inside: series, volume, chapter, year.
-use std::path::Path;
+use std::{borrow::Cow, path::Path};
 use sumiya_core::text;
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -323,14 +323,22 @@ pub(crate) fn series_folder<'a>(
 
 /// The same for two ways of writing one path. Windows compares names without case and has
 /// two signs between them; elsewhere both make a difference.
-pub(crate) fn path_key(path: &Path) -> String {
-    if !cfg!(windows) {
-        return path.to_string_lossy().trim_end_matches('/').to_owned();
+pub(crate) fn path_key(path: &Path) -> Cow<'_, str> {
+    let name = path.to_string_lossy();
+    if cfg!(windows) {
+        return Cow::Owned(
+            name.trim_end_matches(['\\', '/'])
+                .to_lowercase()
+                .replace('/', "\\"),
+        );
     }
-    path.to_string_lossy()
-        .trim_end_matches(['\\', '/'])
-        .to_lowercase()
-        .replace('/', "\\")
+    match name {
+        Cow::Borrowed(s) => Cow::Borrowed(s.trim_end_matches('/')),
+        Cow::Owned(mut s) => {
+            s.truncate(s.trim_end_matches('/').len());
+            Cow::Owned(s)
+        }
+    }
 }
 pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
     a == b || path_key(a) == path_key(b)

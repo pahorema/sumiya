@@ -513,8 +513,13 @@ impl Tracker for AniList {
         let vars = Vars {
             id: number(remote)?,
         };
-        let data: Data = self.ask(Some(token), &query, vars, ctl).await?;
+        let data: Data = self.ask(Some(token), &query, &vars, ctl).await?;
         let media = data.media.or_kind(ErrorKind::NotFound, "no such title")?;
+        ensure!(
+            media.id == vars.id,
+            Corrupt,
+            "wrong title in the service reply"
+        );
         Ok(Tracked {
             title: media.read(),
             entry: media.media_list_entry.as_deref().map(ListEntry::read),
@@ -561,10 +566,10 @@ impl Tracker for AniList {
             started_at: change.started.map(Fuzzy::from),
             completed_at: change.finished.map(Fuzzy::from),
         };
-        let data: Data = self.ask(Some(token), &query, vars, ctl).await?;
+        let data: Data = self.ask(Some(token), &query, &vars, ctl).await?;
         match data.save_media_list_entry {
-            Some(entry) => Ok(entry.read()),
-            None => bail!(Corrupt, "the service did not confirm the change"),
+            Some(entry) if entry.media_id == vars.media_id => Ok(entry.read()),
+            _ => bail!(Corrupt, "the service did not confirm the change"),
         }
     }
 }

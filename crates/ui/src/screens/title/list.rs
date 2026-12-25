@@ -1,7 +1,7 @@
 //! The chapters of a title: the controls above them, the lines, and what can be done to
 //! one or to many.
 use super::{
-    SCROLL, TOOLS, TitleScreen,
+    TitleScreen,
     chapters::{Row, Show, figure},
     name_of, read, rearrange, screen, under,
 };
@@ -18,8 +18,21 @@ use sumiya_downloads::{Control, Pick, Target};
 use sumiya_i18n::{Named, date_short, number, relative, t, t_args};
 use sumiya_library::Mark;
 
-const GAP: f32 = 30.;
-const VOLUME: f32 = 40.;
+fn tools_height() -> f32 {
+    54_f32.max((34. * frame().text).round() + 12.)
+}
+fn volume_height() -> f32 {
+    40_f32.max((28. * frame().text).round() + 8.)
+}
+fn gap_height() -> f32 {
+    30_f32.max((20. * frame().text).round() + 10.)
+}
+pub(super) fn bulk_height() -> f32 {
+    48_f32.max((32. * frame().text).round() + 16.)
+}
+pub(super) fn scroll_margin() -> f32 {
+    (tools_height() + volume_height()).max(96.)
+}
 
 pub fn row_height() -> f32 {
     (dense(64., 56., 42.) * frame().text).round()
@@ -27,33 +40,40 @@ pub fn row_height() -> f32 {
 fn chapter_key(id: ChapterId) -> String {
     format!("chapter-{id}")
 }
+pub(super) fn focus(tx: &mut Tx, id: ChapterId) {
+    tx.scroll_into_view(format!("line-{id}"));
+    tx.focus_when_shown(chapter_key(id), true);
+}
 
 impl TitleScreen {
-    pub(super) fn tabs(&self) -> El {
-        row().w_full().h(TOOLS).center_y().child(segmented(
+    pub(super) fn tabs(&self, width: f32) -> El {
+        row().w_full().h(tools_height()).center_y().child(segmented(
             "title-tabs",
             &[t("chapters"), t("details")],
             Some(usize::from(self.details)),
-            110.,
+            110_f32.min(((width - 4.) / 2.).floor() / frame().text),
             |ui, i| screen(ui, |s, _| s.details = i == 1),
         ))
     }
 
-    pub(super) fn list(&self, ui: &Ui, width: f32) -> El {
+    pub(super) fn list(&self, ui: &Ui, width: f32, tabs: bool) -> El {
         let c = p();
         if self.page.is_none() {
-            return col().w_full().pt(TOOLS).child(skeleton());
+            return col().w_full().pt(tools_height()).child(skeleton());
         }
-        let narrow = room() < 1000.;
         let mut block = col().w_full();
-        if narrow {
-            block = block.child(self.tabs());
+        if tabs {
+            block = block.child(self.tabs(width));
         }
         block = block.child(self.controls(ui, width));
-        if self.rows.is_empty() {
+        if self.listing.rows.is_empty() {
             let bare = self.chapters().is_empty();
             let mut actions = Vec::new();
-            if !bare {
+            if !bare
+                && (self.look.show != Show::All
+                    || self.look.group.is_some()
+                    || !self.search.text.trim().is_empty())
+            {
                 actions.push(button("chapters-clear", t("filter-clear")).on(|ui, _| {
                     rearrange(ui, |s| {
                         s.search = TextEdit::new("");
@@ -61,6 +81,23 @@ impl TitleScreen {
                         s.look.group = None;
                     });
                 }));
+            } else if !bare {
+                // All releases are hidden by group, not by the temporary filters.
+                // Let the reader inspect one without changing the saved exclusions.
+                actions.push(
+                    col()
+                        .gap(6.)
+                        .child(label(t("chapter-group"), body(12.5, 560.), c.ink2))
+                        .child(select(
+                            ui,
+                            "chapters-hidden",
+                            t("chapter-group"),
+                            self.groups.iter().cloned().map(Cow::Owned).collect(),
+                            None,
+                            width.min(260.),
+                            |ui, i| rearrange(ui, move |s| s.look.group = s.groups.get(i).cloned()),
+                        )),
+                );
             }
             let title = t(if bare {
                 "empty-chapters"
@@ -78,15 +115,9 @@ impl TitleScreen {
                     .children(actions),
             );
         }
-        let rows = self.rows.clone();
+        let rows = self.listing.rows.clone();
         let (keys, heights) = (rows.clone(), rows.clone());
-        let heads: Vec<usize> = rows
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| matches!(r, Row::Volume { .. }))
-            .map(|(i, _)| i)
-            .collect();
-        let line = row_height();
+        let (line, header, space) = (row_height(), volume_height(), gap_height());
         block.child(
             col()
                 .key("chapters")
@@ -114,13 +145,13 @@ impl TitleScreen {
                                 number,
                                 count,
                                 unread,
-                            }) => volume(s.id, i, *number, *count, *unread),
-                            Some(Row::Gap(n)) => gap(*n),
+                            }) => s.volume(i, *number, *count, *unread),
+                            Some(Row::Gap(n)) => gap(*n, width),
                             Some(Row::Chapter(n)) => {
                                 // The list gives its own name to whatever it holds.
                                 s.chapters()
                                     .get(*n)
-                                    .map_or_else(el, |c| el().w_full().child(s.line(c)))
+                                    .map_or_else(el, |c| el().w_full().child(s.line(c, width)))
                             }
                             None => el(),
                         }
@@ -128,19 +159,25 @@ impl TitleScreen {
                 )
                 .virtual_rows_version(self.version)
                 .virtual_row_heights(move |_: &Ui, i| match heights.get(i) {
-                    Some(Row::Volume { .. }) => VOLUME,
-                    Some(Row::Gap(_)) => GAP,
+                    Some(Row::Volume { .. }) => header,
+                    Some(Row::Gap(_)) => space,
                     _ => line,
                 })
-                .virtual_row_heights_version((self.version, line.to_bits()))
-                .virtual_sticky_headers(heads),
+                .virtual_row_heights_version((
+                    self.version,
+                    line.to_bits(),
+                    header.to_bits(),
+                    space.to_bits(),
+                ))
+                .virtual_sticky_headers(self.listing.heads.clone()),
         )
     }
 
     /// Search, filters and order. They stay in view above the chapters.
     fn controls(&self, ui: &Ui, width: f32) -> El {
         let c = p();
-        let narrow = width < 780.;
+        let scale = frame().text.max(1.);
+        let narrow = width < 780. * scale;
         let names = [
             "filter-all",
             "filter-unread",
@@ -155,7 +192,7 @@ impl TitleScreen {
         let mut bar = row()
             .key("chapter-tools")
             .w_full()
-            .h(TOOLS)
+            .h(tools_height())
             .gap(8.)
             .center_y()
             .sticky_top(0.)
@@ -181,16 +218,16 @@ impl TitleScreen {
                 ui,
                 "chapter-show",
                 t("filter"),
-                names.to_vec(),
+                names.into(),
                 current,
-                128.,
+                (128. * scale).min(width * 0.34),
                 show,
             )
         } else {
             segmented("chapter-show", &names, current, 88., show)
         });
         // Without room for it here the choice of the group is in the menu.
-        if self.groups.len() > 1 && width >= 860. {
+        if self.groups.len() > 1 && width >= 860. * scale {
             let groups = self.groups.clone();
             let mut options = vec![t("chapter-all-groups")];
             options.extend(groups.iter().cloned().map(Cow::Owned));
@@ -217,7 +254,7 @@ impl TitleScreen {
         bar.child(el().grow(1.).min_w(0.))
             .child(
                 label(
-                    number(self.listed().len() as f64),
+                    number(self.listing.order.len() as f64),
                     figures(14., 500.),
                     c.ink3,
                 )
@@ -241,35 +278,36 @@ impl TitleScreen {
             }))
     }
     fn list_menu(&self) -> Vec<Item> {
-        let all: Vec<ChapterId> = self
-            .chapters()
-            .iter()
-            .filter(|c| !self.look.hides(c))
-            .map(|c| c.id)
-            .collect();
-        let unread = all.clone();
+        let any = !self.listing.order.is_empty();
+        let mark = |what| {
+            move |ui: &mut Ui, _: &mut Tx| {
+                screen(ui, |s, ui| act::mark(ui, s.listing.order.clone(), what))
+            }
+        };
         let mut items = vec![
             Item::new("chapters-select", t("select"), |ui, _| {
                 screen(ui, |s, _| s.selection.mode = true)
             })
-            .glyph(&icons::SELECT),
+            .glyph(&icons::SELECT)
+            .enabled(any),
             Item::new("chapters-find", t("chapter-go-current"), |ui, tx| {
                 screen(ui, |s, _| s.show_current(tx))
             })
-            .glyph(&icons::PLAY),
+            .glyph(&icons::PLAY)
+            .enabled(self.page.as_ref().is_some_and(|p| p.resume.is_some())),
             Item::rule(),
-            Item::new("chapters-read", t("chapter-mark-all"), move |ui, _| {
-                act::mark(ui, all.clone(), Mark::Read)
-            })
-            .glyph(&icons::CHECK_ALL),
+            Item::new("chapters-read", t("chapter-mark-all"), mark(Mark::Read))
+                .glyph(&icons::CHECK_ALL)
+                .enabled(any),
             Item::new(
                 "chapters-unread",
                 t("chapter-mark-all-unread"),
-                move |ui, _| act::mark(ui, unread.clone(), Mark::Unread),
+                mark(Mark::Unread),
             )
-            .glyph(&icons::RESTORE),
+            .glyph(&icons::RESTORE)
+            .enabled(any),
         ];
-        if self.groups.len() > 1 {
+        if self.groups.len() > 1 || self.groups.iter().any(|g| self.look.hidden.contains(g)) {
             let set = |group: Option<String>| {
                 move |ui: &mut Ui, _: &mut Tx| {
                     let group = group.clone();
@@ -327,7 +365,7 @@ impl TitleScreen {
         let Some(id) = self.page.as_ref().and_then(|p| p.resume).map(|r| r.chapter) else {
             return;
         };
-        if self.place_of(id).is_none() {
+        if !self.listing.order.contains(&id) {
             self.look = super::Look {
                 oldest_first: self.look.oldest_first,
                 hidden: std::mem::take(&mut self.look.hidden),
@@ -340,7 +378,7 @@ impl TitleScreen {
         tx.focus_when_shown(chapter_key(id), true);
     }
 
-    fn line(&self, chapter: &Chapter) -> El {
+    fn line(&self, chapter: &Chapter, width: f32) -> El {
         let c = p();
         let id = chapter.id;
         let key = chapter_key(id);
@@ -353,7 +391,7 @@ impl TitleScreen {
         let chosen = self.selection.has(id);
         let local = self.seed.as_ref().is_some_and(|m| m.source.is_local());
         let ink = if chapter.finished { c.ink3 } else { c.ink };
-        let slim = room() < 760.;
+        let slim = slim_line(width);
         let title = name_of(chapter);
         let mut detail: Vec<String> = Vec::new();
         detail.extend(chapter.uploaded.or(chapter.fetched).map(date_short));
@@ -365,18 +403,21 @@ impl TitleScreen {
         );
         let mut line = row()
             .key(key.clone())
-            .role("button")
+            .role(if active { "checkbox" } else { "button" })
             .label(spoken(chapter, &title))
             .focusable(true)
             .cursor(Cursor::Pointer)
             .w_full()
             .h(row_height())
             .pr(4.)
-            .gap(14.)
+            .gap(if slim { 8. } else { 14. })
             .center_y()
             .border_sides([0., 0., 1., 0.], c.line)
             .hover(c.hover)
             .hover_group();
+        if active {
+            line = line.checked(chosen);
+        }
         if chosen {
             line = line.fill(c.accent_soft);
         }
@@ -389,16 +430,16 @@ impl TitleScreen {
             );
         }
         let digits = figure(chapter.number);
-        let side = if slim { 44. } else { 60. };
+        let side = number_width();
         line = line.child(
             row()
-                .w(side * frame().text.max(1.))
+                .w(side)
                 .h_full()
                 .justify_end()
                 .center_y()
                 .child(
                     label(
-                        digits,
+                        digits.clone(),
                         figures(18., 600.),
                         if next {
                             c.accent_ink
@@ -408,7 +449,9 @@ impl TitleScreen {
                             c.ink2
                         },
                     )
-                    .nowrap(),
+                    .max_w(side - 4.)
+                    .truncate()
+                    .help_when_truncated(digits),
                 )
                 .group_opacity(
                     if active { 0. } else { 1. },
@@ -416,14 +459,13 @@ impl TitleScreen {
                 ),
         );
         if active || frame().hover {
-            line = line.child(
-                tick(format!("{key}-tick"), t("select"), chosen, move |ui, _| {
-                    screen(ui, |s, _| s.selection.toggle(id))
-                })
-                .absolute(side * frame().text.max(1.) - 20., (row_height() - 20.) / 2.)
-                .focusable(false)
-                .group_opacity(if active { 1. } else { 0. }, 1.),
-            );
+            let check = tick(format!("{key}-tick"), t("select"), chosen, move |ui, _| {
+                screen(ui, |s, _| s.selection.toggle(id))
+            })
+            .absolute(side - 20., (row_height() - 20.) / 2.)
+            .focusable(false)
+            .group_opacity(if active { 1. } else { 0. }, 1.);
+            line = line.child(if active { check.a11y_hidden() } else { check });
         }
         let mut words = col().grow(1.).shrink().min_w(0.).gap(3.).child(
             label(
@@ -435,7 +477,12 @@ impl TitleScreen {
             .help_when_truncated(title),
         );
         if !detail.is_empty() {
-            words = words.child(label(detail.join("  ·  "), body(12., 450.), c.ink3).truncate());
+            let detail = detail.join("  ·  ");
+            words = words.child(
+                label(detail.clone(), body(12., 450.), c.ink3)
+                    .truncate()
+                    .help_when_truncated(detail),
+            );
         }
         line = line.child(words);
         if chapter.progress > 0 && !chapter.finished {
@@ -449,10 +496,12 @@ impl TitleScreen {
                 ),
                 None => format!("{} {}", t("page"), chapter.progress),
             };
-            let mut block = col()
-                .gap(5.)
-                .items_end()
-                .child(label(said, figures(13., 560.), c.accent_ink).nowrap());
+            let mut block = col().gap(5.).items_end().child(
+                label(said.clone(), figures(13., 560.), c.accent_ink)
+                    .max_w(width * 0.27)
+                    .truncate()
+                    .help_when_truncated(said),
+            );
             if let Some(pages) = chapter.pages.filter(|_| !slim) {
                 block = block.child(
                     el().w(96.)
@@ -538,14 +587,24 @@ impl TitleScreen {
                 key.clone(),
                 actions.into_iter().map(|a| a.focusable(false)),
             ));
+        } else if !active {
+            let more = format!("{key}-more");
+            line = line.child(tool(
+                more.clone(),
+                &icons::MORE,
+                t("more"),
+                move |ui, tx| {
+                    screen(ui, |s, ui| under(tx, &more, s.chapter_menu(ui, id)));
+                },
+            ));
         }
         line.on_press(move |ui: &mut Ui, tx: &mut Tx| {
             let mods = tx.mods();
             screen(ui, |s, ui| {
                 if mods.shift {
-                    let order = s.listed();
+                    let order = &s.listing.order;
                     if let Some(at) = order.iter().position(|c| *c == id) {
-                        s.selection.extend(&order, at, mods.cmd);
+                        s.selection.extend(order, at, mods.cmd);
                     }
                 } else if mods.cmd || s.selection.is_active() {
                     s.selection.toggle(id);
@@ -620,12 +679,12 @@ impl TitleScreen {
     }
 
     fn chapter_menu(&self, ui: &Ui, id: ChapterId) -> Vec<Item> {
-        let ids = if self.selection.has(id) {
-            self.chosen()
+        let picked: Vec<&Chapter> = if self.selection.has(id) {
+            self.selected().collect()
         } else {
-            vec![id]
+            self.chapter(id).into_iter().collect()
         };
-        let picked: Vec<&Chapter> = ids.iter().filter_map(|id| self.chapter(*id)).collect();
+        let ids: Vec<_> = picked.iter().map(|c| c.id).collect();
         let local = self.seed.as_ref().is_some_and(|m| m.source.is_local());
         let all = |of: fn(&Chapter) -> bool| picked.iter().all(|c| of(c));
         let act_on = |what: Mark| {
@@ -705,14 +764,12 @@ impl TitleScreen {
         );
         if !local {
             items.push(Item::rule());
-            let missing: Vec<ChapterId> =
-                picked.iter().filter(|c| !c.offline).map(|c| c.id).collect();
-            let here: Vec<ChapterId> = picked.iter().filter(|c| c.offline).map(|c| c.id).collect();
-            let waiting: Vec<ChapterId> = missing
+            let (waiting, missing): (Vec<_>, Vec<_>) = picked
                 .iter()
-                .copied()
-                .filter(|id| self.jobs.contains_key(id))
-                .collect();
+                .filter(|c| !c.offline)
+                .map(|c| c.id)
+                .partition(|id| self.jobs.contains_key(id));
+            let here: Vec<ChapterId> = picked.iter().filter(|c| c.offline).map(|c| c.id).collect();
             if !waiting.is_empty() {
                 items.push(
                     Item::new("chapter-cancel", t("downloads-cancel"), move |ui, _| {
@@ -728,7 +785,8 @@ impl TitleScreen {
                     })
                     .glyph(&icons::CLOSE),
                 );
-            } else if !missing.is_empty() {
+            }
+            if !missing.is_empty() {
                 items.push(
                     Item::new("chapter-save", t("chapter-download"), move |ui, _| {
                         act::download(ui, vec![Pick::Chapters(missing.clone())]);
@@ -772,7 +830,7 @@ impl TitleScreen {
     }
 
     pub(super) fn list_keys(&mut self, ui: &mut Ui, e: &KeyEvent, tx: &mut Tx) -> bool {
-        let order = self.listed();
+        let order = &self.listing.order;
         if order.is_empty() || e.mods.alt {
             return false;
         }
@@ -789,11 +847,11 @@ impl TitleScreen {
         let last = order.len() - 1;
         let to = match (&e.key, here) {
             (Key::Down, Some(i)) => (i + 1).min(last),
-            (Key::Up, Some(0)) => {
-                tx.scroll_to(SCROLL, 0., 0.);
+            (Key::Up, Some(0)) if !e.mods.shift => {
+                tx.focus_when_shown("chapter-search", true);
                 return true;
             }
-            (Key::Up, Some(i)) => i - 1,
+            (Key::Up, Some(i)) => i.saturating_sub(1),
             (Key::Home, Some(_)) => 0,
             (Key::End, Some(_)) => last,
             (Key::PageDown, Some(i)) => (i + 10).min(last),
@@ -803,15 +861,14 @@ impl TitleScreen {
                 return true;
             }
             (Key::Delete, _) => {
-                let ids = if self.selection.is_empty() {
-                    here.map(|i| order[i]).into_iter().collect()
+                let saved = if self.selection.is_empty() {
+                    here.map(|i| order[i])
+                        .filter(|id| self.chapter(*id).is_some_and(|c| c.offline))
+                        .into_iter()
+                        .collect()
                 } else {
-                    self.chosen()
+                    self.chosen_saved()
                 };
-                let saved: Vec<ChapterId> = ids
-                    .into_iter()
-                    .filter(|id| self.chapter(*id).is_some_and(|c| c.offline))
-                    .collect();
                 if !saved.is_empty() && self.seed.as_ref().is_some_and(|m| !m.source.is_local()) {
                     ask_delete(ui, saved);
                 }
@@ -832,25 +889,23 @@ impl TitleScreen {
             {
                 self.selection.toggle(order[i]);
             }
-            self.selection.extend(&order, to, false);
+            self.selection.extend(order, to, e.mods.cmd);
         }
-        tx.scroll_into_view(format!("line-{}", order[to]));
-        tx.focus_when_shown(chapter_key(order[to]), true);
+        focus(tx, order[to]);
         true
     }
 
     pub(super) fn bulk(&self) -> El {
         let c = p();
         let n = self.selection.len();
-        let slim = room() < 760.;
         let local = self.seed.as_ref().is_some_and(|m| m.source.is_local());
+        let slim = room() < (if local { 760. } else { 1000. }) * frame().text.max(1.);
         let entry = |key: &'static str,
                      glyph: &'static Icon,
                      name: Cow<'static, str>,
-                     run: fn(&mut Ui, Vec<ChapterId>)| {
+                     run: fn(&mut Ui, &Self)| {
             let press = move |ui: &mut Ui, _: &mut Tx| {
-                let ids = ui.screen::<Self>().map(Self::chosen).unwrap_or_default();
-                run(ui, ids);
+                screen(ui, |s, ui| run(ui, s));
             };
             let face = if slim {
                 tool(key, glyph, name, press)
@@ -870,19 +925,19 @@ impl TitleScreen {
                 "chosen-read",
                 &icons::CHECK,
                 t("chapter-mark-read"),
-                |ui, ids| act::mark(ui, ids, Mark::Read),
+                |ui, s| act::mark(ui, s.chosen(), Mark::Read),
             ))
             .child(entry(
                 "chosen-unread",
                 &icons::RESTORE,
                 t("chapter-mark-unread"),
-                |ui, ids| act::mark(ui, ids, Mark::Unread),
+                |ui, s| act::mark(ui, s.chosen(), Mark::Unread),
             ))
             .child(entry(
                 "chosen-bookmark",
                 &icons::BOOKMARK,
                 t("chapter-bookmark"),
-                |ui, ids| act::mark(ui, ids, Mark::Bookmark),
+                |ui, s| act::mark(ui, s.chosen(), Mark::Bookmark),
             ));
         if !local {
             bar = bar
@@ -890,21 +945,13 @@ impl TitleScreen {
                     "chosen-save",
                     &icons::DOWNLOAD,
                     t("chapter-download"),
-                    |ui, ids| act::download(ui, vec![Pick::Chapters(ids)]),
+                    |ui, s| act::download(ui, vec![Pick::Chapters(s.chosen())]),
                 ))
                 .child(entry(
                     "chosen-delete",
                     &icons::TRASH,
                     t("chapter-download-delete"),
-                    |ui, ids| {
-                        let saved = ui.screen::<Self>().map(|s| {
-                            ids.iter()
-                                .copied()
-                                .filter(|id| s.chapter(*id).is_some_and(|c| c.offline))
-                                .collect::<Vec<_>>()
-                        });
-                        ask_delete(ui, saved.unwrap_or_default());
-                    },
+                    |ui, s| ask_delete(ui, s.chosen_saved()),
                 ));
         }
         row()
@@ -918,7 +965,7 @@ impl TitleScreen {
                     .role("toolbar")
                     .label(t_args("selected-count", &[("count", &n.to_string())]))
                     .max_w(room() - 24.)
-                    .h(48.)
+                    .h(bulk_height())
                     .px(8.)
                     .gap(4.)
                     .center_y()
@@ -940,9 +987,17 @@ impl TitleScreen {
                             c.ink,
                         )
                         .nowrap()
-                        .pr(10.),
+                        .pr(10.)
+                        .live_region(rune::LiveRegion::Polite),
                     )
-                    .child(bar),
+                    .child(
+                        row()
+                            .shrink()
+                            .min_w(0.)
+                            .scroll_x()
+                            .scroll_x_wheel(true)
+                            .child(bar),
+                    ),
             )
     }
 }
@@ -962,12 +1017,18 @@ fn spoken(chapter: &Chapter, title: &str) -> String {
     }
     words.join(", ")
 }
-fn gap(n: u32) -> El {
+fn slim_line(width: f32) -> bool {
+    width < 760. * frame().text.max(1.)
+}
+fn number_width() -> f32 {
+    60. * frame().text.max(1.)
+}
+fn gap(n: u32, width: f32) -> El {
     let c = p();
     row()
         .w_full()
-        .h(GAP)
-        .pl(74.)
+        .h(gap_height())
+        .pl(number_width() + if slim_line(width) { 8. } else { 14. })
         .center_y()
         .border_sides([0., 0., 1., 0.], c.line)
         .child(label(
@@ -976,64 +1037,63 @@ fn gap(n: u32) -> El {
             c.ink3,
         ))
 }
-fn volume(id: MangaId, i: usize, of: Option<f64>, count: usize, unread: usize) -> El {
-    let c = p();
-    let title = match of {
-        Some(v) => t_args("chapter-volume", &[("volume", &number(v))]),
-        None => t("chapter-no-volume").into_owned(),
-    };
-    let mut head = row()
-        .key(format!("row-{i}"))
-        .sticky_top(TOOLS)
-        .w_full()
-        .h(VOLUME)
-        .gap(10.)
-        .center_y()
-        .fill(c.bg)
-        .border_sides([0., 0., 1., 0.], c.line_strong)
-        .hover_group()
-        .child(
-            label(title, display(16., 620.), c.ink)
-                .role("heading")
-                .level(3)
-                .nowrap(),
-        )
-        .child(label(number(count as f64), figures(13., 500.), c.ink3))
-        .child(el().grow(1.));
-    let ids = move |ui: &Ui| -> Vec<ChapterId> {
-        let Some(s) = ui.screen::<TitleScreen>() else {
-            return Vec::new();
+impl TitleScreen {
+    fn volume(&self, i: usize, of: Option<f64>, count: usize, unread: usize) -> El {
+        let c = p();
+        let title = match of {
+            Some(v) => t_args("chapter-volume", &[("volume", &number(v))]),
+            None => t("chapter-no-volume").into_owned(),
         };
-        s.chapters()
-            .iter()
-            .filter(|c| c.volume == of)
-            .map(|c| c.id)
-            .collect()
-    };
-    let mut actions = Vec::new();
-    if unread > 0 {
-        actions.push(tool(
-            format!("volume-read-{i}"),
-            &icons::CHECK_ALL,
-            t("chapter-mark-volume"),
-            move |ui, _| {
-                let list = ids(ui);
-                act::mark(ui, list, Mark::Read);
-            },
-        ));
+        let mut head = row()
+            .key(format!("row-{i}"))
+            .sticky_top(tools_height())
+            .w_full()
+            .h(volume_height())
+            .gap(10.)
+            .center_y()
+            .fill(c.bg)
+            .border_sides([0., 0., 1., 0.], c.line_strong)
+            .hover_group()
+            .child(
+                label(title, display(16., 620.), c.ink)
+                    .role("heading")
+                    .level(3)
+                    .nowrap(),
+            )
+            .child(label(number(count as f64), figures(13., 500.), c.ink3))
+            .child(el().grow(1.));
+        let ids = move |ui: &Ui| -> Vec<ChapterId> {
+            let Some(s) = ui.screen::<TitleScreen>() else {
+                return Vec::new();
+            };
+            s.listing.volume_ids(s.chapters(), of, s.look.oldest_first)
+        };
+        let mut actions = Vec::new();
+        if unread > 0 {
+            actions.push(tool(
+                format!("volume-read-{i}"),
+                &icons::CHECK_ALL,
+                t("chapter-mark-volume"),
+                move |ui, _| {
+                    let list = ids(ui);
+                    act::mark(ui, list, Mark::Read);
+                },
+            ));
+        }
+        if of.is_some() && self.seed.as_ref().is_some_and(|m| !m.source.is_local()) {
+            actions.push(tool(
+                format!("volume-save-{i}"),
+                &icons::DOWNLOAD,
+                t("chapter-download-volume"),
+                move |ui, _| {
+                    let chapters = ids(ui);
+                    act::download(ui, vec![Pick::Chapters(chapters)]);
+                },
+            ));
+        }
+        head = head.child(reveal(format!("row-{i}"), actions));
+        head
     }
-    if let Some(volume) = of {
-        actions.push(tool(
-            format!("volume-save-{i}"),
-            &icons::DOWNLOAD,
-            t("chapter-download-volume"),
-            move |ui, _| {
-                act::download(ui, vec![Pick::Volume { manga: id, volume }]);
-            },
-        ));
-    }
-    head = head.child(reveal(format!("row-{i}"), actions));
-    head
 }
 
 /// Deleting files cannot be undone by us: ask.
@@ -1068,14 +1128,22 @@ impl Range {
             return;
         };
         let numbers = || s.chapters().iter().filter_map(|c| c.number);
-        let text = |n: Option<f64>| TextEdit::new(figure(n));
         let range = Self {
             id: s.id,
-            from: text(numbers().reduce(f64::min)),
-            to: text(numbers().reduce(f64::max)),
+            from: Self::endpoint(numbers().reduce(f64::min)),
+            to: Self::endpoint(numbers().reduce(f64::max)),
         };
         ui.overlays().show(range);
         tx.focus_when_shown("range-from", true);
+    }
+    /// Editable values need all their digits and no grouping separators: `1,000`
+    /// would be read back as one by a field accepting either decimal mark.
+    fn endpoint(n: Option<f64>) -> TextEdit {
+        let mut text = n.map(|v| v.to_string()).unwrap_or_default();
+        if text.contains('.') && t("format-decimal") == "," {
+            text = text.replace('.', ",");
+        }
+        TextEdit::new(text)
     }
     fn ends(&self) -> Option<(f64, f64)> {
         let read = |e: &TextEdit| {
@@ -1152,5 +1220,22 @@ impl Dialog for Range {
                     .on(|ui, _| go(ui)),
             ],
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opening_the_download_range_preserves_the_actual_endpoints() {
+        let mut range = Range {
+            id: MangaId(1),
+            from: Range::endpoint(Some(1000.)),
+            to: Range::endpoint(Some(1234.567)),
+        };
+        assert_eq!(range.ends(), Some((1000., 1234.567)));
+        range.to = TextEdit::new("2,5");
+        assert_eq!(range.ends(), Some((2.5, 1000.)));
     }
 }

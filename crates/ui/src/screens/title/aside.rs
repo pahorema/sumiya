@@ -193,7 +193,7 @@ impl TitleScreen {
                         .label(tiles::source(other))
                         .focusable(true)
                         .w_full()
-                        .h(52.)
+                        .min_h(52.)
                         .gap(11.)
                         .center_y()
                         .radius(3.)
@@ -353,11 +353,12 @@ fn table(facts: Vec<(Cow<'static, str>, String)>) -> El {
                 .child(label(name, body(12.5, 450.), c.ink3).nowrap())
                 .child(el().grow(1.).min_w(0.))
                 .child(
-                    label(value, body(12.5, 540.), c.ink2)
+                    label(value.clone(), body(12.5, 540.), c.ink2)
                         .shrink()
                         .align(Align::End)
                         .wrap_anywhere()
                         .max_lines(3)
+                        .help_when_truncated(value)
                         .selectable(true),
                 )
         }))

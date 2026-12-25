@@ -16,6 +16,9 @@ const HALF: u64 = 10;
 const AXES_ARE_INPUT: u64 = 18;
 /// Name of that input.
 const AXES: &[u8] = b"sumiya/height-and-width";
+/// Graph attributes may contain further graphs. Bound recursion before the runtime
+/// gets a chance to check the file.
+const MAX_GRAPH_DEPTH: usize = 32;
 
 /// The network as WebGPU needs it, or nothing if the file will do. `halves`: the card has
 /// 16-bit arithmetic.
@@ -46,7 +49,7 @@ pub fn for_webgpu(file: &[u8], halves: bool) -> Result<Option<Vec<u8>>> {
     let mut out = Vec::with_capacity(file.len() * if halves { 1 } else { 2 } + 1024);
     for field in Fields(file) {
         match field? {
-            (7, Value::Bytes(graph)) => put(&mut out, 7, &change.graph(graph)?),
+            (7, Value::Bytes(graph)) => put(&mut out, 7, &change.graph(graph, 0)?),
             (field, value) => copy(&mut out, field, value),
         }
     }
@@ -61,13 +64,18 @@ struct Change {
     made: bool,
 }
 impl Change {
-    fn graph(&mut self, raw: &[u8]) -> Result<Vec<u8>> {
+    fn graph(&mut self, raw: &[u8], depth: usize) -> Result<Vec<u8>> {
+        ensure!(
+            depth < MAX_GRAPH_DEPTH,
+            Unsupported,
+            "too many nested graphs"
+        );
         let outside = std::mem::take(&mut self.axes);
         let mut out = Vec::with_capacity(raw.len() * if self.full { 2 } else { 1 } + 1024);
         for field in Fields(raw) {
             match field? {
                 (1, Value::Bytes(node)) => {
-                    let node = self.node(node)?;
+                    let node = self.node(node, depth)?;
                     put(&mut out, 1, &node);
                 }
                 (5, Value::Bytes(tensor)) if self.full => {
@@ -76,7 +84,7 @@ impl Change {
                 }
                 // Inputs, outputs and what lies between.
                 (field @ 11..=13, Value::Bytes(port)) if self.full => {
-                    put(&mut out, field, &port_in_full(port, &[2, 1, 1])?);
+                    put(&mut out, field, &self.port_in_full(port, &[2, 1, 1])?);
                 }
                 (field, value) => copy(&mut out, field, value),
             }
@@ -93,7 +101,7 @@ impl Change {
         Ok(out)
     }
 
-    fn node(&mut self, raw: &[u8]) -> Result<Vec<u8>> {
+    fn node(&mut self, raw: &[u8], depth: usize) -> Result<Vec<u8>> {
         let (mut kind, mut standard) = (&b""[..], true);
         for field in Fields(raw) {
             match field? {
@@ -118,7 +126,8 @@ impl Change {
                 }
                 (4, _) if average => put(&mut out, 4, b"ReduceMean"),
                 (5, Value::Bytes(attribute)) => {
-                    let attribute = self.attribute(attribute, standard && kind == b"Cast")?;
+                    let attribute =
+                        self.attribute(attribute, standard && kind == b"Cast", depth)?;
                     put(&mut out, 5, &attribute);
                 }
                 (field, value) => copy(&mut out, field, value),
@@ -140,7 +149,7 @@ impl Change {
     }
 
     /// Only for the change to full precision.
-    fn attribute(&mut self, raw: &[u8], cast: bool) -> Result<Vec<u8>> {
+    fn attribute(&mut self, raw: &[u8], cast: bool, depth: usize) -> Result<Vec<u8>> {
         let mut out = Vec::with_capacity(raw.len() + 16);
         for field in Fields(raw) {
             match field? {
@@ -153,7 +162,7 @@ impl Change {
                     put(&mut out, field, &tensor);
                 }
                 (field @ (6 | 11), Value::Bytes(graph)) => {
-                    let graph = self.graph(graph)?;
+                    let graph = self.graph(graph, depth + 1)?;
                     put(&mut out, field, &graph);
                 }
                 (field, value) => copy(&mut out, field, value),
@@ -204,23 +213,24 @@ impl Change {
         put(&mut out, 9, &bytes);
         Ok(out)
     }
-}
 
-/// `ValueInfoProto.type.tensor_type.elem_type`: the way to the number is in `path`.
-fn port_in_full(raw: &[u8], path: &[u64]) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(raw.len());
-    for field in Fields(raw) {
-        match (field?, path) {
-            ((field, Value::Bytes(inside)), [next, rest @ ..]) if field == *next => {
-                put(&mut out, field, &port_in_full(inside, rest)?);
+    /// `ValueInfoProto.type.tensor_type.elem_type`: the way to the number is in `path`.
+    fn port_in_full(&mut self, raw: &[u8], path: &[u64]) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(raw.len());
+        for field in Fields(raw) {
+            match (field?, path) {
+                ((field, Value::Bytes(inside)), [next, rest @ ..]) if field == *next => {
+                    put(&mut out, field, &self.port_in_full(inside, rest)?);
+                }
+                ((field, Value::Number(HALF)), [last]) if field == *last => {
+                    self.made = true;
+                    number(&mut out, field, FULL);
+                }
+                ((field, value), _) => copy(&mut out, field, value),
             }
-            ((field, Value::Number(HALF)), [last]) if field == *last => {
-                number(&mut out, field, FULL);
-            }
-            ((field, value), _) => copy(&mut out, field, value),
         }
+        Ok(out)
     }
-    Ok(out)
 }
 
 fn varint(out: &mut Vec<u8>, mut value: u64) {
@@ -320,6 +330,31 @@ mod tests {
         assert!(has(&changed, b"\x02to\x18\x01") && !has(&changed, b"\x02to\x18\x0a"));
         assert_eq!(for_webgpu(&changed, false).unwrap(), None);
     }
+    #[test]
+    fn half_precision_without_weights_or_casts() {
+        let relu = message(&[(1, b"x"), (2, b"y"), (4, b"Relu")]);
+        let graph = message(&[(1, &relu), (11, &port("x")), (12, &port("y"))]);
+        let file = message(&[(7, &graph)]);
+        assert_eq!(for_webgpu(&file, true).unwrap(), None);
+        let changed = for_webgpu(&file, false).unwrap().unwrap();
+        let ports = signature(&changed).unwrap();
+        assert_eq!(ports.inputs[0].element, Element::F32);
+        assert_eq!(ports.outputs[0].element, Element::F32);
+        assert_eq!(for_webgpu(&changed, false).unwrap(), None);
+    }
+
+    #[test]
+    fn limits_nested_graphs_before_conversion() {
+        let mut graph = Vec::new();
+        for _ in 0..MAX_GRAPH_DEPTH {
+            let branch = message(&[(1, b"then_branch"), (6, &graph)]);
+            let node = message(&[(4, b"If"), (5, &branch)]);
+            graph = message(&[(1, &node)]);
+        }
+        let file = message(&[(7, &graph)]);
+        assert!(for_webgpu(&file, false).is_err());
+    }
+
     proptest! {
         #[test]
         fn never_panics(raw in proptest::collection::vec(any::<u8>(), 0..300), halves: bool) {

@@ -48,3 +48,7 @@ workspace = true
 [[bench]]
 name = "reader"
 harness = false
+
+[[bench]]
+name = "layout"
+harness = false

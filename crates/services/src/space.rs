@@ -369,6 +369,18 @@ mod tests {
     }
 
     #[test]
+    fn pressure_reduces_the_automatic_page_cache_but_not_an_explicit_limit() {
+        let b = Bench::new(0);
+        b.app.update_ram(8 << 30, 2 << 30);
+        assert_eq!(b.app.budgets().ram, 1 << 30);
+        b.app.update_ram(8 << 30, 100 << 20);
+        assert_eq!(b.app.budgets().ram, 50 << 20);
+        b.app.change_settings(|s| s.cache.ram_mib = Some(256));
+        b.app.update_ram(8 << 30, 80 << 20);
+        assert_eq!(b.app.budgets().ram, 256 << 20);
+    }
+
+    #[test]
     fn saved_chapters_are_checked_and_read_ones_found() {
         let b = Bench::new(2);
         let library = b.app.library();

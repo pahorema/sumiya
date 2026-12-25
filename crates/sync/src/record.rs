@@ -124,7 +124,7 @@ pub struct Field {
 impl Field {
     /// A total order on changes. The device, then the value itself, settle what
     /// happened in the same millisecond, the same way everywhere.
-    fn rank(&self, other: &Self) -> Ordering {
+    pub(crate) fn rank(&self, other: &Self) -> Ordering {
         self.at
             .cmp(&other.at)
             .then_with(|| self.by.cmp(&other.by))

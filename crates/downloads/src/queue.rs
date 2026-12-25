@@ -72,6 +72,8 @@ pub(crate) struct Claim {
     pub manga: MangaId,
     pub upscale: bool,
     pub attempts: u32,
+    pub completed: u32,
+    pub bytes: u64,
 }
 
 impl Target {
@@ -95,8 +97,7 @@ impl Target {
     }
 }
 fn json(ids: &[ChapterId]) -> String {
-    let list: Vec<String> = ids.iter().map(ToString::to_string).collect();
-    format!("[{}]", list.join(","))
+    serde_json::to_string(ids).expect("chapter IDs are integers")
 }
 
 /// The chapters a [`Pick`] means, first to be read first.
@@ -257,12 +258,13 @@ pub(crate) fn insert(
     // Something the reader asked for by name also moves when it is waiting already.
     let conflict = if restart {
         "DO UPDATE SET state='queued',priority=excluded.priority,upscale=excluded.upscale,attempts=0,ready=0,
-            owner=NULL,message=NULL,completed=CASE state WHEN 'done' THEN 0 ELSE completed END,finished=NULL
+            owner=NULL,lease=NULL,message=NULL,completed=CASE state WHEN 'done' THEN 0 ELSE completed END,
+            bytes=CASE state WHEN 'done' THEN 0 ELSE bytes END,finished=NULL
          WHERE state!='active' AND (state!='queued' OR excluded.priority>priority)"
     } else {
         // A finished job whose chapter was deleted since does not stand in the way.
         "DO UPDATE SET state='queued',priority=excluded.priority,upscale=excluded.upscale,attempts=0,ready=0,
-            owner=NULL,message=NULL,completed=0,finished=NULL WHERE state='done'"
+            owner=NULL,lease=NULL,message=NULL,completed=0,bytes=0,finished=NULL WHERE state='done'"
     };
     let sql = format!(
         "INSERT INTO download(chapter,state,priority,upscale,added)
@@ -277,31 +279,37 @@ pub(crate) fn insert(
     Ok(changed)
 }
 
-/// Take the next job allowed by the limits, or one whose worker died.
+/// Take the next job allowed by the limits, or one whose worker died. A paused
+/// chapter can already be queued again while its old local worker is unwinding.
 pub(crate) fn claim(
     tx: &Transaction<'_>,
     owner: &str,
     workers: u32,
     per_source: u32,
     now: Timestamp,
+    running: &[ChapterId],
 ) -> Result<Option<Claim>> {
+    let exclude = (!running.is_empty()).then(|| json(running));
     let found = tx
         .prepare_cached(
-            "UPDATE download SET state='active',owner=?1,lease=?2+?5,message=NULL
+            "UPDATE download SET state='active',owner=?1,lease=?2+?5,message=NULL,ready=0
              WHERE chapter=(SELECT q.chapter FROM download q JOIN chapter c ON c.id=q.chapter JOIN manga m ON m.id=c.manga
                 WHERE ((q.state='queued' AND q.ready<=?2) OR (q.state='active' AND q.lease<?2))
+                AND (?6 IS NULL OR q.chapter NOT IN (SELECT value FROM json_each(?6)))
                 AND (SELECT count(*) FROM download b WHERE b.state='active' AND b.lease>=?2)<?3
                 AND (SELECT count(*) FROM download b JOIN chapter bc ON bc.id=b.chapter JOIN manga bm ON bm.id=bc.manga
                     WHERE b.state='active' AND b.lease>=?2 AND bm.source=m.source)<?4
                 ORDER BY q.priority DESC,q.chapter LIMIT 1)
-             RETURNING chapter,(SELECT manga FROM chapter WHERE id=download.chapter),upscale,attempts",
+             RETURNING chapter,(SELECT manga FROM chapter WHERE id=download.chapter),upscale,attempts,completed,bytes",
         )?
-        .query_row(params![owner, now.0, workers, per_source, LEASE], |r| {
+        .query_row(params![owner, now.0, workers, per_source, LEASE, exclude], |r| {
             Ok(Claim {
                 chapter: ChapterId(r.get(0)?),
                 manga: MangaId(r.get(1)?),
                 upscale: r.get(2)?,
                 attempts: r.get(3)?,
+                completed: r.get(4)?,
+                bytes: r.get::<_, i64>(5)? as u64,
             })
         })
         .optional()?;
@@ -334,10 +342,7 @@ pub(crate) fn renew(
 
 /// How a job ended.
 pub(crate) enum Outcome<'a> {
-    Done {
-        pages: u32,
-        bytes: u64,
-    },
+    Done,
     /// Interrupted through no fault of its own: back in line, nothing counted.
     Released,
     Failed(&'a Error),
@@ -364,15 +369,21 @@ pub(crate) fn settle(
     claim: &Claim,
     owner: &str,
     outcome: Outcome<'_>,
+    (completed, bytes): (u32, u64),
     now: Timestamp,
 ) -> Result<Option<DownloadState>> {
-    let (state, attempts, ready, message) = match &outcome {
-        Outcome::Done { .. } => (DownloadState::Done, 0, 0, None),
+    let (state, attempts, ready, message) = match outcome {
+        Outcome::Done => (DownloadState::Done, 0, 0, None),
         Outcome::Released => (DownloadState::Queued, claim.attempts, 0, None),
         Outcome::Failed(e) => {
             let again = worth_retrying(e.kind()) && claim.attempts + 1 < MAX_ATTEMPTS;
-            // First line: localisation key. The rest: technical detail.
-            let text = format!("{}\n{e}", e.message_key());
+            // The queue stores a key, not its formatting arguments.
+            let key = if e.args().is_empty() {
+                e.message_key()
+            } else {
+                e.kind().message_key()
+            };
+            let text = format!("{key}\n{e}");
             let text: String = text.chars().take(600).collect();
             if again {
                 let ready = now.0 + backoff(e.kind(), claim.attempts);
@@ -385,7 +396,7 @@ pub(crate) fn settle(
     let changed = tx
         .prepare_cached(
             "UPDATE download SET state=?3,ready=?4,finished=CASE ?3 WHEN 'done' THEN ?5 END,message=?6,attempts=?7,
-                owner=NULL,lease=NULL
+                owner=NULL,lease=NULL,completed=?8,bytes=?9
              WHERE chapter=?1 AND owner=?2 AND state='active'",
         )?
         .execute(params![
@@ -395,14 +406,10 @@ pub(crate) fn settle(
             ready,
             now.0,
             message,
-            attempts
+            attempts,
+            completed,
+            bytes as i64
         ])?;
-    if let Outcome::Done { pages, bytes } = outcome {
-        tx.execute(
-            "UPDATE download SET completed=?2,bytes=?3 WHERE chapter=?1",
-            params![claim.chapter.0, pages, bytes as i64],
-        )?;
-    }
     Ok((changed == 1).then_some(state))
 }
 
@@ -415,10 +422,10 @@ pub(crate) fn control(
     let (filter, value) = target.filter();
     let sql = match control {
         Control::Pause => format!(
-            "UPDATE download SET state='paused',owner=NULL WHERE state IN ('queued','active') AND {filter} RETURNING chapter"
+            "UPDATE download SET state='paused',owner=NULL,lease=NULL WHERE state IN ('queued','active') AND {filter} RETURNING chapter"
         ),
         Control::Resume => format!(
-            "UPDATE download SET state='queued',owner=NULL,attempts=0,ready=0,message=NULL
+            "UPDATE download SET state='queued',owner=NULL,lease=NULL,attempts=0,ready=0,message=NULL
              WHERE (state IN ('paused','failed') OR (state='queued' AND ready>0)) AND {filter} RETURNING chapter"
         ),
         Control::Cancel => {
@@ -562,7 +569,7 @@ mod tests {
             .unwrap()
     }
     fn next(db: &Database, owner: &str) -> Option<i64> {
-        db.write(|tx| claim(tx, owner, 8, 1, Timestamp::now()))
+        db.write(|tx| claim(tx, owner, 8, 1, Timestamp::now(), &[]))
             .unwrap()
             .map(|c| c.chapter.0)
     }
@@ -684,11 +691,40 @@ mod tests {
     }
 
     #[test]
+    fn resuming_does_not_replace_a_worker_that_is_still_stopping() {
+        let (_dir, db) = profile();
+        add(&db, &Pick::Chapters(ids(&[1, 3])), Place::Bottom);
+        let now = Timestamp::now();
+        let take = |owner: &str, running: &[ChapterId]| {
+            db.write(|tx| claim(tx, owner, 2, 2, now, running))
+                .unwrap()
+                .unwrap()
+        };
+        let old = take("old", &[]);
+        act(&db, Target::Chapters(ids(&[1])), Control::Pause);
+        act(&db, Target::Chapters(ids(&[1])), Control::Resume);
+        assert_eq!(take("other", &[old.chapter]).chapter, ChapterId(3));
+        let new = take("new", &[]);
+        assert_eq!(old.chapter, new.chapter);
+        db.write(|tx| renew(tx, new.chapter, "new", 2, 35, now))
+            .unwrap();
+        let late = db
+            .write(|tx| settle(tx, &old, "old", Outcome::Done, (9, 800), now))
+            .unwrap();
+        assert_eq!(late, None);
+        let row = db.read(list).unwrap().remove(0);
+        assert_eq!(
+            (row.state, row.completed, row.bytes),
+            (DownloadState::Active, 2, 35)
+        );
+    }
+
+    #[test]
     fn limits() {
         let (_dir, db) = profile();
         add(&db, &Pick::Chapters(ids(&[1, 3, 4, 5])), Place::Bottom);
         let take = |workers, per_source| {
-            db.write(|tx| claim(tx, "w", workers, per_source, Timestamp::now()))
+            db.write(|tx| claim(tx, "w", workers, per_source, Timestamp::now(), &[]))
                 .unwrap()
                 .map(|c| c.chapter.0)
         };
@@ -708,16 +744,24 @@ mod tests {
         let e = Error::new(ErrorKind::Network, "no answer");
         let mut waits = Vec::new();
         loop {
-            let job = db.write(|tx| claim(tx, "w", 1, 1, now)).unwrap().unwrap();
+            let job = db
+                .write(|tx| claim(tx, "w", 1, 1, now, &[]))
+                .unwrap()
+                .unwrap();
             let state = db
-                .write(|tx| settle(tx, &job, "w", Outcome::Failed(&e), now))
+                .write(|tx| settle(tx, &job, "w", Outcome::Failed(&e), (2, 120), now))
                 .unwrap()
                 .unwrap();
             if state == DownloadState::Failed {
                 break;
             }
             let row = db.read(list).unwrap().remove(0);
-            assert!(db.write(|tx| claim(tx, "w", 1, 1, now)).unwrap().is_none());
+            assert_eq!((row.completed, row.bytes), (2, 120));
+            assert!(
+                db.write(|tx| claim(tx, "w", 1, 1, now, &[]))
+                    .unwrap()
+                    .is_none()
+            );
             waits.push(row.ready.unwrap().0 - now.0);
             now = row.ready.unwrap();
         }
@@ -726,18 +770,37 @@ mod tests {
         assert_eq!(row.error.as_deref(), Some("error-network\nno answer"));
         assert_eq!(act(&db, Target::All, Control::Resume), [1]);
         // What will not change by waiting fails at once.
-        let job = db.write(|tx| claim(tx, "w", 1, 1, now)).unwrap().unwrap();
+        let job = db
+            .write(|tx| claim(tx, "w", 1, 1, now, &[]))
+            .unwrap()
+            .unwrap();
         assert_eq!(job.attempts, 0);
-        let gone = Error::new(ErrorKind::NotFound, "gone");
+        let gone = Error::new(ErrorKind::NotFound, "gone")
+            .key("error-file-missing")
+            .arg("path", "/missing");
         let state = db
-            .write(|tx| settle(tx, &job, "w", Outcome::Failed(&gone), now))
+            .write(|tx| settle(tx, &job, "w", Outcome::Failed(&gone), (2, 120), now))
             .unwrap();
         assert_eq!(state, Some(DownloadState::Failed));
+        let row = db.read(list).unwrap().remove(0);
+        assert_eq!(row.error.as_deref(), Some("error-not-found\ngone"));
         // An interruption is not a failure.
         act(&db, Target::All, Control::Resume);
-        let job = db.write(|tx| claim(tx, "w", 1, 1, now)).unwrap().unwrap();
-        db.write(|tx| settle(tx, &job, "w", Outcome::Released, now))
+        let job = db
+            .write(|tx| claim(tx, "w", 1, 1, now, &[]))
+            .unwrap()
             .unwrap();
+        db.write(|tx| {
+            settle(
+                tx,
+                &job,
+                "w",
+                Outcome::Released,
+                (job.completed, job.bytes),
+                now,
+            )
+        })
+        .unwrap();
         let row = db.read(list).unwrap().remove(0);
         assert_eq!((row.state, row.attempts), (DownloadState::Queued, 0));
     }

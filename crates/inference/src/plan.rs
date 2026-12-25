@@ -16,7 +16,7 @@ pub(crate) struct Tiling {
 
 /// Tiles needed for a page of this size.
 pub(crate) fn tiles(size: (u32, u32), side: u32, margins: Margins) -> usize {
-    let count = |length: u32| Axis::new(length as usize, side as usize, margins).count();
+    let count = |length: u32| Axis::origins(length as usize, side as usize, margins).len();
     count(size.0) * count(size.1)
 }
 
@@ -59,7 +59,7 @@ fn idle_ms(model: &Model, side: u32, count: usize) -> f64 {
 }
 
 /// How long it takes until a session is ready, in milliseconds.
-fn open_ms(
+pub(crate) fn open_ms(
     engine: &Engine,
     measured: &[GpuProfile],
     network: &TileNetwork,
@@ -190,6 +190,20 @@ mod tests {
         let far = tile_ms(&rows, other, Provider::Directml, 256);
         assert!((far / other.reference_ms(Provider::Directml, 256) - 3.).abs() < 1e-6);
     }
+    #[test]
+    fn rounding_the_last_origin_does_not_add_a_row_and_column() {
+        // Three 256-pixel tiles cover 480 pixels with 48-pixel margins. Rounding
+        // the last start up but the middle one down used to require four.
+        let margins = Margins {
+            border: 48,
+            edge: 48,
+        };
+        assert_eq!(tiles((479, 479), 256, margins), 9);
+        assert_eq!(tiles((481, 481), 256, margins), 16);
+        let axis = Axis::new(479, 256, margins);
+        assert_eq!(axis.starts, [-48, 112, 272]);
+    }
+
     #[test]
     fn fewer_tiles_than_version_0_2() {
         // 0.2 overlapped tiles by 128 pixels: nine for this page.

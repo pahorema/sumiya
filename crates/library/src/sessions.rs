@@ -1,7 +1,12 @@
 //! Time spent reading, measured from what happens on screen.
-use crate::{Library, lock, row};
-use std::{collections::BTreeSet, ops::RangeInclusive, sync::atomic::Ordering, time::Duration};
-use sumiya_core::{ChapterId, Ctl, Event, MangaId, Priority, Result, Timestamp};
+use crate::{Library, Policy, lock, row};
+use std::{
+    collections::{BTreeSet, HashMap},
+    ops::RangeInclusive,
+    sync::atomic::Ordering,
+    time::Duration,
+};
+use sumiya_core::{ChapterId, Ctl, Event, MangaId, Priority, Result, Settings, Timestamp};
 use sumiya_database::{Connection, OptionalExtension, params};
 
 /// Something the reader did, or stopped doing.
@@ -44,8 +49,10 @@ pub struct SessionTracker {
     open: Option<Open>,
     /// What is on screen, to go on from when someone comes back to it.
     view: Option<View>,
+    /// Visibility belongs to the window, not the chapter that happened to be open.
+    hidden: bool,
 }
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct View {
     manga: MangaId,
     chapter: ChapterId,
@@ -65,7 +72,6 @@ struct Open {
     /// When the pages on screen appeared.
     shown: i64,
     count: u32,
-    hidden: bool,
     completed: bool,
 }
 
@@ -84,39 +90,21 @@ impl SessionTracker {
     pub fn feed(&mut self, now: i64, event: Activity) -> Option<SessionRecord> {
         let mut ended = None;
         if let Some(open) = &mut self.open {
-            let gap = now - open.counted;
-            let limit = if open.hidden { Self::AWAY } else { Self::IDLE }.as_millis() as i64;
+            let gap = now.saturating_sub(open.counted);
+            let limit = if self.hidden { Self::AWAY } else { Self::IDLE }.as_millis() as i64;
             if gap > limit || gap < 0 {
                 // Asleep, gone, or the clock was changed: the stretch ended back then.
-                if !open.hidden {
-                    open.advance(open.counted + if gap < 0 { 0 } else { limit });
+                if !self.hidden && gap > 0 {
+                    open.advance(open.counted + limit);
                 }
-                ended = self.end();
-            } else if open.hidden {
+                ended = self.open.take().and_then(Open::record);
+            } else if !self.hidden {
+                open.advance(now);
+            } else if event == Activity::Visible {
                 open.counted = now;
                 open.shown = now;
-            } else {
-                open.advance(now);
             }
         }
-        let event = match (event, &self.view) {
-            // Back after a long pause: a new stretch starts where the old one ended.
-            (Activity::Input | Activity::Visible, Some(v)) if self.open.is_none() => {
-                let View {
-                    manga,
-                    chapter,
-                    pages,
-                    count,
-                } = v.clone();
-                Activity::View {
-                    manga,
-                    chapter,
-                    pages,
-                    count,
-                }
-            }
-            (event, _) => event,
-        };
         match event {
             Activity::View {
                 manga,
@@ -127,74 +115,69 @@ impl SessionTracker {
                 self.view = Some(View {
                     manga,
                     chapter,
-                    pages: pages.clone(),
+                    pages,
                     count,
                 });
-                let long = |o: &Open| o.active >= Self::PIECE.as_millis() as i64;
-                if self
-                    .open
-                    .as_ref()
-                    .is_some_and(|o| o.chapter != chapter || long(o))
-                {
-                    // Two events cannot both end something: after a gap nothing is open.
-                    ended = self.end().or(ended);
-                }
-                let open = self.open.get_or_insert_with(|| Open {
-                    manga,
-                    chapter,
-                    started: now,
-                    counted: now,
-                    active: 0,
-                    seen: BTreeSet::new(),
-                    pages: pages.clone(),
-                    shown: now,
-                    count,
-                    hidden: false,
-                    completed: false,
-                });
-                open.hidden = false;
-                open.count = count;
-                if open.pages != pages {
-                    open.pages = pages;
-                    open.shown = now;
-                }
             }
             Activity::Input => {}
-            Activity::Hidden => {
-                if let Some(open) = &mut self.open {
-                    open.hidden = true;
-                }
-            }
-            Activity::Visible => {
-                if let Some(open) = &mut self.open {
-                    open.hidden = false;
-                }
-            }
+            Activity::Hidden => self.hidden = true,
+            Activity::Visible => self.hidden = false,
             Activity::Closed => {
                 self.view = None;
-                ended = self.end().or(ended);
+                self.hidden = false;
+                return self.open.take().and_then(Open::record).or(ended);
             }
+        }
+        // A render or input in the background neither starts reading nor resets
+        // the absence timer. Keep the latest view for the return to this window.
+        if self.hidden {
+            return ended;
+        }
+        let Some(view) = &self.view else { return ended };
+        if self.open.as_ref().is_some_and(|o| {
+            o.chapter != view.chapter
+                || o.manga != view.manga
+                || o.active >= Self::PIECE.as_millis() as i64
+        }) {
+            ended = self.open.take().and_then(Open::record);
+        }
+        let open = self.open.get_or_insert_with(|| Open {
+            manga: view.manga,
+            chapter: view.chapter,
+            started: now,
+            counted: now,
+            active: 0,
+            seen: BTreeSet::new(),
+            pages: view.pages.clone(),
+            shown: now,
+            count: view.count,
+            completed: false,
+        });
+        open.count = view.count;
+        if open.pages != view.pages {
+            open.pages = view.pages.clone();
+            open.shown = now;
         }
         ended
     }
-    /// Forget the current stretch.
+    /// Forget the current stretch, including the view an input could reopen.
     pub fn discard(&mut self) {
         self.open = None;
-    }
-    fn end(&mut self) -> Option<SessionRecord> {
-        let open = self.open.take()?;
-        let seconds = (open.active + 500) / 1000;
-        (seconds >= 3 && !open.seen.is_empty()).then(|| SessionRecord {
-            manga: open.manga,
-            chapter: open.chapter,
-            started: Timestamp(open.started.div_euclid(1000)),
-            seconds: seconds.min(86_400) as u32,
-            pages: open.seen.len() as u32,
-            completed: open.completed,
-        })
+        self.view = None;
     }
 }
 impl Open {
+    fn record(self) -> Option<SessionRecord> {
+        let seconds = (self.active + 500) / 1000;
+        (seconds >= 3 && !self.seen.is_empty()).then(|| SessionRecord {
+            manga: self.manga,
+            chapter: self.chapter,
+            started: Timestamp(self.started.div_euclid(1000)),
+            seconds: seconds.min(86_400) as u32,
+            pages: self.seen.len() as u32,
+            completed: self.completed,
+        })
+    }
     fn advance(&mut self, now: i64) {
         self.active += now - self.counted;
         self.counted = now;
@@ -202,40 +185,179 @@ impl Open {
             // The strip can show a few pages at once, never hundreds.
             let end = (*self.pages.end()).min(self.pages.start().saturating_add(16));
             self.seen.extend(*self.pages.start()..=end);
-            self.completed |= self.count > 0 && end + 1 >= self.count;
+            self.completed |= self.count > 0 && end >= self.count - 1;
         }
     }
 }
 
+impl Policy {
+    fn measures(self) -> bool {
+        self.statistics && !self.incognito
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Sessions {
+    readers: HashMap<u64, SessionTracker>,
+    /// While a standalone library is waiting for its settings, only that
+    /// revision can authorise the views and records accumulated in the meantime.
+    unverified: Option<u64>,
+    pending: Vec<(SessionRecord, Option<u64>)>,
+    scheduled: bool,
+}
+
+impl Sessions {
+    fn resolve(&mut self, policy: Option<Policy>, revision: u64) {
+        if let Some(expected) = self.unverified {
+            if expected != revision || policy.is_some_and(|p| !p.measures()) {
+                for tracker in self.readers.values_mut() {
+                    tracker.discard();
+                }
+            }
+            if expected != revision || policy.is_some() {
+                self.unverified = None;
+            }
+        }
+    }
+
+    fn finish(&mut self, now: i64) {
+        self.readers.retain(|_, tracker| {
+            let hidden = tracker.hidden;
+            if let Some(record) = tracker.feed(now, Activity::Closed) {
+                self.pending.push((record, self.unverified));
+            }
+            // Even across a privacy switch, only Visible brings a window back.
+            tracker.hidden = hidden;
+            hidden
+        });
+    }
+}
+
 impl Library {
-    /// Tell the time keeper what is going on in the reader. Returns at once, from any
-    /// thread. Nothing is measured in incognito or with statistics turned off.
-    pub fn track(&self, event: Activity) {
-        let mut tracker = lock(&self.0.tracker);
-        let wanted = self.policy_now().map(|p| p.statistics && !p.incognito);
-        if wanted.is_none() {
+    /// Follow the application's live settings, not the last asynchronous disk
+    /// write. Finish public stretches at the boundary, before any private view.
+    pub fn apply_settings(&self, settings: &Settings) {
+        self.apply_at(settings, millis());
+    }
+
+    fn apply_at(&self, settings: &Settings, now: i64) {
+        let policy = Policy::from(settings);
+        let mut sessions = lock(&self.0.sessions);
+        let mut cache = lock(&self.0.policy);
+        if cache.events.take().is_some() {
+            cache.revision += 1;
+        }
+        let before = cache.known.replace(policy);
+        let revision = cache.revision;
+        drop(cache);
+        sessions.resolve(Some(policy), revision);
+        if before.is_some_and(Policy::measures) && !policy.measures() {
+            sessions.finish(now);
+            self.schedule_sessions(&mut sessions);
+        }
+    }
+
+    /// Events for the same reader screen share a key until it closes. Returns
+    /// at once, from any thread, even while the database is busy.
+    pub fn track(&self, reader: u64, event: Activity) {
+        self.track_at(reader, millis(), event);
+    }
+
+    fn track_at(&self, reader: u64, now: i64, event: Activity) {
+        let mut sessions = lock(&self.0.sessions);
+        let (policy, revision) = self.policy_now();
+        sessions.resolve(policy, revision);
+        if policy.is_none() {
+            sessions.unverified = Some(revision);
             self.warm();
         }
-        if wanted == Some(false) {
-            tracker.discard();
+        if policy.is_some_and(|p| !p.measures()) {
+            match event {
+                Activity::Hidden => {
+                    let tracker = sessions.readers.entry(reader).or_default();
+                    tracker.discard();
+                    tracker.hidden = true;
+                }
+                Activity::Visible | Activity::Closed => {
+                    sessions.readers.remove(&reader);
+                }
+                _ => {
+                    if let Some(tracker) = sessions.readers.get_mut(&reader) {
+                        tracker.discard();
+                    }
+                }
+            }
             return;
         }
-        let Some(record) = tracker.feed(millis(), event) else {
-            return;
+        let ended = if event == Activity::Closed {
+            sessions
+                .readers
+                .remove(&reader)
+                .and_then(|mut t| t.feed(now, event))
+        } else {
+            sessions.readers.entry(reader).or_default().feed(now, event)
         };
-        drop(tracker);
+        if let Some(record) = ended {
+            let unverified = sessions.unverified;
+            sessions.pending.push((record, unverified));
+            self.schedule_sessions(&mut sessions);
+        }
+    }
+
+    /// A delayed write must neither drop public records on entering incognito
+    /// nor resurrect records after a clear. The queue stays visible to both.
+    fn schedule_sessions(&self, sessions: &mut Sessions) {
+        if sessions.pending.is_empty() || sessions.scheduled {
+            return;
+        }
+        sessions.scheduled = true;
         let library = self.clone();
         self.0.exec.vital(async move {
             let exec = library.0.exec.clone();
-            let work = move || library.save_session(&record);
+            let work = move || library.flush_sessions();
             if let Err(e) = exec.disk(&Ctl::new(Priority::Background), work).await {
                 tracing::error!("saving a reading session: {e:#}");
             }
         });
     }
 
-    /// Read the settings in the background, and drop what was measured in the meantime
-    /// when it turns out that nothing should be.
+    fn flush_sessions(&self) -> Result<()> {
+        let _settling = lock(&self.0.settling);
+        let mut batch = {
+            let mut sessions = lock(&self.0.sessions);
+            sessions.scheduled = false;
+            std::mem::take(&mut sessions.pending)
+        };
+        if batch.iter().any(|(_, revision)| revision.is_some()) {
+            let (policy, revision) = self.read_policy();
+            batch.retain_mut(|(_, at)| {
+                at.take()
+                    .is_none_or(|at| at == revision && policy.measures())
+            });
+        }
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let mut touched = Vec::with_capacity(batch.len());
+        let written = self.write(|tx| {
+            for (record, _) in &batch {
+                if save(tx, record)? {
+                    touched.push(record.manga);
+                }
+            }
+            Ok(())
+        });
+        if let Err(e) = written {
+            lock(&self.0.sessions).pending.extend(batch);
+            return Err(e);
+        }
+        touched.sort_unstable();
+        touched.dedup();
+        self.changed(touched);
+        Ok(())
+    }
+
+    /// Read standalone settings in the background and drop unapproved views.
     pub(crate) fn warm(&self) {
         if self.0.warming.swap(true, Ordering::AcqRel) {
             return;
@@ -245,9 +367,10 @@ impl Library {
             let exec = library.0.exec.clone();
             let work = library.clone();
             let read = move || {
-                let policy = work.policy();
-                if policy.incognito || !policy.statistics {
-                    lock(&work.0.tracker).discard();
+                let (policy, revision) = work.read_policy();
+                let mut sessions = lock(&work.0.sessions);
+                if sessions.unverified == Some(revision) {
+                    sessions.resolve(Some(policy), revision);
                 }
                 Ok(())
             };
@@ -258,8 +381,7 @@ impl Library {
 
     /// Write a finished stretch of reading.
     pub fn save_session(&self, record: &SessionRecord) -> Result<()> {
-        let policy = self.policy();
-        if policy.incognito || !policy.statistics {
+        if !self.policy().measures() {
             return Ok(());
         }
         let saved = self.write(|tx| save(tx, record))?;
@@ -270,7 +392,7 @@ impl Library {
     }
     /// Forget all reading times, of one title or of everything.
     pub fn clear_statistics(&self, title: Option<MangaId>) -> Result<()> {
-        lock(&self.0.tracker).discard();
+        let _settling = lock(&self.0.settling);
         self.write(|tx| {
             row::execute(
                 tx,
@@ -278,13 +400,27 @@ impl Library {
                 &[&title.map(|id| id.0)],
             )
         })?;
+        let mut sessions = lock(&self.0.sessions);
+        sessions
+            .pending
+            .retain(|(r, _)| title.is_some_and(|id| r.manga != id));
+        for tracker in sessions.readers.values_mut() {
+            if title.is_none_or(|id| tracker.view.as_ref().is_some_and(|v| v.manga == id)) {
+                tracker.view = None;
+            }
+            if title.is_none_or(|id| tracker.open.as_ref().is_some_and(|o| o.manga == id)) {
+                tracker.open = None;
+            }
+        }
+        drop(sessions);
         self.emit(Event::Library);
         Ok(())
     }
-    /// End the current stretch and write it, without waiting for the reader to close
-    /// the chapter. For the end of the application.
+    /// End every open stretch at application shutdown.
     pub fn end_session(&self) {
-        self.track(Activity::Closed);
+        let mut sessions = lock(&self.0.sessions);
+        sessions.finish(millis());
+        self.schedule_sessions(&mut sessions);
     }
 }
 
@@ -381,6 +517,34 @@ mod tests {
         assert_eq!(s.feed(now + 60_000, Activity::Closed), None);
     }
     #[test]
+    fn background_updates_do_not_start_reading_or_extend_a_pause() {
+        let mut s = SessionTracker::default();
+        s.feed(START, Activity::Hidden);
+        s.feed(START + 1_000, view(1, 0));
+        s.feed(START + 41_000, Activity::Input);
+        s.feed(START + 60_000, Activity::Visible);
+        s.feed(START + 70_000, Activity::Hidden);
+        s.feed(START + 160_000, view(1, 9));
+        let first = s.feed(START + 200_000, Activity::Input).unwrap();
+        assert_eq!(
+            (first.seconds, first.pages, first.completed),
+            (10, 1, false)
+        );
+        s.feed(START + 210_000, Activity::Visible);
+        let last = s.feed(START + 215_000, Activity::Closed).unwrap();
+        assert_eq!((last.seconds, last.pages, last.completed), (5, 1, true));
+    }
+
+    #[test]
+    fn discarded_view_is_not_reopened_by_input() {
+        let mut s = SessionTracker::default();
+        s.feed(START, view(1, 9));
+        s.discard();
+        s.feed(START + 10_000, Activity::Input);
+        assert_eq!(s.feed(START + 30_000, Activity::Closed), None);
+    }
+
+    #[test]
     fn pages_that_fly_by_are_not_read() {
         let mut s = SessionTracker::default();
         for page in 0..10 {
@@ -434,6 +598,93 @@ mod tests {
         }
     }
 
+    fn reading(t: &Fixture, manga: MangaId) -> Activity {
+        Activity::View {
+            manga,
+            chapter: t.lib.chapters(manga).unwrap()[0].id,
+            pages: 0..=0,
+            count: 10,
+        }
+    }
+
+    #[test]
+    fn closing_a_background_window_does_not_close_the_other_reader() {
+        let t = Fixture::new();
+        let a = t.title_at("/a", "A", &["1"]);
+        let b = t.title_at("/b", "B", &["1"]);
+        t.lib.apply_settings(&Settings::default());
+        t.lib.track_at(1, START, reading(&t, a));
+        t.lib.track_at(1, START + 10_000, Activity::Hidden);
+        t.lib.track_at(2, START + 11_000, reading(&t, b));
+        t.lib.track_at(1, START + 15_000, Activity::Closed);
+        t.lib.track_at(2, START + 24_000, Activity::Closed);
+        t.lib.flush_sessions().unwrap();
+        assert_eq!(t.lib.get(a).unwrap().seconds, 10);
+        assert_eq!(t.lib.get(b).unwrap().seconds, 13);
+    }
+
+    #[test]
+    fn only_the_public_part_of_each_stretch_is_saved() {
+        let t = Fixture::new();
+        let a = t.title_at("/a", "A", &["1"]);
+        let b = t.title_at("/b", "B", &["1"]);
+        let mut settings = Settings::default();
+        t.lib.apply_at(&settings, START);
+        t.lib.track_at(1, START, reading(&t, a));
+        settings.privacy.incognito = true;
+        t.lib.apply_at(&settings, START + 5_000);
+        t.lib.track_at(1, START + 6_000, reading(&t, b));
+        settings.privacy.incognito = false;
+        t.lib.apply_at(&settings, START + 18_000);
+        t.lib.track_at(1, START + 19_000, Activity::Input);
+        t.lib.track_at(1, START + 30_000, reading(&t, a));
+        settings.privacy.statistics = false;
+        t.lib.apply_at(&settings, START + 38_000);
+        t.lib.track_at(1, START + 39_000, reading(&t, b));
+        t.lib.track_at(1, START + 48_000, Activity::Closed);
+        t.lib.flush_sessions().unwrap();
+        assert_eq!(t.lib.get(a).unwrap().seconds, 13);
+        assert_eq!(t.lib.get(b).unwrap().seconds, 0);
+    }
+
+    #[test]
+    fn clearing_a_title_cancels_its_queued_writes_but_preserves_other_windows() {
+        use std::sync::mpsc;
+        let t = Fixture::new();
+        let a = t.title_at("/a", "A", &["1"]);
+        let b = t.title_at("/b", "B", &["1"]);
+        t.lib.apply_settings(&Settings::default());
+        // Hold both disk workers until the clear has committed.
+        let (ready, entered) = mpsc::channel();
+        let mut gates = Vec::new();
+        for _ in 0..2 {
+            let ready = ready.clone();
+            let (release, wait) = mpsc::channel::<()>();
+            gates.push(release);
+            t.exec
+                .disk_pool()
+                .post(&Ctl::new(Priority::Visible), move || {
+                    ready.send(()).unwrap();
+                    let _ = wait.recv();
+                })
+                .unwrap();
+        }
+        for _ in 0..2 {
+            entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        t.lib.track_at(1, START, reading(&t, a));
+        t.lib.track_at(1, START + 5_000, Activity::Closed);
+        t.lib.track_at(2, START + 6_000, reading(&t, b));
+        t.lib.track_at(3, START + 7_000, reading(&t, a));
+        t.lib.clear_statistics(Some(a)).unwrap();
+        t.lib.track_at(2, START + 16_000, Activity::Closed);
+        t.lib.track_at(3, START + 17_000, Activity::Closed);
+        drop(gates);
+        assert!(t.exec.shutdown(Duration::from_secs(10)));
+        assert_eq!(t.lib.get(a).unwrap().seconds, 0);
+        assert_eq!(t.lib.get(b).unwrap().seconds, 10);
+    }
+
     #[test]
     fn written_unless_private() {
         let t = Fixture::new();
@@ -455,13 +706,16 @@ mod tests {
                 s.privacy.statistics = private;
             });
             t.lib.save_session(&record).unwrap();
-            t.lib.track(Activity::View {
-                manga: id,
-                chapter: c,
-                pages: 0..=0,
-                count: 1,
-            });
-            t.lib.track(Activity::Closed);
+            t.lib.track(
+                1,
+                Activity::View {
+                    manga: id,
+                    chapter: c,
+                    pages: 0..=0,
+                    count: 1,
+                },
+            );
+            t.lib.track(1, Activity::Closed);
         }
         assert_eq!(t.lib.get(id).unwrap().seconds, 60);
         t.lib.clear_statistics(Some(id)).unwrap();

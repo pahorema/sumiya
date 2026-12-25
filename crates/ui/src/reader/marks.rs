@@ -9,10 +9,10 @@ use crate::{
 };
 use rune::{TextEdit, text_input};
 use sumiya_core::{
-    ChapterId, Ctl, Error, MangaId, MarkId, MarkKind, NoticeLevel, PageId, PageMark, Picture,
-    Priority,
+    Ctl, Error, MangaId, MarkKind, NoticeLevel, PageId, PageMark, Picture, Priority,
 };
 use sumiya_i18n::{t, t_args};
+use sumiya_library::MarkKey;
 use sumiya_services::reading::Enhanced;
 
 impl Reader {
@@ -52,10 +52,14 @@ impl Reader {
         });
         let hand = self.page_at_hand().filter(|p| self.is_marked(*p, kind));
         if let Some(page) = hand.or(shown) {
-            let Some(id) = self.marks_of(page).find(|m| m.kind == kind).map(|m| m.id) else {
+            let Some(key) = self
+                .marks_of(page)
+                .find(|m| m.kind == kind)
+                .map(MarkKey::from)
+            else {
                 return;
             };
-            self.remove_mark(ui, page.chapter, id);
+            self.remove_mark(ui, key);
             return;
         }
         let Some(page) = self.page_at_hand() else {
@@ -83,14 +87,17 @@ impl Reader {
             },
         );
     }
-    fn remove_mark(&mut self, ui: &mut Ui, chapter: ChapterId, id: MarkId) {
+    fn remove_mark(&mut self, ui: &mut Ui, key: MarkKey) {
         // The button answers at once; the library follows.
-        if let Some(book) = self.books.get_mut(&chapter) {
-            book.open.marks.retain(|m| m.id != id);
+        if let Some(book) = self.books.get_mut(&key.page.chapter) {
+            book.open.marks.retain(|m| MarkKey::from(m) != key);
         }
         let app = self.app.clone();
         ui.act(
-            async move { app.query(move |library| library.remove_page_mark(id)).await },
+            async move {
+                app.query(move |library| library.remove_page_marks([key]).map(drop))
+                    .await
+            },
             |_, (), _| {},
         );
     }
@@ -191,12 +198,16 @@ impl Reader {
         let (trim, factor) = (self.prefs.style.crop, self.shown_factor(page));
         let engine = self.engine.clone();
         let app = self.app.clone();
+        let changed = trim || factor.is_some();
         ui.act(
-            async move { app.page_extension(page).await },
-            move |_, own, tx| {
-                // What was changed on the way to the screen has no original file.
-                let changed = trim || factor.is_some();
-                let ending = if changed { "png" } else { own };
+            async move {
+                if changed {
+                    Ok("png")
+                } else {
+                    app.page_extension(page).await
+                }
+            },
+            move |_, ending, tx| {
                 let mut options = crate::files::options("command-reader-save");
                 options.file_name = Some(format!("{name}.{ending}"));
                 let mut options = options.filter(ending.to_uppercase(), &[ending]);
@@ -337,27 +348,27 @@ impl Reader {
         if mode == super::text::Mode::Off {
             return;
         }
+        let settings = ui.settings();
+        self.text
+            .follow(&settings.ai, &settings.language, self.prefs.style.crop);
+        // A components refresh can temporarily leave us without a reader. Text
+        // already shown is still usable and must not disappear during that gap.
         let Some(eyes) = self.app.text_reader() else {
             return;
         };
-        let pages: Vec<PageId> = self
-            .stage
-            .borrow()
-            .sheet
-            .pages
-            .iter()
-            .map(|p| p.page)
-            .collect();
+        let stage = self.stage.borrow();
         self.text.forget(|p| {
-            pages
+            stage
+                .sheet
+                .pages
                 .iter()
-                .any(|q| q.chapter == p.chapter && q.index.abs_diff(p.index) <= 4)
+                .any(|q| q.page.chapter == p.chapter && q.page.index.abs_diff(p.index) <= 4)
         });
-        for page in pages
-            .into_iter()
-            .filter(|p| self.text.begin(*p))
-            .collect::<Vec<_>>()
-        {
+        for placed in &stage.sheet.pages {
+            let page = placed.page;
+            let Some(token) = self.text.begin(page, &self.ctx.scope) else {
+                continue;
+            };
             let (engine, eyes, trim, id) = (
                 self.engine.clone(),
                 eyes.clone(),
@@ -365,16 +376,25 @@ impl Reader {
                 self.ctx.page,
             );
             let translate = mode == super::text::Mode::Translation;
+            let ctl = Ctl::new(if stage.is_seen(placed) {
+                Priority::Visible
+            } else {
+                Priority::Adjacent
+            })
+            .cancel_with(token.clone());
             ui.work(
-                &self.ctx.scope,
+                &token.clone(),
                 async move {
-                    let ctl = Ctl::new(Priority::Visible);
                     let picture = engine.picture(page, trim, &ctl).await?;
                     eyes.read(page, &picture, translate, &ctl).await
                 },
                 move |ui, found, _| {
+                    // The result may already be on the desk when its mode changes.
+                    if token.is_cancelled() {
+                        return;
+                    }
                     ui.with_page::<Self, _>(id, |r, ui| match found {
-                        Ok(words) => r.text.put(ui, page, mode, words),
+                        Ok(words) => r.text.put(ui, page, words),
                         Err(e) => {
                             r.text.set(super::text::Mode::Off);
                             ui.report(&e);
@@ -534,14 +554,10 @@ impl Reader {
                 ui.with_page::<Self, _>(id, |r, _| {
                     let there = open.chapter.id;
                     let last = open.pages.saturating_sub(1);
-                    let mut book = super::Book {
-                        shapes: open.shapes.clone(),
-                        alone: Default::default(),
-                        plan: Default::default(),
-                        open,
-                    };
-                    book.replan(&r.prefs);
-                    r.books.insert(there, book);
+                    if r.chapter != chapter {
+                        return;
+                    }
+                    r.books.insert(there, super::Book::new(open, &r.prefs));
                     r.compare = Some(compare::Compare::pages(vec![
                         PageId::new(chapter, page),
                         PageId::new(there, page.min(last)),
@@ -562,7 +578,9 @@ impl Reader {
             async move { app.query(move |library| library.summary(manga)).await },
             move |ui, found, _| {
                 ui.with_page::<Self, _>(page, |r, _| {
-                    r.tint = found.ok().flatten().and_then(|m| m.tint)
+                    if r.book().is_some_and(|b| b.open.manga.id == manga) {
+                        r.tint = found.ok().flatten().and_then(|m| m.tint);
+                    }
                 });
             },
         );
@@ -580,6 +598,11 @@ impl Reader {
             move |ui, found, _| {
                 let Ok(found) = found else { return };
                 ui.with_page::<Self, _>(page, |r, _| {
+                    if r.book()
+                        .is_none_or(|b| b.open.manga.id != manga || b.open.manga.work != Some(work))
+                    {
+                        return;
+                    }
                     r.editions = found
                         .into_iter()
                         .filter(|m| m.id != manga)
@@ -619,7 +642,7 @@ pub fn another_window(ui: &mut Ui, tx: &mut Tx) {
 /// A few words about a page. They hang on its bookmark.
 struct Note {
     page: PageId,
-    kind: MarkKind,
+    kept: Option<MarkKey>,
     edit: TextEdit,
 }
 pub fn write_note(ui: &mut Ui, tx: &mut Tx) {
@@ -629,23 +652,32 @@ pub fn write_note(ui: &mut Ui, tx: &mut Tx) {
         .marks_of(page)
         .find(|m| !m.note.is_empty())
         .or_else(|| r.marks_of(page).next());
-    let (kind, note) = kept.map_or((MarkKind::Bookmark, String::new()), |m| {
-        (m.kind, m.note.clone())
-    });
-    ui.overlays().show(Note {
+    let note = Note {
         page,
-        kind,
-        edit: TextEdit::new(note),
-    });
+        kept: kept.map(MarkKey::from),
+        edit: TextEdit::new(kept.map_or("", |m| m.note.as_str())),
+    };
+    ui.overlays().show(note);
     tx.focus_when_shown("note-text", false);
 }
 fn save_note(ui: &mut Ui) {
     let Some(note) = ui.overlays().dialog_mut::<Note>() else {
         return;
     };
-    let (page, kind, words) = (note.page, note.kind, note.edit.text.trim().to_owned());
+    let (page, kept, words) = (note.page, note.kept, note.edit.text.trim().to_owned());
     ui.overlays().close_dialog();
-    act(ui, |r, ui| r.add_mark(ui, page, kind, words));
+    if let Some(key) = kept {
+        let app = ui.app.clone();
+        ui.act(
+            async move {
+                app.query(move |library| library.set_mark_note(key, &words))
+                    .await
+            },
+            |_, (), _| {},
+        );
+    } else {
+        act(ui, |r, ui| r.add_mark(ui, page, MarkKind::Bookmark, words));
+    }
 }
 impl Dialog for Note {
     fn view(&self, _: &Ui, _: &mut Cx<Ui>) -> El {

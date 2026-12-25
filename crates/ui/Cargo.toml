@@ -6,8 +6,8 @@ publish = false
 description = "The Rune interface"
 
 [features]
-# Command line flags that render screens to files, for tests and screenshots.
-headless = ["rune/devtools"]
+# Rune's devtools alone ignore scripts when debug assertions are off.
+headless = ["rune/tooling"]
 
 [dependencies]
 sumiya-core.workspace = true

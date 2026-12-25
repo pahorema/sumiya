@@ -24,6 +24,8 @@ const REPEATED: f32 = 1.05;
 /// One text to write.
 #[derive(Clone, Debug, Default)]
 pub struct Job {
+    /// The line on the page, unchanged when a subset is retried.
+    pub line: usize,
     /// What follows the shared beginning.
     pub prompt: Vec<u32>,
     /// Tokens after which it stops whatever happens.
@@ -66,8 +68,10 @@ fn packed(folder: &Path, ctl: &Ctl) -> Result<Layout> {
     Ok(layout)
 }
 fn prepare(folder: &Path, provider: Provider, ctl: &Ctl) -> Result<(PathBuf, Config, Tokens)> {
+    ctl.check()?;
     let config = Config::read(&folder.join("config.json"))?;
     let tokens = Tokens::read(&folder.join("tokenizer.json"))?;
+    ctl.check()?;
     let webgpu = provider == Provider::Webgpu;
     let raw = graph::build(&config, &packed(folder, ctl)?, webgpu)?;
     let file = folder.join(if webgpu { GRAPH_WEBGPU } else { GRAPH });
@@ -125,7 +129,10 @@ impl Decoder {
                 }
                 let made = prepare(&place, provider, &inner);
                 if first {
-                    say(ComponentPhase::Ready);
+                    say(match &made {
+                        Ok(_) => ComponentPhase::Ready,
+                        Err(e) => ComponentPhase::Failed(e.clone()),
+                    });
                 }
                 made
             })
@@ -158,6 +165,7 @@ impl Decoder {
         ctl: &Ctl,
         mut done: impl FnMut(usize, String),
     ) -> Result<()> {
+        ctl.check()?;
         let config = &self.0.config;
         let side = config.head_dim;
         let [slabs, heads, ..] = config.memory(MEMORY);
@@ -172,7 +180,12 @@ impl Decoder {
                 job.limit
             );
         }
-        let mut past: Arc<[f16]> = vec![f16::ZERO; slabs * heads * MEMORY * side].into();
+        let width = MEMORY + TOKENS;
+        let zeros = |n| std::iter::repeat_n(f16::ZERO, n).collect::<Arc<[_]>>();
+        let mut past = zeros(slabs * heads * MEMORY * side);
+        let mut turns = zeros(TOKENS * side * side);
+        let mut masks = zeros(TOKENS * width);
+        let mut active = 0;
         let mut free: Vec<usize> = (0..MEMORY).rev().collect();
         // Places promised to the rows at work and not taken yet.
         let mut promised = 0;
@@ -180,6 +193,7 @@ impl Decoder {
         let mut known: Vec<usize> = Vec::with_capacity(shared.len());
         let mut rows: Vec<Row> = Vec::new();
         let mut waiting = jobs.iter().enumerate().peekable();
+        let mut lanes: Vec<Lane> = Vec::with_capacity(TOKENS);
         loop {
             ctl.check()?;
             while let Some((_, job)) = waiting.peek() {
@@ -207,7 +221,7 @@ impl Decoder {
                 return Ok(());
             }
             // The beginning first, then a token of every text, then what is left to read.
-            let mut lanes: Vec<Lane> = Vec::with_capacity(TOKENS);
+            lanes.clear();
             while lanes.len() < TOKENS && beginning < shared.len() {
                 let place = free.pop().or_kind(ErrorKind::Internal, "memory is full")?;
                 lanes.push(Lane {
@@ -237,10 +251,16 @@ impl Decoder {
                 }
             }
 
-            let mut ids = vec![0i64; TOKENS];
-            let mut turn = vec![f16::ZERO; TOKENS * side * side];
-            let width = MEMORY + TOKENS;
-            let mut mask = vec![f16::from_f32(HIDDEN); TOKENS * width];
+            let mut ids = [0i64; TOKENS];
+            // The previous run released its input buffers. Rotation overwrites the
+            // same two entries of every row; only newly idle lanes need clearing.
+            let turn = Arc::make_mut(&mut turns);
+            if lanes.len() < active {
+                turn[lanes.len() * side * side..active * side * side].fill(f16::ZERO);
+            }
+            active = lanes.len();
+            let mask = Arc::make_mut(&mut masks);
+            mask.fill(f16::from_f32(HIDDEN));
             for n in 0..TOKENS {
                 let line = &mut mask[n * width..(n + 1) * width];
                 line[MEMORY + n] = f16::ZERO;
@@ -266,12 +286,15 @@ impl Decoder {
             }
             let t = TOKENS as i64;
             let inputs = vec![
-                ("ids".to_owned(), Tensor::i64([t], ids)),
+                ("ids".to_owned(), Tensor::i64([t], &ids[..])),
                 (
                     "turn".to_owned(),
-                    Tensor::f16([t, side as i64, side as i64], turn),
+                    Tensor::f16([t, side as i64, side as i64], turns.clone()),
                 ),
-                ("mask".to_owned(), Tensor::f16([t, width as i64], mask)),
+                (
+                    "mask".to_owned(),
+                    Tensor::f16([t, width as i64], masks.clone()),
+                ),
                 (
                     "past".to_owned(),
                     Tensor {
@@ -281,6 +304,7 @@ impl Decoder {
                 ),
             ];
             let out = self.0.network.run(inputs, ctl).await?;
+            ctl.check()?;
             let [scores, next, fresh] = out.as_slice() else {
                 return Err(Error::new(
                     ErrorKind::Gpu,
@@ -317,7 +341,8 @@ impl Decoder {
                 };
                 let row = &mut rows[i];
                 row.places.push(lane.place);
-                let last = !lanes[n + 1..].iter().any(|l| l.row == lane.row);
+                // Each row contributes one contiguous run of lanes.
+                let last = lanes.get(n + 1).is_none_or(|l| l.row != lane.row);
                 if !last || !row.pending.is_empty() {
                     continue;
                 }

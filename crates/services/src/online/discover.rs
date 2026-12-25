@@ -1,5 +1,8 @@
 //! What to read next, from the sources the reader chose and from the public catalogue.
-use super::browse::{Known, known};
+use super::{
+    browse::{kept_names, known},
+    search::language_rank,
+};
 use crate::App;
 use futures_util::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
@@ -8,7 +11,7 @@ use sumiya_core::{
     Ctl, Error, ErrorKind, Feed, Field, FieldControl, FieldValue, MangaId, MangaSummary, Priority,
     Result, SourceId, SourceInfo, SourceManga, text::title_key,
 };
-use sumiya_metadata::{Asked, Brief, Found, WorkCandidate, group};
+use sumiya_metadata::{Asked, Brief, group};
 
 /// Sources that feed the page until the reader chooses them.
 const USUAL: usize = 4;
@@ -50,18 +53,16 @@ pub struct Related {
 /// The sources to start from: favourites, else those in the languages of the reader.
 fn usual(sources: &[SourceInfo], languages: &[String]) -> Vec<SourceId> {
     let speaks = |s: &&SourceInfo| {
-        languages.is_empty()
-            || languages
-                .iter()
-                .any(|l| s.language.split(['-', '_']).next() == l.split('-').next())
+        languages.is_empty() || language_rank(&s.language, languages) < languages.len()
     };
     let favourites: Vec<SourceId> = sources
         .iter()
         .filter(|s| s.favorite)
         .map(|s| s.id)
+        .take(USUAL)
         .collect();
     if !favourites.is_empty() {
-        return favourites.into_iter().take(USUAL).collect();
+        return favourites;
     }
     // One for each extension: ten languages of one site would be ten times the same row.
     let mut seen = HashSet::new();
@@ -113,9 +114,9 @@ pub fn genres_in(fields: &[Field]) -> Vec<String> {
             {
                 out.push(bare(&field.title).to_owned());
             }
-            // The first choice is usually "any".
-            FieldControl::Select { choices, .. } if about_genres(&field.title) => {
-                out.extend(choices.iter().skip(1).cloned());
+            // The first choice is usually "any", unless nothing is selected.
+            FieldControl::Select { choices, value } if about_genres(&field.title) => {
+                out.extend(choices.iter().skip(usize::from(*value >= 0)).cloned());
             }
             _ => {}
         }
@@ -158,12 +159,25 @@ fn author_filter(fields: &[Field], name: &str) -> Option<(String, FieldValue)> {
     })?;
     Some((field.key.clone(), FieldValue::Text(name.to_owned())))
 }
-fn is_by(m: &SourceManga, name: &str) -> bool {
-    let wanted = title_key(name);
-    [&m.author, &m.artist]
+/// A dedicated author filter can return a terse listing without credits. A plain
+/// title search for the same name is not evidence that the author wrote it.
+fn is_by(m: &SourceManga, wanted: &str, filtered: bool) -> bool {
+    let mut credits = [&m.author, &m.artist]
         .into_iter()
         .flatten()
-        .any(|a| title_key(a).contains(&wanted))
+        .filter(|a| !a.trim().is_empty())
+        .peekable();
+    if credits.peek().is_none() {
+        return filtered;
+    }
+    credits.any(|a| title_key(a).contains(wanted))
+}
+
+#[derive(Clone, Copy)]
+enum Request<'a> {
+    List(&'a Feed),
+    Genre(&'a str),
+    Author(&'a str),
 }
 
 /// Take one from each list in turn, so that no source fills the row alone.
@@ -217,141 +231,162 @@ impl App {
         choice: &DiscoverChoice,
         installed: &[SourceInfo],
     ) -> Vec<SourceInfo> {
+        let usual_ids;
         let wanted = match &choice.sources {
-            Some(list) => list.clone(),
-            None => usual(installed, &self.preferred_languages()),
+            Some(list) => list,
+            None => {
+                usual_ids = usual(installed, &self.preferred_languages());
+                &usual_ids
+            }
         };
+        let mut available: HashMap<_, _> = installed.iter().map(|s| (s.id, s)).collect();
         wanted
             .iter()
-            .filter_map(|id| installed.iter().find(|s| s.id == *id).cloned())
+            .filter_map(|id| available.remove(id).cloned())
             .collect()
     }
 
     /// The same list of several sources in one row, each work once.
-    pub async fn mixed(&self, sources: Vec<SourceInfo>, feed: Feed, ctl: &Ctl) -> Row {
-        let jobs = sources.into_iter().map(|s| (s, feed.clone())).collect();
-        self.mix(jobs, None, ctl).await
+    pub async fn mixed(&self, sources: Vec<SourceInfo>, feed: Feed, ctl: &Ctl) -> Result<Row> {
+        self.mix(sources, Request::List(&feed), ctl).await
     }
     /// A genre in every source that has a filter for it.
-    pub async fn mixed_genre(&self, sources: Vec<SourceInfo>, genre: String, ctl: &Ctl) -> Row {
-        let mut jobs = Vec::new();
-        let mut failed = Vec::new();
-        for source in sources {
-            match self.gateway().filters(source.id, ctl).await {
-                Ok(fields) => {
-                    if let Some(filter) = genre_filter(&fields, &genre) {
-                        jobs.push((
-                            source,
-                            Feed::Search {
-                                query: String::new(),
-                                filters: vec![filter],
-                            },
-                        ));
-                    }
-                }
-                Err(e) if e.is_cancelled() => return Row::default(),
-                Err(e) => failed.push((source, e)),
-            }
-        }
-        let mut row = self.mix(jobs, None, ctl).await;
-        row.failed.extend(failed);
-        row
+    pub async fn mixed_genre(
+        &self,
+        sources: Vec<SourceInfo>,
+        genre: String,
+        ctl: &Ctl,
+    ) -> Result<Row> {
+        self.mix(sources, Request::Genre(&genre), ctl).await
     }
     /// Works of one author: with the filter of the source if it has one, else by
     /// searching for the name and keeping what is really theirs.
-    pub async fn mixed_author(&self, sources: Vec<SourceInfo>, name: String, ctl: &Ctl) -> Row {
-        let mut jobs = Vec::new();
-        for source in sources {
-            let fields = self
-                .gateway()
-                .filters(source.id, ctl)
-                .await
-                .unwrap_or_default();
-            let feed = match author_filter(&fields, &name) {
-                Some(filter) => Feed::Search {
-                    query: String::new(),
-                    filters: vec![filter],
-                },
-                None => Feed::Search {
-                    query: name.clone(),
-                    filters: Vec::new(),
-                },
-            };
-            jobs.push((source, feed));
-        }
-        self.mix(jobs, Some(name), ctl).await
+    pub async fn mixed_author(
+        &self,
+        sources: Vec<SourceInfo>,
+        name: String,
+        ctl: &Ctl,
+    ) -> Result<Row> {
+        self.mix(sources, Request::Author(&name), ctl).await
     }
     /// The genres the filters of these sources offer, those most of them have first.
     pub async fn genres_of(&self, sources: Vec<SourceInfo>, ctl: &Ctl) -> Vec<String> {
-        let mut found: Vec<(String, u32)> = Vec::new();
-        for source in sources {
-            for genre in genres_in(
-                &self
-                    .gateway()
-                    .filters(source.id, ctl)
-                    .await
-                    .unwrap_or_default(),
-            ) {
-                let key = title_key(&genre);
-                match found.iter_mut().find(|(g, _)| title_key(g) == key) {
-                    Some((_, n)) => *n += 1,
-                    None => found.push((genre, 1)),
-                }
+        let mut found = HashMap::new();
+        let mut answers = stream::iter(sources)
+            .map(|source| async move {
+                ctl.check()?;
+                self.gateway().filters(source.id, ctl).await
+            })
+            .buffered(AT_ONCE);
+        while let Some(answer) = answers.next().await {
+            if ctl.cancel.is_cancelled() {
+                return Vec::new();
+            }
+            let Ok(fields) = answer else { continue };
+            for genre in genres_in(&fields) {
+                found.entry(title_key(&genre)).or_insert((genre, 0usize)).1 += 1;
             }
         }
-        found.sort_by(|a, b| {
-            b.1.cmp(&a.1)
-                .then_with(|| title_key(&a.0).cmp(&title_key(&b.0)))
-        });
-        found.into_iter().map(|(g, _)| g).collect()
+        let mut found: Vec<_> = found.into_iter().collect();
+        found.sort_unstable_by(|(a, (_, n)), (b, (_, m))| m.cmp(n).then_with(|| a.cmp(b)));
+        found.into_iter().map(|(_, (genre, _))| genre).collect()
     }
 
-    async fn mix(&self, jobs: Vec<(SourceInfo, Feed)>, only_by: Option<String>, ctl: &Ctl) -> Row {
-        let answers: Vec<(SourceInfo, Result<Vec<SourceManga>>)> = stream::iter(jobs)
-            .map(|(source, feed)| async move {
-                let result = self.gateway().list(source.id, &feed, 1, ctl).await;
-                (source, result.map(|page| page.items))
+    async fn list_for(
+        &self,
+        source: SourceId,
+        request: Request<'_>,
+        ctl: &Ctl,
+    ) -> Result<Vec<SourceManga>> {
+        ctl.check()?;
+        let gateway = self.gateway();
+        let mut author = None;
+        let search;
+        let feed = match request {
+            Request::List(feed) => feed,
+            Request::Genre(genre) => {
+                let fields = gateway.filters(source, ctl).await?;
+                let Some(filter) = genre_filter(&fields, genre) else {
+                    return Ok(Vec::new());
+                };
+                search = Feed::Search {
+                    query: String::new(),
+                    filters: vec![filter],
+                };
+                &search
+            }
+            Request::Author(name) => {
+                let filter = match gateway.filters(source, ctl).await {
+                    Ok(fields) => author_filter(&fields, name),
+                    Err(e) if e.kind() == ErrorKind::Unsupported => None,
+                    Err(e) => return Err(e),
+                };
+                author = Some((title_key(name), filter.is_some()));
+                search = Feed::Search {
+                    query: if filter.is_some() {
+                        String::new()
+                    } else {
+                        name.to_owned()
+                    },
+                    filters: filter.into_iter().collect(),
+                };
+                &search
+            }
+        };
+        ctl.check()?;
+        let items = gateway.list(source, feed, 1, ctl).await?.items;
+        Ok(items
+            .into_iter()
+            .filter(|m| {
+                author
+                    .as_ref()
+                    .is_none_or(|(name, filtered)| is_by(m, name, *filtered))
             })
-            // In the order of the reader, whoever answers first.
-            .buffered(AT_ONCE)
-            .collect()
-            .await;
+            .take(EACH)
+            .collect())
+    }
+
+    async fn mix(&self, sources: Vec<SourceInfo>, request: Request<'_>, ctl: &Ctl) -> Result<Row> {
+        ctl.check()?;
+        // Filter discovery and listing share one bound. Keep the order the reader
+        // chose, including when a source fails before it can list anything.
+        let mut answers = stream::iter(sources)
+            .map(|source| async move {
+                let result = self.list_for(source.id, request, ctl).await;
+                (source, result)
+            })
+            .buffered(AT_ONCE);
         let mut row = Row::default();
         let mut lists = Vec::new();
-        let mut about = HashMap::new();
-        for (source, result) in answers {
+        let mut names = HashMap::new();
+        while let Some((source, result)) = answers.next().await {
+            ctl.check()?;
             match result {
-                Ok(mut items) => {
-                    if let Some(name) = &only_by {
-                        items.retain(|m| {
-                            is_by(m, name)
-                                || m.author.is_none() && m.artist.is_none() && lists.is_empty()
-                        });
-                    }
+                Ok(items) if !items.is_empty() => {
                     lists.push((source.id, items));
-                    about.insert(source.id, source);
+                    names.insert(source.id, source.name);
                 }
-                Err(e) if e.is_cancelled() => return Row::default(),
+                Ok(_) => {}
+                // The caller's cancellation was checked above. A source may have
+                // stopped independently; keep the other sources' answers.
+                Err(e) if e.is_cancelled() => {}
                 Err(e) => row.failed.push((source, e)),
             }
         }
-        match self.settle(lists, about, ctl).await {
-            Ok(titles) => row.titles = titles,
-            Err(e) => tracing::warn!("a row of discoveries: {e:#}"),
+        if !lists.is_empty() {
+            row.titles = self.settle(lists, names, ctl).await?;
         }
-        row
+        Ok(row)
     }
     /// Group what sources listed by work and give one title of each an identity.
     async fn settle(
         &self,
         lists: Vec<(SourceId, Vec<SourceManga>)>,
-        about: HashMap<SourceId, SourceInfo>,
+        names: HashMap<SourceId, String>,
         ctl: &Ctl,
     ) -> Result<Vec<Mixed>> {
         let db = self.database().clone();
-        let names: HashMap<SourceId, String> =
-            about.iter().map(|(id, s)| (*id, s.name.clone())).collect();
-        let (works, met) = self
+        let (faces, captions): (Vec<_>, Vec<_>) = self
             .exec()
             .disk(ctl, move || {
                 let works = group(interleave(lists));
@@ -362,38 +397,44 @@ impl App {
                         .flat_map(|w| &w.items)
                         .map(|i| (i.source, i.manga.url.as_str())),
                 )?;
-                Ok((works, met))
+                Ok(works
+                    .into_iter()
+                    .filter_map(|work| {
+                        let mut sources = Vec::new();
+                        for item in &work.items {
+                            if let Some(name) = names.get(&item.source)
+                                && !sources.contains(name)
+                            {
+                                sources.push(name.clone());
+                            }
+                        }
+                        // Prefer a title already kept, then one with a cover, then the first.
+                        let one = work.items.into_iter().min_by_key(|i| {
+                            if met
+                                .get(&(i.source, i.manga.url.clone()))
+                                .is_some_and(|k| k.favorite)
+                            {
+                                0
+                            } else if i.manga.cover.is_some() {
+                                1
+                            } else {
+                                2
+                            }
+                        })?;
+                        Some(((one.source, one.manga), sources))
+                    })
+                    .unzip())
             })
             .await?;
-        let faces: Vec<(SourceId, SourceManga)> =
-            works.iter().filter_map(|w| face(w, &met)).collect();
-        let mut found: HashMap<(SourceId, String), MangaSummary> = self
-            .identify(faces.clone())
-            .await?
+        let titles = self.identify_with(faces, ctl).await?;
+        let db = self.database().clone();
+        let own = self.exec().disk(ctl, move || kept_names(&db)).await?;
+        Ok(titles
             .into_iter()
-            .map(|(source, url, m)| ((source, url), m))
-            .collect();
-        let library = self
-            .query_with(ctl, |library| library.summaries(&Default::default()))
-            .await?;
-        let own: HashSet<String> = library.iter().map(|m| title_key(&m.title)).collect();
-        Ok(works
-            .iter()
-            .zip(faces)
-            .filter_map(|(work, (source, manga))| {
-                let title = found.remove(&(source, manga.url))?;
-                let mut sources: Vec<String> = Vec::new();
-                for item in &work.items {
-                    if let Some(name) = names.get(&item.source).filter(|n| !sources.contains(n)) {
-                        sources.push(name.clone());
-                    }
-                }
-                let kept = title.favorite
-                    || own.contains(&title_key(&title.title))
-                    || work.items.iter().any(|i| {
-                        met.get(&(i.source, i.manga.url.clone()))
-                            .is_some_and(|k| k.favorite)
-                    });
+            .zip(captions)
+            .filter_map(|(found, sources)| {
+                let (_, _, title) = found?;
+                let kept = title.favorite || own.contains(&title_key(&title.title));
                 Some(Mixed {
                     title,
                     sources,
@@ -416,9 +457,7 @@ impl App {
                         titles.push(m);
                     }
                 }
-                let all = library.summaries(&Default::default())?;
-                let names: HashSet<String> = all.iter().map(|m| title_key(&m.title)).collect();
-                Ok((titles, names))
+                Ok((titles, kept_names(library.database())?))
             })
             .await?;
         let mut out = Vec::new();
@@ -468,28 +507,11 @@ impl App {
             .map(|o| o.entry.brief.id))
     }
 }
-/// The member of a work that stands for it: one the reader already has, else one with a
-/// cover, else the first.
-fn face(
-    work: &WorkCandidate,
-    met: &HashMap<(SourceId, String), Known>,
-) -> Option<(SourceId, SourceManga)> {
-    let kept = |i: &&Found| {
-        met.get(&(i.source, i.manga.url.clone()))
-            .is_some_and(|k| k.favorite)
-    };
-    let one = work
-        .items
-        .iter()
-        .find(kept)
-        .or_else(|| work.items.iter().find(|i| i.manga.cover.is_some()))
-        .or_else(|| work.items.first())?;
-    Some((one.source, one.manga.clone()))
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::Bench;
     use sumiya_core::{PackageName, SourceHealth};
 
     fn field(key: &str, title: &str, control: FieldControl) -> Field {
@@ -562,6 +584,19 @@ mod tests {
             Some(("4".into(), FieldValue::Select(2)))
         );
         assert_eq!(genre_filter(&fields, "Ongoing"), None);
+        let unselected = [field(
+            "5",
+            "Genre",
+            FieldControl::Select {
+                value: -1,
+                choices: vec!["Adventure".into(), "Action".into()],
+            },
+        )];
+        assert_eq!(genres_in(&unselected), ["Adventure", "Action"]);
+        assert_eq!(
+            genre_filter(&unselected, "Adventure"),
+            Some(("5".into(), FieldValue::Select(0)))
+        );
         let text = FieldControl::Text {
             value: String::new(),
             secret: false,
@@ -573,6 +608,64 @@ mod tests {
         );
         assert_eq!(author_filter(&fields, "Anna"), None);
     }
+    #[test]
+    fn an_author_filter_not_the_source_position_explains_missing_credits() {
+        let mut item = SourceManga {
+            title: "Anna".into(),
+            ..SourceManga::default()
+        };
+        assert!(!is_by(&item, "anna", false));
+        assert!(is_by(&item, "anna", true));
+        item.author = Some("Other".into());
+        assert!(!is_by(&item, "anna", true));
+        item.artist = Some("Anna Smith".into());
+        assert!(is_by(&item, "anna", false));
+    }
+
+    #[test]
+    fn disappearing_sources_do_not_shift_discovery_captions() {
+        let b = Bench::new(1);
+        let item = |url: &str, title: &str| SourceManga {
+            url: url.into(),
+            title: title.into(),
+            ..SourceManga::default()
+        };
+        let titles = b
+            .run(b.app.settle(
+                vec![
+                    (SourceId(8), vec![item("/lost", "Gone")]),
+                    (
+                        SourceId(7),
+                        vec![item("/0", "Title 0"), item("/new", "New")],
+                    ),
+                ],
+                HashMap::from([
+                    (SourceId(8), "Removed".into()),
+                    (SourceId(7), "Here".into()),
+                ]),
+                &Ctl::new(Priority::Visible),
+            ))
+            .unwrap();
+        assert_eq!(titles.len(), 2);
+        assert_eq!(titles[0].title.id, b.titles[0]);
+        assert_eq!(titles[0].sources, ["Here"]);
+        assert!(titles[0].kept);
+        assert_eq!(titles[1].title.title, "New");
+        assert!(!titles[1].kept);
+    }
+
+    #[test]
+    fn cancelled_discovery_is_not_an_empty_success() {
+        let b = Bench::new(0);
+        let ctl = Ctl::new(Priority::Visible);
+        ctl.cancel.cancel();
+        let sources = vec![source(7, "pkg", "en", false)];
+        let err = b
+            .run(b.app.mixed_author(sources, "Anna".into(), &ctl))
+            .unwrap_err();
+        assert!(err.is_cancelled());
+    }
+
     #[test]
     fn no_source_fills_a_row_alone() {
         let item = |url: &str| SourceManga {
@@ -607,6 +700,17 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(ids(&["it", "en"], &all), [1, 4]);
+        assert_eq!(
+            ids(
+                &["pt_BR"],
+                &[
+                    source(1, "a", "de", false),
+                    source(2, "a", "PT-br", false),
+                    source(3, "b", "multi", false),
+                ]
+            ),
+            [2, 3]
+        );
         assert_eq!(
             ids(&["ko"], &all),
             [1, 3, 4],

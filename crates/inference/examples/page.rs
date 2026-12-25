@@ -10,7 +10,7 @@ use sumiya_core::{
 };
 use sumiya_database::Database;
 use sumiya_exec::{Exec, ExecConfig};
-use sumiya_inference::{Engine, OrtRuntime, Overrides, UpscaleRequest, Upscaler};
+use sumiya_inference::{Engine, OrtRuntime, Overrides, Updates, UpscaleRequest, Upscaler};
 
 fn main() -> Result<()> {
     let mut files = Vec::new();
@@ -81,7 +81,6 @@ fn main() -> Result<()> {
     let raw = std::fs::read(file)?;
     let picture = open(&raw)?;
     let request = UpscaleRequest {
-        page: None,
         content: ContentHash::of(&raw),
         factor: get("factor", "2").parse().map_err(invalid)?,
         profile: match get("profile", "speed").as_str() {
@@ -140,7 +139,7 @@ fn main() -> Result<()> {
         );
     }
     if let Some(out) = options.get("out") {
-        let result = exec.block_on(upscaler.upscale(&request, &ctl, |_| {}))?;
+        let result = exec.block_on(upscaler.upscale(&request, &ctl, Updates::None))?;
         let all = result.rows(0, result.height)?;
         image::RgbaImage::from_raw(all.width(), all.height(), all.pixels().to_vec())
             .or_kind(ErrorKind::Internal, "size")?

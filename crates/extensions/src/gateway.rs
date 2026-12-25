@@ -23,8 +23,9 @@ const PATIENCE: Duration = Duration::from_secs(10);
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Question {
     pub source: SourceId,
+    revision: u64,
     /// The request itself, as JSON.
-    text: String,
+    text: Arc<String>,
 }
 #[derive(Clone)]
 pub(crate) struct Answer {
@@ -93,15 +94,21 @@ impl Extensions {
             };
             // An update may have come through while we stood in front of the door.
             let current = self.disk(ctl, move |this| this.artifact(source)).await?;
+            ensure!(
+                current.package == at.package,
+                Conflict,
+                "a different extension took over this source"
+            );
             let result = ask(self.0.pool.clone(), current.clone(), ctl.clone()).await;
             drop(open);
             if result.is_ok() {
-                self.compare_later(&current);
+                self.compare_later(source, &current);
             }
             match result {
                 Err(e) if e.kind() == ErrorKind::Load && !restored => {
                     restored = true;
                     if !self.restore_previous(&current, source, ctl).await {
+                        ctl.check()?;
                         return Err(e);
                     }
                 }
@@ -123,10 +130,10 @@ impl Extensions {
         T: Send,
         Fut: Future<Output = Result<T>> + Send,
     {
-        self.online()?;
         let retries = u32::from(lock(&self.0.settings).network.retries);
         let mut attempt = 0;
         loop {
+            self.online()?;
             let start = Instant::now();
             let result = self.with(source, ctl, &ask).await;
             let time = timed.then(|| start.elapsed());
@@ -144,6 +151,16 @@ impl Extensions {
         }
     }
 
+    fn revision(&self, source: SourceId) -> u64 {
+        lock(&self.0.revisions).of(source)
+    }
+    fn question(&self, source: SourceId, text: String) -> Question {
+        Question {
+            source,
+            revision: self.revision(source),
+            text: Arc::new(text),
+        }
+    }
     fn remembered(&self, question: &Question) -> Option<Value> {
         let answer = self.0.answers.get(question)?;
         if answer.is_fresh() {
@@ -153,20 +170,48 @@ impl Extensions {
         None
     }
     fn remember(&self, question: Question, value: Value, weight: usize) {
+        let revisions = lock(&self.0.revisions);
+        if revisions.of(question.source) != question.revision {
+            return;
+        }
         let answer = Answer {
             at: Instant::now(),
             value,
         };
+        let weight = weight + question.text.len();
         self.0.answers.insert(question, answer, weight as u64);
+    }
+
+    fn keep_list(&self, key: Question, mut page: SourcePage) -> Arc<SourcePage> {
+        page.items.retain(SourceManga::has_usable_url);
+        let found = Arc::new(page);
+        // An empty list may be a hiccup of the site.
+        if !found.items.is_empty() {
+            self.remember(key, Value::List(found.clone()), weight(&found.items));
+        }
+        found
     }
 }
 
+fn len(s: &Option<String>) -> usize {
+    s.as_ref().map_or(0, String::len)
+}
+
 fn weight(items: &[SourceManga]) -> usize {
-    let len = |s: &Option<String>| s.as_ref().map_or(0, String::len);
     items
         .iter()
         .map(|m| {
-            256 + m.url.len() + m.title.len() + len(&m.cover) + len(&m.description) + len(&m.memo)
+            256 + m.url.len()
+                + m.title.len()
+                + len(&m.cover)
+                + len(&m.description)
+                + len(&m.memo)
+                + len(&m.author)
+                + len(&m.artist)
+                + m.genres
+                    .iter()
+                    .map(|g| size_of::<String>() + g.len())
+                    .sum::<usize>()
         })
         .sum()
 }
@@ -184,10 +229,8 @@ impl SourceGateway for Extensions {
         page: u32,
         ctl: &Ctl,
     ) -> Result<SourcePage> {
-        let question = Question {
-            source,
-            text: serde_json::to_string(&(feed, page))?,
-        };
+        ctl.check()?;
+        let question = self.question(source, serde_json::to_string(&(feed, page))?);
         if let Some(Value::List(known)) = self.remembered(&question) {
             return Ok((*known).clone());
         }
@@ -202,12 +245,7 @@ impl SourceGateway for Extensions {
                         async move { pool.list(&at, source, &feed, page, &ctl).await }
                     })
                     .await?;
-                let found = Arc::new(found);
-                // An empty list may be a hiccup of the site.
-                if !found.items.is_empty() {
-                    this.remember(key, Value::List(found.clone()), weight(&found.items));
-                }
-                Ok(found)
+                Ok(this.keep_list(key, found))
             })
             .await?;
         Ok((*found).clone())
@@ -219,10 +257,8 @@ impl SourceGateway for Extensions {
         manga: &SourceManga,
         ctl: &Ctl,
     ) -> Result<SourceDetails> {
-        let question = Question {
-            source,
-            text: serde_json::to_string(&(&manga.url, &manga.memo))?,
-        };
+        ctl.check()?;
+        let question = self.question(source, serde_json::to_string(&(&manga.url, &manga.memo))?);
         // An update of the library wants to know what is new, not what was.
         if ctl.priority() != Priority::Background
             && let Some(Value::Details(known)) = self.remembered(&question)
@@ -241,7 +277,14 @@ impl SourceGateway for Extensions {
                     })
                     .await?;
                 let found = Arc::new(found);
-                let size = weight(std::slice::from_ref(&found.manga)) + found.chapters.len() * 200;
+                let size = weight(std::slice::from_ref(&found.manga))
+                    + found
+                        .chapters
+                        .iter()
+                        .map(|c| {
+                            200 + c.url.len() + c.title.len() + len(&c.scanlator) + len(&c.memo)
+                        })
+                        .sum::<usize>();
                 this.remember(key, Value::Details(found.clone()), size);
                 Ok(found)
             })
@@ -259,7 +302,6 @@ impl SourceGateway for Extensions {
         arrival: &(dyn Fn(PageArrival) + Send + Sync),
         ctl: &Ctl,
     ) -> Result<u32> {
-        self.online()?;
         let retries = u32::from(lock(&self.0.settings).network.retries);
         let end = first.saturating_add(limit);
         let arrived = Mutex::new((None, BTreeSet::new()));
@@ -278,6 +320,7 @@ impl SourceGateway for Extensions {
         let mut attempt = 0;
         let mut before = 0;
         loop {
+            self.online()?;
             let from = {
                 let seen = lock(&arrived);
                 (first..end).find(|i| !seen.1.contains(i)).unwrap_or(end)
@@ -312,7 +355,7 @@ impl SourceGateway for Extensions {
 
     async fn cover(&self, source: SourceId, url: &str, ctl: &Ctl) -> Result<Vec<u8>> {
         let (this, address) = (self.clone(), url.to_owned());
-        let key = (source, url.to_owned());
+        let key = (source, self.revision(source), url.to_owned());
         let bytes = self
             .0
             .covers
@@ -334,14 +377,18 @@ impl SourceGateway for Extensions {
         let fields = self
             .0
             .fields
-            .run(source, ctl, move |ctl| async move {
-                let fields = this
-                    .with(source, &ctl, |pool, at, ctl| async move {
-                        pool.filters(&at, source, &ctl).await
-                    })
-                    .await?;
-                Ok(Arc::new(fields))
-            })
+            .run(
+                (source, self.revision(source)),
+                ctl,
+                move |ctl| async move {
+                    let fields = this
+                        .with(source, &ctl, |pool, at, ctl| async move {
+                            pool.filters(&at, source, &ctl).await
+                        })
+                        .await?;
+                    Ok(Arc::new(fields))
+                },
+            )
             .await?;
         Ok((*fields).clone())
     }
@@ -350,6 +397,67 @@ impl SourceGateway for Extensions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_titles_do_not_reach_browsing_or_the_next_search() {
+        crate::with_profile(|x| {
+            let source = SourceId(7);
+            let key = x.question(source, serde_json::to_string(&(Feed::Popular, 1)).unwrap());
+            let items = [String::new(), "a".repeat(8193), "/work/1".into()]
+                .into_iter()
+                .map(|url| SourceManga {
+                    url,
+                    ..Default::default()
+                })
+                .collect();
+            let page = x.keep_list(key, SourcePage { items, more: true });
+            assert_eq!(page.items.len(), 1);
+            assert_eq!(page.items[0].url, "/work/1");
+            assert!(page.more);
+            let ctl = Ctl::new(Priority::Visible);
+            let cached =
+                x.0.exec
+                    .block_on(x.list(source, &Feed::Popular, 1, &ctl))
+                    .unwrap();
+            assert_eq!(cached, *page);
+        });
+    }
+
+    #[test]
+    fn an_old_request_cannot_undo_a_refresh() {
+        crate::with_profile(|x| {
+            let id = SourceId(7);
+            let other = SourceId(8);
+            let question = |id| x.question(id, serde_json::to_string(&(Feed::Popular, 1)).unwrap());
+            let save = |q, title: &str| {
+                let page = SourcePage {
+                    items: vec![SourceManga {
+                        title: title.into(),
+                        url: "/work/1".into(),
+                        ..Default::default()
+                    }],
+                    more: false,
+                };
+                x.remember(q, Value::List(Arc::new(page)), 256);
+            };
+            let old = question(id);
+            save(question(other), "other");
+            x.forget_answers(Some(id));
+            save(question(id), "new");
+            save(old, "old");
+            let ctl = Ctl::new(Priority::Visible);
+            let list = |id| x.0.exec.block_on(x.list(id, &Feed::Popular, 1, &ctl));
+            assert_eq!(list(id).unwrap().items[0].title, "new");
+            assert_eq!(list(other).unwrap().items[0].title, "other");
+            ctl.cancel.cancel();
+            assert!(list(id).unwrap_err().is_cancelled());
+
+            let pending = question(id);
+            x.forget_answers(None);
+            save(pending, "removed");
+            assert!(x.remembered(&question(id)).is_none());
+        });
+    }
 
     #[test]
     fn repeats_only_what_can_succeed() {

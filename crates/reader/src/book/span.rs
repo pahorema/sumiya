@@ -1,24 +1,61 @@
 //! Archives whose pages can be read by position: ZIP, EPUB and TAR.
 use super::{
-    FoundEntry, encrypted,
+    FoundEntry, MAX_HEADER_BYTES, encrypted, headers_too_large,
     index::{PageEntry, Place},
     too_large,
 };
 use crate::{
     limits::{MAX_ENTRIES, MAX_PAGE_BYTES},
-    source::{Cursor, Source},
+    source::{Cursor, Source, lock},
 };
 use bytes::Bytes;
 use flate2::{Decompress, FlushDecompress, Status};
 use std::{
-    io::Read,
+    collections::HashMap,
+    io::{self, Read, Seek, SeekFrom},
     sync::{Arc, Mutex},
 };
 use sumiya_core::{Ctl, Error, ErrorKind, Result};
-use zip::{CompressionMethod, ZipArchive, result::ZipError};
+use zip::{
+    CompressionMethod, read::OwnedZipFileEntry, result::ZipError, unstable::read::ZipIterable,
+};
+
+/// Count metadata reads, not seeks over pages. In particular the TAR parser
+/// reads GNU long names and PAX records into memory before returning an entry.
+struct Headers {
+    cursor: Cursor,
+    left: u64,
+}
+impl Headers {
+    fn new(source: &Arc<Source>) -> Self {
+        Self {
+            cursor: Cursor::new(source),
+            left: MAX_HEADER_BYTES,
+        }
+    }
+}
+impl Read for Headers {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.left == 0 && !buf.is_empty() {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        let limit = buf.len().min(self.left as usize);
+        let n = self.cursor.read(&mut buf[..limit])?;
+        self.left -= n as u64;
+        Ok(n)
+    }
+}
+impl Seek for Headers {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.cursor.seek(pos)
+    }
+}
+
+type Uncommon = HashMap<u32, OwnedZipFileEntry>;
 
 pub(super) fn zip_error(e: ZipError) -> Error {
     match e {
+        ZipError::Io(e) if e.kind() == io::ErrorKind::FileTooLarge => headers_too_large(),
         ZipError::Io(e) => Error::from(e),
         ZipError::UnsupportedArchive(ZipError::PASSWORD_REQUIRED) | ZipError::InvalidPassword => {
             encrypted()
@@ -30,17 +67,32 @@ pub(super) fn zip_error(e: ZipError) -> Error {
     }
 }
 
-/// The files of a ZIP, from its central directory.
-pub(super) fn list_zip(source: &Arc<Source>, ctl: &Ctl) -> Result<Vec<FoundEntry>> {
-    let archive = ZipArchive::new(Cursor::new(source)).map_err(zip_error)?;
+/// Check the raw entry count before allocating the index. ZipArchive builds
+/// its whole directory first and its length no longer includes duplicates.
+fn list_zip(source: &Arc<Source>, ctl: &Ctl) -> Result<(Vec<FoundEntry>, Uncommon)> {
+    let mut archive =
+        ZipIterable::try_new(Headers::new(source), Default::default()).map_err(zip_error)?;
     ensure_count(archive.len())?;
+    let mut uncommon = Uncommon::new();
+    let mut numbers = HashMap::<Box<[u8]>, usize>::with_capacity(archive.len());
     let mut out = Vec::with_capacity(archive.len());
     let mut locked = false;
-    for i in 0..archive.len() {
+    for (i, entry) in archive.files().map_err(zip_error)?.enumerate() {
         if i % 1024 == 0 {
             ctl.check()?;
         }
-        let entry = archive.by_index_data(i).map_err(zip_error)?;
+        let entry = entry.map_err(zip_error)?;
+        // Keep the first slot and the last contents, as in the saved index.
+        let number = if let Some(&n) = numbers.get(entry.name_raw()) {
+            uncommon.remove(&(n as u32));
+            out[n] = None;
+            n
+        } else {
+            let n = out.len();
+            numbers.insert(entry.name_raw().into(), n);
+            out.push(None);
+            n
+        };
         if entry.is_dir() || entry.is_symlink() {
             continue;
         }
@@ -48,45 +100,50 @@ pub(super) fn list_zip(source: &Arc<Source>, ctl: &Ctl) -> Result<Vec<FoundEntry
             locked = true;
             continue;
         }
-        let place = match entry.compression() {
-            CompressionMethod::Stored => Place::ZipStored(entry.header_start()),
-            CompressionMethod::Deflated => Place::ZipDeflated {
-                at: entry.header_start(),
-                packed: entry.compressed_size(),
-            },
-            _ => Place::Entry(i as u32),
-        };
         let name = entry
             .name()
             .map(|n| n.into_owned())
             .unwrap_or_else(|_| String::from_utf8_lossy(entry.name_raw()).into_owned());
-        out.push(FoundEntry {
-            name,
-            size: entry.size(),
-            place,
-        });
+        let size = entry.size();
+        let place = match entry.compression() {
+            CompressionMethod::Stored if entry.compressed_size() == size => {
+                Place::ZipStored(entry.header_start())
+            }
+            CompressionMethod::Deflated => Place::ZipDeflated {
+                at: entry.header_start(),
+                packed: entry.compressed_size(),
+            },
+            _ => {
+                uncommon.insert(number as u32, entry.into());
+                Place::Entry(number as u32)
+            }
+        };
+        out[number] = Some(FoundEntry { name, size, place });
     }
+    let out: Vec<_> = out.into_iter().flatten().collect();
     if out.is_empty() && locked {
         return Err(encrypted());
     }
-    Ok(out)
+    Ok((out, uncommon))
 }
 
 pub(super) fn list_tar(source: &Arc<Source>, ctl: &Ctl) -> Result<Vec<FoundEntry>> {
     let broken = |e: std::io::Error| source.explain(e).key("error-archive-damaged");
-    let mut archive = tar::Archive::new(Cursor::new(source));
+    let mut archive = tar::Archive::new(Headers::new(source));
     let mut out = Vec::new();
-    for entry in archive.entries_with_seek().map_err(broken)? {
+    for (i, entry) in archive.entries_with_seek().map_err(broken)?.enumerate() {
         // A download cut short still shows what it has.
         let entry = match entry {
             Ok(entry) => entry,
+            Err(e) if e.kind() == io::ErrorKind::FileTooLarge => return Err(headers_too_large()),
             Err(e) if !out.is_empty() => {
                 tracing::warn!(error = %e, "archive ends early");
                 break;
             }
             Err(e) => return Err(broken(e)),
         };
-        if out.len() % 1024 == 0 {
+        ensure_count(i + 1)?;
+        if i % 1024 == 0 {
             ctl.check()?;
         }
         if !entry.header().entry_type().is_file() {
@@ -97,7 +154,6 @@ pub(super) fn list_tar(source: &Arc<Source>, ctl: &Ctl) -> Result<Vec<FoundEntry
             size: entry.size(),
             place: Place::Plain(entry.raw_file_position()),
         });
-        ensure_count(out.len())?;
     }
     Ok(out)
 }
@@ -120,18 +176,26 @@ const EXTRA_GUESS: usize = 96;
 #[derive(Debug)]
 pub(super) struct Spans {
     source: Arc<Source>,
-    /// Only opened for the compression methods we do not read ourselves.
-    zip: Mutex<Option<ZipArchive<Cursor>>>,
+    /// Only methods that need zip's decoder retain full central headers.
+    uncommon: Mutex<Option<Arc<Uncommon>>>,
 }
 impl Spans {
     pub fn new(source: Arc<Source>) -> Self {
         Self {
             source,
-            zip: Mutex::new(None),
+            uncommon: Mutex::new(None),
         }
     }
+    pub fn open_zip(source: &Arc<Source>, ctl: &Ctl) -> Result<(Vec<FoundEntry>, Self)> {
+        let (entries, uncommon) = list_zip(source, ctl)?;
+        let spans = Self {
+            source: source.clone(),
+            uncommon: Mutex::new((!uncommon.is_empty()).then(|| Arc::new(uncommon))),
+        };
+        Ok((entries, spans))
+    }
     /// The bytes of an entry, or at least its first `head` bytes.
-    pub fn read(&self, page: &PageEntry, head: Option<usize>) -> Result<Bytes> {
+    pub fn read(&self, page: &PageEntry, head: Option<usize>, ctl: &Ctl) -> Result<Bytes> {
         if page.size > MAX_PAGE_BYTES {
             return Err(too_large(page.size));
         }
@@ -149,7 +213,7 @@ impl Spans {
                 let raw = self.local(at, page.name.len(), input)?;
                 inflate(&raw, want, head.is_some())
             }
-            Place::Entry(n) => self.other(n as usize, want),
+            Place::Entry(n) => self.other(n, size, ctl),
             Place::File => Err(Error::new(ErrorKind::Internal, "not an archive entry")),
         }
     }
@@ -174,31 +238,52 @@ impl Spans {
         Ok(Bytes::from(raw).slice(data..data + len))
     }
 
-    fn other(&self, n: usize, want: usize) -> Result<Bytes> {
-        let mut archive = {
-            let mut slot = crate::source::lock(&self.zip);
+    fn other(&self, n: u32, size: usize, ctl: &Ctl) -> Result<Bytes> {
+        let uncommon = {
+            let mut slot = lock(&self.uncommon);
             match &*slot {
-                Some(archive) => archive.clone(),
-                None => {
-                    let archive = ZipArchive::new(Cursor::new(&self.source)).map_err(zip_error)?;
-                    slot.insert(archive).clone()
-                }
+                Some(headers) => headers.clone(),
+                // With a saved index, the common methods still need no ZIP scan.
+                None => slot
+                    .insert(Arc::new(list_zip(&self.source, ctl)?.1))
+                    .clone(),
             }
         };
-        let entry = archive.by_index(n).map_err(zip_error)?;
-        let mut out = Vec::with_capacity(want);
+        let damaged = || {
+            Error::new(ErrorKind::Corrupt, "inconsistent ZIP entry").key("error-archive-damaged")
+        };
+        let entry = uncommon.get(&n).ok_or_else(damaged)?;
+        if entry.compression() == CompressionMethod::Stored {
+            // Stored entries only reach here if their two lengths disagree.
+            return Err(damaged());
+        }
+        if entry.compressed_size() > MAX_PAGE_BYTES + (1 << 16) {
+            return Err(too_large(entry.compressed_size()));
+        }
+        let mut cursor = Cursor::new(&self.source);
+        let entry = entry
+            .as_ref()
+            .with_reader(&mut cursor, Default::default())
+            .map_err(zip_error)?;
+        // Ask for EOF too: that is where the decoder checks size and checksum.
+        let mut out = Vec::with_capacity(size + 1);
         entry
-            .take(want as u64)
+            .take(size as u64 + 1)
             .read_to_end(&mut out)
             .map_err(|e| match e.kind() {
                 std::io::ErrorKind::Unsupported => {
                     Error::from_cause(ErrorKind::Unsupported, e).key("error-archive-method")
                 }
-                std::io::ErrorKind::InvalidData | std::io::ErrorKind::InvalidInput => {
+                std::io::ErrorKind::InvalidData
+                | std::io::ErrorKind::InvalidInput
+                | std::io::ErrorKind::UnexpectedEof => {
                     Error::from_cause(ErrorKind::Corrupt, e).key("error-archive-damaged")
                 }
                 _ => self.source.explain(e),
             })?;
+        if out.len() != size {
+            return Err(damaged());
+        }
         Ok(Bytes::from(out))
     }
 }

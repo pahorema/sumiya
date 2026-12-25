@@ -6,7 +6,7 @@ use sumiya_i18n::t;
 
 const KINDS: &[&str] = &[
     "cbz", "zip", "cbr", "rar", "cb7", "7z", "cbt", "tar", "epub", "jpg", "jpeg", "png", "webp",
-    "gif", "bmp", "jxl", "avif",
+    "gif", "bmp", "jxl", "avif", "heic", "heif", "tif", "tiff", "jpe", "jfif", "apng",
 ];
 
 /// Options of a system dialog with a title.

@@ -46,6 +46,7 @@ struct Shape {
     cell: f32,
     line: f32,
     gap: f32,
+    row_gap: f32,
 }
 type PlanKey = (u64, usize);
 
@@ -64,6 +65,9 @@ pub struct LibraryScreen {
     asked: u64,
     /// Something changed since the titles were asked for.
     stale: bool,
+    /// Coalesce changes while a batch of tiles is being refreshed.
+    dirty: HashSet<MangaId>,
+    touching: bool,
     last: Instant,
     search: TextEdit,
     filters: Filters,
@@ -85,8 +89,8 @@ pub struct LibraryScreen {
     synopses: HashMap<MangaId, String>,
     /// Rows on screen.
     visible: Cell<(usize, usize)>,
-    /// Room the cells had when they were drawn last.
-    width: Cell<f32>,
+    /// Rows not cut by the edges of the viewport or a sticky heading.
+    whole: std::ops::Range<usize>,
     place: Place,
     /// Other titles are coming: show them from the first one.
     rewind: bool,
@@ -94,7 +98,7 @@ pub struct LibraryScreen {
     /// In a collection ordered by hand: the cell a dragged title would land before.
     landing: Option<usize>,
     /// The rubber band being drawn over the grid, and what was chosen before it.
-    band: Option<([f32; 4], Vec<MangaId>)>,
+    band: Option<([f32; 4], Selection)>,
 }
 
 impl LibraryScreen {
@@ -110,6 +114,8 @@ impl LibraryScreen {
             busy: false,
             asked: 0,
             stale: false,
+            dirty: HashSet::new(),
+            touching: false,
             last: Instant::now(),
             search: TextEdit::new(""),
             filters: Filters::default(),
@@ -126,7 +132,7 @@ impl LibraryScreen {
             names: Vec::new(),
             synopses: HashMap::new(),
             visible: Cell::new((0, 0)),
-            width: Cell::new(0.),
+            whole: 0..0,
             place: Place::default(),
             rewind: false,
             preview: preview::Preview::default(),
@@ -251,8 +257,6 @@ impl LibraryScreen {
     }
     fn arrived(&mut self, ui: &Ui, shelf: Shelf) {
         self.names = shelf.titles.iter().map(|m| fold(&m.title)).collect();
-        let known: HashSet<MangaId> = shelf.titles.iter().map(|m| m.id).collect();
-        self.selection.retain(|id| known.contains(&id));
         self.shelf = Some(shelf);
         self.regroup(ui);
     }
@@ -344,6 +348,10 @@ impl LibraryScreen {
             .into_iter()
             .map(|i| i as u32)
             .collect();
+        self.selection
+            .restrict(self.found.iter().map(|i| shelf.titles[*i as usize].id));
+        self.band = None;
+        self.preview.close();
         self.version += 1;
         self.cursor = None;
     }
@@ -399,18 +407,23 @@ impl LibraryScreen {
             .map(|i| shelf.titles[*i as usize].id)
             .collect()
     }
-    /// Titles the text and the filters leave, in groups that are folded too.
-    fn everyone(&self) -> Vec<MangaId> {
+    /// Select what the text and the filters leave, in folded groups too.
+    fn select_all(&mut self) {
+        self.preview.close();
+        if let Some(shelf) = &self.shelf {
+            self.selection
+                .all(self.found.iter().map(|i| shelf.titles[*i as usize].id));
+        }
+    }
+    pub(super) fn chosen(&self) -> Vec<MangaId> {
         let Some(shelf) = &self.shelf else {
             return Vec::new();
         };
         self.found
             .iter()
             .map(|i| shelf.titles[*i as usize].id)
+            .filter(|id| self.selection.has(*id))
             .collect()
-    }
-    pub(super) fn chosen(&self) -> Vec<MangaId> {
-        self.selection.list(self.everyone())
     }
     /// The same title can be under two headings, and keys must differ.
     fn cell_key(&self, plan: &Plan, cell: usize) -> String {
@@ -453,27 +466,30 @@ impl LibraryScreen {
                 let gap = dense(26., 20., 14.);
                 // On a small window two covers side by side are better than one and a half.
                 let (cols, cell) = columns(width, wanted.min((width - gap) / 2.), gap);
-                let line = tiles::cover_height(cell)
-                    + tiles::caption_height(LibraryView::Grid)
-                    + dense(28., 22., 14.);
+                let row_gap = dense(28., 22., 14.);
+                let line =
+                    tiles::cover_height(cell) + tiles::caption_height(LibraryView::Grid) + row_gap;
                 Shape {
                     cols,
                     cell,
                     line,
                     gap,
+                    row_gap,
                 }
             }
             LibraryView::Compact => {
                 let gap = dense(16., 12., 8.);
                 let (cols, cell) = columns(width, (wanted * 0.7).max(72.), gap);
+                let row_gap = dense(18., 14., 9.);
                 let line = tiles::cover_height(cell)
                     + tiles::caption_height(LibraryView::Compact)
-                    + dense(18., 14., 9.);
+                    + row_gap;
                 Shape {
                     cols,
                     cell,
                     line,
                     gap,
+                    row_gap,
                 }
             }
             LibraryView::List => Shape {
@@ -481,6 +497,7 @@ impl LibraryScreen {
                 cell: width,
                 line: tiles::row_height(),
                 gap: 0.,
+                row_gap: 0.,
             },
             LibraryView::Detailed => {
                 let gap = 32.;
@@ -493,6 +510,7 @@ impl LibraryScreen {
                     cell,
                     line: tiles::detail_height(),
                     gap,
+                    row_gap: 0.,
                 }
             }
         }
@@ -553,7 +571,7 @@ impl LibraryScreen {
             {
                 self.selection.toggle(order[cell]);
             }
-            self.selection.extend(&order, to, false);
+            self.selection.extend(&order, to, e.mods.cmd);
         }
         self.go_to(tx, to);
         true
@@ -573,6 +591,7 @@ impl LibraryScreen {
             Key::Text(s) if s == " " && !self.ahead.is_typing(Instant::now()) => {
                 let Some(id) = id else { return false };
                 self.selection.toggle(id);
+                self.preview.close();
             }
             Key::Enter if e.mods.cmd => {
                 let Some(id) = id else { return false };
@@ -618,29 +637,12 @@ impl LibraryScreen {
         true
     }
 
-    fn resize_covers(&mut self, ui: &mut Ui, tx: &mut Tx, by: f32) {
+    fn resize_covers(&mut self, ui: &mut Ui, by: f32) {
         let now = f32::from(ui.settings().appearance.cover_width);
         let next = (now * by).round().clamp(96., 320.) as u16;
         if f32::from(next) != now {
-            self.reshape(ui, tx, |ui| ui.change(|s| s.appearance.cover_width = next));
-        }
-    }
-    /// Change what decides the shape of the grid, keeping what is at the top in view.
-    pub(super) fn reshape(&mut self, ui: &mut Ui, tx: &mut Tx, edit: impl FnOnce(&mut Ui)) {
-        let before = self.drawn();
-        // The first row that is there whole: the one above it is on its way out.
-        let from =
-            (self.visible.get().0 + usize::from(self.place.offset() > 8.)).min(before.lines.len());
-        let top = before.lines[from..].iter().find_map(|l| match l {
-            Line::Cells(cell, _) => Some(*cell),
-            Line::Head(_) => None,
-        });
-        edit(ui);
-        let at_top = self.place.offset() < 8.;
-        let headed = self.order(ui).group != GroupBy::None;
-        let plan = self.plan(headed, self.shape(ui, self.width.get()).cols);
-        if let Some(line) = top.and_then(|cell| plan.line_of(cell)).filter(|_| !at_top) {
-            tx.scroll_key_to(line_key(plan.cols, line), if headed { HEAD } else { 0. });
+            self.preview.close();
+            ui.change(|s| s.appearance.cover_width = next);
         }
     }
 
@@ -699,9 +701,18 @@ impl LibraryScreen {
         }
         let order = self.order(ui);
         let view = ui.settings().library.view;
-        self.width.set(width);
         let shape = self.shape(ui, width);
         let headed = order.group != GroupBy::None;
+        // Rune anchors a row when its height changes. A different column count
+        // changes the rows themselves, so follow a title into its new row instead.
+        let (version, cols) = self.plan.borrow().0;
+        let anchor = if version == self.version && cols != shape.cols && self.place.offset() > 8. {
+            let (start, end) = self.visible.get();
+            self.drawn()
+                .anchor(start..end, self.whole.clone(), self.cursor)
+        } else {
+            None
+        };
         let plan = self.plan(headed, shape.cols);
         if plan.is_empty() {
             return el()
@@ -741,7 +752,7 @@ impl LibraryScreen {
                 None => el(),
             }
         };
-        let list = col()
+        let mut list = col()
             .key("shelf")
             .role("list")
             .w_full()
@@ -757,11 +768,13 @@ impl LibraryScreen {
                 Some(Line::Head(_)) => head,
                 _ => shape.line,
             })
-            .virtual_row_heights_version((self.version, cols, shape.line.to_bits()))
+            .virtual_row_heights_version((self.version, cols, shape.line.to_bits(), head.to_bits()))
             .virtual_sticky_headers(plan.heads())
-            .on_visible_rows(move |ui: &mut Ui, r: std::ops::Range<usize>| {
+            .on_visible_rows_detail(move |ui: &mut Ui, rows| {
                 ui.with::<Self, _>(|s, ui| {
+                    let r = rows.overlapping;
                     s.visible.set((r.start, r.end));
+                    s.whole = rows.fully_visible;
                     if view == LibraryView::Detailed {
                         let plan = s.drawn();
                         let cells = plan.lines
@@ -782,22 +795,17 @@ impl LibraryScreen {
                 });
                 false
             });
+        if let Some(line) = anchor.and_then(|cell| plan.line_of(cell)) {
+            list = list.on_layout_any(move |_, tx| {
+                tx.scroll_key_to(line_key(cols, line), if headed { head } else { 0. });
+            });
+        }
         let mut content = col()
             .w_full()
-            .pl(g)
-            .pr(g)
+            .px(g)
             .pt(2.)
-            .pb(if self.selection.is_active() { 96. } else { 40. });
-        if let Some(about) = self.about.as_ref().filter(|c| !c.description.is_empty()) {
-            content = content.child(
-                label(about.description.clone(), body(13.5, 450.).lh(20.), c.ink2)
-                    .w_full()
-                    .max_w(760.)
-                    .wrap()
-                    .pb(18.),
-            );
-        }
-        content = content.child(list);
+            .pb(if self.selection.is_active() { 96. } else { 40. })
+            .child(list);
         if matches!(view, LibraryView::Grid | LibraryView::Compact) {
             if let Some(([x0, y0, x1, y1], _)) = &self.band {
                 content = content.child(
@@ -810,33 +818,44 @@ impl LibraryScreen {
                         .a11y_hidden(),
                 );
             }
-            let above = if self
-                .about
-                .as_ref()
-                .is_some_and(|c| !c.description.is_empty())
-            {
-                None
-            } else {
-                Some(2.)
-            };
             // Starts on the space between covers; a finger still scrolls.
             content = content
                 .touch_drag_axis(true)
                 .on_drag(move |ui: &mut Ui, d, tx| {
-                    let Some(top) = above else { return };
                     let keep = d.press_mods.cmd || d.press_mods.shift;
-                    let end = d.phase == rune::Phase::Up || d.cancelled;
                     let rect = [d.start_x, d.start_y, d.x, d.y];
                     tx.instant();
-                    ui.with::<Self, _>(|s, _| s.stretch(rect, (g, top), shape, head, keep, end));
+                    ui.with::<Self, _>(|s, _| {
+                        if d.cancelled {
+                            if let Some((_, before)) = s.band.take() {
+                                s.selection = before;
+                            }
+                        } else {
+                            s.stretch(rect, (g, 2.), shape, head, keep, d.phase == rune::Phase::Up);
+                        }
+                    });
                 });
+        }
+        // Keep the variable-height description outside the band's coordinate space.
+        if let Some(about) = self.about.as_ref().filter(|c| !c.description.is_empty()) {
+            content = col()
+                .w_full()
+                .child(
+                    label(about.description.clone(), body(13.5, 450.).lh(20.), c.ink2)
+                        .w_full()
+                        .max_w(760. + 2. * g)
+                        .px(g)
+                        .wrap()
+                        .pb(18.),
+                )
+                .child(content);
         }
         let scroll = scroller_at(SCROLL, &self.place, content)
             .on_key(|ui: &mut Ui, e, tx| {
                 ui.with::<Self, _>(|s, ui| s.keys(ui, e, tx))
                     .unwrap_or(false)
             })
-            .on_wheel(|ui: &mut Ui, e, tx| {
+            .on_wheel(|ui: &mut Ui, e, _| {
                 if !e.mods.cmd && !e.mods.ctrl {
                     return false;
                 }
@@ -846,7 +865,7 @@ impl LibraryScreen {
                 );
                 if grid && e.dy != 0. {
                     ui.with::<Self, _>(|s, ui| {
-                        s.resize_covers(ui, tx, (e.dy * 0.0022).exp().clamp(0.8, 1.25))
+                        s.resize_covers(ui, (e.dy * 0.0022).exp().clamp(0.8, 1.25))
                     });
                 }
                 true
@@ -894,6 +913,9 @@ impl LibraryScreen {
                 self.synopses.get(&id).map(String::as_str),
             ),
         };
+        if let Some(selected) = chosen {
+            face = face.checked(selected);
+        }
         if chosen == Some(true) && matches!(view, LibraryView::List | LibraryView::Detailed) {
             face = face.fill(c.accent_soft);
         }
@@ -911,6 +933,7 @@ impl LibraryScreen {
                     chosen == Some(true),
                     move |ui, _| {
                         ui.with::<Self, _>(|s, _| {
+                            s.cursor = Some(i);
                             s.selection.toggle(id);
                             s.preview.close();
                         });
@@ -923,7 +946,8 @@ impl LibraryScreen {
                 } else {
                     c.bg.alpha(0.82)
                 })
-                .group_opacity(rest, 1.),
+                .group_opacity(rest, 1.)
+                .group_focus_within(key.clone()),
             );
         }
         if self.landing == Some(i) {
@@ -1017,7 +1041,9 @@ impl LibraryScreen {
             if (x1 - x0).abs() + (y1 - y0).abs() < 6. {
                 return;
             }
-            let before = if keep { self.chosen() } else { Vec::new() };
+            self.preview.close();
+            let before = std::mem::take(&mut self.selection);
+            self.selection.mode = before.mode;
             self.band = Some((rect, before));
         }
         let plan = self.drawn();
@@ -1029,17 +1055,14 @@ impl LibraryScreen {
                 y0.max(y1) - origin.1,
             ),
             (shape.cell, shape.gap),
-            (shape.line, head),
+            (shape.line, shape.row_gap, head),
         );
-        let ids: Vec<MangaId> = inside
-            .into_iter()
-            .filter_map(|cell| self.title_at(&plan, cell))
-            .map(|m| m.id)
-            .collect();
-        if let Some((band, before)) = &mut self.band {
+        if let (Some((band, before)), Some(shelf)) = (&mut self.band, &self.shelf) {
             *band = rect;
-            self.selection
-                .set(ids.into_iter().chain(before.iter().copied()));
+            let ids = inside
+                .into_iter()
+                .map(|cell| shelf.titles[plan.cells[cell] as usize].id);
+            self.selection.band(ids, keep.then_some(before));
         }
         if end {
             self.band = None;
@@ -1227,15 +1250,21 @@ fn section_head(plan: &Plan, i: usize, height: f32) -> El {
                         let Some(section) = plan.sections.get(i) else {
                             return;
                         };
-                        let ids: Vec<MangaId> = s
+                        let Some(shelf) = &s.shelf else { return };
+                        // Includes folded titles, but never titles hidden by the search.
+                        let ids = s
                             .groups
                             .iter()
                             .find(|g| g.0 == section.key)
                             .into_iter()
                             .flat_map(|g| &g.2)
-                            .filter_map(|i| s.shelf.as_ref()?.titles.get(*i as usize).map(|m| m.id))
-                            .collect();
+                            .filter(|i| {
+                                s.found.len() == shelf.titles.len()
+                                    || s.found.binary_search(i).is_ok()
+                            })
+                            .map(|i| shelf.titles[*i as usize].id);
                         s.selection.all(ids);
+                        s.preview.close();
                     });
                 })
                 .glyph(&icons::SELECT),
@@ -1260,7 +1289,7 @@ fn press(ui: &mut Ui, tx: &mut Tx, cell: usize) {
         let plan = s.drawn();
         s.cursor = Some(cell);
         s.preview.close();
-        let Some(m) = s.title_at(&plan, cell).cloned() else {
+        let Some(m) = s.title_at(&plan, cell) else {
             return;
         };
         let mods = tx.mods();
@@ -1268,9 +1297,10 @@ fn press(ui: &mut Ui, tx: &mut Tx, cell: usize) {
             let order = s.ids(&plan);
             s.selection.extend(&order, cell, mods.cmd);
         } else if mods.cmd || s.selection.is_active() {
-            s.selection.toggle(m.id);
+            let id = m.id;
+            s.selection.toggle(id);
         } else {
-            tiles::open(ui, &m);
+            tiles::open(ui, m);
         }
     });
 }
@@ -1369,20 +1399,34 @@ impl Screen for LibraryScreen {
         if carrying {
             main = main.child(self.shore(wide));
         }
-        let mut body = row().w_full().grow(1.).shrink().min_h(0.).child(main);
+        let mut body = row()
+            .key("shelf-body")
+            .w_full()
+            .grow(1.)
+            .shrink()
+            .min_h(0.)
+            .child(main);
         if self.panel.open {
-            let panel = self.panel.view(&self.filters, PANEL.min(room()));
+            let panel = self.panel.view(&self.filters, PANEL.min(room()), self.kept);
             body = body.child(if docked {
                 panel
             } else {
                 panel
+                    .role("dialog")
+                    .modal(true, |ui: &mut Ui| {
+                        ui.with::<Self, _>(|s, _| s.panel.open = false);
+                    })
+                    .modal_scope("shelf-body")
+                    .focus_return("filters-toggle")
                     .pin(None, Some(0.), Some(0.), Some(0.))
                     .shadow(0., 40., p().shadow)
                     .transition(from_side())
             });
         }
         sheet.body = body;
-        self.preview.show(ui, self);
+        if !self.panel.open || docked {
+            self.preview.show(ui, self);
+        }
         sheet.build()
     }
 
@@ -1393,8 +1437,8 @@ impl Screen for LibraryScreen {
                 self.load_filters(ui);
                 self.stale = true;
             }
-            Event::Manga(ids) => self.touch(ui, ids.clone()),
-            Event::Chapters(id, _) => self.touch(ui, vec![*id]),
+            Event::Manga(ids) => self.touch(ui, ids),
+            Event::Chapters(id, _) => self.touch(ui, std::slice::from_ref(id)),
             _ => {}
         }
     }
@@ -1430,9 +1474,9 @@ impl Screen for LibraryScreen {
         match e.key {
             Key::Escape if self.selection.is_active() => self.selection.clear(),
             Key::Escape if self.panel.open => self.panel.open = false,
-            Key::Command('a') => self.selection.all(self.everyone()),
-            Key::Command('+' | '=') => self.resize_covers(ui, tx, 1.12),
-            Key::Command('-') => self.resize_covers(ui, tx, 1. / 1.12),
+            Key::Command('a') => self.select_all(),
+            Key::Command('+' | '=') => self.resize_covers(ui, 1.12),
+            Key::Command('-') => self.resize_covers(ui, 1. / 1.12),
             // Anything else belongs to whatever has the focus.
             _ if tx.focused().is_none() => return self.keys(ui, e, tx),
             _ => return false,
@@ -1463,38 +1507,64 @@ impl Screen for LibraryScreen {
 
 impl LibraryScreen {
     /// Some titles changed: draw them as they are now, where they are.
-    fn touch(&mut self, ui: &mut Ui, ids: Vec<MangaId>) {
-        let Some(shelf) = &self.shelf else { return };
-        for id in &ids {
+    fn touch(&mut self, ui: &mut Ui, ids: &[MangaId]) {
+        for id in ids {
             self.synopses.remove(id);
         }
         // With a filter on, a title may not belong here any more.
-        if ids.len() > 200
+        if self.busy
+            || self.stale
+            || ids.len() + self.dirty.len() > 200
             || !self.filters.is_empty()
             || self.about.as_ref().is_some_and(|c| c.rule.is_some())
         {
             self.stale = true;
+            self.dirty.clear();
             return;
         }
-        let here: HashSet<MangaId> = shelf.titles.iter().map(|m| m.id).collect();
-        let ids: Vec<MangaId> = ids.into_iter().filter(|id| here.contains(id)).collect();
+        let Some(shelf) = &self.shelf else { return };
+        self.dirty.extend(ids);
+        if self.touching {
+            return;
+        }
+        let ids: Vec<MangaId> = shelf
+            .titles
+            .iter()
+            .filter(|m| self.dirty.contains(&m.id))
+            .map(|m| m.id)
+            .collect();
+        self.dirty.clear();
         if ids.is_empty() {
             return;
         }
+        self.touching = true;
+        let asked = self.asked;
         let app = ui.app.clone();
         let page = self.ctx.page;
-        let work = async move { app.query(move |library| library.summaries_of(&ids)).await };
+        let work = async move { app.shelf_updates(ids).await };
         ui.work(&self.ctx.scope, work, move |ui, found, _| {
-            ui.with_page::<Self, _>(page, |s, _| {
-                let (Ok(found), Some(shelf)) = (found, &mut s.shelf) else {
-                    return;
-                };
-                let mut new: HashMap<MangaId, MangaSummary> =
-                    found.into_iter().map(|m| (m.id, m)).collect();
-                for i in 0..shelf.titles.len() {
-                    if let Some(m) = new.remove(&shelf.titles[i].id) {
-                        shelf.replace(i, m);
+            ui.with_page::<Self, _>(page, |s, ui| {
+                s.touching = false;
+                // Never let an older batch overwrite a new shelf.
+                if asked == s.asked
+                    && let (Ok(mut new), Some(shelf)) = (found, &mut s.shelf)
+                {
+                    let mut changed = false;
+                    for i in 0..shelf.titles.len() {
+                        let Some(update) = new.remove(&shelf.titles[i].id) else {
+                            continue;
+                        };
+                        if shelf.titles[i].title != update.title.title {
+                            s.names[i] = fold(&update.title.title);
+                        }
+                        changed |= shelf.replace(i, update);
                     }
+                    if changed && !s.search.text.trim().is_empty() {
+                        s.refilter();
+                    }
+                }
+                if !s.dirty.is_empty() {
+                    s.touch(ui, &[]);
                 }
             });
         });

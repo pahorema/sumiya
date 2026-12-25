@@ -124,10 +124,11 @@ fn kind(field: RuleField) -> Kind {
     }
 }
 
-/// Every group of the library once, found by hopping along the index.
+/// Every visible group once, found by hopping along the index.
 const SCANLATORS: &str = "WITH RECURSIVE g(name) AS (
-      SELECT (SELECT scanlator FROM chapter WHERE scanlator IS NOT NULL ORDER BY scanlator COLLATE NOCASE LIMIT 1)
-      UNION ALL SELECT (SELECT scanlator FROM chapter WHERE scanlator IS NOT NULL
+      SELECT (SELECT scanlator FROM chapter WHERE scanlator IS NOT NULL AND NOT hidden
+        ORDER BY scanlator COLLATE NOCASE LIMIT 1)
+      UNION ALL SELECT (SELECT scanlator FROM chapter WHERE scanlator IS NOT NULL AND NOT hidden
         AND scanlator COLLATE NOCASE>g.name ORDER BY scanlator COLLATE NOCASE LIMIT 1) FROM g WHERE g.name IS NOT NULL
     ) SELECT name FROM g WHERE name IS NOT NULL";
 
@@ -283,18 +284,18 @@ impl Compiler<'_> {
             (Kind::Source, RuleOp::Empty) => self.add("m.source=0"),
 
             (Kind::Scanlator, RuleOp::Is) => self.bind(
-                "m.id IN (SELECT manga FROM chapter WHERE scanlator=? COLLATE NOCASE)",
+                "m.id IN (SELECT manga FROM chapter WHERE scanlator=? COLLATE NOCASE AND NOT hidden)",
                 [name()],
             ),
             (Kind::Scanlator, RuleOp::Contains) => self.bind(
                 &format!(
                     "m.id IN (SELECT manga FROM chapter WHERE scanlator COLLATE NOCASE IN
-                      (SELECT name FROM ({SCANLATORS}) WHERE instr(title_key(name),?)>0))"
+                      (SELECT name FROM ({SCANLATORS}) WHERE instr(title_key(name),?)>0) AND NOT hidden)"
                 ),
                 [key()],
             ),
             (Kind::Scanlator, RuleOp::Empty) => {
-                self.add("NOT EXISTS(SELECT 1 FROM chapter WHERE manga=m.id AND scanlator IS NOT NULL)");
+                self.add("NOT EXISTS(SELECT 1 FROM chapter WHERE manga=m.id AND scanlator IS NOT NULL AND NOT hidden)");
             }
 
             (Kind::Collection, RuleOp::Is) => {

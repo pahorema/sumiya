@@ -19,26 +19,28 @@ impl SearchScreen {
     /// One line about all of them, over the results.
     pub(super) fn progress_line(&self) -> Option<El> {
         let c = p();
-        if !self.is_asked() || self.answer.sources.is_empty() {
+        if !self.asked || self.statuses.is_empty() {
             return None;
         }
-        let (done, total) = progress(&self.answer.sources);
+        let (done, total) = progress(&self.statuses);
         let failed = self
-            .answer
-            .sources
+            .statuses
             .iter()
             .filter(|s| matches!(s.state, SourceState::Failed(_)))
             .count();
-        let slow = self
-            .answer
-            .sources
+        let slow = self.statuses.iter().filter(|s| self.is_slow(s)).count();
+        let stopped = self
+            .statuses
             .iter()
-            .filter(|s| self.is_slow(s))
+            .filter(|s| s.state == SourceState::Stopped)
             .count();
-        let mut words = if self.searching {
+        let mut words = if self.searching || stopped > 0 {
             t_args(
                 "search-running",
-                &[("done", &done.to_string()), ("total", &total.to_string())],
+                &[
+                    ("done", &(done - stopped).to_string()),
+                    ("total", &total.to_string()),
+                ],
             )
         } else {
             t_args("search-finished", &[("count", &total.to_string())])
@@ -74,7 +76,7 @@ impl SearchScreen {
                     el().grow(1.)
                         .min_w(40.)
                         .max_w(260.)
-                        .child(meter(done as f32 / total.max(1) as f32)),
+                        .child(meter((done - stopped) as f32 / total as f32)),
                 )
                 .child(
                     button("search-stop", t("stop"))
@@ -103,7 +105,7 @@ impl SearchScreen {
     }
     /// Every source on a line of its own.
     pub(super) fn status_panel(&self) -> El {
-        let mut list: Vec<&SourceStatus> = self.answer.sources.iter().collect();
+        let mut list: Vec<&SourceStatus> = self.statuses.iter().collect();
         // What needs attention first, then who is still working, then the rest as asked.
         list.sort_by_key(|s| match s.state {
             SourceState::Failed(_) => 0,
@@ -207,7 +209,7 @@ impl SearchScreen {
                 move |ui, tx| {
                     let query = ui
                         .screen::<Self>()
-                        .and_then(|s| s.asked.clone())
+                        .map(|s| s.query.clone())
                         .unwrap_or_default();
                     crate::screens::source::open(ui, tx, id, &query);
                 },

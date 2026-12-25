@@ -40,6 +40,8 @@ struct Kept {
 pub(crate) struct Touched {
     pub kinds: BTreeSet<Kind>,
     pub records: u32,
+    /// Descriptions alone may make a waiting chapter, page mark or collection usable.
+    pub descriptions: bool,
 }
 
 fn kept(db: &Connection, kind: Kind, key: &str) -> Result<Option<Kept>> {
@@ -158,7 +160,7 @@ impl Engine<'_> {
             };
             // Later than anything this computer has seen, even from a clock that runs
             // ahead of ours.
-            let at = written.max(old.map_or(0, |f| f.at + 1));
+            let at = written.max(old.map_or(0, |f| f.at.saturating_add(1)));
             fields.insert(name, self.field(here, at));
             changed = true;
         }
@@ -242,11 +244,32 @@ impl Engine<'_> {
         let mut record = match kept(self.tx, kind, &row.key)? {
             Some(record) => record,
             None => {
+                // Inserting a page mark does not change chapter.modified, so
+                // the incremental chapter pass may have missed its parent.
+                if kind == Kind::Mark && title_of(kind, &row.key).is_some() {
+                    let chapter = Self::chapter_of(&row.key)?;
+                    if !self
+                        .tx
+                        .prepare_cached("SELECT 1 FROM sync_record WHERE kind='chapter' AND key=?")?
+                        .exists([&chapter])?
+                        && let Some(parent) = tables.find(Kind::Chapter, &chapter)?
+                    {
+                        self.notice(tables, Kind::Chapter, &parent, serial)?;
+                    }
+                }
                 let mut fields = Fields::new();
                 self.join(kind, row, &mut fields);
-                if fields.is_empty() {
-                    // Nothing the chosen sections care about, unless a chapter needs it.
-                    if kind != Kind::Manga {
+                if fields.is_empty() && kind != Kind::Manga {
+                    // A marked page needs its chapter even after progress was reset.
+                    if kind != Kind::Chapter
+                        || row.info.is_none()
+                        || !self
+                            .tx
+                            .prepare_cached(
+                                "SELECT EXISTS(SELECT 1 FROM page_mark WHERE chapter=?)",
+                            )?
+                            .query_row([row.id], |r| r.get::<_, bool>(0))?
+                    {
                         return Ok(false);
                     }
                 }
@@ -268,12 +291,11 @@ impl Engine<'_> {
         } else {
             let changed = self.join(kind, row, &mut record.fields);
             let owed = self.owed(kind, row, &record.fields);
-            if !owed.is_empty() {
-                let at = Self::latest(&record.fields);
-                tables.write(kind, &row.key, &owed, None, at)?;
-            }
-            record.here = true;
-            if !changed {
+            // A collection can exist before all its titles do. Do not interpret
+            // the missing items as local removals during the next capture.
+            record.here = owed.is_empty()
+                || tables.write(kind, &row.key, &owed, None, Self::latest(&record.fields))?;
+            if !changed && record.here {
                 save(self.tx, kind, &row.key, &record)?;
             }
             changed
@@ -300,14 +322,35 @@ impl Engine<'_> {
         let Some(mut record) = kept(self.tx, kind, key)? else {
             return Ok(false);
         };
+        let changed = self.missing(tables, kind, key, &mut record)?;
+        if changed {
+            *serial += 1;
+            record.serial = *serial;
+        }
+        if changed || !record.here {
+            save(self.tx, kind, key, &record)?;
+        }
+        Ok(changed)
+    }
+    fn missing(
+        &self,
+        tables: &mut Tables<'_>,
+        kind: Kind,
+        key: &str,
+        record: &mut Kept,
+    ) -> Result<bool> {
         if dead(kind, &record.fields) {
             return Ok(false);
         }
-        if matches!(kind, Kind::Chapter) || kind == Kind::Mark && !self.chapter_of(tables, key)? {
+        if kind == Kind::Chapter
+            || kind == Kind::Mark
+                && tables
+                    .find(Kind::Chapter, &Self::chapter_of(key)?)?
+                    .is_none()
+        {
             // The source dropped the chapter, or its title was cleared away. The reader
             // did not say anything about their progress.
             record.here = false;
-            save(self.tx, kind, key, &record)?;
             return Ok(false);
         }
         let buried: Option<i64> = self
@@ -320,26 +363,19 @@ impl Engine<'_> {
             modified: buried.unwrap_or(0),
             ..Row::default()
         };
-        let changed = self.differences(kind, &empty, &mut record.fields);
         record.here = kind != Kind::Manga;
-        if changed {
-            *serial += 1;
-            record.serial = *serial;
-        }
-        save(self.tx, kind, key, &record)?;
-        Ok(changed)
+        Ok(self.differences(kind, &empty, &mut record.fields))
     }
-    fn chapter_of(&self, tables: &mut Tables<'_>, mark: &str) -> Result<bool> {
-        let parts: Vec<Value> = serde_json::from_str(mark)?;
-        let chapter = Value::Array(parts[..parts.len().saturating_sub(2)].to_vec()).to_string();
-        Ok(tables.find(Kind::Chapter, &chapter)?.is_some())
+    fn chapter_of(mark: &str) -> Result<String> {
+        let mut parts: Vec<Value> = serde_json::from_str(mark)?;
+        parts.truncate(parts.len().saturating_sub(2));
+        Ok(Value::Array(parts).to_string())
     }
 
-    /// Merge records from another device and bring the tables in line. What changed here
-    /// must have been captured before, in the same transaction or without the reader
-    /// having had a chance to act in between.
+    /// Merge records from another device and bring the tables in line.
     pub fn absorb(&self, records: Vec<Record>, from: &str, touched: &mut Touched) -> Result<()> {
         let mut news: BTreeMap<Kind, Vec<(String, Vec<String>)>> = BTreeMap::new();
+        let mut tables = Tables::new(self.tx, Scope::default());
         for record in records {
             if !reads(record.kind, self.sections) {
                 continue;
@@ -352,18 +388,44 @@ impl Engine<'_> {
                 serial: 0,
                 here: false,
             });
+            // A download can take minutes. Recheck a row that could be overwritten
+            // under the same write transaction as the merge, before any cascades.
+            let mut local = false;
+            if mine.here
+                && theirs.iter().any(|(name, field)| {
+                    name != INFO
+                        && mine
+                            .fields
+                            .get(name)
+                            .is_none_or(|old| field.rank(old).is_gt())
+                })
+            {
+                local = match tables.find(record.kind, &record.key)? {
+                    Some(row) => self.differences(record.kind, &row, &mut mine.fields),
+                    None => self.missing(&mut tables, record.kind, &record.key, &mut mine)?,
+                };
+                if local {
+                    mine.serial = last_serial(self.tx)? + 1;
+                }
+            }
             if mine.serial > self.exported {
                 self.report(record.kind, &record.key, &mine.fields, &theirs, from)?;
             }
             let changed = merge(&mut mine.fields, &theirs);
-            if !changed.is_empty() {
+            if local || !changed.is_empty() {
                 save(self.tx, record.kind, &record.key, &mine)?;
+            }
+            if !changed.is_empty() {
+                if matches!(record.kind, Kind::Manga | Kind::Chapter)
+                    && changed.iter().any(|n| n == INFO)
+                {
+                    touched.descriptions = true;
+                }
                 news.entry(record.kind)
                     .or_default()
                     .push((record.key, changed));
             }
         }
-        let mut tables = Tables::new(self.tx, Scope::default());
         for kind in Kind::ALL {
             for (key, changed) in news.remove(&kind).unwrap_or_default() {
                 if self.settle(&mut tables, kind, &key, Some(&changed))? {
@@ -411,8 +473,16 @@ impl Engine<'_> {
                     })
                     .map(|(n, f)| (n.clone(), f.value.clone()))
                     .collect();
-                if all.is_empty() || dead(kind, &record.fields) {
-                    // Agreed to be absent.
+                if dead(kind, &record.fields) {
+                    // Seeing the deletion counts even if the name never existed
+                    // here. Reusing the name is a later edit, not an initial join.
+                    if !record.here {
+                        record.here = true;
+                        save(self.tx, kind, key, &record)?;
+                    }
+                    return Ok(false);
+                }
+                if all.is_empty() {
                     return Ok(false);
                 }
                 if kind == Kind::Chapter
@@ -424,15 +494,40 @@ impl Engine<'_> {
             }
         };
         if kind == Kind::Collection {
-            for title in values.keys().filter_map(|n| n.strip_prefix("item:")) {
-                self.need_title(tables, title)?;
+            for (name, value) in &values {
+                if !value.is_null()
+                    && let Some(title) = name.strip_prefix("item:")
+                {
+                    self.need_title(tables, title)?;
+                }
             }
         }
-        let written = if values.is_empty() {
-            false
-        } else {
-            tables.write(kind, key, &values, info.as_ref(), at)?
-        };
+        let mut written =
+            !values.is_empty() && tables.write(kind, key, &values, info.as_ref(), at)?;
+        if !written
+            && kind == Kind::Mark
+            && values.get("mark").is_some_and(|v| !v.is_null())
+            && let Some(title) = title_of(kind, key)
+        {
+            // A chapter with only marked pages has a description but no
+            // progress of its own to bring it here. Files still wait for disk.
+            let chapter = Self::chapter_of(key)?;
+            if let Some(parent) = kept(self.tx, Kind::Chapter, &chapter)?
+                && let Some(description) = parent.fields.get(INFO)
+            {
+                self.need_title(tables, &title)?;
+                if tables.write(
+                    Kind::Chapter,
+                    &chapter,
+                    &Values::new(),
+                    Some(&description.value),
+                    0,
+                )? {
+                    self.settle(tables, Kind::Chapter, &chapter, None)?;
+                    written = tables.write(kind, key, &values, None, at)?;
+                }
+            }
+        }
         let here = complete && (written || values.is_empty()) || written;
         if here != record.here || row.is_some() {
             record.here = here;
@@ -861,6 +956,141 @@ mod tests {
         assert_eq!(
             number(&b.db, "SELECT favorite*10+state FROM manga WHERE url='/a'"),
             5
+        );
+    }
+
+    #[test]
+    fn a_mark_on_an_unread_chapter_brings_the_chapter_too() {
+        let [a, b] = [Side::new("a", 0), Side::new("b", 0)];
+        sql(&b.db, "DELETE FROM chapter; DELETE FROM manga;");
+        a.capture();
+        a.act("INSERT INTO page_mark(chapter,page,note) VALUES(1,4,'here');");
+        let since = Timestamp::now().0 * 1000 - 1000;
+        a.with(0, |e| e.capture(Some(since)));
+        let incoming = a.everything();
+        b.with(0, |e| e.absorb(incoming, "a", &mut Touched::default()));
+        assert_eq!(
+            text(
+                &b.db,
+                "SELECT m.title||' / '||c.title||' / '||p.note
+             FROM page_mark p JOIN chapter c ON c.id=p.chapter JOIN manga m ON m.id=c.manga
+             WHERE p.page=4 AND NOT c.finished AND c.progress=0"
+            ),
+            "Titolo 0 / Primo / here"
+        );
+        assert_eq!(b.capture(), 0);
+    }
+
+    #[test]
+    fn a_collection_waits_for_the_description_of_its_title() {
+        let [a, b] = [Side::new("a", 0), Side::new("b", 0)];
+        sql(&b.db, "DELETE FROM chapter; DELETE FROM manga;");
+        a.act("INSERT INTO collection(name) VALUES('News'); INSERT INTO collection_item VALUES(1,1,7);");
+        a.capture();
+        let (lists, titles) = a
+            .everything()
+            .into_iter()
+            .partition(|r| r.kind == Kind::Collection);
+        b.with(0, |e| e.absorb(lists, "a", &mut Touched::default()));
+        b.capture();
+        b.capture();
+        b.with(0, |e| {
+            let mut touched = Touched::default();
+            e.absorb(titles, "a", &mut touched)?;
+            e.retry(
+                Kind::Collection,
+                &waiting(e.tx, Kind::Collection)?,
+                &mut touched,
+            )
+        });
+        assert_eq!(
+            number(
+                &b.db,
+                "SELECT x.position FROM collection_item x
+            JOIN manga m ON m.id=x.manga WHERE m.url='/a'"
+            ),
+            7
+        );
+    }
+
+    #[test]
+    fn portable_settings_leave_disconnected_drives_alone() {
+        let [a, b] = [Side::new("a", 0), Side::new("b", 0)];
+        let folder = b._dir.path().join("disconnected");
+        let mut local = b.db.settings().unwrap();
+        local.downloads.folder = Some(folder.clone());
+        local.cache.folder = Some(folder.clone());
+        local.backup.folder = Some(folder);
+        b.db.save_settings(&local).unwrap();
+        a.db.save_settings(&sumiya_core::Settings {
+            language: "it".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        a.give(&b);
+        let received = b.db.settings().unwrap();
+        assert_eq!(received.language, "it");
+        assert_eq!(received.downloads.folder, local.downloads.folder);
+        assert_eq!(received.cache.folder, local.cache.folder);
+        assert_eq!(received.backup.folder, local.backup.folder);
+    }
+
+    #[test]
+    fn edits_during_download_compete_before_the_merge() {
+        let [a, b] = [Side::new("a", 0), Side::new("b", 0)];
+        sql(&a.db, "UPDATE manga SET rating=10,modified=10 WHERE id=1;");
+        a.give(&b);
+        sql(
+            &a.db,
+            "UPDATE manga SET rating=20,notes='remote',modified=20 WHERE id=1;",
+        );
+        a.capture();
+        let incoming = a.everything();
+        b.capture();
+        sql(&b.db, "UPDATE manga SET rating=30,modified=30 WHERE id=1;");
+        b.with(0, |e| e.absorb(incoming, "a", &mut Touched::default()));
+        assert_eq!(number(&b.db, "SELECT rating FROM manga WHERE id=1"), 30);
+        assert_eq!(text(&b.db, "SELECT notes FROM manga WHERE id=1"), "remote");
+        b.give(&a);
+        assert_eq!(number(&a.db, "SELECT rating FROM manga WHERE id=1"), 30);
+    }
+
+    #[test]
+    fn a_name_can_be_reused_after_receiving_only_its_deletion() {
+        let [a, b] = [Side::new("a", 0), Side::new("b", 0)];
+        a.act("INSERT INTO category(name) VALUES('News');");
+        a.capture();
+        a.act("DELETE FROM category;");
+        a.give(&b);
+        b.act("INSERT INTO category(name) VALUES('News');");
+        b.give(&a);
+        assert_eq!(text(&a.db, "SELECT name FROM category"), "News");
+    }
+
+    #[test]
+    fn case_only_renames_converge_without_losing_membership() {
+        let sides = [Side::new("a", 0), Side::new("b", 0)];
+        let [a, b] = &sides;
+        a.act(
+            "INSERT INTO category(name) VALUES('Read');
+               INSERT INTO membership VALUES(1,'Read');
+               INSERT INTO tag(name) VALUES('Red');
+               INSERT INTO manga_tag VALUES(1,1);
+               INSERT INTO collection(name) VALUES('Now');
+               INSERT INTO collection_item VALUES(1,1,1);",
+        );
+        a.give(b);
+        b.act("UPDATE category SET name='READ'; UPDATE tag SET name='RED'; UPDATE collection SET name='NOW';");
+        settle(&sides);
+        assert_eq!(state(&a.db), state(&b.db));
+        assert_eq!(
+            text(
+                &a.db,
+                "SELECT category.name||tag.name||collection.name
+            FROM membership JOIN category USING(name),manga_tag JOIN tag ON tag.id=manga_tag.tag,
+            collection_item JOIN collection ON collection.id=collection_item.collection"
+            ),
+            "READREDNOW"
         );
     }
 

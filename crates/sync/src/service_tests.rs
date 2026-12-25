@@ -3,8 +3,10 @@ use crate::{
     SyncService,
     testing::{Flip, Shared, fill, number, profile, source, sql, state, text},
 };
+use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use std::{
     collections::{BTreeMap, HashMap},
+    io::Write,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -179,6 +181,98 @@ fn files_that_arrive_late_or_broken() {
 }
 
 #[test]
+fn a_bad_record_does_not_acknowledge_the_file() {
+    fn gzip(bytes: &[u8]) -> Vec<u8> {
+        let mut writer = GzEncoder::new(Vec::new(), Compression::default());
+        writer.write_all(bytes).unwrap();
+        writer.finish().unwrap()
+    }
+    let exec = exec();
+    let (_place, target, inside) = place();
+    let (a, b) = (Computer::new(&exec, &target), Computer::new(&exec, &target));
+    exec.block_on(async {
+        sql(&a.db, "UPDATE manga SET rating=30 WHERE id=1;");
+        a.sync.run(&ctl()).await.unwrap();
+        let id = a.sync.status().await.unwrap().device;
+        let head = inside.join(format!("{id}.head"));
+        let original = std::fs::read(&head).unwrap();
+        let mut manifest: serde_json::Value =
+            serde_json::from_reader(GzDecoder::new(original.as_slice())).unwrap();
+        let snapshot = &mut manifest["snapshot"];
+        let file = inside.join(snapshot["name"].as_str().unwrap());
+        let good = std::fs::read(&file).unwrap();
+        // Both the transport digest and gzip trailer are valid. The known
+        // record itself is incomplete.
+        let bad = gzip(br#"{"k":"manga","i":"[5,\"/a\"]","f":null}"#);
+        snapshot["sha256"] = sumiya_core::digest(&bad).into();
+        snapshot["bytes"] = bad.len().into();
+        std::fs::write(&file, bad).unwrap();
+        std::fs::write(&head, gzip(&serde_json::to_vec(&manifest).unwrap())).unwrap();
+        assert_eq!(b.sync.run(&ctl()).await.unwrap().pending, 1);
+        std::fs::write(head, original).unwrap();
+        std::fs::write(file, good).unwrap();
+        let report = b.sync.run(&ctl()).await.unwrap();
+        assert_eq!((report.pending, report.received), (0, 1));
+        assert_eq!(number(&b.db, "SELECT rating FROM manga WHERE id=1"), 30);
+    });
+    exec.shutdown(Duration::from_secs(5));
+}
+
+#[test]
+fn two_profiles_can_publish_different_changes_at_the_same_sequence() {
+    let exec = exec();
+    let (_place, target, inside) = place();
+    let (a, b) = (Computer::new(&exec, &target), Computer::new(&exec, &target));
+    exec.block_on(async {
+        a.sync.run(&ctl()).await.unwrap();
+        let id = a.sync.status().await.unwrap().device;
+        let head = inside.join(format!("{id}.head"));
+        let common = std::fs::read(&head).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reader.sqlite");
+        a.db.copy_to(&path).unwrap();
+        let twin = Computer::on(&exec, dir, Database::open(&path).unwrap(), &target);
+        sql(&a.db, "UPDATE manga SET rating=30 WHERE id=1;");
+        a.sync.run(&ctl()).await.unwrap();
+        b.sync.run(&ctl()).await.unwrap();
+        // An offline copy only saw the common snapshot. Its second head
+        // replaces the one that b has just read.
+        std::fs::write(&head, common).unwrap();
+        sql(&twin.db, "UPDATE manga SET rating=40 WHERE id=2;");
+        twin.sync.run(&ctl()).await.unwrap();
+        assert_eq!(twin.sync.status().await.unwrap().device, id);
+        b.sync.run(&ctl()).await.unwrap();
+        assert_eq!(number(&b.db, "SELECT rating FROM manga WHERE id=1"), 30);
+        assert_eq!(number(&b.db, "SELECT rating FROM manga WHERE id=2"), 40);
+        assert_eq!(b.sync.run(&ctl()).await.unwrap().received, 0);
+    });
+    exec.shutdown(Duration::from_secs(5));
+}
+
+#[test]
+fn retiring_a_device_keeps_its_work_for_new_readers() {
+    let exec = exec();
+    let (_place, target, inside) = place();
+    let (a, b) = (Computer::new(&exec, &target), Computer::new(&exec, &target));
+    exec.block_on(async {
+        a.sync.run(&ctl()).await.unwrap();
+        sql(&b.db, "UPDATE manga SET rating=45 WHERE id=1;");
+        b.sync.run(&ctl()).await.unwrap();
+        a.sync.run(&ctl()).await.unwrap();
+        let id = b.sync.status().await.unwrap().device;
+        let unrelated = inside.join(format!("{id}-notes.txt"));
+        std::fs::write(&unrelated, b"private").unwrap();
+        a.sync.forget(&id, &ctl()).await.unwrap();
+        assert_eq!(std::fs::read(unrelated).unwrap(), b"private");
+        let c = Computer::new(&exec, &target);
+        c.sync.run(&ctl()).await.unwrap();
+        assert_eq!(number(&c.db, "SELECT rating FROM manga WHERE id=1"), 45);
+        assert_eq!(c.sync.status().await.unwrap().others.len(), 1);
+    });
+    exec.shutdown(Duration::from_secs(5));
+}
+
+#[test]
 fn a_copied_profile_becomes_a_device_of_its_own() {
     let exec = exec();
     let (_place, target, _) = place();
@@ -255,6 +349,33 @@ fn only_what_was_chosen_travels() {
 }
 
 #[test]
+fn reducing_the_shared_sections_replaces_the_old_snapshot() {
+    let exec = exec();
+    let (_place, target, inside) = place();
+    let a = Computer::new(&exec, &target);
+    exec.block_on(async {
+        sql(
+            &a.db,
+            "UPDATE manga SET notes='private' WHERE id=1;
+                    UPDATE chapter SET progress=3,visited=5 WHERE id=1;",
+        );
+        a.sync.run(&ctl()).await.unwrap();
+        let id = a.sync.status().await.unwrap().device;
+        let unrelated = inside.join(format!("{id}-notes.txt"));
+        std::fs::write(&unrelated, b"private").unwrap();
+        a.settings.lock().unwrap().backup.sync_library = false;
+        a.sync.run(&ctl()).await.unwrap();
+        assert_eq!(a.sync.status().await.unwrap().device, id);
+        assert_eq!(std::fs::read(unrelated).unwrap(), b"private");
+        let b = Computer::new(&exec, &target);
+        b.sync.run(&ctl()).await.unwrap();
+        assert_eq!(text(&b.db, "SELECT notes FROM manga WHERE id=1"), "");
+        assert_eq!(number(&b.db, "SELECT progress FROM chapter WHERE id=1"), 3);
+    });
+    exec.shutdown(Duration::from_secs(5));
+}
+
+#[test]
 fn encrypted_places() {
     let exec = exec();
     let (_place, target, inside) = place();
@@ -316,6 +437,10 @@ struct Dav {
     made: bool,
     count: u64,
     no_tags: bool,
+    /// Lose the acknowledgement after committing a head.
+    fail_after_head: bool,
+    /// Another writer replaced a head just before a conditional DELETE.
+    replace_before_delete: bool,
     /// Writes refused because the file was not as expected.
     refused: u32,
     seen: Vec<String>,
@@ -427,18 +552,27 @@ fn answer(
             site.count += 1;
             let n = site.count;
             let tag = tag(n);
+            let fail = name.ends_with(".head") && std::mem::take(&mut site.fail_after_head);
             site.files.insert(name, (body, n));
-            (201, tag, Vec::new())
+            (if fail { 500 } else { 201 }, tag, Vec::new())
         }
-        "DELETE" => (
-            if site.files.remove(&name).is_some() {
+        "DELETE" => {
+            if name.ends_with(".head") && std::mem::take(&mut site.replace_before_delete) {
+                site.count += 1;
+                site.files.get_mut(&name).unwrap().1 = site.count;
+            }
+            if let Some(expected) = headers.get("if-match")
+                && site.files.get(&name).and_then(|f| tag(f.1)).as_ref() != Some(expected)
+            {
+                return (412, None, Vec::new());
+            }
+            let code = if site.files.remove(&name).is_some() {
                 204
             } else {
                 404
-            },
-            None,
-            Vec::new(),
-        ),
+            };
+            (code, None, Vec::new())
+        }
         _ => (405, None, Vec::new()),
     }
 }
@@ -498,6 +632,82 @@ fn through_webdav() {
                 .unwrap();
             assert!(!raw.windows(6).any(|w| w == b"chiave"));
         }
+    });
+    exec.shutdown(Duration::from_secs(5));
+}
+
+#[test]
+fn webdav_logins_are_bound_to_the_endpoint() {
+    let exec = exec();
+    exec.block_on(async {
+        let first = dav(Arc::new(Mutex::new(Dav::default()))).await;
+        let second = dav(Arc::new(Mutex::new(Dav::default()))).await;
+        let a = Computer::new(&exec, &second);
+        a.sync
+            .set_login_for(&first, "io".into(), "chiave".into())
+            .await
+            .unwrap();
+        a.settings.lock().unwrap().backup.sync_target = Some(format!("{first}/"));
+        a.sync.run(&ctl()).await.unwrap();
+        a.settings.lock().unwrap().backup.sync_target = Some(second);
+        assert_eq!(
+            a.sync.run(&ctl()).await.unwrap_err().kind(),
+            ErrorKind::Auth
+        );
+    });
+    exec.shutdown(Duration::from_secs(5));
+}
+
+#[test]
+fn webdav_recovers_a_lost_reply_and_checks_before_retiring() {
+    let exec = exec();
+    exec.block_on(async {
+        let site = Arc::new(Mutex::new(Dav {
+            fail_after_head: true,
+            ..Dav::default()
+        }));
+        let address = dav(site.clone()).await;
+        let (a, b) = (
+            Computer::new(&exec, &address),
+            Computer::new(&exec, &address),
+        );
+        for c in [&a, &b] {
+            c.sync
+                .set_login(Some(("io".into(), "chiave".into())))
+                .await
+                .unwrap();
+        }
+        sql(&a.db, "UPDATE manga SET rating=35 WHERE id=1;");
+        assert_eq!(
+            a.sync.run(&ctl()).await.unwrap_err().kind(),
+            ErrorKind::Network
+        );
+        let id = a.sync.status().await.unwrap().device;
+        sql(&a.db, "UPDATE manga SET rating=25 WHERE id=2;");
+        assert_eq!(a.sync.run(&ctl()).await.unwrap().sent, 1);
+        assert_eq!(a.sync.status().await.unwrap().device, id);
+        b.sync.run(&ctl()).await.unwrap();
+        assert_eq!(state(&a.db), state(&b.db));
+        site.lock().unwrap().replace_before_delete = true;
+        assert_eq!(
+            b.sync.forget(&id, &ctl()).await.unwrap_err().kind(),
+            ErrorKind::Conflict
+        );
+        let c = Computer::new(&exec, &address);
+        c.sync
+            .set_login(Some(("io".into(), "chiave".into())))
+            .await
+            .unwrap();
+        assert_eq!(c.sync.run(&ctl()).await.unwrap().pending, 0);
+        assert_eq!(c.sync.status().await.unwrap().others.len(), 2);
+        b.sync.forget(&id, &ctl()).await.unwrap();
+        assert!(
+            !site
+                .lock()
+                .unwrap()
+                .files
+                .contains_key(&format!("{id}.head"))
+        );
     });
     exec.shutdown(Duration::from_secs(5));
 }

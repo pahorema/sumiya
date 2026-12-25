@@ -196,7 +196,7 @@ impl Seat {
 }
 
 /// What a process is started for.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct Purpose {
     /// The extension to load, or none for verifying packages.
     artifact: Option<Artifact>,
@@ -216,9 +216,15 @@ impl From<&Artifact> for Purpose {
     }
 }
 
+enum Ending {
+    Retired,
+    Crashed,
+}
+
 struct Live {
     worker: Worker,
-    hash: Option<ContentHash>,
+    purpose: Purpose,
+    configured: Isolation,
     isolation: Isolation,
     sources: Vec<LoadedSource>,
     /// The lock on the folder, and the JAR nobody may change while it is in use.
@@ -227,8 +233,8 @@ struct Live {
     served: AtomicU64,
     used: Mutex<Instant>,
     trimmed: AtomicBool,
-    /// It is being ended on purpose, or its crash has been counted.
-    settled: AtomicBool,
+    /// Only a crash should cause a pending request to start another process.
+    ending: Mutex<Option<Ending>>,
     asked: Mutex<Instant>,
     vitals: Mutex<Vitals>,
 }
@@ -240,15 +246,17 @@ impl Live {
     fn rested(&self) -> Duration {
         lock(&self.used).elapsed()
     }
-    fn usable(&self, purpose: &Purpose) -> bool {
+    fn usable(&self, purpose: &Purpose, configured: Isolation) -> bool {
+        // A permitted fallback is not the same as permission to keep a less confined
+        // process after the reader revoked access to this computer.
         !self.worker.gone().is_cancelled()
             && !self.worker.spoiled()
-            && !self.settled.load(Ordering::Relaxed)
-            && self.hash == purpose.artifact.as_ref().map(|a| a.hash)
-            && self.isolation <= purpose.most
+            && lock(&self.ending).is_none()
+            && self.purpose == *purpose
+            && self.configured == configured
     }
     async fn close(&self) {
-        self.settled.store(true, Ordering::Relaxed);
+        lock(&self.ending).get_or_insert(Ending::Retired);
         self.worker.quit(PATIENCE).await;
         lock(&self.held).take();
     }
@@ -578,11 +586,12 @@ impl Pool {
                 Metric::SourceRequest.record(start.elapsed());
             }
             let died = live.worker.gone().is_cancelled();
-            if died {
-                self.crashed(&seat, &live);
-            }
+            let retired = died && !self.crashed(&seat, &live);
             drop((live, turn));
             match result {
+                Err(e) if retired && e.kind() == ErrorKind::Worker => {
+                    return Err(Error::cancelled());
+                }
                 Err(e) if died && e.kind() == ErrorKind::Worker && op.repeatable() && !retried => {
                     tracing::warn!(package = name, "extension process lost, asking again: {e}");
                     retried = true;
@@ -623,35 +632,47 @@ impl Pool {
 
     /// The worker of a package, started if it is not running.
     async fn live(&self, seat: &Arc<Seat>, purpose: &Purpose, ctl: &Ctl) -> Result<Arc<Live>> {
-        if let Some(live) = seat.live().filter(|l| l.usable(purpose)) {
+        ctl.check()?;
+        let usable = |live: &Arc<Live>| live.usable(purpose, lock(&self.0.limits).isolation);
+        if let Some(live) = seat.live().filter(usable) {
             return Ok(live);
         }
         let door = tokio::select! {
-            door = seat.door.clone().lock_owned() => door,
+            biased;
             () = ctl.cancel.cancelled() => return Err(Error::cancelled()),
+            door = seat.door.clone().lock_owned() => door,
         };
-        if let Some(live) = seat.live().filter(|l| l.usable(purpose)) {
+        if let Some(live) = seat.live().filter(usable) {
             return Ok(live);
         }
         // Once begun, a start goes on without the one who asked: the next request will be
-        // glad of it.
+        // glad of it. Shutdown still cancels it.
         let (pool, seat, purpose) = (self.clone(), seat.clone(), purpose.clone());
-        let mut own = Ctl::new(ctl.priority());
-        own.urgency = ctl.urgency.clone();
+        let own = Ctl {
+            urgency: ctl.urgency.clone(),
+            cancel: self.0.exec.stopping().child_token(),
+            timeout: None,
+        };
         let work = self.0.exec.spawn(async move {
             let _door = door;
-            lock(&seat.record).starting = true;
-            let result = pool.replace(&seat, &purpose, &own).await;
-            lock(&seat.record).starting = false;
-            result
+            pool.replace(&seat, purpose, None, &own).await
         });
         tokio::select! {
-            result = work => result.unwrap_or_else(|_| Err(Error::cancelled())),
+            biased;
             () = ctl.cancel.cancelled() => Err(Error::cancelled()),
+            result = work => result.unwrap_or_else(|_| Err(Error::cancelled())),
         }
     }
 
-    async fn replace(&self, seat: &Arc<Seat>, purpose: &Purpose, ctl: &Ctl) -> Result<Arc<Live>> {
+    async fn replace(
+        &self,
+        seat: &Arc<Seat>,
+        purpose: Purpose,
+        reserved: Option<Room>,
+        ctl: &Ctl,
+    ) -> Result<Arc<Live>> {
+        lock(&seat.record).starting = true;
+        let _starting = scopeguard(|| lock(&seat.record).starting = false);
         let old = lock(&seat.live).take();
         if let Some(old) = old {
             if old.worker.gone().is_cancelled() {
@@ -678,7 +699,7 @@ impl Pool {
             pause.as_secs()
         );
         tokio::time::sleep(pause).await;
-        let live = self.start(seat, purpose, ctl).await;
+        let live = self.start(seat, purpose, reserved, ctl).await;
         match live {
             Ok(live) => {
                 let live = Arc::new(live);
@@ -696,11 +717,20 @@ impl Pool {
         }
     }
 
-    async fn start(&self, seat: &Seat, purpose: &Purpose, ctl: &Ctl) -> Result<Live> {
+    async fn start(
+        &self,
+        seat: &Seat,
+        purpose: Purpose,
+        reserved: Option<Room>,
+        ctl: &Ctl,
+    ) -> Result<Live> {
         let artifact = purpose.artifact.as_ref();
         let timer = Metric::WorkerStart.timer();
         let prepared = self.prepared().await?;
-        let room = self.room(ctl).await?;
+        let room = match reserved {
+            Some(room) => room,
+            None => self.room(ctl).await?,
+        };
         let home = self.home(&seat.package);
         let place = home.clone();
         self.0
@@ -720,7 +750,8 @@ impl Pool {
                 wanted.map(|(jar, hash)| intact(&jar, hash)).transpose()
             })
             .await?;
-        let (worker, isolation) = self.confined(seat, &prepared, &home, purpose, ctl).await?;
+        let configured = lock(&self.0.limits).isolation;
+        let (worker, isolation) = self.confined(seat, &prepared, &home, &purpose, ctl).await?;
         let mut sources = Vec::new();
         if let Some(a) = artifact {
             let op = Op::Load {
@@ -740,7 +771,8 @@ impl Pool {
         );
         Ok(Live {
             worker,
-            hash: artifact.map(|a| a.hash),
+            purpose,
+            configured,
             isolation,
             sources,
             held: Mutex::new(Some((lease, jar))),
@@ -748,7 +780,7 @@ impl Pool {
             served: AtomicU64::new(0),
             used: Mutex::new(Instant::now()),
             trimmed: AtomicBool::new(false),
-            settled: AtomicBool::new(false),
+            ending: Mutex::default(),
             asked: Mutex::new(Instant::now()),
             vitals: Mutex::default(),
         })
@@ -912,19 +944,22 @@ impl Pool {
         let spare = free.saturating_sub(all / 10) / WEIGHT;
         (taken + usize::try_from(spare).unwrap_or(usize::MAX)).clamp(2, 8)
     }
+    fn reserve(&self, most: usize) -> Option<Room> {
+        let mut taken = lock(&self.0.alive.taken);
+        if *taken >= most {
+            return None;
+        }
+        *taken += 1;
+        Some(Room(self.0.alive.clone()))
+    }
     async fn room(&self, ctl: &Ctl) -> Result<Room> {
         loop {
             let freed = self.0.alive.freed.notified();
             let idle = self.oldest_idle();
             // Someone who waits in front of the screen does not queue behind downloads.
             let extra = usize::from(idle.is_none() && ctl.priority() <= Priority::Adjacent);
-            let most = self.most() + extra;
-            {
-                let mut taken = lock(&self.0.alive.taken);
-                if *taken < most {
-                    *taken += 1;
-                    return Ok(Room(self.0.alive.clone()));
-                }
+            if let Some(room) = self.reserve(self.most() + extra) {
+                return Ok(room);
             }
             if let Some(seat) = idle
                 && self.end(&seat, "making room").await
@@ -962,9 +997,16 @@ impl Pool {
         true
     }
 
-    fn crashed(&self, seat: &Seat, live: &Live) {
-        if live.settled.swap(true, Ordering::Relaxed) {
-            return;
+    /// All callers may retry a lost request, but only one counts the crash. A
+    /// deliberate retirement must not restart a removed or replaced extension.
+    fn crashed(&self, seat: &Seat, live: &Live) -> bool {
+        {
+            let mut ending = lock(&live.ending);
+            match *ending {
+                Some(Ending::Retired) => return false,
+                Some(Ending::Crashed) => return true,
+                None => *ending = Some(Ending::Crashed),
+            }
         }
         Counter::WorkerCrash.add(1);
         let code = live.worker.exit_code();
@@ -981,24 +1023,40 @@ impl Pool {
         }
         delay(&mut record);
         drop(record);
-        lock(&live.held).take();
+        // A broken pipe does not prove that the process has stopped writing.
+        // In that case keep the lease until close or the last owner drops it.
+        if code.is_some() {
+            lock(&live.held).take();
+        } else {
+            live.worker.kill();
+        }
+        true
     }
 
     /// Start the workers of packages that will probably be asked soon, as long as there
     /// is room without ending others.
     pub fn warm(&self, at: &Artifact) {
-        let seat = self.seat(at.package.as_str());
-        if !self.is_available()
-            || seat.live().is_some_and(|l| l.usable(&at.into()))
-            || *lock(&self.0.alive.taken) >= self.most()
-        {
+        if self.0.exec.stopping().is_cancelled() || !self.is_available() {
             return;
         }
+        let seat = self.seat(at.package.as_str());
+        let Ok(door) = seat.door.clone().try_lock_owned() else {
+            return;
+        };
+        if seat.live().is_some() {
+            return;
+        }
+        // Decide the limit before locking the count: automatic sizing reads it too.
+        // Reserve now so concurrent warm-ups never have to evict a real worker.
+        let Some(room) = self.reserve(self.most()) else {
+            return;
+        };
         let (pool, purpose) = (self.clone(), at.into());
         self.0.exec.spawn(async move {
-            let mut ctl = Ctl::new(Priority::Background);
-            ctl.cancel = pool.0.exec.stopping().child_token();
-            if let Err(e) = pool.live(&seat, &purpose, &ctl).await {
+            let _door = door;
+            let ctl =
+                Ctl::new(Priority::Background).cancel_with(pool.0.exec.stopping().child_token());
+            if let Err(e) = pool.replace(&seat, purpose, Some(room), &ctl).await {
                 tracing::debug!(package = seat.package, "not warmed up: {e}");
             }
         });
@@ -1011,6 +1069,9 @@ impl Pool {
     }
     async fn dismiss(&self, seat: &Seat) {
         let _door = seat.door.lock().await;
+        Self::dismiss_locked(seat).await;
+    }
+    async fn dismiss_locked(seat: &Seat) {
         let live = lock(&seat.live).take();
         if let Some(live) = live {
             let start = Instant::now();
@@ -1031,11 +1092,20 @@ impl Pool {
     /// Remove the preferences and the cookies of a package.
     pub async fn forget(&self, package: &PackageName) -> Result<()> {
         let seat = self.seat(package.as_str());
-        self.dismiss(&seat).await;
+        let door = seat.door.clone().lock_owned().await;
+        Self::dismiss_locked(&seat).await;
         let home = self.home(package.as_str());
+        if !home.try_exists()? {
+            return Ok(());
+        }
+        // Another window may still be writing preferences here. Keep both locks
+        // through removal, even if the caller leaves while the disk job runs.
+        let lease = Lease::take(&home, self.0.exec.stopping(), START).await?;
         self.0
             .exec
             .disk(&Ctl::new(Priority::Background), move || {
+                let _door = door;
+                lease.exclude_waiters()?;
                 os::unregister(&container(&home));
                 match fs::remove_dir_all(&home) {
                     Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),

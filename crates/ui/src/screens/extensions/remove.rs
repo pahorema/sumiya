@@ -45,7 +45,6 @@ impl Uninstall {
                     .await
             },
             move |ui, (), _| {
-                ui.with::<super::ExtensionsScreen, _>(|s, _| s.open = None);
                 ui.overlays().toast(
                     NoticeLevel::Success,
                     t_args("extension-removed", &[("name", &name)]),

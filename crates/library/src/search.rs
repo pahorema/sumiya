@@ -18,6 +18,32 @@ use sumiya_diagnostics::Metric;
 const QUERY_CHARS: usize = 200;
 const HISTORY: i64 = 200;
 
+/// Merely listing a title on a source does not put it in search results.
+/// An explicit addition to a manual collection does put it on that shelf.
+#[derive(Clone, Copy)]
+pub(crate) enum Scope {
+    Kept,
+    Opened,
+    Any,
+}
+impl Scope {
+    pub(crate) fn sql(self) -> &'static str {
+        match self {
+            Self::Kept => "m.favorite=1",
+            Self::Opened => "(m.favorite OR m.refreshed IS NOT NULL OR t.visited IS NOT NULL)",
+            Self::Any => "1",
+        }
+    }
+}
+
+fn bounded(typed: &str) -> &str {
+    let end = typed
+        .char_indices()
+        .nth(QUERY_CHARS)
+        .map_or(typed.len(), |(i, _)| i);
+    &typed[..end]
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MatchField {
     Title,
@@ -102,22 +128,15 @@ fn closeness(query: &str, name: &str) -> f32 {
         let whole = rest.starts_with(' ');
         return if whole { 0.88 } else { 0.84 } + 0.1 * ratio.min(1.);
     }
-    let names: Vec<&str> = name.split(' ').collect();
-    let words: Vec<&str> = query.split(' ').collect();
-    let mut from = 0;
-    let ordered = words.iter().all(
-        |w| match names[from..].iter().position(|n| n.starts_with(w)) {
-            Some(at) => {
-                from += at + 1;
-                true
-            }
-            None => false,
-        },
-    );
-    if ordered {
+    let mut names = name.split(' ');
+    if query.split(' ').all(|w| names.any(|n| n.starts_with(w))) {
         return 0.74 + 0.1 * ratio.min(1.);
     }
-    if words.iter().all(|w| names.iter().any(|n| n.starts_with(w))) {
+    if query.contains(' ')
+        && query
+            .split(' ')
+            .all(|w| name.split(' ').any(|n| n.starts_with(w)))
+    {
         return 0.7 + 0.1 * ratio.min(1.);
     }
     if name.contains(query) {
@@ -126,17 +145,16 @@ fn closeness(query: &str, name: &str) -> f32 {
     // Typing slips, over the whole name or word by word.
     let whole = slip(query, name);
     let mut sum = 0.;
-    let mut worst = 1f32;
-    for w in &words {
-        let best = names.iter().map(|n| alike(w, n)).fold(0., f32::max);
+    let mut count = 0;
+    for w in query.split(' ') {
+        let best = name.split(' ').map(|n| alike(w, n)).fold(0., f32::max);
+        if best < 0.55 {
+            return whole * 0.72;
+        }
         sum += best;
-        worst = worst.min(best);
+        count += 1;
     }
-    let apart = if worst >= 0.55 {
-        sum / words.len() as f32 * (0.9 + 0.1 * ratio.min(1.))
-    } else {
-        0.
-    };
+    let apart = sum / count as f32 * (0.9 + 0.1 * ratio.min(1.));
     whole.max(apart) * 0.72
 }
 /// Two single words, the first perhaps unfinished.
@@ -181,28 +199,30 @@ struct Candidate {
     people: Vec<String>,
     genres: Vec<String>,
     favorite: bool,
-    opened: bool,
 }
-#[derive(Clone, Debug)]
 struct Scored {
     id: MangaId,
+    title: String,
     score: f32,
     field: MatchField,
     matched: Option<String>,
 }
 
-fn load(db: &Connection, ids: &[i64], strangers: bool) -> Result<Vec<Candidate>> {
+fn load(db: &Connection, ids: &[i64], deep: bool) -> Result<Vec<Candidate>> {
+    let ids = row::json_ids(ids.iter().copied());
     let mut list = row::collect(
         db,
-        "SELECT m.id,m.title,m.author,m.artist,m.genres,m.favorite,
-           m.refreshed IS NOT NULL OR t.visited IS NOT NULL
-         FROM manga m JOIN manga_stat t ON t.manga=m.id WHERE m.id IN (SELECT value FROM json_each(?))",
-        [row::json_ids(ids.iter().copied())],
+        "SELECT id,title,author,artist,genres,favorite FROM manga WHERE id IN (SELECT value FROM json_each(?))",
+        [&ids],
         |r| {
             let author: Option<String> = r.get(2)?;
             let artist: Option<String> = r.get(3)?;
             let mut people: Vec<String> = Vec::new();
-            for name in [&author, &artist].into_iter().flatten().flat_map(|n| row::people(n)) {
+            for name in [&author, &artist]
+                .into_iter()
+                .flatten()
+                .flat_map(|n| row::people(n))
+            {
                 if !people.iter().any(|p| p == name) {
                     people.push(name.to_owned());
                 }
@@ -212,29 +232,36 @@ fn load(db: &Connection, ids: &[i64], strangers: bool) -> Result<Vec<Candidate>>
                 title: r.get(1)?,
                 aliases: Vec::new(),
                 people,
-                genres: serde_json::from_str(r.get_ref(4)?.as_str().unwrap_or("[]")).unwrap_or_default(),
+                genres: if deep {
+                    serde_json::from_str(r.get_ref(4)?.as_str().unwrap_or("[]")).unwrap_or_default()
+                } else {
+                    Vec::new()
+                },
                 favorite: r.get(5)?,
-                opened: r.get(6)?,
             })
         },
     )?;
-    list.retain(|c| c.favorite || (strangers && c.opened));
-    let places: HashMap<i64, usize> = list.iter().enumerate().map(|(i, c)| (c.id.0, i)).collect();
-    let aliases = row::collect(
-        db,
+    let mut stmt = db.prepare_cached(
         "SELECT manga,title FROM manga_alias WHERE manga IN (SELECT value FROM json_each(?))",
-        [row::json_ids(places.keys().copied())],
-        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
     )?;
-    for (id, alias) in aliases {
-        if let Some(i) = places.get(&id) {
-            list[*i].aliases.push(alias);
+    let mut aliases = stmt.query([&ids])?;
+    if let Some(first) = aliases.next()? {
+        let places: HashMap<i64, usize> =
+            list.iter().enumerate().map(|(i, c)| (c.id.0, i)).collect();
+        let mut add = |r: &sumiya_database::Row<'_>| -> Result<()> {
+            let at = places[&r.get::<_, i64>(0)?];
+            list[at].aliases.push(r.get(1)?);
+            Ok(())
+        };
+        add(first)?;
+        while let Some(r) = aliases.next()? {
+            add(r)?;
         }
     }
     Ok(list)
 }
 
-fn score(c: &Candidate, query: &[String], deep: bool) -> Scored {
+fn score(c: Candidate, query: &[String]) -> Scored {
     let against = |name: &str| {
         let forms = text::search_forms(name);
         query
@@ -242,31 +269,20 @@ fn score(c: &Candidate, query: &[String], deep: bool) -> Scored {
             .flat_map(|q| forms.iter().map(move |f| closeness(q, f)))
             .fold(0., f32::max)
     };
-    let mut best = Scored {
-        id: c.id,
-        score: against(&c.title),
-        field: MatchField::Title,
-        matched: None,
-    };
-    let mut offer = |score: f32, field: MatchField, matched: Option<&str>| {
-        if score > best.score {
-            best = Scored {
-                id: c.id,
-                score,
-                field,
-                matched: matched.map(str::to_owned),
-            };
-        }
-    };
-    for alias in &c.aliases {
-        offer(against(alias) * 0.98, MatchField::Alias, Some(alias));
-    }
-    for name in &c.people {
-        offer(against(name) * 0.8, MatchField::People, Some(name));
-    }
-    if deep {
-        for genre in &c.genres {
-            offer(against(genre) * 0.6, MatchField::Genre, Some(genre));
+    let mut best = (against(&c.title), MatchField::Title, None);
+    for (names, weight, field) in [
+        (&c.aliases, 0.98, MatchField::Alias),
+        (&c.people, 0.8, MatchField::People),
+        (&c.genres, 0.6, MatchField::Genre),
+    ] {
+        for name in names {
+            if best.0 >= weight {
+                break;
+            }
+            let value = against(name) * weight;
+            if value > best.0 {
+                best = (value, field, Some(name));
+            }
         }
     }
     // "berserk miura": words spread over the title and the people.
@@ -278,67 +294,111 @@ fn score(c: &Candidate, query: &[String], deep: bool) -> Scored {
         }
         all
     };
-    if best.score < 0.65 {
+    if best.0 < 0.65 && query.iter().any(|q| q.contains(' ')) {
         let all = everything();
         let found = |q: &String| {
             q.split(' ')
                 .all(|w| all.split(' ').any(|n| n.starts_with(w)))
         };
         if query.iter().any(found) {
-            best = Scored {
-                id: c.id,
-                score: 0.65,
-                field: MatchField::Title,
-                matched: None,
-            };
+            best = (0.65, MatchField::Title, None);
         }
     }
-    if c.favorite {
-        best.score = (best.score + 0.02).min(1.);
+    Scored {
+        id: c.id,
+        title: c.title,
+        score: if c.favorite {
+            (best.0 + 0.02).min(1.)
+        } else {
+            best.0
+        },
+        field: best.1,
+        matched: best.2.cloned(),
     }
-    best
 }
 
 struct Finder<'a> {
     db: &'a Connection,
-    query: Vec<String>,
-    /// Titles that were opened but never added count too.
-    strangers: bool,
+    query: &'a [String],
+    scope: Scope,
+    /// For a shelf only membership matters, not the order of the matches.
+    ranked: bool,
     /// How many candidates one step may bring.
     cap: i64,
     seen: HashSet<i64>,
     found: Vec<Scored>,
+    strong: bool,
 }
-impl Finder<'_> {
+impl<'a> Finder<'a> {
+    fn new(db: &'a Connection, query: &'a [String], scope: Scope, cap: i64, ranked: bool) -> Self {
+        Self {
+            db,
+            query,
+            scope,
+            ranked,
+            cap,
+            seen: HashSet::new(),
+            found: Vec::new(),
+            strong: false,
+        }
+    }
     fn ids(&self, table: &str, query: &str, ranked: bool, cap: i64) -> Result<Vec<i64>> {
         let order = if ranked { "ORDER BY rank" } else { "" };
         row::collect(
             self.db,
-            &format!("SELECT rowid FROM {table} WHERE {table} MATCH ? {order} LIMIT ?"),
+            // Unopened listings must not use up the candidate budget.
+            &format!(
+                "SELECT m.id FROM {table} CROSS JOIN manga m ON m.id={table}.rowid JOIN manga_stat t ON t.manga=m.id
+                 WHERE {table} MATCH ? AND {} {order} LIMIT ?",
+                self.scope.sql()
+            ),
             params![query, cap],
             |r| r.get(0),
         )
     }
-    fn take(&mut self, ids: Vec<i64>, least: f32, deep: Option<MatchField>) -> Result<()> {
-        let new: Vec<i64> = ids
-            .into_iter()
-            .filter(|id| !self.seen.contains(id))
-            .collect();
-        for c in load(self.db, &new, self.strangers)? {
-            let mut s = score(&c, &self.query, deep.is_some());
+    fn take(&mut self, mut ids: Vec<i64>, least: f32, deep: Option<MatchField>) -> Result<()> {
+        ids.retain(|id| !self.seen.contains(id));
+        if ids.is_empty() {
+            return Ok(());
+        }
+        // Every direct match belongs on the shelf. Only the decision to look
+        // for typos needs a score, and the first strong match settles that.
+        if !self.ranked && (least == 0. || deep.is_some()) {
+            if deep.is_none() && !self.strong && self.has_long_word() {
+                for batch in ids.chunks(64) {
+                    if load(self.db, batch, false)?
+                        .into_iter()
+                        .any(|c| score(c, self.query).score >= 0.7)
+                    {
+                        self.strong = true;
+                        break;
+                    }
+                }
+            }
+            self.seen.extend(ids);
+            return Ok(());
+        }
+        for c in load(self.db, &ids, deep.is_some())? {
+            let mut s = score(c, self.query);
             if s.score < least {
                 let Some(field) = deep else { continue };
-                s = Scored {
-                    id: c.id,
-                    score: 0.3,
-                    field,
-                    matched: None,
-                };
+                s.score = 0.3;
+                s.field = field;
+                s.matched = None;
             }
-            self.seen.insert(c.id.0);
-            self.found.push(s);
+            self.strong |= s.score >= 0.7;
+            self.seen.insert(s.id.0);
+            if self.ranked {
+                self.found.push(s);
+            }
         }
         Ok(())
+    }
+    fn has_long_word(&self) -> bool {
+        self.query
+            .iter()
+            .flat_map(|q| q.split(' '))
+            .any(|w| w.chars().nth(3).is_some())
     }
     fn run(&mut self, enough: usize) -> Result<()> {
         let words = any_of(self.query.iter().filter_map(|q| prefixes(q)));
@@ -351,11 +411,10 @@ impl Finder<'_> {
             .map(|q| q.chars().count())
             .max()
             .unwrap_or(0);
-        let ranked = self.cap < 5000;
         let ids = self.ids(
             "manga_fts",
             &format!("{{title alias people}} : ({words})"),
-            ranked,
+            self.ranked,
             self.cap,
         )?;
         self.take(ids, 0., None)?;
@@ -372,13 +431,16 @@ impl Finder<'_> {
                     .iter()
                     .filter(|q| q.chars().count() >= 3)
                     .map(|q| quote(q));
-                self.ids("manga_tri", &any_of(pieces), ranked, self.cap)?
+                self.ids("manga_tri", &any_of(pieces), self.ranked, self.cap)?
             } else if self.query[0].chars().all(|c| !c.is_ascii()) {
                 row::collect(
                     self.db,
-                    // The index of the shelf holds the folded titles, so no title is read.
-                    "SELECT id FROM manga WHERE instr(sort_key,?1)>0 UNION SELECT manga FROM manga_alias WHERE instr(title,?1)>0
-                     LIMIT ?2",
+                    &format!(
+                        "SELECT m.id FROM manga m JOIN manga_stat t ON t.manga=m.id
+                         WHERE m.id IN (SELECT id FROM manga WHERE instr(sort_key,?1)>0
+                         UNION ALL SELECT manga FROM manga_alias WHERE instr(title,?1)>0) AND {} LIMIT ?2",
+                        self.scope.sql()
+                    ),
                     params![self.query[0], self.cap],
                     |r| r.get(0),
                 )?
@@ -388,12 +450,11 @@ impl Finder<'_> {
             self.take(ids, 0., None)?;
         }
         // Where a name goes on from what was typed, nothing was mistyped.
-        if !self.found.iter().any(|s| s.score >= 0.7) {
+        if !self.strong {
             let mut pieces: Vec<String> = Vec::new();
             // Short words are in every other title and would only bring those.
             let words = self.query.iter().flat_map(|q| q.split(' '));
-            let telling: Vec<&str> = words.filter(|w| w.chars().count() >= 4).collect();
-            for w in telling {
+            for w in words.filter(|w| w.chars().nth(3).is_some()) {
                 let chars: Vec<char> = w.chars().collect();
                 for w in chars.windows(3).take(40) {
                     let piece = quote(&w.iter().collect::<String>());
@@ -414,7 +475,7 @@ impl Finder<'_> {
                 ("description", MatchField::Description),
             ] {
                 // All of these are worth the same, so there is no order to look for, only
-                // enough of them; some may turn out to be strangers.
+                // enough of them.
                 let room = enough.saturating_sub(self.found.len());
                 if room == 0 {
                     break;
@@ -429,23 +490,12 @@ impl Finder<'_> {
 }
 fn find(
     db: &Connection,
-    typed: &str,
-    strangers: bool,
+    query: &[String],
+    scope: Scope,
     cap: i64,
     enough: usize,
 ) -> Result<Vec<Scored>> {
-    let typed: String = typed.chars().take(QUERY_CHARS).collect();
-    let mut finder = Finder {
-        db,
-        query: text::search_forms(&typed),
-        strangers,
-        cap,
-        seen: HashSet::new(),
-        found: Vec::new(),
-    };
-    if finder.query.is_empty() {
-        return Ok(Vec::new());
-    }
+    let mut finder = Finder::new(db, query, scope, cap, true);
     finder.run(enough)?;
     finder
         .found
@@ -453,14 +503,11 @@ fn find(
     Ok(finder.found)
 }
 /// Every title a text filter leaves in the library.
-pub(crate) fn matching(db: &Connection, typed: &str) -> Result<Vec<i64>> {
-    if text::title_key(typed).is_empty() {
-        return Ok(Vec::new());
-    }
-    Ok(find(db, typed, true, 100_000, usize::MAX)?
-        .into_iter()
-        .map(|s| s.id.0)
-        .collect())
+pub(crate) fn matching(db: &Connection, typed: &str, scope: Scope) -> Result<String> {
+    let query = text::search_forms(bounded(typed));
+    let mut finder = Finder::new(db, &query, scope, 100_000, false);
+    finder.run(usize::MAX)?;
+    Ok(row::json_ids(finder.seen))
 }
 
 /// Words that say "chapter" rather than which one.
@@ -483,7 +530,25 @@ fn is_generic(word: &str) -> bool {
 fn is_number(word: &str) -> bool {
     word.chars().all(|c| c.is_ascii_digit())
 }
-fn chapter_hits(db: &Connection, typed: &str, limit: usize) -> Result<Vec<ChapterHit>> {
+/// A title followed by a chapter number. The title key split `12.5` into
+/// two words; check the original separator so `Area 51 3` stays chapter 3.
+fn numbered<'a>(names: &'a [&'a str], folded: &str) -> Option<(&'a [&'a str], f64)> {
+    let (&last, title) = names.split_last()?;
+    if title.is_empty() || !is_number(last) {
+        return None;
+    }
+    if let Some((&whole, name)) = title.split_last()
+        && !name.is_empty()
+        && is_number(whole)
+    {
+        let decimal = format!("{whole}.{last}");
+        if folded.trim_end().ends_with(&decimal) {
+            return Some((name, decimal.parse().ok()?));
+        }
+    }
+    Some((title, last.parse().ok()?))
+}
+fn chapter_hits(db: &Connection, key: &str, folded: &str, limit: usize) -> Result<Vec<ChapterHit>> {
     const HIT: &str =
         "SELECT c.id,c.manga,m.title,c.title,c.finished,c.offline,m.cover_revision FROM";
     let hit = |r: &sumiya_database::Row<'_>| {
@@ -497,25 +562,20 @@ fn chapter_hits(db: &Connection, typed: &str, limit: usize) -> Result<Vec<Chapte
             cover_revision: r.get(6)?,
         })
     };
-    let key = text::title_key(typed);
     let names: Vec<&str> = key
         .split(' ')
         .filter(|w| !w.is_empty() && !is_generic(w))
         .collect();
     let mut out: Vec<ChapterHit> = Vec::new();
     // "berserk 12" means chapter 12 of Berserk.
-    if let Some(number) = names
-        .last()
-        .filter(|w| is_number(w))
-        .and_then(|w| w.parse::<f64>().ok())
-        && names.len() > 1
-    {
-        let best = find(db, &names[..names.len() - 1].join(" "), true, 60, 3)?;
+    if let Some((title, number)) = numbered(&names, folded) {
+        let title = text::search_forms(&title.join(" "));
+        let best = find(db, &title, Scope::Opened, 60, 3)?;
         for title in best.iter().filter(|t| t.score >= 0.75).take(3) {
             out.extend(row::collect(
                 db,
                 &format!(
-                    "{HIT} chapter c JOIN manga m ON m.id=c.manga WHERE c.manga=? AND c.number=? ORDER BY c.position LIMIT 3"
+                    "{HIT} chapter c JOIN manga m ON m.id=c.manga WHERE c.manga=? AND c.number=? AND NOT c.hidden ORDER BY c.position LIMIT 3"
                 ),
                 params![title.id.0, number],
                 hit,
@@ -532,7 +592,7 @@ fn chapter_hits(db: &Connection, typed: &str, limit: usize) -> Result<Vec<Chapte
             db,
             &format!(
                 "{HIT} chapter_fts f JOIN chapter c ON c.id=f.rowid JOIN manga m ON m.id=c.manga
-                 WHERE chapter_fts MATCH ? AND (m.favorite OR c.visited IS NOT NULL) LIMIT ?"
+                 WHERE chapter_fts MATCH ? AND NOT c.hidden AND (m.favorite OR c.visited IS NOT NULL) LIMIT ?"
             ),
             params![words.join(" AND "), limit as i64],
             hit,
@@ -564,8 +624,8 @@ fn unmark(raw: &str) -> (String, Vec<Range<usize>>) {
     }
     (out, marks)
 }
-fn page_hits(db: &Connection, typed: &str, limit: usize) -> Result<Vec<PageHit>> {
-    let clean: String = text::fold(typed)
+fn page_hits(db: &Connection, folded: &str, limit: usize) -> Result<Vec<PageHit>> {
+    let clean: String = folded
         .chars()
         .filter(|c| !c.is_control())
         .take(QUERY_CHARS)
@@ -573,7 +633,7 @@ fn page_hits(db: &Connection, typed: &str, limit: usize) -> Result<Vec<PageHit>>
     let clean = clean.trim();
     let words: Vec<&str> = clean.split_whitespace().collect();
     let long = |w: &&str| w.chars().count() >= 3;
-    let from = "JOIN chapter c ON c.id=o.chapter JOIN manga m ON m.id=c.manga";
+    let from = "JOIN chapter c ON c.id=o.chapter AND NOT c.hidden JOIN manga m ON m.id=c.manga";
     let hit = |r: &sumiya_database::Row<'_>| {
         let (snippet, marks) = unmark(&r.get::<_, String>(5)?);
         Ok(PageHit {
@@ -620,7 +680,7 @@ fn page_hits(db: &Connection, typed: &str, limit: usize) -> Result<Vec<PageHit>>
     let columns = "SELECT c.manga,c.id,o.page,m.title,c.title,replace(o.text,?1,char(0xE000)||?1||char(0xE001)),o.id";
     let mut ids: HashSet<i64> = HashSet::new();
     let mut out = Vec::new();
-    let mut take = |sql: String, query: &str| -> Result<()> {
+    let mut take = |sql: String, query: &str| -> Result<bool> {
         let rows = row::collect(db, &sql, params![clean, limit as i64, query], |r| {
             Ok((hit(r)?, r.get::<_, i64>(6)?))
         })?;
@@ -629,16 +689,18 @@ fn page_hits(db: &Connection, typed: &str, limit: usize) -> Result<Vec<PageHit>>
                 .filter(|(_, id)| ids.insert(*id))
                 .map(|(h, _)| h),
         );
-        Ok(())
+        Ok(out.len() >= limit)
     };
-    if !pieces.is_empty() {
-        take(
+    if !pieces.is_empty()
+        && take(
             format!(
                 "{columns} FROM ocr_fts JOIN ocr_region o ON o.id=ocr_fts.rowid {from}
                  WHERE ocr_fts MATCH ?3 ORDER BY ocr_fts.rowid DESC LIMIT ?2"
             ),
             &format!("text : ({})", any_of(pieces.iter().map(|p| quote(p)))),
-        )?;
+        )?
+    {
+        return Ok(out);
     }
     take(
         format!(
@@ -656,13 +718,25 @@ impl Library {
     /// Titles, chapters and recognised text that answer what was typed so far. `limit`
     /// applies to each of the three.
     pub fn search(&self, typed: &str, limit: usize) -> Result<SearchResults> {
+        self.search_in(typed, limit, Scope::Opened)
+    }
+
+    /// Like [`Self::search`], but only titles kept in the library compete for
+    /// the first places. Chapter and page results still include reading history.
+    pub fn search_kept(&self, typed: &str, limit: usize) -> Result<SearchResults> {
+        self.search_in(typed, limit, Scope::Kept)
+    }
+
+    fn search_in(&self, typed: &str, limit: usize, scope: Scope) -> Result<SearchResults> {
         let _timer = Metric::Search.timer();
-        if text::title_key(typed).is_empty() {
+        let typed = bounded(typed);
+        let query = text::search_forms(typed);
+        let Some(key) = query.first() else {
             return Ok(SearchResults::default());
-        }
+        };
         let limit = limit.clamp(1, 500);
         self.read(|db| {
-            let mut found = find(db, typed, true, (limit as i64 * 4).clamp(80, 400), limit)?;
+            let mut found = find(db, &query, scope, (limit as i64 * 4).clamp(80, 400), limit)?;
             found.truncate(limit);
             let ids: Vec<MangaId> = found.iter().map(|s| s.id).collect();
             let titles = titles::summaries_of(db, &ids)?
@@ -675,10 +749,11 @@ impl Library {
                     matched: s.matched,
                 })
                 .collect();
+            let folded = text::fold(typed);
             Ok(SearchResults {
                 titles,
-                chapters: chapter_hits(db, typed, limit)?,
-                pages: page_hits(db, typed, limit)?,
+                chapters: chapter_hits(db, key, &folded, limit)?,
+                pages: page_hits(db, &folded, limit)?,
             })
         })
     }
@@ -731,43 +806,45 @@ impl Library {
     }
     /// Past searches and names of titles that go on from what was typed.
     pub fn search_hints(&self, typed: &str, limit: usize) -> Result<Vec<SearchHint>> {
-        let key = text::title_key(typed);
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let query = text::search_forms(bounded(typed));
+        let key = query.first().map_or("", String::as_str);
         self.read(|db| {
-            let past = row::collect(
-                db,
+            let mut out = Vec::new();
+            let mut seen = HashSet::new();
+            let within = format!(" {key}");
+            let past = if key.is_empty() {
+                limit
+            } else {
+                limit.div_ceil(2)
+            };
+            let mut stmt = db.prepare_cached(
                 "SELECT query FROM search_history ORDER BY times>2 DESC,used DESC",
-                [],
-                |r| r.get::<_, String>(0),
             )?;
-            let mut out: Vec<SearchHint> = past
-                .into_iter()
-                .filter(|q| {
-                    let q = text::title_key(q);
-                    key.is_empty()
-                        || (q != key && (q.starts_with(&key) || q.contains(&format!(" {key}"))))
-                })
-                .take(if key.is_empty() {
-                    limit
-                } else {
-                    limit.div_ceil(2)
-                })
-                .map(|text| SearchHint { text, past: true })
-                .collect();
-            if key.is_empty() {
+            let mut rows = stmt.query([])?;
+            while out.len() < past {
+                let Some(r) = rows.next()? else { break };
+                let text: String = r.get(0)?;
+                let q = text::title_key(&text);
+                if (key.is_empty() || (q != key && (q.starts_with(key) || q.contains(&within))))
+                    && seen.insert(q)
+                {
+                    out.push(SearchHint { text, past: true });
+                }
+            }
+            if key.is_empty() || out.len() == limit {
                 return Ok(out);
             }
-            let found = find(db, typed, true, 60, limit)?;
-            let ids: Vec<MangaId> = found
-                .iter()
-                .filter(|s| s.score >= 0.7)
-                .take(limit)
-                .map(|s| s.id)
-                .collect();
-            for m in titles::summaries_of(db, &ids)? {
-                let same = |h: &SearchHint| text::title_key(&h.text) == text::title_key(&m.title);
-                if out.len() < limit && !out.iter().any(same) {
+            // Ranking already loaded the titles. Hints need no summaries, categories or tags.
+            for hit in find(db, &query, Scope::Opened, 60, limit)? {
+                if hit.score < 0.7 || out.len() == limit {
+                    break;
+                }
+                if seen.insert(text::title_key(&hit.title)) {
                     out.push(SearchHint {
-                        text: m.title,
+                        text: hit.title,
                         past: false,
                     });
                 }
@@ -869,6 +946,7 @@ mod tests {
             ("nagatoro", "Don't Toy With Me, Miss Nagatoro", Title),
             ("yotsuba", "Yotsuba&!", Title),
             ("miura", "Berserk", People),
+            ("kentarou", "Berserk", People),
             ("berserk miura", "Berserk", Title),
             ("steampunk", "Fullmetal Alchemist", Genre),
             ("giulia", "One Piece", Notes),
@@ -902,6 +980,65 @@ mod tests {
     }
 
     #[test]
+    fn source_listings_and_unsaved_titles_do_not_use_up_the_limit() {
+        let t = Fixture::new();
+        let listed: Vec<_> = (0..100)
+            .map(|i| item(&format!("/listed-{i}"), "Moon"))
+            .collect();
+        t.lib.upsert_listing(&info(7, "en"), &listed).unwrap();
+        let kept = t.title_at("/kept", "Moon Garden", &["1"]);
+        assert_eq!(t.lib.search("moon", 1).unwrap().titles[0].title.id, kept);
+        assert_eq!(
+            t.lib.search_hints("moon", 1).unwrap()[0].text,
+            "Moon Garden"
+        );
+
+        let opened = t.title_at("/opened", "Moon", &["1"]);
+        t.lib.set_favorite(&[opened], false).unwrap();
+        assert_eq!(t.lib.search("moon", 1).unwrap().titles[0].title.id, opened);
+        assert_eq!(
+            t.lib.search_kept("moon", 1).unwrap().titles[0].title.id,
+            kept
+        );
+    }
+
+    #[test]
+    fn hidden_chapters_leave_search_and_return_when_shown() {
+        let t = Fixture::new();
+        let manga = t.title_at("/story", "Moon Garden", &["12"]);
+        let chapter = t.lib.chapters(manga).unwrap()[0].id;
+        t.lib.database().write(|tx| {
+            row::execute(tx, "UPDATE chapter SET scanlator='Night',title='The Golden Age' WHERE id=?", &[&chapter.0])?;
+            row::execute(tx, "INSERT INTO ocr_page VALUES(?,0,'test','ja',1)", &[&chapter.0])?;
+            row::execute(
+                tx,
+                "INSERT INTO ocr_region(chapter,page,position,x,y,w,h,text) VALUES(?,0,0,0,0,1,1,'rainbow 魔法が')",
+                &[&chapter.0],
+            )?;
+            Ok(())
+        }).unwrap();
+        for hidden in [true, false] {
+            t.lib.hide_group(manga, "Night", hidden).unwrap();
+            for text in ["moon garden 12", "golden"] {
+                let found = t.lib.search(text, 1).unwrap();
+                assert_eq!(
+                    found.chapters.first().map(|h| h.chapter),
+                    (!hidden).then_some(chapter),
+                    "{text}"
+                );
+            }
+            for text in ["rainbow", "魔法"] {
+                let found = t.lib.search(text, 1).unwrap();
+                assert_eq!(
+                    found.pages.first().map(|h| h.chapter),
+                    (!hidden).then_some(chapter),
+                    "{text}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn chapters_by_number_and_by_name() {
         let t = library();
         for q in ["berserk 12", "Berserk ch. 12", "berserk chapter 12"] {
@@ -911,6 +1048,10 @@ mod tests {
                 ("Berserk", "Ch. 12"),
                 "{q}"
             );
+        }
+        t.title_at("/area", "Area 51", &["12.5", "5"]);
+        for (q, title) in [("Area 51 ch. １２．５", "Ch. 12.5"), ("Area 51 5", "Ch. 5")] {
+            assert_eq!(t.lib.search(q, 1).unwrap().chapters[0].chapter_title, title);
         }
         let id = t.title_at("/named", "Named", &["1"]);
         t.lib
@@ -967,6 +1108,19 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_editions_do_not_crowd_out_distinct_hints() {
+        let t = Fixture::new();
+        t.title_at("/a", "Città", &["1"]);
+        t.title_at("/b", "Citta", &["1"]);
+        t.title_at("/c", "Città Vuota", &["1"]);
+        let hints = t.lib.search_hints("cit", 2).unwrap();
+        assert_eq!(
+            hints.iter().map(|h| h.text.as_str()).collect::<Vec<_>>(),
+            ["Città", "Città Vuota"]
+        );
+    }
+
+    #[test]
     fn past_searches() {
         let t = library();
         for q in ["one piece", "Berserk", "one punch", " BERSERK "] {
@@ -977,6 +1131,7 @@ mod tests {
             t.lib.recent_searches(10).unwrap(),
             ["Berserk", "one punch", "one piece"]
         );
+        assert_eq!(t.lib.search_hints("one p", 1).unwrap()[0].text, "one punch");
         let hints = t.lib.search_hints("one", 5).unwrap();
         assert_eq!(
             hints

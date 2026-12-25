@@ -105,6 +105,27 @@ impl Plan {
             .iter()
             .rposition(|line| matches!(line, Line::Cells(from, to) if (*from..*to).contains(&cell)))
     }
+    /// A cell to keep in view when the number of columns changes. Prefer the
+    /// keyboard cursor if it is still on screen, otherwise the first complete row.
+    /// A tall cover can leave no complete row at all.
+    pub(super) fn anchor(
+        &self,
+        visible: std::ops::Range<usize>,
+        whole: std::ops::Range<usize>,
+        cursor: Option<usize>,
+    ) -> Option<usize> {
+        if let Some(cell) = cursor
+            && self
+                .line_of(cell)
+                .is_some_and(|line| visible.contains(&line))
+        {
+            return Some(cell);
+        }
+        whole.chain(visible).find_map(|i| match self.lines.get(i)? {
+            Line::Cells(from, _) => Some(*from),
+            Line::Head(_) => None,
+        })
+    }
     /// Rows that stick to the top while their titles pass under them.
     pub fn heads(&self) -> Vec<usize> {
         let head = |(i, line): (usize, &Line)| matches!(line, Line::Head(_)).then_some(i);
@@ -151,12 +172,12 @@ impl Plan {
         best
     }
     /// The cells a rectangle touches, in points from the first one. Cells are as wide as
-    /// `(cell, gap)` say, rows and headings as tall as `(line, head)` say.
+    /// `(cell, gap)` say. The gap below each row need not be the gap between columns.
     pub fn within(
         &self,
         (x0, y0, x1, y1): (f32, f32, f32, f32),
         (cell, gap): (f32, f32),
-        (line, head): (f32, f32),
+        (line, row_gap, head): (f32, f32, f32),
     ) -> Vec<usize> {
         let mut out = Vec::new();
         let mut y = 0.;
@@ -170,7 +191,7 @@ impl Plan {
                 break;
             }
             if let Line::Cells(from, to) = l
-                && y + tall - gap >= y0
+                && y + tall - row_gap >= y0
             {
                 let left = |i: usize| (i - from) as f32 * (cell + gap);
                 out.extend((*from..*to).filter(|i| left(*i) <= x1 && left(*i) + cell >= x0));
@@ -241,17 +262,41 @@ impl<T: Copy + Eq + Hash> Selection<T> {
                 .map(|(i, _)| i)
                 .min_by_key(|i| i.abs_diff(to))
         });
-        let from = from.unwrap_or(to);
+        let from = from.unwrap_or_else(|| {
+            // The previous anchor may be inside a group that was folded.
+            self.anchor = Some(id);
+            to
+        });
         if !add {
             self.ids.clear();
         }
         self.ids.extend(&order[from.min(to)..=from.max(to)]);
-        if self.anchor.is_none() {
-            self.anchor = Some(id);
-        }
     }
-    pub fn set(&mut self, ids: impl IntoIterator<Item = T>) {
-        self.ids = ids.into_iter().collect();
+    /// Recompute a live rubber band against the selection at pointer down.
+    pub(super) fn band(&mut self, ids: impl IntoIterator<Item = T>, keep: Option<&Self>) {
+        self.ids.clear();
+        self.anchor = None;
+        if let Some(before) = keep {
+            self.ids.extend(&before.ids);
+        }
+        self.ids.extend(ids);
+    }
+    /// Narrowing the shelf must not leave an invisible selection that comes back
+    /// when the search is cleared. Folded groups still belong to the result.
+    pub(super) fn restrict(&mut self, results: impl Iterator<Item = T>) {
+        if self.ids.is_empty() && self.anchor.is_none() {
+            return;
+        }
+        let mut anchor = None;
+        self.ids = results
+            .filter(|id| {
+                if self.anchor.as_ref() == Some(id) {
+                    anchor = Some(*id);
+                }
+                self.ids.contains(id)
+            })
+            .collect();
+        self.anchor = anchor;
     }
     pub fn all(&mut self, ids: impl IntoIterator<Item = T>) {
         self.ids.extend(ids);
@@ -395,10 +440,23 @@ mod tests {
     }
 
     #[test]
+    fn reflow_keeps_the_visible_title_not_the_row_number() {
+        let wide = plan(&[12, 4, 8], &[1], 4);
+        let narrow = plan(&[12, 4, 8], &[1], 2);
+        // Rows 2 and 3 contain cells 4..8 and 8..12. The next two rows are headings.
+        let cell = wide.anchor(2..6, 3..5, Some(0)).unwrap();
+        assert_eq!(cell, 8);
+        assert_eq!(narrow.line_of(cell), Some(5));
+        assert_eq!(wide.anchor(2..6, 3..5, Some(6)), Some(6));
+        assert_eq!(wide.anchor(2..3, 0..0, None), Some(4));
+        assert_eq!(wide.anchor(4..6, 4..6, None), None);
+    }
+    #[test]
     fn a_rubber_band_takes_what_it_touches() {
         // Headings of 40, rows of 100, cells of 50 with 10 between them.
         let p = plan(&[4, 2], &[], 3);
-        let within = |rect| p.within(rect, (50., 10.), (100., 40.));
+        let within = |rect| p.within(rect, (50., 10.), (100., 12., 40.));
+        assert!(within((0., 129., 200., 139.)).is_empty());
         assert_eq!(within((0., 45., 20., 60.)), [0]);
         assert_eq!(within((55., 45., 200., 160.)), [1, 2]);
         assert_eq!(within((0., 45., 200., 160.)), [0, 1, 2, 3]);
@@ -428,6 +486,31 @@ mod tests {
         s.retain(|id| id != MangaId(10) && id != MangaId(14));
         s.extend(&order, 2, false);
         assert_eq!(s.list(order), ids(&[12]));
+    }
+    #[test]
+    fn narrowing_selection_drops_hidden_titles_and_their_range_anchor() {
+        let order = ids(&[10, 11, 12, 13]);
+        let mut s = Selection::default();
+        s.toggle(order[1]);
+        s.toggle(order[3]);
+        s.restrict(order[..3].iter().copied());
+        assert_eq!(s.list(order.iter().copied()), ids(&[11]));
+        s.extend(&order, 0, false);
+        assert_eq!(s.list(order), ids(&[10]));
+    }
+    #[test]
+    fn a_folded_anchor_starts_a_new_range_and_a_band_replaces_it() {
+        let mut s = Selection::default();
+        s.toggle(4);
+        s.extend(&[1, 2, 3], 0, false);
+        s.extend(&[1, 2, 3], 1, false);
+        assert_eq!(s.list([1, 2, 3, 4]), [1, 2]);
+        let before = s.clone();
+        s.band([3, 4], Some(&before));
+        s.band([4], Some(&before));
+        assert_eq!(s.list([1, 2, 3, 4]), [1, 2, 4]);
+        s.extend(&[1, 2, 3, 4], 3, false);
+        assert_eq!(s.list([1, 2, 3, 4]), [4]);
     }
     #[test]
     fn typing_finds_titles() {

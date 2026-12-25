@@ -6,13 +6,13 @@
 use super::browse::{Known, known};
 use crate::App;
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     hash::{DefaultHasher, Hash, Hasher},
     sync::Arc,
 };
 use sumiya_core::{
-    Context, Ctl, ErrorKind, MangaSummary, Priority, Result, SourceId, SourceInfo, SourceManga,
-    text,
+    Context, Ctl, ErrorKind, MangaSummary, Result, SourceId, SourceInfo, SourceManga, text,
 };
 use sumiya_library::{MatchField, SearchResults, TitleHit};
 use sumiya_metadata::{
@@ -111,64 +111,58 @@ pub struct Answer {
 }
 
 /// The words of a query in every way they may be spelled.
-struct Query(Vec<Vec<String>>);
+struct Query(Vec<String>);
 impl Query {
     fn new(typed: &str) -> Self {
-        Self(
-            text::search_forms(typed)
-                .iter()
-                .map(|f| f.split(' ').map(str::to_owned).collect())
-                .collect(),
-        )
+        Self(text::search_forms(typed))
     }
     /// Every word typed begins a word of the name.
     fn answers(&self, name: &str) -> bool {
-        let forms = text::search_forms(name);
-        self.0.iter().any(|words| {
-            forms.iter().any(|form| {
-                words
-                    .iter()
-                    .all(|w| form.split(' ').any(|v| v.starts_with(w.as_str())))
-            })
-        })
+        self.distance_to(name) < 6
+    }
+    fn distance_to(&self, name: &str) -> u8 {
+        let mut best = 6;
+        for form in text::search_forms(name) {
+            for typed in &self.0 {
+                if typed == &form {
+                    return 0;
+                }
+                if form.starts_with(typed) {
+                    best = 2;
+                } else if best > 4
+                    && typed
+                        .split(' ')
+                        .all(|w| form.split(' ').any(|v| v.starts_with(w)))
+                {
+                    best = 4;
+                }
+            }
+        }
+        best
     }
     /// How far a work is from what was typed: the very name, one that starts with it, one
     /// that has its words, anything else. Another name counts a little less.
     fn distance(&self, w: &Work) -> u8 {
-        let of = |name: &str| {
-            let forms = text::search_forms(name);
-            let typed = self.0.iter().map(|words| words.join(" "));
-            let mut best = if self.answers(name) { 4 } else { 6 };
-            for typed in typed {
-                if forms.contains(&typed) {
-                    best = 0;
-                } else if forms.iter().any(|f| f.starts_with(&typed)) {
-                    best = best.min(2);
-                }
-            }
-            best
-        };
-        let other = match &w.found_as {
-            Some(FoundAs::Name(name)) => of(name) + 1,
-            _ => 7,
-        };
-        of(&w.title).min(other)
+        let title = self.distance_to(&w.title);
+        match &w.found_as {
+            Some(FoundAs::Name(name)) if title > 0 => title.min(self.distance_to(name) + 1),
+            _ => title,
+        }
     }
 }
 
-fn found_as<'a>(
+fn found_as<S: AsRef<str>>(
     query: &Query,
     typed: &str,
     title: &str,
-    others: impl Iterator<Item = &'a str>,
+    mut others: impl Iterator<Item = S>,
     author: Option<&str>,
 ) -> Option<FoundAs> {
     if query.answers(title) {
         return None;
     }
-    let mut names = others.filter(|n| *n != title);
-    if let Some(name) = names.find(|n| query.answers(n)) {
-        return Some(FoundAs::Name(name.to_owned()));
+    if let Some(name) = others.find(|n| n.as_ref() != title && query.answers(n.as_ref())) {
+        return Some(FoundAs::Name(name.as_ref().to_owned()));
     }
     if let Some(author) = author.filter(|a| query.answers(a)) {
         return Some(FoundAs::Person(author.to_owned()));
@@ -218,13 +212,22 @@ pub(super) fn arrange(
         .iter()
         .filter_map(|g| {
             let first = g.items.first()?;
-            let mut offers: Vec<(usize, Offer)> = g
+            let mut offers: Vec<_> = g
                 .items
                 .iter()
                 .filter_map(|Found { source, manga }| {
                     let about = sources.get(source)?;
-                    let rank = usize::from(!about.favorite);
                     let known = known.get(&(*source, manga.url.clone())).cloned();
+                    // Equal favourites and languages follow the reader's source
+                    // order, never the order in which the requests happened to finish.
+                    let rank = (
+                        !known.as_ref().is_some_and(|k| k.favorite),
+                        !about.favorite,
+                        language_rank(&about.language, prefer),
+                        about.order,
+                        about.name.as_str(),
+                        about.id,
+                    );
                     let offer = Offer {
                         source: *source,
                         source_name: about.name.clone(),
@@ -235,37 +238,25 @@ pub(super) fn arrange(
                     Some((rank, offer))
                 })
                 .collect();
-            offers.sort_by_key(|(rank, o)| {
-                (
-                    !o.known.as_ref().is_some_and(|k| k.favorite),
-                    *rank,
-                    language_rank(&o.language, prefer),
-                )
-            });
-            let names: Vec<String> = g
+            offers.sort_by_key(|(rank, _)| *rank);
+            let names = g
                 .items
                 .iter()
-                .map(|i| i.manga.title.clone())
+                .map(|i| Cow::Borrowed(i.manga.title.as_str()))
                 .chain(
                     g.items
                         .iter()
                         .filter_map(|i| i.manga.description.as_deref())
-                        .flat_map(aliases_in),
-                )
-                .collect();
+                        .flat_map(aliases_in)
+                        .map(Cow::Owned),
+                );
             Some(Work {
                 key: key_of(first.source, &first.manga.url),
                 title: g.title.clone(),
                 author: g.author().map(str::to_owned),
                 editions: g.editions.clone(),
-                found_as: found_as(
-                    &query,
-                    typed,
-                    &g.title,
-                    names.iter().map(String::as_str),
-                    g.author(),
-                ),
-                languages: languages(offers.iter().map(|(_, o)| o.language.as_str())),
+                found_as: found_as(&query, typed, &g.title, names, g.author()),
+                languages: Vec::new(),
                 offers: offers.into_iter().map(|(_, o)| o).collect(),
                 kept: Vec::new(),
             })
@@ -282,12 +273,6 @@ pub(super) fn arrange(
                 if work.found_as == Some(FoundAs::Alike) {
                     work.found_as = of_hit(hit).or(Some(FoundAs::Alike));
                 }
-                work.languages = languages(
-                    work.languages
-                        .iter()
-                        .map(String::as_str)
-                        .chain(m.language.as_deref()),
-                );
             }
             None => match alone
                 .iter_mut()
@@ -302,26 +287,40 @@ pub(super) fn arrange(
                     offers: Vec::new(),
                     kept: vec![m.clone()],
                     found_as: of_hit(hit),
-                    languages: languages(m.language.as_deref().into_iter()),
+                    languages: Vec::new(),
                 }),
             },
         }
     }
     // The closest name first, wherever it comes from; among equals what the reader has.
     let mut all: Vec<Work> = alone.into_iter().chain(works).collect();
-    all.sort_by_cached_key(|w| query.distance(w));
+    for work in &mut all {
+        work.languages = languages(
+            work.offers
+                .iter()
+                .map(|o| o.language.as_str())
+                .chain(work.kept.iter().filter_map(|m| m.language.as_deref())),
+        );
+    }
+    all.sort_by_cached_key(|w| (query.distance(w), !w.is_kept()));
     all
 }
 /// How early the reader would choose a language. A source for all of them suits as well as
 /// the first.
-fn language_rank(code: &str, prefer: &[String]) -> usize {
-    let base = |l: &str| l.split(['-', '_']).next().unwrap_or(l).to_lowercase();
-    if matches!(code, "all" | "multi") {
+pub(super) fn language_rank(code: &str, prefer: &[String]) -> usize {
+    fn base(code: &str) -> &str {
+        code.split(['-', '_']).next().unwrap_or(code)
+    }
+    if ["", "all", "multi", "other"]
+        .iter()
+        .any(|tag| code.eq_ignore_ascii_case(tag))
+    {
         return 0;
     }
+    let code = base(code);
     prefer
         .iter()
-        .position(|p| base(p) == base(code))
+        .position(|p| base(p).eq_ignore_ascii_case(code))
         .unwrap_or(prefer.len())
 }
 /// The work a title of the library belongs to: the very same title, or one that is the
@@ -362,13 +361,8 @@ impl App {
     /// What the library itself has: titles, chapters and recognised text. Quick enough to
     /// run at every keystroke.
     pub async fn search_library(&self, typed: String, limit: usize) -> Result<SearchResults> {
-        self.query(move |library| {
-            let mut found = library.search(&typed, limit)?;
-            // The database also remembers titles that were only listed by a source.
-            found.titles.retain(|h| h.title.favorite);
-            Ok(found)
-        })
-        .await
+        self.query(move |library| library.search_kept(&typed, limit))
+            .await
     }
 
     /// Works of the library alone, in the form the whole search has.
@@ -389,10 +383,9 @@ impl App {
             languages: wanted.languages,
             only_favourites: wanted.only_favourites,
             only: wanted.only,
-            ..SearchOptions::new(wanted.query.clone())
+            ..SearchOptions::new(wanted.query)
         };
-        self.ask(options, Vec::new(), kept, Arc::new(tell), ctl)
-            .await
+        self.ask(options, Vec::new(), kept, &tell, ctl).await
     }
     /// Ask one source again and add what it says to an earlier answer.
     pub async fn search_again(
@@ -404,6 +397,7 @@ impl App {
         tell: impl Fn(Answer) + Send + Sync + 'static,
         ctl: &Ctl,
     ) -> Result<()> {
+        ctl.check()?;
         self.extensions().forget_answers(Some(source));
         let items = before
             .into_iter()
@@ -418,7 +412,7 @@ impl App {
             only: Some(vec![source]),
             ..SearchOptions::new(query)
         };
-        self.ask(options, items, kept, Arc::new(tell), ctl).await
+        self.ask(options, items, kept, &tell, ctl).await
     }
 
     async fn ask(
@@ -426,10 +420,10 @@ impl App {
         options: SearchOptions,
         before: Vec<Found>,
         kept: Vec<TitleHit>,
-        tell: Arc<dyn Fn(Answer) + Send + Sync>,
+        tell: &(dyn Fn(Answer) + Send + Sync),
         ctl: &Ctl,
     ) -> Result<()> {
-        let (send, mut updates) = watch::channel(GlobalUpdate::default());
+        let (send, mut updates) = watch::channel(Arc::new(GlobalUpdate::default()));
         let gateway = self.gateway().clone();
         let sources: HashMap<SourceId, SourceInfo> = self
             .exec()
@@ -438,21 +432,27 @@ impl App {
             })
             .await?;
         let (sources, before, kept) = (Arc::new(sources), Arc::new(before), Arc::new(kept));
-        let query = options.query.clone();
+        let query = Arc::<str>::from(options.query.as_str());
         let prefer = Arc::new(self.preferred_languages());
         let search = self.global_search().clone();
-        let (handle, asker) = (self.exec().handle().clone(), ctl.clone());
+        let handle = self.exec().handle().clone();
+        let asker = ctl.clone().cancel_with(ctl.cancel.child_token());
+        // Dropping a blocking JoinHandle does not stop it. A failed result assembly
+        // or a dropped listener must stop the source requests too, not the caller.
+        let _cancel_on_drop = asker.cancel.clone().drop_guard();
         // On a thread of its own: the compiler cannot see that this future may move
         // between threads. The thread only waits.
         let asking = tokio::task::spawn_blocking(move || {
-            let tell = |update: &GlobalUpdate| drop(send.send(update.clone()));
+            let tell = |update: &GlobalUpdate| drop(send.send(Arc::new(update.clone())));
             handle
                 .block_on(search.run(&options, &tell, &asker))
                 .map(drop)
             // Dropping the sender ends the other half.
         });
+        let asking = async { asking.await.or_kind(ErrorKind::Internal, "searching")? };
         let arranging = async {
             while updates.changed().await.is_ok() {
+                ctl.check()?;
                 let update = updates.borrow_and_update().clone();
                 let (sources, before, kept, query) =
                     (sources.clone(), before.clone(), kept.clone(), query.clone());
@@ -460,46 +460,44 @@ impl App {
                 let (db, inner) = (self.database().clone(), ctl.clone());
                 let answer = self
                     .exec()
-                    .disk(
-                        &Ctl::new(Priority::Visible).cancel_with(ctl.cancel.clone()),
-                        move || {
-                            let groups = if before.is_empty() {
-                                update.works
-                            } else {
-                                regroup(&query, &before, update.works)
-                            };
-                            inner.check()?;
-                            let pairs = groups
-                                .iter()
-                                .flat_map(|g| &g.items)
-                                .map(|i| (i.source, i.manga.url.as_str()));
-                            let known = known(&db, pairs)?;
-                            Ok(Answer {
-                                works: arrange(&query, &prefer, &groups, &sources, &known, &kept),
-                                sources: update.sources,
-                                finished: update.finished,
-                            })
-                        },
-                    )
-                    .await;
-                match answer {
-                    Ok(answer) => tell(answer),
-                    Err(e) if e.is_cancelled() => return,
-                    Err(e) => tracing::warn!("putting a search together: {e:#}"),
-                }
+                    .disk(ctl, move || {
+                        let combined;
+                        let groups = if before.is_empty() {
+                            &update.works
+                        } else {
+                            combined = regroup(&query, &before, &update.works);
+                            &combined
+                        };
+                        inner.check()?;
+                        let pairs = groups
+                            .iter()
+                            .flat_map(|g| &g.items)
+                            .map(|i| (i.source, i.manga.url.as_str()));
+                        let known = known(&db, pairs)?;
+                        inner.check()?;
+                        Ok(Answer {
+                            works: arrange(&query, &prefer, groups, &sources, &known, &kept),
+                            sources: update.sources.clone(),
+                            finished: update.finished,
+                        })
+                    })
+                    .await?;
+                ctl.check()?;
+                tell(answer);
             }
+            ctl.check()
         };
-        let (result, ()) = tokio::join!(asking, arranging);
-        result.or_kind(ErrorKind::Internal, "searching")?
+        tokio::try_join!(asking, arranging)?;
+        Ok(())
     }
 }
 /// Earlier results and new ones as if they had come together.
-fn regroup(query: &str, before: &[Found], new: Vec<WorkCandidate>) -> Vec<WorkCandidate> {
+fn regroup(query: &str, before: &[Found], new: &[WorkCandidate]) -> Vec<WorkCandidate> {
     let mut grouper = Grouper::default();
     for item in before
         .iter()
+        .chain(new.iter().flat_map(|w| &w.items))
         .cloned()
-        .chain(new.into_iter().flat_map(|w| w.items))
     {
         grouper.add(item.source, item.manga);
     }
@@ -518,7 +516,8 @@ pub fn progress(sources: &[SourceStatus]) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sumiya_core::{MangaId, PackageName, SourceHealth};
+    use crate::testing::Bench;
+    use sumiya_core::{MangaId, PackageName, Priority, SourceHealth, WorkId};
 
     fn about(id: i64, language: &str) -> SourceInfo {
         SourceInfo {
@@ -634,6 +633,81 @@ mod tests {
         assert_eq!(keys.len(), works.len());
     }
     #[test]
+    fn source_order_beats_arrival_order_and_every_kept_edition_has_a_language() {
+        let (groups, mut sources) = setup(vec![
+            (2, item("/s", "Saga", "Anna")),
+            (1, item("/s", "Saga", "Anna")),
+        ]);
+        let offers = |sources: &HashMap<SourceId, SourceInfo>| {
+            let works = arrange("Saga", &[], &groups, sources, &HashMap::new(), &[]);
+            works[0]
+                .offers
+                .iter()
+                .map(|o| o.source.0)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(offers(&sources), [1, 2]);
+        sources.get_mut(&SourceId(2)).unwrap().order = -1;
+        assert_eq!(offers(&sources), [2, 1]);
+
+        let mut kept = [hit(1, "Saga", "Anna"), hit(2, "Saga", "Anna")];
+        for hit in &mut kept {
+            hit.title.work = Some(WorkId(4));
+        }
+        kept[1].title.language = Some("EN".into());
+        let works = arrange("Saga", &[], &[], &sources, &HashMap::new(), &kept);
+        assert_eq!(works.len(), 1);
+        assert_eq!(works[0].languages, ["en", "it"]);
+    }
+
+    #[test]
+    fn a_failed_result_lookup_is_not_a_successful_search() {
+        let b = Bench::new(1);
+        // A damaged chapter count must not turn a retry into an empty success.
+        b.app
+            .database()
+            .write(|tx| {
+                tx.execute("UPDATE manga_stat SET total=-1", [])?;
+                Ok(())
+            })
+            .unwrap();
+        let before = vec![Found {
+            source: SourceId(7),
+            manga: item("/0", "Title 0", "Author 0"),
+        }];
+        let options = SearchOptions {
+            only: Some(vec![]),
+            ..SearchOptions::new("Title 0")
+        };
+        let ctl = Ctl::new(Priority::Visible);
+        let result = b.run(b.app.ask(options, before, Vec::new(), &|_| {}, &ctl));
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::Database);
+        assert!(!ctl.cancel.is_cancelled());
+    }
+
+    #[test]
+    fn stopping_from_an_answer_never_delivers_a_later_one() {
+        let b = Bench::new(0);
+        let ctl = Ctl::new(Priority::Visible);
+        let cancel = ctl.cancel.clone();
+        let wanted = Wanted {
+            query: "Title".into(),
+            only: Some(vec![]),
+            ..Wanted::default()
+        };
+        let result = b.run(b.app.search_online(
+            wanted,
+            vec![],
+            move |_| {
+                assert!(!cancel.is_cancelled());
+                cancel.cancel();
+            },
+            &ctl,
+        ));
+        assert!(result.unwrap_err().is_cancelled());
+    }
+
+    #[test]
     fn reasons_are_told_only_when_the_title_hides_them() {
         let query = |typed: &str, title: &str, others: &[&str], author: Option<&str>| {
             found_as(
@@ -673,7 +747,7 @@ mod tests {
         }];
         let mut grouper = Grouper::default();
         grouper.add(SourceId(2), item("/w", "Vinland Saga", "Makoto Yukimura"));
-        let all = regroup("vinland", &before, grouper.ranked("vinland"));
+        let all = regroup("vinland", &before, &grouper.ranked("vinland"));
         assert_eq!((all.len(), all[0].items.len()), (1, 2));
     }
 }

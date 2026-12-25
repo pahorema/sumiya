@@ -276,6 +276,34 @@ fn stopping_and_losing_a_process() {
 
 #[test]
 #[ignore = "needs the Java runtime in runtime/"]
+fn retiring_a_busy_worker_does_not_restart_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let exec = exec();
+    let pool = pool(&exec, dir.path(), Isolation::Container);
+    let at = artifact(dir.path(), "fixture.retire");
+    exec.block_on(async {
+        pool.open(&at, &now()).await.unwrap();
+        let feed = search("sleep");
+        let ctl = now();
+        let mut waiting = std::pin::pin!(pool.list(&at, SITE, &feed, 1, &ctl));
+        tokio::select! {
+            biased;
+            _ = &mut waiting => panic!("the sleeping request returned"),
+            () = std::future::ready(()) => {}
+        }
+        pool.retire(&at.package).await;
+        let answer = tokio::time::timeout(Duration::from_secs(2), waiting)
+            .await
+            .unwrap();
+        assert!(answer.unwrap_err().is_cancelled());
+        assert!(pool.status().workers.is_empty());
+        pool.forget_containers().await.unwrap();
+    });
+    assert!(exec.shutdown(Duration::from_secs(10)));
+}
+
+#[test]
+#[ignore = "needs the Java runtime in runtime/"]
 fn pages_arrive_as_files() {
     let dir = tempfile::tempdir().unwrap();
     let exec = exec();
@@ -362,8 +390,8 @@ fn pages_arrive_as_files() {
             .await
             .unwrap_err();
         assert_eq!(e.kind(), ErrorKind::Network);
-        // The same address, from a container: the system does not let it through.
-        pool.retire(&at.package).await;
+        // Revoking access to this computer must replace the less confined worker,
+        // even though the extension itself did not change.
         let shut = Artifact {
             this_computer: false,
             ..at.clone()
@@ -416,6 +444,13 @@ fn shared_folders_and_altered_files() {
             "Call 1"
         );
 
+        // Removing the data in another window must first stop the current owner.
+        let owner = process(&mine);
+        theirs.forget(&at.package).await.unwrap();
+        assert!(!is_alive(owner));
+        assert!(!mine.data_folder(&at.package).exists());
+        mine.open(&at, &now()).await.unwrap();
+
         // On Windows nobody can change the file of a running extension. A changed one does not
         // start, on any system.
         if cfg!(windows) {
@@ -438,6 +473,64 @@ fn shared_folders_and_altered_files() {
             mine.open(&broken, &now()).await.unwrap_err().kind(),
             ErrorKind::Load
         );
+    });
+    assert!(exec.shutdown(Duration::from_secs(10)));
+}
+
+#[test]
+#[ignore = "needs the Java runtime in runtime/"]
+fn automatic_warm_up_leaves_existing_workers_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let exec = exec();
+    let pool = pool(&exec, dir.path(), Isolation::Container);
+    let at = artifact(dir.path(), "fixture.warm");
+    let other = artifact(dir.path(), "fixture.other");
+    let mut limits = limits(Isolation::Container);
+    limits.workers = 0;
+    pool.configure(limits);
+    let (done, warmed) = std::sync::mpsc::channel();
+    std::thread::spawn({
+        let (pool, at) = (pool.clone(), at.clone());
+        move || {
+            pool.warm(&at);
+            done.send(()).unwrap();
+        }
+    });
+    warmed.recv_timeout(Duration::from_secs(5)).unwrap();
+    exec.block_on(async {
+        // Warming a second extension when the only place is reserved must not
+        // displace the first one.
+        limits.workers = 1;
+        pool.configure(limits);
+        pool.warm(&other);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !pool
+                .status()
+                .workers
+                .iter()
+                .any(|w| w.package == at.package.as_str() && w.state == WorkerState::Idle)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let id = process(&pool);
+        pool.retire(&other.package).await;
+        assert_eq!(
+            first_title(&pool, &at, &Feed::Popular).await.unwrap(),
+            "Call 1"
+        );
+        assert_eq!(process(&pool), id);
+
+        // A successful warm-up must not hide a changed entry point in the same JAR.
+        let wrong = Artifact {
+            classes: "fixture.Missing".into(),
+            ..at.clone()
+        };
+        let e = pool.open(&wrong, &now()).await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Load);
+        pool.forget_containers().await.unwrap();
     });
     assert!(exec.shutdown(Duration::from_secs(10)));
 }

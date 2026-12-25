@@ -6,10 +6,7 @@ use rustix::{
     fd::OwnedFd,
     net::{AddressFamily, SocketFlags, SocketType, bind, netlink, socket_with},
 };
-use std::{
-    path::Path,
-    sync::{Mutex, PoisonError},
-};
+use std::path::Path;
 use sumiya_core::Result;
 
 const MANAGER: &str = "org.freedesktop.NetworkManager";
@@ -66,24 +63,27 @@ fn judge(state: u32, connectivity: u32, metered: u32) -> Connection {
 /// Whether there is a way out: a default route on something else than the loopback.
 fn routed(net: &Path) -> bool {
     const UP: u32 = 1;
+    const REJECT: u32 = 0x200;
     let hex = |text: Option<&str>| text.and_then(|t| u32::from_str_radix(t, 16).ok());
+    let usable = |flags: Option<&str>| hex(flags).is_some_and(|f| f & (UP | REJECT) == UP);
     let four = std::fs::read_to_string(net.join("route")).unwrap_or_default();
-    let four = four.lines().skip(1).any(|line| {
+    if four.lines().skip(1).any(|line| {
         let mut parts = line.split_whitespace();
         // Interface, destination, gateway, flags, and three numbers before the mask.
-        let _interface = parts.next();
-        let destination = hex(parts.next());
-        let flags = hex(parts.nth(1)).unwrap_or(0);
-        destination == Some(0) && hex(parts.nth(3)) == Some(0) && flags & UP != 0
-    });
+        parts.next() != Some("lo")
+            && hex(parts.next()) == Some(0)
+            && usable(parts.nth(1))
+            && hex(parts.nth(3)) == Some(0)
+    }) {
+        return true;
+    }
     let six = std::fs::read_to_string(net.join("ipv6_route")).unwrap_or_default();
-    four || six.lines().any(|line| {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        parts.len() == 10
-            && parts[0].bytes().all(|b| b == b'0')
-            && parts[1] == "00"
-            && parts[9] != "lo"
-            && hex(Some(parts[8])).unwrap_or(0) & UP != 0
+    six.lines().any(|line| {
+        let mut parts = line.split_whitespace();
+        parts.next() == Some("00000000000000000000000000000000")
+            && parts.next() == Some("00")
+            && usable(parts.nth(6))
+            && parts.next().is_some_and(|interface| interface != "lo")
     })
 }
 
@@ -118,14 +118,10 @@ impl Watch {
             kernel: changes(),
             every: None,
         };
-        let last = Mutex::new(connection());
+        let mut last = None;
         let listener = Listener::new("network", Bus::System, sources, move || {
             let now = connection();
-            let before = std::mem::replace(
-                &mut *last.lock().unwrap_or_else(PoisonError::into_inner),
-                now,
-            );
-            if before != now {
+            if last.replace(now) != Some(now) {
                 changed(now);
             }
         })?;
@@ -162,13 +158,19 @@ mod tests {
         assert!(!routed(dir.path()));
         let zero = "0".repeat(32);
         let six = |interface: &str| {
-            format!("{zero} 00 {zero} 00 {zero} ffffffff 00000001 00000000 00200201 {interface}\n")
+            format!("{zero} 00 {zero} 00 {zero} ffffffff 00000001 00000000 00000003 {interface}\n")
         };
         write("ipv6_route", six("lo"));
         assert!(!routed(dir.path()));
         write("ipv6_route", six("wlan0"));
         assert!(routed(dir.path()));
+        write("ipv6_route", six("wlan0").replace("00000003", "00200201"));
+        assert!(!routed(dir.path()));
         write("ipv6_route", String::new());
+        write("route", format!("{head}{}", out.replace("wlan0", "lo")));
+        assert!(!routed(dir.path()));
+        write("route", format!("{head}{}", out.replace("0003", "0201")));
+        assert!(!routed(dir.path()));
         write("route", format!("{head}{near}{out}"));
         assert!(routed(dir.path()));
     }

@@ -21,6 +21,8 @@ pub struct Data {
     sync: Option<SyncStatus>,
     log: Vec<LogEntry>,
     syncing: bool,
+    pending: bool,
+    saved: Option<String>,
     target: TextEdit,
     user: TextEdit,
     password: TextEdit,
@@ -36,6 +38,8 @@ impl Default for Data {
             sync: None,
             log: Vec::new(),
             syncing: false,
+            pending: false,
+            saved: None,
             target: empty(),
             user: empty(),
             password: empty(),
@@ -46,49 +50,115 @@ impl Default for Data {
 }
 /// An address, rather than a folder.
 fn is_address(target: &str) -> bool {
-    let lower = target.trim().to_ascii_lowercase();
-    lower.starts_with("https://") || lower.starts_with("http://")
+    target.trim().split_once("://").is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")
+    })
 }
 
 impl Data {
     pub fn load(&mut self, ui: &Ui, ctx: &Ctx) {
-        if self.target.text.is_empty() {
-            let saved = ui.settings().backup.sync_target.clone().unwrap_or_default();
-            self.target = TextEdit::new(&saved);
+        self.follow_target(&ui.settings().backup.sync_target);
+        if self.saved.is_some() {
+            self.load_sync(ui, ctx);
         }
         let (app, page) = (ui.app.clone(), ctx.page);
+        let folder = app.backups().folder();
+        if self
+            .copies
+            .first()
+            .is_some_and(|path| path.parent() != Some(folder.as_path()))
+        {
+            self.copies.clear();
+        }
         let work = async move {
             let ctl = sumiya_core::Ctl::new(sumiya_core::Priority::Visible);
             Ok((
                 app.backups().automatic_state().await?,
                 app.backups().automatic(&ctl).await?,
-                app.sync().status().await?,
-                app.sync().log().await?,
-                app.profiles().await?,
             ))
         };
         ui.work(&ctx.scope, work, move |ui, result: Result<_>, _| {
             ui.with_page::<SettingsScreen, _>(page, |s, ui| match result {
-                Ok((automatic, copies, sync, log, profiles)) => {
-                    let d = &mut s.data;
-                    (d.automatic, d.copies, d.log) = (automatic, copies, log);
-                    (d.sync, d.profiles) = (Some(sync), Some(profiles));
+                Ok((automatic, copies)) if ui.app.backups().folder() == folder => {
+                    (s.data.automatic, s.data.copies) = (automatic, copies);
                 }
+                Ok(_) => {}
                 Err(e) => ui.report(&e),
             });
         });
     }
-    pub fn event(&mut self, ui: &Ui, ctx: &Ctx) {
-        if self.sync.is_some() {
-            self.load(ui, ctx);
+    pub fn load_profiles(&self, ui: &Ui, ctx: &Ctx) {
+        let (app, page) = (ui.app.clone(), ctx.page);
+        ui.work(
+            &ctx.scope,
+            async move { app.profiles().await },
+            move |ui, result, _| {
+                ui.with_page::<SettingsScreen, _>(page, |s, ui| match result {
+                    Ok(profiles) => s.data.profiles = Some(profiles),
+                    Err(e) => ui.report(&e),
+                });
+            },
+        );
+    }
+    fn load_sync(&self, ui: &Ui, ctx: &Ctx) {
+        let (app, page) = (ui.app.clone(), ctx.page);
+        let work = async move { Ok((app.sync().status().await?, app.sync().log().await?)) };
+        ui.work(&ctx.scope, work, move |ui, result: Result<_>, _| {
+            ui.with_page::<SettingsScreen, _>(page, |s, ui| match result {
+                Ok((sync, log)) => (s.data.sync, s.data.log) = (Some(sync), log),
+                Err(e) => ui.report(&e),
+            });
+        });
+    }
+    pub fn event(&mut self, ui: &Ui, ctx: &Ctx, running: bool, shown: bool) {
+        self.syncing = running;
+        if !running && shown {
+            self.load_sync(ui, ctx);
         }
+    }
+    // An empty draft can mean the reader just cleared the field. Only a change
+    // to the saved location (including from another tab) replaces the draft.
+    pub fn follow_target(&mut self, saved: &Option<String>) {
+        if self.saved != *saved {
+            self.saved.clone_from(saved);
+            self.target = TextEdit::new(saved.as_deref().unwrap_or_default());
+            self.clear_credentials();
+            self.sync = None;
+            self.log.clear();
+        }
+    }
+    fn clear_login(&mut self) {
+        (self.user, self.password) = (TextEdit::new(""), TextEdit::new(""));
+    }
+    fn clear_credentials(&mut self) {
+        self.clear_login();
+        self.words = TextEdit::new("");
+    }
+    fn take_login(&mut self) -> Option<(String, String)> {
+        let user = self.user.text.trim();
+        let login = (is_address(&self.target.text)
+            && !(user.is_empty() && self.password.text.is_empty()))
+        .then(|| (user.to_owned(), std::mem::take(&mut self.password.text)));
+        // Clear both halves. A later save with only the old user name would
+        // otherwise overwrite the stored password with an empty one.
+        self.clear_login();
+        login
+    }
+    fn edited(&self) -> bool {
+        self.target.text.trim() != self.saved.as_deref().unwrap_or_default()
+            || !self.user.text.trim().is_empty()
+            || !self.password.text.is_empty()
+            || !self.words.text.is_empty()
+    }
+    fn error(&self) -> Option<&str> {
+        self.sync.as_ref()?.error.as_deref()?.lines().next()
     }
 }
 fn reload(ui: &mut Ui) {
-    screen(ui, |s, ui| {
-        let ctx = s.ctx.clone();
-        s.data.load(ui, &ctx);
-    });
+    screen(ui, |s, ui| s.data.load(ui, &s.ctx));
+}
+fn reload_profiles(ui: &mut Ui) {
+    screen(ui, |s, ui| s.data.load_profiles(ui, &s.ctx));
 }
 fn done(ui: &mut Ui, text: String) {
     ui.overlays().toast(NoticeLevel::Success, text);
@@ -269,11 +339,17 @@ pub fn backups(s: &SettingsScreen, ui: &Ui) -> El {
                     .min_w(180.)
                     .wrap(),
             )
-            .child(button("backup-open", t("backup-restore")).quiet().on(open))
+            .child(
+                button("backup-open", t("backup-restore"))
+                    .quiet()
+                    .disabled(task.is_some())
+                    .on(open),
+            )
             .child(
                 button("backup-create", t("backup-create"))
                     .primary()
                     .busy(task.is_some())
+                    .disabled(task.is_some())
                     .on(create),
             ),
     );
@@ -304,6 +380,7 @@ pub fn backups(s: &SettingsScreen, ui: &Ui) -> El {
                 .child(
                     button(format!("copy-{name}-restore"), t("restore"))
                         .quiet()
+                        .disabled(task.is_some())
                         .on(move |ui, _| look(ui, pick.clone())),
                 ),
         );
@@ -320,7 +397,10 @@ pub fn backup_folder(ui: &Ui) -> El {
         folder.display().to_string().into(),
         &[],
         own.then(|| -> crate::kit::chart::Press {
-            Box::new(|ui, _| ui.change(|s| s.backup.folder = None))
+            Box::new(|ui, _| {
+                ui.change(|s| s.backup.folder = None);
+                reload(ui);
+            })
         }),
         button("backup-folder", t("choose-folder"))
             .glyph(&icons::FOLDER)
@@ -431,6 +511,7 @@ pub fn mihon(ui: &Ui) -> El {
                 button("mihon-export", t("backup-mihon-export"))
                     .quiet()
                     .busy(busy)
+                    .disabled(busy)
                     .on(|_, tx| {
                         let mut options = crate::files::options("backup-mihon-export");
                         options.file_name = Some("sumiya.tachibk".into());
@@ -455,6 +536,7 @@ pub fn mihon(ui: &Ui) -> El {
             .child(
                 button("mihon-import", t("backup-mihon-import"))
                     .busy(busy)
+                    .disabled(busy)
                     .on(|_, tx| {
                         let options = crate::files::options("backup-mihon-import")
                             .filter("Mihon", &["tachibk", "gz", "proto"]);
@@ -491,67 +573,105 @@ fn entry(
         hint,
         edit,
     };
+    let submit = |ui: &mut Ui, _: &mut Tx| sync(ui, SyncAction::Save);
     let made = if secret {
-        secret_field(f, move |ui| typed(ui, pick), |_, _| {}, |ui, _| keep(ui))
+        secret_field(f, move |ui| typed(ui, pick), |_, _| {}, submit)
     } else {
-        field(f, move |ui| typed(ui, pick), |_, _| {}, |ui, _| keep(ui))
+        field(
+            f,
+            move |ui| typed(ui, pick),
+            move |ui, _| {
+                if key == "sync-target" {
+                    screen(ui, |s, _| s.data.clear_login());
+                }
+            },
+            submit,
+        )
     };
     row().w(300.).child(made)
 }
-/// Save where to meet and how to get in, then try it.
-fn keep(ui: &mut Ui) {
-    let Some((target, user, password, words)) = ui.screen::<SettingsScreen>().map(|s| {
-        let d = &s.data;
-        (
-            d.target.text.trim().to_owned(),
-            d.user.text.trim().to_owned(),
-            d.password.text.clone(),
-            d.words.text.clone(),
-        )
-    }) else {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SyncAction {
+    Now,
+    Save,
+    Disconnect,
+    ForgetWords,
+}
+fn sync(ui: &mut Ui, action: SyncAction) {
+    let (app, desk) = (ui.app.clone(), ui.desk());
+    let Some(s) = ui.screen_mut::<SettingsScreen>() else {
         return;
     };
-    ui.change(|s| s.backup.sync_target = (!target.is_empty()).then_some(target.clone()));
-    if target.is_empty() {
+    let page = s.ctx.page;
+    let d = &mut s.data;
+    if d.pending || d.syncing {
         return;
     }
-    let app = ui.app.clone();
-    let work = async move {
-        if is_address(&target) && !(user.is_empty() && password.is_empty()) {
-            app.sync().set_login(Some((user, password))).await?;
+    if action == SyncAction::ForgetWords && (d.error() != Some("error-sync-plain") || d.edited()) {
+        return;
+    }
+    let save = action == SyncAction::Save;
+    let target = d.target.text.trim();
+    if save {
+        if target.is_empty() {
+            return;
         }
-        if !words.is_empty() {
-            app.sync().set_passphrase(Some(words)).await?;
+        if let Err(e) = app.sync().validate_target(target) {
+            ui.report(&e);
+            return;
         }
-        Ok(())
+    }
+    let old = app.settings();
+    let active = old.backup.sync_target.as_deref();
+    let changed = action == SyncAction::Disconnect || (save && active != Some(target));
+    let clear_login = changed && (active.is_some_and(is_address) || (save && is_address(target)));
+    let target = if save {
+        target.to_owned()
+    } else {
+        String::new()
     };
-    ui.act(work, |ui, (), _| {
-        // Secrets do not stay in the fields.
-        screen(ui, |s, _| {
-            (s.data.password, s.data.words) = (TextEdit::new(""), TextEdit::new(""));
-        });
-        now(ui);
-    });
-}
-fn now(ui: &mut Ui) {
-    screen(ui, |s, _| s.data.syncing = true);
-    let (app, desk) = (ui.app.clone(), ui.desk());
+    let login = save.then(|| d.take_login()).flatten();
+    let words = (save && !d.words.text.is_empty()).then(|| std::mem::take(&mut d.words.text));
+    if save {
+        d.words = TextEdit::new("");
+    } else if action == SyncAction::Disconnect {
+        d.clear_credentials();
+    }
+    d.pending = true;
     ui.app.exec().spawn(async move {
-        let result = app.sync_now().await;
+        let work = async {
+            // Bind credentials to the address the reader actually submitted,
+            // not a setting another tab can change while the keyring is busy.
+            if let Some((user, password)) = login {
+                app.sync().set_login_for(&target, user, password).await?;
+            } else if clear_login {
+                app.sync().set_login(None).await?;
+            }
+            if words.is_some() || action == SyncAction::ForgetWords {
+                app.sync().set_passphrase(words).await?;
+            }
+            if changed {
+                app.change_settings(|s| s.backup.sync_target = save.then_some(target));
+            }
+            if action == SyncAction::Disconnect {
+                return Ok(None);
+            }
+            let r = app.sync_now().await?;
+            Ok(Some(r.received + r.sent))
+        };
+        let result: Result<_> = work.await;
         desk.put(move |ui, _| {
-            screen(ui, |s, _| s.data.syncing = false);
+            ui.with_page::<SettingsScreen, _>(page, |s, ui| {
+                s.data.pending = false;
+                s.data.follow_target(&ui.app.settings().backup.sync_target);
+            });
             match result {
-                Ok(r) => done(
-                    ui,
-                    t_args(
-                        "sync-changes",
-                        &[("count", &(r.received + r.sent).to_string())],
-                    ),
+                Ok(Some(count)) => ui.overlays().toast(
+                    NoticeLevel::Success,
+                    t_args("sync-changes", &[("count", &count.to_string())]),
                 ),
-                Err(e) => {
-                    ui.report(&e);
-                    reload(ui);
-                }
+                Ok(None) => {}
+                Err(e) => ui.report(&e),
             }
         });
     });
@@ -559,17 +679,20 @@ fn now(ui: &mut Ui) {
 pub fn meeting(s: &SettingsScreen, ui: &Ui) -> El {
     let c = p();
     let d = &s.data;
-    let on = ui.settings().backup.sync_target.is_some();
+    let saved = ui.settings().backup.sync_target.as_deref();
+    let on = saved.is_some();
+    let busy = d.pending || d.syncing;
     let address = is_address(&d.target.text);
-    let state = match &d.sync {
-        _ if !on => t("sync-off").into_owned(),
-        Some(SyncStatus { error: Some(e), .. }) => {
-            t(e.lines().next().unwrap_or("error-internal")).into_owned()
+    let state = match (saved, d.error(), &d.sync) {
+        _ if busy => t("sync-running").into_owned(),
+        (None, _, _) => t("sync-off").into_owned(),
+        (Some(target), Some(key), _) => t_args(key, &[("path", target)]),
+        (_, _, Some(SyncStatus { last: Some(at), .. })) => {
+            t_args("sync-last", &[("date", &relative(*at))])
         }
-        Some(SyncStatus { last: Some(at), .. }) => t_args("sync-last", &[("date", &relative(*at))]),
         _ => t("sync-never").into_owned(),
     };
-    let bad = on && d.sync.as_ref().is_some_and(|x| x.error.is_some());
+    let bad = on && !busy && d.error().is_some();
     let mut block = col()
         .w_full()
         .child(
@@ -591,7 +714,8 @@ pub fn meeting(s: &SettingsScreen, ui: &Ui) -> El {
                     button("sync-now", t("sync-now"))
                         .glyph(&icons::REFRESH)
                         .busy(d.syncing)
-                        .on(|ui, _| now(ui))
+                        .disabled(busy || d.edited())
+                        .on(|ui, _| sync(ui, SyncAction::Now))
                 })),
         )
         .child(line(
@@ -620,6 +744,7 @@ pub fn meeting(s: &SettingsScreen, ui: &Ui) -> El {
                             |ui: &mut Ui, answer, _| {
                                 if let Ok(Some(path)) = answer {
                                     screen(ui, |s, _| {
+                                        s.data.clear_login();
                                         s.data.target = TextEdit::new(path.display().to_string());
                                     });
                                 }
@@ -673,18 +798,46 @@ pub fn meeting(s: &SettingsScreen, ui: &Ui) -> El {
         .gaps(8., 8.)
         .flex_wrap()
         .justify_end();
-    if on {
-        actions = actions.child(button("sync-stop", t("sync-stop")).quiet().on(|ui, _| {
-            ui.change(|s| s.backup.sync_target = None);
-            screen(ui, |s, _| s.data.target = TextEdit::new(""));
-        }));
+    if let Some(saved) = saved {
+        actions = actions.child(
+            button("sync-stop", t("sync-stop"))
+                .quiet()
+                .disabled(busy)
+                .on(|ui, _| sync(ui, SyncAction::Disconnect)),
+        );
+        if d.error() == Some("error-sync-plain") && !d.edited() {
+            let saved = saved.to_owned();
+            actions = actions.child(
+                button("sync-forget-words", t("sync-forget-words"))
+                    .disabled(busy)
+                    .on(move |ui, _| {
+                        let target = saved.clone();
+                        ui.confirm(
+                            Question::new(
+                                t("sync-forget-words"),
+                                t("sync-forget-words-body"),
+                                t("sync-save"),
+                                move |ui, _| {
+                                    if ui.app.settings().backup.sync_target.as_ref()
+                                        == Some(&target)
+                                    {
+                                        sync(ui, SyncAction::ForgetWords);
+                                    }
+                                },
+                            )
+                            .danger(),
+                        );
+                    }),
+            );
+        }
     }
     block.child(
         actions.child(
             button("sync-save", t("sync-save"))
                 .primary()
-                .busy(d.syncing)
-                .on(|ui, _| keep(ui)),
+                .busy(d.pending)
+                .disabled(busy || d.target.text.trim().is_empty())
+                .on(|ui, _| sync(ui, SyncAction::Save)),
         ),
     )
 }
@@ -692,6 +845,9 @@ pub fn meeting(s: &SettingsScreen, ui: &Ui) -> El {
 pub fn devices(s: &SettingsScreen) -> El {
     let c = p();
     let d = &s.data;
+    if d.saved.is_none() {
+        return el();
+    }
     let Some(sync) = &d.sync else { return el() };
     let mut block = col().w_full();
     if !sync.others.is_empty() {
@@ -736,7 +892,7 @@ pub fn devices(s: &SettingsScreen) -> El {
                                     let ctl = sumiya_core::Ctl::new(sumiya_core::Priority::Visible);
                                     app.sync().forget(&id, &ctl).await
                                 },
-                                |ui, (), _| reload(ui),
+                                |ui, (), _| screen(ui, |s, ui| s.data.load_sync(ui, &s.ctx)),
                             );
                         },
                     )),
@@ -789,14 +945,26 @@ fn called(profile: &Profile) -> String {
         profile.name.clone()
     }
 }
+// The main profile has no stored name until it is renamed. Its visible
+// name still has to be unambiguous in the switch and delete dialogs.
+fn duplicate(profiles: &[Profile], editing: Option<&str>, name: &str) -> bool {
+    let name = name.trim().to_lowercase();
+    profiles
+        .iter()
+        .any(|p| Some(p.id.as_str()) != editing && called(p).to_lowercase() == name)
+}
 /// A new profile, or a new name for one that exists.
 struct Name {
     id: Option<String>,
     edit: TextEdit,
 }
 impl Dialog for Name {
-    fn view(&self, _: &Ui, _: &mut Cx<Ui>) -> El {
-        let save = |ui: &mut Ui| {
+    fn view(&self, ui: &Ui, _: &mut Cx<Ui>) -> El {
+        let taken = ui
+            .screen::<SettingsScreen>()
+            .and_then(|s| s.data.profiles.as_ref())
+            .is_some_and(|(list, _)| duplicate(list, self.id.as_deref(), &self.edit.text));
+        let save = move |ui: &mut Ui| {
             let Some((id, name)) = ui
                 .overlays()
                 .dialog::<Self>()
@@ -804,7 +972,7 @@ impl Dialog for Name {
             else {
                 return;
             };
-            if name.is_empty() {
+            if name.is_empty() || taken {
                 return;
             }
             ui.overlays().close_dialog();
@@ -816,7 +984,7 @@ impl Dialog for Name {
                         None => app.create_profile(name).await.map(drop),
                     }
                 },
-                |ui, (), _| reload(ui),
+                |ui, (), _| reload_profiles(ui),
             );
         };
         let key = if self.id.is_some() {
@@ -825,26 +993,35 @@ impl Dialog for Name {
             "profile-new"
         };
         dialog(
-            "profile-name",
+            "profile-dialog",
             t(key),
             420.,
-            row().w_full().child(field(
-                Field {
-                    key: "profile-name",
-                    glyph: None,
-                    hint: t("profile-name"),
-                    edit: &self.edit,
-                },
-                |ui: &mut Ui| ui.overlays().dialog_mut::<Self>().map(|d| &mut d.edit),
-                |_, _| {},
-                move |ui, _| save(ui),
-            )),
+            col()
+                .w_full()
+                .gap(6.)
+                .child(row().w_full().child(field(
+                    Field {
+                        key: "profile-name",
+                        glyph: None,
+                        hint: t("profile-name"),
+                        edit: &self.edit,
+                    },
+                    |ui: &mut Ui| ui.overlays().dialog_mut::<Self>().map(|d| &mut d.edit),
+                    |_, _| {},
+                    move |ui, _| save(ui),
+                )))
+                .children(taken.then(|| {
+                    label(t("error-profile-name"), body(12.5, 500.), p().danger)
+                        .w_full()
+                        .wrap()
+                })),
             vec![
                 button("dismiss", t("cancel")).quiet().on(|ui, _| {
                     ui.dismiss();
                 }),
                 button("profile-save", t("save"))
                     .primary()
+                    .disabled(taken || self.edit.text.trim().is_empty())
                     .on(move |ui, _| save(ui)),
             ],
         )
@@ -910,11 +1087,12 @@ pub fn profiles(s: &SettingsScreen) -> El {
             format!("{key}-name"),
             &icons::EDIT,
             t("profile-name"),
-            move |ui, _| {
+            move |ui, tx| {
                 ui.overlays().show(Name {
                     id: Some(edit.id.clone()),
-                    edit: TextEdit::new(&edit.name),
+                    edit: TextEdit::new(called(&edit)),
                 });
+                tx.focus_when_shown("profile-name", true);
             },
         ));
         if !here && !x.is_first() {
@@ -938,9 +1116,7 @@ pub fn profiles(s: &SettingsScreen) -> El {
                                         let app = ui.app.clone();
                                         ui.act(
                                             async move { app.delete_profile(token).await },
-                                            |ui, (), _| {
-                                                reload(ui);
-                                            },
+                                            |ui, (), _| reload_profiles(ui),
                                         );
                                     },
                                 )
@@ -957,11 +1133,12 @@ pub fn profiles(s: &SettingsScreen) -> El {
         row().w_full().py(14.).child(
             button("profile-new", t("profile-new"))
                 .glyph(&icons::PLUS)
-                .on(|ui, _| {
+                .on(|ui, tx| {
                     ui.overlays().show(Name {
                         id: None,
                         edit: TextEdit::new(""),
                     });
+                    tx.focus_when_shown("profile-name", false);
                 }),
         ),
     )
@@ -974,5 +1151,44 @@ mod tests {
     fn folders_and_addresses() {
         assert!(is_address(" HTTPS://cloud.example/dav "));
         assert!(!is_address(r"D:\Sumiya") && !is_address(r"\\nas\manga"));
+    }
+    #[test]
+    fn repeated_saves_do_not_replace_the_password_with_an_empty_one() {
+        let mut d = Data::default();
+        let saved = Some("https://cloud.example/dav".to_owned());
+        d.follow_target(&saved);
+        d.user = TextEdit::new(" reader ");
+        d.password = TextEdit::new(" pass ");
+        assert_eq!(d.take_login(), Some(("reader".into(), " pass ".into())));
+        assert_eq!(d.take_login(), None);
+        assert!(!d.edited());
+        d.target = TextEdit::new("");
+        d.follow_target(&saved);
+        assert!(d.edited() && d.target.text.is_empty());
+    }
+    #[test]
+    fn a_different_location_does_not_inherit_the_draft_login() {
+        let mut d = Data::default();
+        d.follow_target(&Some("https://first.example/dav".to_owned()));
+        d.user = TextEdit::new("reader");
+        d.password = TextEdit::new("private");
+        d.words = TextEdit::new("secret phrase");
+        d.follow_target(&Some("https://second.example/dav".to_owned()));
+        assert_eq!(d.take_login(), None);
+        assert!(d.words.text.is_empty());
+        assert_eq!(d.target.text, "https://second.example/dav");
+    }
+    #[test]
+    fn an_unnamed_main_profile_keeps_its_visible_name() {
+        let _turn = crate::speak("en");
+        let mut profiles = [Profile {
+            id: String::new(),
+            name: String::new(),
+            created: sumiya_core::Timestamp(0),
+        }];
+        assert!(duplicate(&profiles, None, " MAIN "));
+        assert!(!duplicate(&profiles, Some(""), "Main"));
+        profiles[0].name = "Family".into();
+        assert!(!duplicate(&profiles, None, "Main"));
     }
 }

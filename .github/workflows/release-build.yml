@@ -1,0 +1,67 @@
+name: Release archives
+on:
+  workflow_dispatch:
+    inputs:
+      public_key:
+        description: Ed25519 public key for checking updates (base64, never the private key)
+        required: true
+        type: string
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: 0
+  RUST_VERSION: 1.100.1
+jobs:
+  archive:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux-x64, runner: ubuntu-22.04 }
+          - { platform: linux-aarch64, runner: ubuntu-22.04-arm, bundle: Sumiya-0.3.2-linux-aarch64-full.tar.gz, digest: 5da73ca40a5d03a8c9e1e37f4b47e35a2cc60bb28ecc87f8f7e17d8074995290 }
+          - { platform: win-x64, runner: windows-latest, bundle: Sumiya-0.3.2-win-x64-full.zip, digest: 00f08391eac252cca862348e692cf5fe340690a51e62405827096cf0e3a41390 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev
+      - shell: bash
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          save-if: false
+      # These optional runtimes are unchanged. Only import runtime/, never old application binaries.
+      - if: matrix.bundle
+        name: Restore pinned runtime
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE: ${{ matrix.bundle }}
+          DIGEST: ${{ matrix.digest }}
+        run: |
+          gh release download v0.3.2 --repo "$GITHUB_REPOSITORY" --pattern "$BUNDLE"
+          echo "$DIGEST  $BUNDLE" | sha256sum -c -
+          if [[ $RUNNER_OS == Windows ]]; then
+            unzip -q "$BUNDLE" 'Sumiya/runtime/*'
+            mv Sumiya/runtime runtime
+          else
+            tar xzf "$BUNDLE" --strip-components=1 --wildcards 'Sumiya/runtime/*'
+          fi
+      - name: Build and verify
+        shell: bash
+        env:
+          PUBLIC_KEY: ${{ inputs.public_key }}
+          BUNDLE: ${{ matrix.bundle }}
+        run: |
+          cargo xtask dist --public-key "$PUBLIC_KEY" ${BUNDLE:+--full}
+          for archive in dist/Sumiya-*; do cargo xtask verify "$archive"; done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: release-${{ matrix.platform }}
+          path: dist/*
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7

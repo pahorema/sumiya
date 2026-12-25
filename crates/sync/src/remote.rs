@@ -34,10 +34,9 @@ pub(crate) trait Remote: Send + Sync {
     async fn list(&self, ctl: &Ctl) -> Result<Vec<Entry>>;
     /// `None` when there is no such file.
     async fn get(&self, name: &str, ctl: &Ctl) -> Result<Option<(Vec<u8>, String)>>;
-    /// Fails with [`ErrorKind::Conflict`] when the file is not as expected. Returns the
-    /// new tag.
-    async fn put(&self, name: &str, data: Vec<u8>, expect: Expect, ctl: &Ctl) -> Result<String>;
-    async fn delete(&self, name: &str, ctl: &Ctl) -> Result<()>;
+    /// Fails with [`ErrorKind::Conflict`] when the file is not as expected.
+    async fn put(&self, name: &str, data: Vec<u8>, expect: Expect, ctl: &Ctl) -> Result<()>;
+    async fn delete(&self, name: &str, tag: Option<&str>, ctl: &Ctl) -> Result<()>;
 }
 
 /// Only names we make ourselves.
@@ -127,7 +126,13 @@ impl Folder {
         ensure!(raw.len() as u64 <= MAX_FILE, Corrupt, "{name} is too large");
         Ok(Some(raw))
     }
-    fn write(&self, name: &str, data: &[u8], expect: &Expect) -> Result<String> {
+    fn matches(&self, name: &str, tag: &str) -> Result<()> {
+        if self.read(name)?.is_none_or(|raw| digest(&raw) != tag) {
+            return Err(conflict(name));
+        }
+        Ok(())
+    }
+    fn write(&self, name: &str, data: &[u8], expect: &Expect) -> Result<()> {
         let path = self.0.join(checked(name)?);
         let mut temp = tempfile::Builder::new()
             .prefix(".part-")
@@ -145,13 +150,11 @@ impl Folder {
                 })?;
             }
             Expect::Tag(tag) => {
-                if self.read(name)?.is_none_or(|raw| digest(&raw) != *tag) {
-                    return Err(conflict(name));
-                }
+                self.matches(name, tag)?;
                 temp.persist(path).map_err(|e| e.error)?;
             }
         }
-        Ok(digest(data))
+        Ok(())
     }
 }
 /// Folders are quick, but may sit on a network drive.
@@ -162,7 +165,8 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'sta
 }
 #[async_trait::async_trait]
 impl Remote for Folder {
-    async fn list(&self, _: &Ctl) -> Result<Vec<Entry>> {
+    async fn list(&self, ctl: &Ctl) -> Result<Vec<Entry>> {
+        ctl.check()?;
         let dir = self.0.clone();
         blocking(move || {
             let mut out = Vec::new();
@@ -171,8 +175,15 @@ impl Remote for Folder {
                 let Some(name) = item.file_name().to_str().map(str::to_owned) else {
                     continue;
                 };
-                let meta = item.metadata()?;
-                if meta.is_file() && checked(&name).is_ok() {
+                if checked(&name).is_err() {
+                    continue;
+                }
+                let meta = match item.metadata() {
+                    // Another device may already have folded this log into a snapshot.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    other => other?,
+                };
+                if meta.is_file() {
                     let time = meta
                         .modified()?
                         .duration_since(std::time::UNIX_EPOCH)
@@ -187,7 +198,8 @@ impl Remote for Folder {
         })
         .await
     }
-    async fn get(&self, name: &str, _: &Ctl) -> Result<Option<(Vec<u8>, String)>> {
+    async fn get(&self, name: &str, ctl: &Ctl) -> Result<Option<(Vec<u8>, String)>> {
+        ctl.check()?;
         let (me, name) = (Self(self.0.clone()), name.to_owned());
         blocking(move || {
             Ok(me.read(&name)?.map(|raw| {
@@ -197,15 +209,26 @@ impl Remote for Folder {
         })
         .await
     }
-    async fn put(&self, name: &str, data: Vec<u8>, expect: Expect, _: &Ctl) -> Result<String> {
+    async fn put(&self, name: &str, data: Vec<u8>, expect: Expect, ctl: &Ctl) -> Result<()> {
+        ctl.check()?;
         let (me, name) = (Self(self.0.clone()), name.to_owned());
         blocking(move || me.write(&name, &data, &expect)).await
     }
-    async fn delete(&self, name: &str, _: &Ctl) -> Result<()> {
-        let path = self.0.join(checked(name)?);
-        blocking(move || match fs::remove_file(path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
-            _ => Ok(()),
+    async fn delete(&self, name: &str, tag: Option<&str>, ctl: &Ctl) -> Result<()> {
+        ctl.check()?;
+        let (me, name, tag) = (
+            Self(self.0.clone()),
+            checked(name)?.to_owned(),
+            tag.map(str::to_owned),
+        );
+        blocking(move || {
+            if let Some(tag) = tag {
+                me.matches(&name, &tag)?;
+            }
+            match fs::remove_file(me.0.join(name)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+                _ => Ok(()),
+            }
         })
         .await
     }
@@ -213,6 +236,9 @@ impl Remote for Folder {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct DavLogin {
+    /// An older login without an endpoint must not travel to an unknown server.
+    #[serde(default)]
+    pub endpoint: String,
     pub user: String,
     pub password: String,
 }
@@ -236,7 +262,7 @@ impl WebDav {
             base: base
                 .join(&format!("{FOLDER}/"))
                 .map_err(|e| Error::from_cause(ErrorKind::Invalid, e))?,
-            login,
+            login: login.filter(|l| l.endpoint == base.as_str()),
         };
         // 405 says that the folder exists already.
         let (status, ..) = me.send(me.request("MKCOL", me.base.clone())?, ctl).await?;
@@ -271,6 +297,26 @@ impl WebDav {
         self.base
             .join(checked(name)?)
             .map_err(|e| Error::from_cause(ErrorKind::Invalid, e))
+    }
+    async fn matching(
+        &self,
+        request: reqwest::RequestBuilder,
+        name: &str,
+        tag: &str,
+        ctl: &Ctl,
+    ) -> Result<reqwest::RequestBuilder> {
+        if tag.starts_with('"') {
+            return Ok(request.header("If-Match", tag));
+        }
+        // Without a strong ETag the best we can do is compare immediately before writing.
+        if self
+            .get(name, ctl)
+            .await?
+            .is_none_or(|(raw, _)| digest(&raw) != tag)
+        {
+            return Err(conflict(name));
+        }
+        Ok(request)
     }
     async fn send(
         &self,
@@ -412,32 +458,22 @@ impl Remote for WebDav {
         let tag = tag(&headers, &body);
         Ok(Some((body, tag)))
     }
-    async fn put(&self, name: &str, data: Vec<u8>, expect: Expect, ctl: &Ctl) -> Result<String> {
-        let mut request = self
+    async fn put(&self, name: &str, data: Vec<u8>, expect: Expect, ctl: &Ctl) -> Result<()> {
+        let request = self
             .request("PUT", self.at(name)?)?
             .header("Content-Type", "application/octet-stream");
-        request = match &expect {
+        let request = match &expect {
             Expect::Absent => request.header("If-None-Match", "*"),
-            Expect::Tag(tag) if tag.starts_with('"') => request.header("If-Match", tag),
-            Expect::Tag(tag) => {
-                let now = self.get(name, ctl).await?;
-                if now.is_none_or(|(raw, _)| digest(&raw) != *tag) {
-                    return Err(conflict(name));
-                }
-                request
-            }
+            Expect::Tag(tag) => self.matching(request, name, tag, ctl).await?,
         };
-        let copy = data.clone();
-        let (status, headers, _) = self.send(request.body(data), ctl).await?;
-        if status == StatusCode::PRECONDITION_FAILED {
-            return Err(conflict(name));
-        }
-        refuse(status, "PUT")?;
-        // Not every server tells the new tag. Asking for it would be a race.
-        Ok(tag(&headers, &copy))
+        let (status, ..) = self.send(request.body(data), ctl).await?;
+        refuse(status, "PUT")
     }
-    async fn delete(&self, name: &str, ctl: &Ctl) -> Result<()> {
-        let request = self.request("DELETE", self.at(name)?)?;
+    async fn delete(&self, name: &str, tag: Option<&str>, ctl: &Ctl) -> Result<()> {
+        let mut request = self.request("DELETE", self.at(name)?)?;
+        if let Some(tag) = tag {
+            request = self.matching(request, name, tag, ctl).await?;
+        }
         let (status, ..) = self.send(request, ctl).await?;
         if matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE) {
             return Ok(());

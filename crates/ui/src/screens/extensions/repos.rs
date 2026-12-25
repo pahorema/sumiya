@@ -3,7 +3,7 @@ use super::{ExtensionsScreen, screen};
 use crate::{
     Ui,
     kit::*,
-    overlay::{Dialog, Item, dialog},
+    overlay::{Dialog, Item, dialog, dialog_scroll},
 };
 use rune::TextEdit;
 use sumiya_core::{CancellationToken, Ctl, Error, NoticeLevel, Priority, RepoId, Repository};
@@ -278,10 +278,14 @@ impl AddRepository {
         let app = ui.app.clone();
         let ctl = Ctl::new(Priority::Visible).cancel_with(scope.clone());
         ui.work(
-            &scope,
+            &scope.clone(),
             async move { app.preview_repository(&url, &ctl).await },
-            |ui, result, _| {
-                let Some(d) = ui.overlays().dialog_mut::<Self>() else {
+            move |ui, result, _| {
+                let Some(d) = ui
+                    .overlays()
+                    .dialog_mut::<Self>()
+                    .filter(|_| !scope.is_cancelled())
+                else {
                     return;
                 };
                 d.busy = false;
@@ -306,26 +310,30 @@ impl AddRepository {
         let name = preview.name.clone();
         let ctl = Ctl::new(Priority::Visible).cancel_with(scope.clone());
         ui.work(
-            &scope,
+            &scope.clone(),
             async move { app.add_repository(&preview, &ctl).await },
-            move |ui, result, _| match result {
-                Ok(()) => {
-                    ui.overlays().close_dialog();
-                    ui.overlays().toast(
-                        NoticeLevel::Success,
-                        t_args("repository-added", &[("name", &name)]),
-                    );
-                    if *ui.route() == crate::Route::Extensions {
-                        screen(ui, |s, _| s.tab = super::Tab::Available);
-                    } else {
-                        ui.start(crate::Route::Extensions);
-                    }
+            move |ui, result, _| {
+                let Some(d) = ui
+                    .overlays()
+                    .dialog_mut::<Self>()
+                    .filter(|_| !scope.is_cancelled())
+                else {
+                    return;
+                };
+                if let Err(e) = result {
+                    d.busy = false;
+                    d.failed = Some(e);
+                    return;
                 }
-                Err(e) => {
-                    if let Some(d) = ui.overlays().dialog_mut::<Self>() {
-                        d.busy = false;
-                        d.failed = Some(e);
-                    }
+                ui.overlays().close_dialog();
+                ui.overlays().toast(
+                    NoticeLevel::Success,
+                    t_args("repository-added", &[("name", &name)]),
+                );
+                if *ui.route() == crate::Route::Extensions {
+                    screen(ui, |s, _| s.tab = super::Tab::Available);
+                } else {
+                    ui.start(crate::Route::Extensions);
                 }
             },
         );
@@ -367,6 +375,13 @@ impl Dialog for AddRepository {
                             },
                             |ui, _| {
                                 if let Some(d) = ui.overlays().dialog_mut::<Self>() {
+                                    // Never show the certificate for an address the reader
+                                    // has already replaced while waiting for the preview.
+                                    if d.busy {
+                                        d.scope.cancel();
+                                        d.scope = CancellationToken::new();
+                                        d.busy = false;
+                                    }
                                     d.failed = None;
                                 }
                             },
@@ -411,13 +426,15 @@ impl Dialog for AddRepository {
                     .child(words(t("repository-trust-more")));
                 actions.insert(
                     1,
-                    button("repository-back", t("back")).on(|ui, tx| {
-                        if let Some(d) = ui.overlays().dialog_mut::<Self>() {
-                            d.preview = None;
-                            d.failed = None;
-                        }
-                        tx.focus_when_shown("repository-address", false);
-                    }),
+                    button("repository-back", t("back"))
+                        .disabled(self.busy)
+                        .on(|ui, tx| {
+                            if let Some(d) = ui.overlays().dialog_mut::<Self>() {
+                                d.preview = None;
+                                d.failed = None;
+                            }
+                            tx.focus_when_shown("repository-address", false);
+                        }),
                 );
                 actions.push(
                     button("confirm", t("repository-trust-yes"))
@@ -437,10 +454,16 @@ impl Dialog for AddRepository {
                 None,
             ));
         }
+        let content = if self.preview.is_some() {
+            dialog_scroll("repository-preview-scroll", content).key("repository-preview")
+        } else {
+            content.key("repository-input")
+        };
         dialog("repository-add-dialog", title, 580., content, actions)
     }
-    fn dismiss(&mut self, _: &mut Ui) -> bool {
+}
+impl Drop for AddRepository {
+    fn drop(&mut self) {
         self.scope.cancel();
-        true
     }
 }

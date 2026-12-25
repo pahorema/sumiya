@@ -153,6 +153,9 @@ fn folded(path: &str) -> String {
         path.to_owned()
     }
 }
+fn same_path(a: &str, b: &str) -> bool {
+    a == b || cfg!(windows) && a.eq_ignore_ascii_case(b)
+}
 fn inside(path: &Path, folder: &Path) -> bool {
     let folded = |p: &Path| PathBuf::from(folded(&p.to_string_lossy()));
     folded(path).starts_with(folded(folder))
@@ -177,14 +180,22 @@ fn local_title(db: &Connection, url: &str) -> Result<Option<MangaId>> {
         .query_row([url], |r| r.get(0).map(MangaId))
         .optional()?)
 }
+fn file_at(db: &Connection, path: &str) -> Result<Option<(ChapterId, String)>> {
+    // Match the partial Windows index without folding Unix paths in a shared profile.
+    let sql = if cfg!(windows) {
+        "SELECT chapter,path FROM local_file WHERE path=? COLLATE NOCASE AND path NOT GLOB '/*'"
+    } else {
+        "SELECT chapter,path FROM local_file WHERE path=?"
+    };
+    Ok(db
+        .prepare_cached(sql)?
+        .query_row([path], |r| Ok((ChapterId(r.get(0)?), r.get(1)?)))
+        .optional()?)
+}
 /// The chapter this file already is, and the path it was known by.
 fn recognise(db: &Connection, book: &LocalBook, path: &str) -> Result<Option<(ChapterId, String)>> {
-    let same = db
-        .prepare_cached("SELECT chapter,path FROM local_file WHERE path=?")?
-        .query_row([path], |r| Ok((ChapterId(r.get(0)?), r.get(1)?)))
-        .optional()?;
-    if same.is_some() {
-        return Ok(same);
+    if let Some(same) = file_at(db, path)? {
+        return Ok(Some(same));
     }
     // Books from version 0.2, which kept no list of files.
     let plain = db
@@ -197,14 +208,10 @@ fn recognise(db: &Connection, book: &LocalBook, path: &str) -> Result<Option<(Ch
     if let Some(id) = plain {
         return Ok(Some((id, path.to_owned())));
     }
-    if let Some(old) = book.moved_from.as_deref().and_then(key) {
-        let moved = db
-            .prepare_cached("SELECT chapter,path FROM local_file WHERE path=?")?
-            .query_row([old], |r| Ok((ChapterId(r.get(0)?), r.get(1)?)))
-            .optional()?;
-        if moved.is_some() {
-            return Ok(moved);
-        }
+    if let Some(old) = book.moved_from.as_deref().and_then(key)
+        && let Some(moved) = file_at(db, old)?
+    {
+        return Ok(Some(moved));
     }
     if book.fingerprint.is_empty() {
         return Ok(None);
@@ -270,7 +277,7 @@ fn place(
     let mut manga = local_title(tx, home)?;
     if let Some((id, old)) = &known {
         let was = load_chapter(tx, *id)?;
-        outcome = if old.eq_ignore_ascii_case(path) {
+        outcome = if same_path(old, path) {
             Outcome::Same
         } else {
             Outcome::Moved
@@ -414,15 +421,13 @@ fn place(
                 |r| r.get(0).map(ChapterId),
             )?
     };
-    row::execute(
-        tx,
-        "DELETE FROM local_file WHERE chapter=? AND path!=?",
-        &[&chapter.0, &path],
-    )?;
+    if outcome == Outcome::Moved {
+        row::execute(tx, "DELETE FROM local_file WHERE chapter=?", &[&chapter.0])?;
+    }
     row::execute(
         tx,
         "INSERT INTO local_file(path,chapter,root,size,modified,fingerprint) VALUES(?,?,?,?,?,?)
-         ON CONFLICT(path) DO UPDATE SET chapter=excluded.chapter,root=coalesce(excluded.root,root),size=excluded.size,
+         ON CONFLICT DO UPDATE SET path=excluded.path,chapter=excluded.chapter,root=coalesce(excluded.root,root),size=excluded.size,
            modified=excluded.modified,missing=0,
            fingerprint=iif(excluded.fingerprint='' AND size=excluded.size AND modified=excluded.modified,fingerprint,
              excluded.fingerprint)",
@@ -516,7 +521,7 @@ impl Library {
             row::collect(
                 db,
                 "SELECT r.id,r.path,r.enabled,r.scanned,count(f.path),coalesce(sum(f.missing),0) FROM library_root r
-                 LEFT JOIN local_file f ON f.root=r.id GROUP BY r.id ORDER BY r.path",
+                 LEFT JOIN local_file f ON f.root=r.id GROUP BY r.id ORDER BY r.path COLLATE NOCASE,r.path",
                 [],
                 |r| {
                     Ok(Root {
@@ -722,14 +727,13 @@ impl Library {
         let (opened, outcome) = self.write(|tx| {
             if book.fingerprint.is_empty() || book.series.is_none() {
                 // A book the library knows stays in its series; a new one next to it joins.
-                let known =
-                    recognise(tx, book, path)?.filter(|(_, old)| old.eq_ignore_ascii_case(path));
+                let known = recognise(tx, book, path)?.filter(|(_, old)| same_path(old, path));
                 if let Some((id, _)) = known {
                     let c = load_chapter(tx, id)?;
                     let back = row::execute(
                         tx,
-                        "UPDATE local_file SET missing=0 WHERE path=? AND missing",
-                        &[&path],
+                        "UPDATE local_file SET missing=0 WHERE chapter=? AND missing",
+                        &[&id.0],
                     )? + row::execute(
                         tx,
                         "UPDATE chapter SET offline=1 WHERE id=? AND NOT offline",
@@ -955,6 +959,65 @@ mod tests {
         ]);
         assert_eq!(d.library().len(), 1);
         assert_eq!(d.t.lib.chapters(id).unwrap()[2].title, "v3");
+    }
+
+    #[test]
+    fn case_only_names_follow_the_file_system() {
+        let d = Disk::new();
+        let first = d.book("Read.cbz");
+        let opened = d.t.lib.open_path(&first.path).unwrap();
+        d.read(opened.chapter, 5);
+        let other = d.dir.path().join("read.cbz");
+        if !cfg!(windows) {
+            // Even two identical copies have independent progress.
+            std::fs::copy(&first.path, &other).unwrap();
+        }
+        let second = d.t.lib.open_path(&other).unwrap();
+        if cfg!(windows) {
+            assert_eq!(second, opened);
+            d.scan(&["Read.cbz"]);
+            let again = d.scan(&["read.cbz"]);
+            assert_eq!((again.added, again.moved), (0, 0));
+            assert_eq!(d.t.lib.known_files(d.root).unwrap().len(), 1);
+        } else {
+            assert_ne!(second.manga, opened.manga);
+            assert_ne!(second.chapter, opened.chapter);
+            d.read(second.chapter, 2);
+            d.scan(&["Read.cbz", "read.cbz"]);
+            d.rename("Read.cbz", "READ.cbz");
+            let report = d.scan(&["READ.cbz", "read.cbz"]);
+            assert_eq!((report.added, report.moved), (0, 1));
+            assert_eq!(d.t.lib.known_files(d.root).unwrap().len(), 2);
+            assert_eq!(d.t.lib.chapter(second.chapter).unwrap().progress, 3);
+
+            // Opening a further rename by hand must also update the stored path.
+            d.rename("READ.cbz", "ReAd.cbz");
+            let moved = d.book("ReAd.cbz");
+            assert_eq!(d.t.lib.open_book(&moved).unwrap(), opened);
+            assert_eq!(
+                d.t.lib.chapter(opened.chapter).unwrap().url,
+                key(&moved.path).unwrap()
+            );
+        }
+        assert_eq!(d.t.lib.chapter(opened.chapter).unwrap().progress, 6);
+    }
+
+    #[test]
+    fn roots_differing_only_in_case() {
+        let d = Disk::new();
+        d.t.lib.remove_root(d.root, false).unwrap();
+        let root = |name| {
+            let path = d.dir.path().join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            d.t.lib.add_root(&path).unwrap()
+        };
+        let first = root("Books");
+        let second = root("books");
+        assert_eq!(first == second, cfg!(windows));
+        assert_eq!(
+            d.t.lib.roots().unwrap().len(),
+            if cfg!(windows) { 1 } else { 2 }
+        );
     }
 
     #[test]

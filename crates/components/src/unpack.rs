@@ -20,6 +20,69 @@ pub struct Written {
     pub sha256: ContentHash,
 }
 
+/// Local copies of download metadata have the same limits as network responses.
+pub(crate) fn document(path: &Path, limit: usize) -> Result<Vec<u8>> {
+    let meta = fs::symlink_metadata(path)?;
+    ensure!(
+        meta.is_file() && meta.len() <= limit as u64,
+        Corrupt,
+        "invalid document at {}",
+        path.display()
+    );
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    File::open(path)?
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() <= limit,
+        Corrupt,
+        "{} is too long",
+        path.display()
+    );
+    Ok(bytes)
+}
+
+/// A safe relative name is not enough if one of its parents is a link.
+pub(crate) fn directory(path: &Path) -> Result<bool> {
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+        Ok(meta) => {
+            ensure!(
+                meta.is_dir(),
+                Integrity,
+                "{} is not a folder",
+                path.display()
+            );
+            Ok(true)
+        }
+    }
+}
+/// Look up a checked relative file name without following links.
+pub(crate) fn regular(root: &Path, path: &Path) -> Result<Option<fs::Metadata>> {
+    let mut full = root.to_owned();
+    for piece in path.parent().into_iter().flatten() {
+        full.push(piece);
+        if !directory(&full)? {
+            return Ok(None);
+        }
+    }
+    full.push(path.file_name().unwrap());
+    match full.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+        Ok(meta) => {
+            ensure!(
+                meta.is_file(),
+                Integrity,
+                "{} is not a file",
+                full.display()
+            );
+            Ok(Some(meta))
+        }
+    }
+}
+
 /// Turn a name from a catalogue, an archive or a manifest into a path that stays below
 /// the folder it is joined to, on Windows too.
 pub(crate) fn safe(name: &str) -> Result<PathBuf> {

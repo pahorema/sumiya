@@ -42,8 +42,22 @@ pub fn redirect_address(service: Service) -> String {
     format!("http://127.0.0.1:{LOOPBACK_PORT}/{service}")
 }
 
+enum Pending {
+    Browser(String),
+    Paste(Attempt),
+}
+impl Pending {
+    fn state(&self) -> &str {
+        match self {
+            Self::Browser(state) => state,
+            Self::Paste(attempt) => &attempt.state,
+        }
+    }
+}
+
 struct Login {
     tracker: Arc<dyn Tracker>,
+    pending: Mutex<Option<Pending>>,
     /// Held while tokens are renewed, so that two requests never do it twice: the
     /// second renewal would revoke what the first one obtained.
     tokens: tokio::sync::Mutex<Option<Tokens>>,
@@ -54,7 +68,6 @@ struct Inner {
     secrets: Secrets,
     settings: SettingsSource,
     logins: HashMap<Service, Login>,
-    attempts: Mutex<HashMap<Service, Attempt>>,
     wake: Notify,
     port: u16,
     /// One round of exchanges at a time.
@@ -128,12 +141,12 @@ impl Tracking {
                         tracker.service(),
                         Login {
                             tracker,
+                            pending: Mutex::new(None),
                             tokens: tokio::sync::Mutex::new(None),
                         },
                     )
                 })
                 .collect(),
-            attempts: Mutex::default(),
             wake: Notify::new(),
             port,
             round: tokio::sync::Mutex::new(()),
@@ -188,12 +201,20 @@ impl Tracking {
     }
     async fn pull_when_due(&self, ctl: &Ctl) -> Result<()> {
         let before = Timestamp::now().0 - PULL_EVERY;
+        let mut result = Ok(());
         for account in self.accounts().await? {
-            if !account.expired && account.synced.is_none_or(|t| t.0 < before) {
-                self.pull(account.service, ctl).await?;
+            if !account.expired
+                && account.synced.is_none_or(|t| t.0 < before)
+                && let Err(e) = self.pull_list(account.service, ctl, false).await
+            {
+                if e.is_cancelled() {
+                    return Err(e);
+                }
+                // A failed AniList request must not starve MyAnimeList.
+                result = Err(e);
             }
         }
-        Ok(())
+        result
     }
     /// The connection is back: do not wait for the next attempt.
     pub async fn reconnected(&self) -> Result<()> {
@@ -261,6 +282,7 @@ impl Tracking {
             verifier: random_text()?,
         };
         open(&login.tracker.authorise(&attempt)?)?;
+        *lock(&login.pending) = Some(Pending::Browser(attempt.state.clone()));
         let grant = door.wait(&attempt.state, texts, ctl).await?;
         self.enter(service, &attempt, grant, ctl).await
     }
@@ -277,16 +299,16 @@ impl Tracking {
             state: random_text()?,
             verifier: random_text()?,
         };
-        let address = login.tracker.authorise(&attempt)?;
-        lock(&self.0.attempts).insert(service, attempt);
-        open(&address)
+        open(&login.tracker.authorise(&attempt)?)?;
+        *lock(&login.pending) = Some(Pending::Paste(attempt));
+        Ok(())
     }
     pub async fn finish_paste(&self, service: Service, text: &str, ctl: &Ctl) -> Result<Account> {
         self.online()?;
-        let attempt = lock(&self.0.attempts)
-            .get(&service)
-            .cloned()
-            .or_kind(ErrorKind::Invalid, "the sign-in was not started")?;
+        let attempt = match &*lock(&self.login(service)?.pending) {
+            Some(Pending::Paste(attempt)) => attempt.clone(),
+            _ => bail!(Invalid, "the sign-in was not started"),
+        };
         let grant = pasted(text, &attempt.state, Timestamp::now()).map_err(|e| {
             if e.kind() == ErrorKind::Invalid {
                 e.key("error-tracking-code")
@@ -294,9 +316,7 @@ impl Tracking {
                 e
             }
         })?;
-        let account = self.enter(service, &attempt, grant, ctl).await?;
-        lock(&self.0.attempts).remove(&service);
-        Ok(account)
+        self.enter(service, &attempt, grant, ctl).await
     }
     async fn enter(
         &self,
@@ -308,9 +328,19 @@ impl Tracking {
         let login = self.login(service)?;
         let tokens = login.tracker.redeem(attempt, grant, ctl).await?;
         let (user, name, scale) = login.tracker.user(&tokens.access, ctl).await?;
+        // Never change whose account a running exchange is using. Nor may a
+        // late browser response undo a disconnect or a newer sign-in.
+        let _round = self.0.round.lock().await;
         let mut held = login.tokens.lock().await;
+        ctl.check()?;
+        if lock(&login.pending)
+            .as_ref()
+            .is_none_or(|p| p.state() != attempt.state)
+        {
+            return Err(Error::cancelled());
+        }
         let saved = serde_json::to_string(&tokens)?;
-        let account = Account {
+        let mut account = Account {
             service,
             user: user.clone(),
             name: name.clone(),
@@ -319,7 +349,7 @@ impl Tracking {
             expired: false,
             waiting: 0,
         };
-        self.disk(move |i| {
+        account.waiting = self.disk(move |i| {
             i.secrets.put(&format!("track/{service}"), &saved)?;
             i.db.write(|tx| {
                 // Another person's list has nothing to do with what was agreed before.
@@ -330,23 +360,30 @@ impl Tracking {
                         |r| r.get(0),
                     )
                     .optional()?;
-                if before.is_some_and(|b| b != user) {
+                if before.as_deref() != Some(user.as_str()) {
+                    // Older versions left the last exchange behind on logout.
+                    // Keep never-synced entries imported from a backup.
+                    forget(tx, service, before.is_none())?;
+                } else {
+                    // A refused login postpones the queue for a day. There is
+                    // no reason to keep waiting after reconnecting it.
                     tx.execute(
-                        "UPDATE tracking SET synced=NULL,entry=NULL,conflict=NULL WHERE service=?",
+                        "UPDATE track_queue SET attempts=0,ready=0,error=NULL WHERE service=? AND attempts>0",
                         [service.as_str()],
                     )?;
                 }
                 tx.execute(
                     "INSERT INTO track_account(service,user,name,scale) VALUES(?,?,?,?)
-                     ON CONFLICT(service) DO UPDATE SET user=excluded.user,name=excluded.name,scale=excluded.scale,expired=0",
+                     ON CONFLICT(service) DO UPDATE SET user=excluded.user,name=excluded.name,scale=excluded.scale,expired=0,synced=NULL",
                     params![service.as_str(), user, name, scale.code()],
                 )?;
-                Ok(())
+                Ok(tx.query_row("SELECT count(*) FROM track_queue WHERE service=?", [service.as_str()], |r| r.get(0))?)
             })
         })
         .await?;
         *held = Some(tokens);
         drop(held);
+        lock(&login.pending).take_if(|p| p.state() == attempt.state);
         self.0.exec.emit(Event::Settings);
         self.0.wake.notify_one();
         Ok(account)
@@ -354,7 +391,9 @@ impl Tracking {
     /// Forget the login and what waits to be sent. Links stay.
     pub async fn sign_out(&self, service: Service) -> Result<()> {
         let login = self.login(service)?;
-        *login.tokens.lock().await = None;
+        let _round = self.0.round.lock().await;
+        let mut held = login.tokens.lock().await;
+        *lock(&login.pending) = None;
         self.disk(move |i| {
             i.secrets.remove(&format!("track/{service}"))?;
             i.db.write(|tx| {
@@ -362,14 +401,11 @@ impl Tracking {
                     "DELETE FROM track_account WHERE service=?",
                     [service.as_str()],
                 )?;
-                tx.execute(
-                    "DELETE FROM track_queue WHERE service=?",
-                    [service.as_str()],
-                )?;
-                Ok(())
+                forget(tx, service, false)
             })
         })
         .await?;
+        *held = None;
         self.0.exec.emit(Event::Settings);
         Ok(())
     }
@@ -441,7 +477,6 @@ impl Tracking {
                 Ok(access)
             }
             Err(e) => {
-                drop(held);
                 if e.kind() == ErrorKind::Auth {
                     self.expired(service).await?;
                 }
@@ -537,6 +572,8 @@ impl Tracking {
         remote: &str,
         ctl: &Ctl,
     ) -> Result<Link> {
+        let _round = self.0.round.lock().await;
+        ctl.check()?;
         let id = remote.to_owned();
         let tracked = self
             .call(service, ctl, |t, token| {
@@ -556,6 +593,7 @@ impl Tracking {
     }
     /// The entry on the service stays as it is.
     pub async fn unlink(&self, manga: MangaId, service: Service) -> Result<()> {
+        let _round = self.0.round.lock().await;
         self.disk(move |i| {
             i.db.write(|tx| {
                 for table in ["tracking", "track_queue"] {
@@ -610,21 +648,7 @@ impl Tracking {
                 continue;
             }
             match self.exchange(manga, service, None, ctl).await {
-                Ok(()) => {
-                    report.sent += 1;
-                    // A change made during the exchange has replaced this one.
-                    self.disk(move |i| {
-                        i.db.write(|tx| {
-                            tx.execute(
-                                "DELETE FROM track_queue WHERE manga=? AND service=? AND change=?",
-                                params![manga.0, service.as_str(), change],
-                            )?;
-                            Ok(())
-                        })
-                    })
-                    .await?;
-                    self.0.exec.emit(Event::Tracking(manga));
-                }
+                Ok(()) => report.sent += 1,
                 Err(e) if e.is_cancelled() => return Err(e),
                 Err(e) => {
                     report.failed += 1;
@@ -633,7 +657,7 @@ impl Tracking {
                         // The next title would meet the same wall.
                         closed.insert(service);
                     }
-                    self.disk(move |i| i.db.write(|tx| postpone(tx, manga, service, &e)))
+                    self.disk(move |i| i.db.write(|tx| postpone(tx, manga, service, &change, &e)))
                         .await?;
                     self.0.exec.emit(Event::Tracking(manga));
                 }
@@ -667,7 +691,22 @@ impl Tracking {
                 })
             })
             .await?;
-        let Some(remote) = remote else { return Ok(()) };
+        let Some(remote) = remote else {
+            // Sync can remove a link without going through `unlink`.
+            return self
+                .disk(move |i| {
+                    i.db.write(|tx| {
+                        tx.execute(
+                            "DELETE FROM track_queue WHERE manga=?1 AND service=?2 AND NOT EXISTS(
+                        SELECT 1 FROM tracking WHERE manga=?1 AND service=?2)",
+                            params![manga.0, service.as_str()],
+                        )?;
+                        Ok(())
+                    })
+                })
+                .await;
+        };
+        let from_queue = known.is_none();
         let tracked = match known {
             Some(tracked) => tracked,
             None => {
@@ -678,82 +717,130 @@ impl Tracking {
                 .await?
             }
         };
-        let there = tracked.entry.clone();
-        let agreed = self
+        ensure!(
+            tracked.title.id == remote,
+            Corrupt,
+            "wrong title in the service reply"
+        );
+        // Finish a read-only comparison in the same transaction. Otherwise
+        // remember exactly what we looked at before releasing the database.
+        let update = self
             .disk(move |i| {
                 let settings = (i.settings)();
-                i.db.read(|db| {
-                    let Some(here) = local::here(db, manga)? else {
+                let mut effects = None;
+                let update = i.db.write(|tx| {
+                    let Some(here) = local::here(tx, manga)? else {
                         return Ok(None);
                     };
-                    let base = local::base(db, manga, service)?;
-                    Ok(Some(agree(
-                        &here,
-                        there.as_ref(),
-                        base.as_ref(),
-                        &pending(db, manga, service)?,
-                        scale(db, service)?,
-                        &settings.tracking,
-                    )))
-                })
-            })
-            .await?;
-        let Some(agreed) = agreed else { return Ok(()) };
-        let entry = if agreed.send.is_empty() {
-            tracked.entry.clone().unwrap_or_default()
-        } else {
-            let change = agreed.send.clone();
-            self.call(service, ctl, |t, token| {
-                let (id, change) = (remote.clone(), change.clone());
-                async move { t.update(&token, &id, &change, ctl).await }
-            })
-            .await?
-        };
-        let title = tracked.title;
-        let touched = agreed.state.is_some() || agreed.score.is_some();
-        let read = self
-            .disk(move |i| {
-                i.db.write(|tx| {
-                    tx.execute(
-                        "UPDATE tracking SET total=?,title=?,url=? WHERE manga=? AND service=?",
-                        params![
-                            title.chapters,
-                            title.title,
-                            title.url,
-                            manga.0,
-                            service.as_str()
-                        ],
-                    )?;
-                    let read = local::follow(tx, manga, &agreed)?;
-                    local::remember(
+                    let scale = scale(tx, service)?;
+                    let agreed = compare(
                         tx,
                         manga,
                         service,
-                        &entry,
-                        &agreed.conflicts,
-                        Timestamp::now(),
+                        &here,
+                        tracked.entry.as_ref(),
+                        local::base(tx, manga, service)?.as_ref(),
+                        scale,
+                        &settings,
                     )?;
-                    Ok(read)
-                })
+                    if agreed.send.is_empty() {
+                        effects = Some(apply(
+                            tx,
+                            manga,
+                            service,
+                            &tracked.title,
+                            &agreed,
+                            &tracked.entry.unwrap_or_default(),
+                        )?);
+                        return Ok(None);
+                    }
+                    // A first link or import can fail just like a queued change.
+                    // Keep it recoverable even if the program exits during the request.
+                    if !from_queue {
+                        tx.prepare_cached(
+                            "INSERT INTO track_queue(manga,service,change,created,ready)
+                         VALUES(?,?,?,unixepoch(),0) ON CONFLICT(manga,service) DO NOTHING",
+                        )?
+                        .execute(params![
+                            manga.0,
+                            service.as_str(),
+                            serde_json::to_string(&agreed.send)?
+                        ])?;
+                    }
+                    Ok(Some((tracked, here, agreed, scale)))
+                })?;
+                if let Some(effects) = effects {
+                    effects.emit(i, manga);
+                }
+                Ok(update)
             })
             .await?;
-        if !read.is_empty() {
-            self.0.exec.emit(Event::Chapters(manga, read.clone()));
-        }
-        if touched || !read.is_empty() {
-            self.0.exec.emit(Event::Manga(vec![manga]));
-        }
-        self.0.exec.emit(Event::Tracking(manga));
-        Ok(())
+        let Some((tracked, before, mut agreed, scale)) = update else {
+            return Ok(());
+        };
+        let entry = self
+            .call(service, ctl, |t, token| {
+                let (id, change) = (remote.clone(), agreed.send.clone());
+                async move { t.update(&token, &id, &change, ctl).await }
+            })
+            .await?;
+        ensure!(
+            confirmed(&agreed.send, &entry, scale),
+            Corrupt,
+            "the service did not confirm the change"
+        );
+        self.disk(move |i| {
+            let settings = (i.settings)();
+            let effects = i.db.write(|tx| {
+                let Some(now) = local::here(tx, manga)? else {
+                    return Ok(None);
+                };
+                // A reader may even have undone a change while it was on the
+                // wire. Compare their latest edits with the original reply, not
+                // with our own update, then queue against the confirmed result.
+                let changed = now != before;
+                if changed {
+                    agreed = compare(
+                        tx,
+                        manga,
+                        service,
+                        &now,
+                        tracked.entry.as_ref(),
+                        local::base(tx, manga, service)?.as_ref(),
+                        scale,
+                        &settings,
+                    )?;
+                }
+                let effects = apply(tx, manga, service, &tracked.title, &agreed, &entry)?;
+                if changed && !settings.privacy.incognito {
+                    let ready =
+                        Timestamp::now().0 + i64::from(settings.tracking.interval_minutes) * 60;
+                    if note(tx, manga, &settings, ready)? {
+                        i.wake.notify_one();
+                    }
+                }
+                Ok(Some(effects))
+            })?;
+            if let Some(effects) = effects {
+                effects.emit(i, manga);
+            }
+            Ok(())
+        })
+        .await
     }
 
     /// Read the reader's list again and follow what changed there. Returns how many
     /// linked titles were compared.
     pub async fn pull(&self, service: Service, ctl: &Ctl) -> Result<u32> {
+        self.pull_list(service, ctl, true).await
+    }
+    // A scheduled list refresh must not bypass the reader's interval or the
+    // service's backoff. The explicit “send now” action includes waiting titles.
+    async fn pull_list(&self, service: Service, ctl: &Ctl, include_queued: bool) -> Result<u32> {
         let _round = self.0.round.lock().await;
         let list = self.whole_list(service, ctl).await?;
         let linked = self
-            .disk(move |i| i.db.read(|db| linked(db, service)))
+            .disk(move |i| i.db.read(|db| linked(db, service, include_queued)))
             .await?;
         let mut compared = 0;
         for tracked in list {
@@ -810,7 +897,7 @@ impl Tracking {
         let _round = self.0.round.lock().await;
         let list = self.whole_list(service, ctl).await?;
         let mut linked = self
-            .disk(move |i| i.db.read(|db| linked(db, service)))
+            .disk(move |i| i.db.read(|db| linked(db, service, true)))
             .await?;
         let mut names = self.disk(|i| i.db.read(Catalogue::load)).await?;
         let mut report = ImportReport::default();
@@ -862,6 +949,7 @@ impl Tracking {
         field: ConflictField,
         keep: Keep,
     ) -> Result<()> {
+        let _round = self.0.round.lock().await;
         self.disk(move |i| {
             i.db.write(|tx| {
                 let mut open = pending(tx, manga, service)?;
@@ -894,6 +982,123 @@ impl Tracking {
         self.0.exec.emit(Event::Tracking(manga));
         Ok(())
     }
+}
+
+/// Keep the catalogue links, not the disconnected reader's list or outbox.
+fn forget(tx: &Transaction<'_>, service: Service, synced_only: bool) -> Result<()> {
+    tx.execute(
+        "DELETE FROM track_queue WHERE service=?",
+        [service.as_str()],
+    )?;
+    tx.execute(
+        "UPDATE tracking SET synced=NULL,entry=NULL,conflict=NULL,state=0,score=NULL,
+            progress=0,volumes=0,started=NULL,completed=NULL,private=0
+         WHERE service=?1 AND (NOT ?2 OR synced IS NOT NULL)",
+        params![service.as_str(), synced_only],
+    )?;
+    Ok(())
+}
+
+fn confirmed(change: &Change, entry: &Entry, scale: ScoreScale) -> bool {
+    change.state.is_none_or(|s| s == entry.state)
+        && change.progress.is_none_or(|p| p == entry.progress)
+        && change.volumes.is_none_or(|v| v == entry.volumes)
+        && change
+            .score
+            .is_none_or(|s| scale.same((s != 0).then_some(s), entry.score))
+        && change.started.is_none_or(|d| Some(d) == entry.started)
+        && change.finished.is_none_or(|d| Some(d) == entry.finished)
+}
+
+fn compare(
+    db: &Connection,
+    manga: MangaId,
+    service: Service,
+    here: &local::Here,
+    there: Option<&Entry>,
+    base: Option<&Entry>,
+    scale: ScoreScale,
+    settings: &Settings,
+) -> Result<local::Agreement> {
+    let mut agreed = agree(
+        here,
+        there,
+        base,
+        &pending(db, manga, service)?,
+        scale,
+        &settings.tracking,
+    );
+    // Following an entry can mark only numbered chapters this source has.
+    // If the source stops at 10 and the service says 12, the resulting 10
+    // is not evidence that the reader marked chapter 12 unread.
+    if let (Some(next), Some(remote)) = (agreed.send.progress, there)
+        && next < remote.progress
+        && !db.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM chapter WHERE manga=?1 AND number>=?2 AND number<?2+1)",
+        )?.query_row(params![manga.0, remote.progress], |r| r.get::<_, bool>(0))?
+    {
+        agreed.send.progress = None;
+    }
+    Ok(agreed)
+}
+
+struct Effects {
+    read: Vec<sumiya_core::ChapterId>,
+    touched: bool,
+}
+impl Effects {
+    fn emit(self, i: &Inner, manga: MangaId) {
+        let read = !self.read.is_empty();
+        if read {
+            i.exec.emit(Event::Chapters(manga, self.read));
+        }
+        if read || self.touched {
+            i.exec.emit(Event::Manga(vec![manga]));
+        }
+        i.exec.emit(Event::Tracking(manga));
+    }
+}
+
+fn apply(
+    tx: &Transaction<'_>,
+    manga: MangaId,
+    service: Service,
+    title: &RemoteTitle,
+    agreed: &local::Agreement,
+    entry: &Entry,
+) -> Result<Effects> {
+    let matches = tx
+        .prepare_cached(
+            "UPDATE tracking SET total=?,title=?,url=? WHERE manga=? AND service=? AND remote=?",
+        )?
+        .execute(params![
+            title.chapters,
+            title.title,
+            title.url,
+            manga.0,
+            service.as_str(),
+            title.id
+        ])?;
+    ensure!(
+        matches == 1,
+        NotFound,
+        "the link changed during the exchange"
+    );
+    let read = local::follow(tx, manga, agreed)?;
+    local::remember(
+        tx,
+        manga,
+        service,
+        entry,
+        &agreed.conflicts,
+        Timestamp::now(),
+    )?;
+    tx.prepare_cached("DELETE FROM track_queue WHERE manga=? AND service=?")?
+        .execute(params![manga.0, service.as_str()])?;
+    Ok(Effects {
+        read,
+        touched: agreed.state.is_some() || agreed.score.is_some(),
+    })
 }
 
 fn accounts(db: &Connection) -> Result<Vec<Account>> {
@@ -1025,10 +1230,17 @@ fn links(db: &Connection, manga: MangaId) -> Result<Vec<Link>> {
 }
 /// Which titles of the library are linked to each title of a service. Two editions of
 /// a work may share one.
-fn linked(db: &Connection, service: Service) -> Result<HashMap<String, Vec<MangaId>>> {
+fn linked(
+    db: &Connection,
+    service: Service,
+    include_queued: bool,
+) -> Result<HashMap<String, Vec<MangaId>>> {
     let mut out: HashMap<String, Vec<MangaId>> = HashMap::new();
-    let mut stmt = db.prepare_cached("SELECT remote,manga FROM tracking WHERE service=?")?;
-    for row in stmt.query_map([service.as_str()], |r| {
+    let mut stmt = db.prepare_cached(
+        "SELECT remote,manga FROM tracking t WHERE service=?1 AND (?2 OR NOT EXISTS(
+            SELECT 1 FROM track_queue q WHERE q.manga=t.manga AND q.service=t.service))",
+    )?;
+    for row in stmt.query_map(params![service.as_str(), include_queued], |r| {
         Ok((r.get::<_, String>(0)?, MangaId(r.get(1)?)))
     })? {
         let (remote, manga) = row?;
@@ -1037,11 +1249,19 @@ fn linked(db: &Connection, service: Service) -> Result<HashMap<String, Vec<Manga
     Ok(out)
 }
 fn tie(tx: &Transaction<'_>, manga: MangaId, service: Service, title: &RemoteTitle) -> Result<()> {
+    if tx
+        .prepare_cached("DELETE FROM tracking WHERE manga=? AND service=? AND remote<>?")?
+        .execute(params![manga.0, service.as_str(), title.id])?
+        != 0
+    {
+        tx.execute(
+            "DELETE FROM track_queue WHERE manga=? AND service=?",
+            params![manga.0, service.as_str()],
+        )?;
+    }
     tx.execute(
         "INSERT INTO tracking(manga,service,remote,title,url,total) VALUES(?,?,?,?,?,?)
-         ON CONFLICT(manga,service) DO UPDATE SET title=excluded.title,url=excluded.url,total=excluded.total,
-            entry=CASE WHEN remote=excluded.remote THEN entry END,synced=CASE WHEN remote=excluded.remote THEN synced END,
-            conflict=CASE WHEN remote=excluded.remote THEN conflict END,remote=excluded.remote",
+         ON CONFLICT(manga,service) DO UPDATE SET title=excluded.title,url=excluded.url,total=excluded.total",
         params![
             manga.0,
             service.as_str(),
@@ -1068,14 +1288,16 @@ fn note(tx: &Transaction<'_>, manga: MangaId, settings: &Settings, ready: i64) -
     let mut any = false;
     for service in services.iter().filter_map(|s| s.parse::<Service>().ok()) {
         let base = local::base(tx, manga, service)?;
-        let change = agree(
+        let change = compare(
+            tx,
+            manga,
+            service,
             &here,
             base.as_ref(),
             base.as_ref(),
-            &pending(tx, manga, service)?,
             scale(tx, service)?,
-            &settings.tracking,
-        )
+            settings,
+        )?
         .send;
         if change.is_empty() {
             // Put back as it was before anything left.
@@ -1119,7 +1341,13 @@ fn due(db: &Connection) -> Result<Vec<(MangaId, Service, String)>> {
         .filter_map(|(m, s, c)| Some((m, s.parse().ok()?, c)))
         .collect())
 }
-fn postpone(tx: &Transaction<'_>, manga: MangaId, service: Service, e: &Error) -> Result<()> {
+fn postpone(
+    tx: &Transaction<'_>,
+    manga: MangaId,
+    service: Service,
+    change: &str,
+    e: &Error,
+) -> Result<()> {
     // Waiting longer helps when the service is out of reach. When it refuses the change
     // itself, once a day is enough.
     let (base, most) = if e.kind().is_transient() {
@@ -1133,8 +1361,8 @@ fn postpone(tx: &Transaction<'_>, manga: MangaId, service: Service, e: &Error) -
         .collect();
     tx.execute(
         "UPDATE track_queue SET attempts=attempts+1,ready=unixepoch()+min(?3<<min(attempts,10),?4),error=?5
-         WHERE manga=?1 AND service=?2",
-        params![manga.0, service.as_str(), base, most, text],
+         WHERE manga=?1 AND service=?2 AND change=?6",
+        params![manga.0, service.as_str(), base, most, text, change],
     )?;
     Ok(())
 }

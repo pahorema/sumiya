@@ -2,7 +2,7 @@
 //! waits for the conditions it needs instead of failing without them.
 use crate::App;
 use std::{future::Future, pin::Pin, time::Duration};
-use sumiya_core::{Ctl, Event, Notice, NoticeLevel, Priority, Result, Settings, Timestamp};
+use sumiya_core::{Ctl, Event, Notice, NoticeLevel, Priority, Result, Timestamp};
 use sumiya_library::UpdateScope;
 
 const MINUTE: Duration = Duration::from_secs(60);
@@ -11,54 +11,54 @@ const DAY: Duration = Duration::from_secs(86_400);
 /// The first screen comes first.
 const SETTLE: Duration = Duration::from_secs(20);
 
-#[derive(Clone, Copy, Default)]
-struct Needs {
-    network: bool,
-    /// Not while saving energy.
-    energy: bool,
-    /// Nobody at the keyboard.
-    quiet: bool,
-}
 type Work = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
 struct Job {
     name: &'static str,
-    /// `None` when the reader does not want it.
-    every: fn(&Settings) -> Option<Duration>,
-    needs: Needs,
+    /// `None` until a change of settings, network or power permits the job.
+    every: fn(&App) -> Option<Duration>,
+    /// Nobody at the keyboard. Unlike the conditions above, this has no notification.
+    quiet: bool,
     run: fn(App, Ctl) -> Work,
 }
-
-const NOTHING: Needs = Needs {
-    network: false,
-    energy: false,
-    quiet: false,
-};
 const JOBS: &[Job] = &[
     Job {
         name: "updates",
         // Which titles are due is decided one by one: this is only how often to look.
-        every: |s| (s.updates.library_hours > 0).then_some(HOUR),
-        needs: Needs {
-            network: true,
-            ..NOTHING
-        },
+        every: |app| app.automatic_updates_allowed().then_some(HOUR),
+        quiet: false,
         run: |app, ctl| {
-            Box::pin(async move { app.update_library(UpdateScope::Due, &ctl).await.map(drop) })
+            Box::pin(async move {
+                let update = app.update_library(UpdateScope::Due, &ctl);
+                tokio::pin!(update);
+                loop {
+                    let changed = app.0.changed.notified();
+                    if !app.automatic_updates_allowed() {
+                        // A long check can span a change to a metered network. Keep
+                        // what was found, but leave the remaining titles due.
+                        ctl.cancel.cancel();
+                        return update.await.map(drop);
+                    }
+                    tokio::select! {
+                        biased;
+                        () = changed => {}
+                        result = &mut update => return result.map(drop),
+                    }
+                }
+            })
         },
     },
     Job {
         name: "caches",
         every: |_| Some(Duration::from_secs(20 * 60)),
-        needs: NOTHING,
+        quiet: false,
         run: |app, ctl| Box::pin(async move { app.trim_caches(&ctl).await }),
     },
     Job {
         name: "newer",
-        every: |s| s.updates.application.then_some(DAY),
-        needs: Needs {
-            network: true,
-            ..NOTHING
+        every: |app| {
+            (app.settings().updates.application && app.background_network()).then_some(DAY)
         },
+        quiet: false,
         run: |app, _| {
             Box::pin(async move {
                 if !app.can_update() {
@@ -77,7 +77,7 @@ const JOBS: &[Job] = &[
     Job {
         name: "history",
         every: |_| Some(DAY),
-        needs: NOTHING,
+        quiet: false,
         run: |app, ctl| {
             Box::pin(async move {
                 app.query_with(&ctl, |library| {
@@ -91,12 +91,8 @@ const JOBS: &[Job] = &[
     },
     Job {
         name: "database",
-        every: |_| Some(Duration::from_secs(7 * 86_400)),
-        needs: Needs {
-            energy: true,
-            quiet: true,
-            ..NOTHING
-        },
+        every: |app| (!app.is_saving()).then_some(DAY * 7),
+        quiet: true,
         run: |app, ctl| {
             Box::pin(async move {
                 let db = app.database().clone();
@@ -138,51 +134,65 @@ impl App {
         for job in JOBS {
             let app = self.clone();
             self.exec().service(job.name, move |stop| async move {
-                let ctl = Ctl::new(Priority::Background).cancel_with(stop.clone());
                 tokio::select! {
                     () = stop.cancelled() => return,
                     () = tokio::time::sleep(SETTLE) => {}
                 }
                 let mark = format!("job:{}", job.name);
-                loop {
+                let mut last = None;
+                while !stop.is_cancelled() {
                     // Asked for before looking, so a change in between is not missed.
                     let changed = app.0.changed.notified();
-                    let wait = match (job.every)(&app.settings()) {
-                        None => Duration::MAX,
-                        Some(every) => {
-                            let last = app.last_run(&mark).await;
-                            let ago =
-                                Duration::from_secs(Timestamp::now().since(last).max(0) as u64);
-                            every.saturating_sub(ago)
+                    let Some(every) = (job.every)(&app) else {
+                        tokio::select! {
+                            () = stop.cancelled() => return,
+                            () = changed => continue,
                         }
                     };
-                    if wait.is_zero() && app.allows(job.needs) {
-                        let result = (job.run)(app.clone(), ctl.clone()).await;
-                        match result {
-                            Ok(()) => tracing::debug!(job = job.name, "done"),
-                            Err(e) if e.is_cancelled() => return,
-                            Err(e) => tracing::warn!(job = job.name, "{e:#}"),
-                        }
-                        // A failure too: trying again at once would fail again.
-                        let (db, mark) = (app.database().clone(), mark.clone());
-                        let _ = app
+                    let Some(when) = last else {
+                        last = Some(app.last_run(&mark).await);
+                        continue;
+                    };
+                    let elapsed = Duration::from_secs(Timestamp::now().since(when) as u64);
+                    let mut wait = every.saturating_sub(elapsed);
+                    if wait.is_zero() && job.quiet {
+                        let idle = app
                             .exec()
-                            .disk(&Ctl::new(Priority::Background), move || {
-                                db.set(&mark, &Timestamp::now().0)
+                            .disk(&Ctl::new(Priority::Background), || {
+                                Ok(sumiya_platform::idle_time().is_some_and(|t| t >= MINUTE * 5))
                             })
                             .await;
+                        if !matches!(idle, Ok(true)) {
+                            wait = MINUTE * 2;
+                        } else if (job.every)(&app).is_none() {
+                            continue;
+                        }
+                    }
+                    if !wait.is_zero() {
+                        // Clocks change and computers sleep: never wait for long in one piece.
+                        tokio::select! {
+                            () = stop.cancelled() => return,
+                            () = changed => {}
+                            () = tokio::time::sleep(wait.min(HOUR)) => {}
+                        }
                         continue;
                     }
-                    // Clocks change and computers sleep: never wait for long in one piece.
-                    let wait = if wait.is_zero() {
-                        MINUTE * 2
-                    } else {
-                        wait.min(HOUR)
-                    };
-                    tokio::select! {
-                        () = stop.cancelled() => return,
-                        () = changed => {}
-                        () = tokio::time::sleep(wait) => {}
+                    let ctl = Ctl::new(Priority::Background).cancel_with(stop.child_token());
+                    let result = (job.run)(app.clone(), ctl.clone()).await;
+                    if ctl.cancel.is_cancelled() {
+                        continue;
+                    }
+                    match result {
+                        Ok(()) => tracing::debug!(job = job.name, "done"),
+                        Err(e) => tracing::warn!(job = job.name, "{e:#}"),
+                    }
+                    // Remember a failure too, even if the disk itself is full.
+                    // Otherwise the same job starts again in a tight loop.
+                    let now = Timestamp::now();
+                    last = Some(now);
+                    let (db, mark) = (app.database().clone(), mark.clone());
+                    if let Err(e) = app.exec().disk(&ctl, move || db.set(&mark, &now.0)).await {
+                        tracing::warn!(job = job.name, "saving last run: {e:#}");
                     }
                 }
             });
@@ -198,11 +208,6 @@ impl App {
             .ok()
             .flatten()
             .map_or(Timestamp(0), Timestamp)
-    }
-    fn allows(&self, needs: Needs) -> bool {
-        !(needs.network && self.is_offline()
-            || needs.energy && self.is_saving()
-            || needs.quiet && !self.is_idle(MINUTE * 5))
     }
 
     /// Chapters that come to their end bring others along.
@@ -241,10 +246,8 @@ impl App {
                     .collect();
                 titles.sort_unstable();
                 titles.dedup();
-                for manga in titles {
-                    if let Err(e) = app.downloads().after_finish(manga).await {
-                        tracing::warn!("keeping chapters ahead: {e:#}");
-                    }
+                if let Err(e) = app.downloads().after_finish(&titles).await {
+                    tracing::warn!("keeping chapters ahead: {e:#}");
                 }
             }
         });

@@ -53,6 +53,13 @@ fn a_shelf_remembers() {
     let again = shelf.open(&path, &ctl()).unwrap();
     assert_eq!((again.dims(2), again.len()), (Some((30, 41)), 5));
     assert!(again.page(4, &ctl()).is_ok());
+    #[cfg(windows)]
+    {
+        shelf.clear();
+        let alias = path.with_file_name("uno 漫画.CBZ");
+        let same = shelf.open(&alias, &ctl()).unwrap();
+        assert_eq!(same.dims(2), Some((30, 41)));
+    }
 
     // The open handle does not stop anybody from replacing the file.
     std::fs::remove_file(&path).unwrap();
@@ -78,6 +85,54 @@ fn a_shelf_remembers() {
         .open(&dir.path().join("libri/no.cbz"), &ctl())
         .unwrap_err();
     assert_eq!(e.kind(), ErrorKind::NotFound);
+}
+
+#[cfg(not(windows))]
+#[test]
+fn case_twins_with_equal_stamps_keep_their_own_indexes() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&dir.path().join("reader.sqlite")).unwrap();
+    let root = dir.path().join("books");
+    let shelf = Shelf::new(Some(db.clone()), 2);
+    let paths = [("Book.cbz", "a.png"), ("book.cbz", "b.png")];
+    for (name, page) in paths {
+        let data = zip(
+            &vec![(page.into(), png(24, 32, 1))],
+            CompressionMethod::Stored,
+        );
+        let path = put(&root, name, &data);
+        std::fs::File::open(path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+    }
+    let report = scan(
+        &root,
+        &KnownFiles::default(),
+        Some(&shelf),
+        &ctl(),
+        &|_, _| {},
+    )
+    .unwrap();
+    assert_eq!(report.series.len(), 2);
+    assert_eq!(
+        report.series[0].books[0].stamp,
+        report.series[1].books[0].stamp
+    );
+    assert_eq!(indexes(&db), 2);
+    for (name, page) in paths {
+        let book = shelf.open(&root.join(name), &ctl()).unwrap();
+        assert_eq!(book.pages()[0].name, page);
+    }
+    let known = remember(&report);
+    std::fs::rename(root.join("Book.cbz"), root.join("BOOK.cbz")).unwrap();
+    let moved = look(&root, &known);
+    assert_eq!((moved.unchanged, moved.books().count()), (1, 1));
+    assert_eq!(
+        moved.books().next().unwrap().moved_from,
+        Some(root.join("Book.cbz"))
+    );
+    assert!(moved.missing.is_empty());
 }
 
 #[test]

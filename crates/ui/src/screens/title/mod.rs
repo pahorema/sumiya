@@ -19,7 +19,7 @@ use chapters::{Look, Row};
 use rune::{Image, Key, KeyEvent, TextEdit};
 use std::{
     cell::Cell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -33,8 +33,58 @@ use sumiya_services::{Backdrop, lists::TitlePage};
 /// The widest the page gets before it is centred.
 const MAX: f32 = 1720.;
 const SCROLL: &str = "title-scroll";
-/// Height of the controls that stay above the chapters.
-const TOOLS: f32 = 54.;
+fn has_aside() -> bool {
+    room() - 2. * gutter(MAX) >= 960. * frame().text.max(1.)
+}
+
+/// The order used by range selection excludes volume headings and gaps. Build it
+/// together with the sticky headers, not on every frame or key press.
+#[derive(Default)]
+struct Listing {
+    rows: Rc<Vec<Row>>,
+    order: Vec<ChapterId>,
+    heads: Vec<usize>,
+}
+
+impl Listing {
+    fn arrange(&mut self, list: &[Chapter], look: &Look, selection: &mut Selection<ChapterId>) {
+        self.rows = Rc::new(chapters::arrange(list, look));
+        self.order.clear();
+        self.heads.clear();
+        for (i, row) in self.rows.iter().enumerate() {
+            match row {
+                Row::Chapter(n) => self.order.push(list[*n].id),
+                Row::Volume { .. } => self.heads.push(i),
+                Row::Gap(_) => {}
+            }
+        }
+        // The count, the anchor and the targets of every action must agree, even
+        // when a selected chapter is filtered away by the action itself.
+        let visible =
+            (!selection.is_empty()).then(|| self.order.iter().copied().collect::<HashSet<_>>());
+        selection.retain(|id| visible.as_ref().is_some_and(|ids| ids.contains(&id)));
+    }
+
+    fn shown<'a>(&'a self, list: &'a [Chapter]) -> impl Iterator<Item = &'a Chapter> {
+        self.rows.iter().filter_map(move |row| match row {
+            Row::Chapter(i) => Some(&list[*i]),
+            _ => None,
+        })
+    }
+
+    /// A volume action covers the releases counted in its heading, queued oldest first.
+    fn volume_ids(&self, list: &[Chapter], of: Option<f64>, oldest_first: bool) -> Vec<ChapterId> {
+        let mut ids: Vec<_> = self
+            .shown(list)
+            .filter(|c| c.volume == of)
+            .map(|c| c.id)
+            .collect();
+        if !oldest_first {
+            ids.reverse();
+        }
+        ids
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Job {
@@ -55,7 +105,7 @@ pub struct TitleScreen {
     refreshing: bool,
     look: Look,
     search: TextEdit,
-    rows: Rc<Vec<Row>>,
+    listing: Listing,
     groups: Vec<String>,
     version: u64,
     selection: Selection<ChapterId>,
@@ -90,7 +140,7 @@ impl TitleScreen {
             refreshing: false,
             look: Look::default(),
             search: TextEdit::new(""),
-            rows: Rc::default(),
+            listing: Listing::default(),
             groups: Vec::new(),
             version: 0,
             selection: Selection::default(),
@@ -130,7 +180,7 @@ impl TitleScreen {
             },
         );
     }
-    fn arrived(&mut self, ui: &mut Ui, found: TitlePage) {
+    fn arrived(&mut self, ui: &mut Ui, mut found: TitlePage) {
         let first = self.page.is_none();
         self.failed = None;
         if ui.page().key == self.ctx.page {
@@ -138,6 +188,9 @@ impl TitleScreen {
         }
         if self.noted.is_none() {
             self.notes = TextEdit::new(&found.details.manga.notes);
+        }
+        if let Some(text) = &mut found.details.manga.description {
+            *text = head::tidy(text);
         }
         self.groups = chapters::groups(&found.details.chapters);
         self.look.hidden.clone_from(&found.hidden_groups);
@@ -219,11 +272,9 @@ impl TitleScreen {
     fn arrange(&mut self) {
         let Some(page) = &self.page else { return };
         self.look.text.clone_from(&self.search.text);
-        let list = &page.details.chapters;
-        self.rows = Rc::new(chapters::arrange(list, &self.look));
+        self.listing
+            .arrange(&page.details.chapters, &self.look, &mut self.selection);
         self.version += 1;
-        let known: std::collections::HashSet<ChapterId> = list.iter().map(|c| c.id).collect();
-        self.selection.retain(|id| known.contains(&id));
     }
     fn chapters(&self) -> &[Chapter] {
         self.page.as_deref().map_or(&[], |p| &p.details.chapters)
@@ -231,22 +282,19 @@ impl TitleScreen {
     fn chapter(&self, id: ChapterId) -> Option<&Chapter> {
         self.chapters().iter().find(|c| c.id == id)
     }
-    /// Chapters as they are listed now.
-    fn listed(&self) -> Vec<ChapterId> {
-        let list = self.chapters();
-        self.rows
-            .iter()
-            .filter_map(|r| {
-                if let Row::Chapter(i) = r {
-                    Some(list[*i].id)
-                } else {
-                    None
-                }
-            })
-            .collect()
+    fn selected(&self) -> impl Iterator<Item = &Chapter> {
+        self.listing
+            .shown(self.chapters())
+            .filter(|c| self.selection.has(c.id))
     }
     fn chosen(&self) -> Vec<ChapterId> {
-        self.selection.list(self.listed())
+        self.selected().map(|c| c.id).collect()
+    }
+    fn chosen_saved(&self) -> Vec<ChapterId> {
+        self.selected()
+            .filter(|c| c.offline)
+            .map(|c| c.id)
+            .collect()
     }
 
     fn save_notes(&mut self, ui: &mut Ui) {
@@ -392,24 +440,20 @@ impl Screen for TitleScreen {
                 }));
         }
         let width = room() - 2. * g;
-        let split = width >= 960.;
+        let split = has_aside();
+        let choosing = (split || !self.details) && self.selection.is_active();
         let above = self.above.clone();
         let head = self
             .head(ui, width, g)
             .on_layout(move |_: &mut Ui, at| above.set(at[3]));
         let mut content = col().w_full().child(head);
         let side = if width >= 1400. { 340. } else { 300. };
-        let list = || self.list(ui, if split { width - side - 44. } else { width });
-        let below = row()
-            .w_full()
-            .px(g)
-            .gap(44.)
-            .items_start()
-            .pb(if self.selection.is_active() {
-                100.
-            } else {
-                48.
-            });
+        let list = || self.list(ui, if split { width - side - 44. } else { width }, !split);
+        let below = row().w_full().px(g).gap(44.).items_start().pb(if choosing {
+            list::bulk_height() + 52.
+        } else {
+            48.
+        });
         content = content.child(if split {
             below.child(list().grow(1.).shrink().min_w(0.)).child(
                 scrolling(
@@ -429,25 +473,20 @@ impl Screen for TitleScreen {
                     .grow(1.)
                     .shrink()
                     .min_w(0.)
-                    .child(self.tabs())
+                    .child(self.tabs(width))
                     .child(self.aside(ui, width)),
             )
         } else {
             below.child(list().grow(1.).shrink().min_w(0.))
         });
-        let mut page = el()
-            .w_full()
-            .h_full()
-            .child(
-                col()
-                    .w_full()
-                    .h_full()
-                    .child(scroller_at(SCROLL, &self.place, content)),
-            );
+        let mut page =
+            el().w_full().h_full().child(col().w_full().h_full().child(
+                scroller_at(SCROLL, &self.place, content).scroll_margin(list::scroll_margin()),
+            ));
         if self.refreshing {
             page = page.child(working(room(), 0.));
         }
-        if self.selection.is_active() {
+        if choosing {
             page = page.child(self.bulk());
         }
         page
@@ -482,11 +521,20 @@ impl Screen for TitleScreen {
         let find = matches!(e.key, Key::Command('f')) && !e.mods.shift;
         if find || (!tx.text_focused() && matches!(&e.key, Key::Text(s) if s == "/")) {
             self.details = false;
+            tx.scroll_into_view("chapter-search");
             tx.focus_when_shown("chapter-search", true);
+            tx.select_all_text("chapter-search");
             return true;
         }
         if tx.text_focused() {
             let here = tx.focused().is_some_and(|k| k.ends_with("chapter-search"));
+            if here
+                && matches!(e.key, Key::Down | Key::Enter)
+                && let Some(&first) = self.listing.order.first()
+            {
+                list::focus(tx, first);
+                return true;
+            }
             if e.key == Key::Escape {
                 if here && !self.search.text.is_empty() {
                     self.search = TextEdit::new("");
@@ -499,10 +547,11 @@ impl Screen for TitleScreen {
             return false;
         }
         match e.key {
-            Key::Escape if self.selection.is_active() => self.selection.clear(),
-            Key::Command('a') => self.selection.all(self.listed()),
             Key::Function(5) => self.refresh(ui, true),
             Key::Function(2) => edit::open(ui, vec![self.id]),
+            _ if self.details && !has_aside() => return false,
+            Key::Escape if self.selection.is_active() => self.selection.clear(),
+            Key::Command('a') => self.selection.all(self.listing.order.iter().copied()),
             _ => return self.list_keys(ui, e, tx),
         }
         true
@@ -537,13 +586,6 @@ impl Screen for TitleScreen {
 }
 
 impl TitleScreen {
-    /// Its row in the list, unless the filters hide it.
-    fn place_of(&self, id: ChapterId) -> Option<usize> {
-        let list = self.chapters();
-        self.rows
-            .iter()
-            .position(|r| matches!(r, Row::Chapter(i) if list[*i].id == id))
-    }
     /// Every other name of the title, without repeating it.
     fn other_names(&self) -> Vec<String> {
         let Some(page) = &self.page else {
@@ -556,5 +598,74 @@ impl TitleScreen {
             .map(|a| a.title.clone())
             .filter(|a| fold(a) != own)
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chapters::Show;
+
+    #[test]
+    fn volume_actions_exclude_other_groups_and_filtered_chapters() {
+        let chapters: Vec<_> = (1..=5)
+            .map(|n| Chapter {
+                id: ChapterId(n),
+                finished: n == 3,
+                scanlator: (n == 2).then(|| "Hidden".into()),
+                volume: Some(if n == 5 { 1. } else { 2. }),
+                ..Chapter::default()
+            })
+            .collect();
+        let mut listing = Listing::default();
+        for oldest_first in [false, true] {
+            let look = Look {
+                hidden: vec!["Hidden".into()],
+                show: Show::Unread,
+                oldest_first,
+                ..Look::default()
+            };
+            listing.arrange(&chapters, &look, &mut Selection::default());
+            assert_eq!(
+                listing.volume_ids(&chapters, Some(2.), oldest_first),
+                [ChapterId(4), ChapterId(1)]
+            );
+        }
+    }
+
+    #[test]
+    fn changing_filters_keeps_only_visible_selection_and_resets_a_hidden_anchor() {
+        let chapters: Vec<_> = (1..=4)
+            .map(|n| Chapter {
+                id: ChapterId(n),
+                finished: n == 4,
+                volume: Some(if n > 2 { 1. } else { 2. }),
+                ..Chapter::default()
+            })
+            .collect();
+        let mut listing = Listing::default();
+        let mut selection = Selection::default();
+        selection.toggle(ChapterId(1));
+        selection.toggle(ChapterId(4));
+        listing.arrange(
+            &chapters,
+            &Look {
+                show: Show::Unread,
+                oldest_first: true,
+                ..Look::default()
+            },
+            &mut selection,
+        );
+        assert_eq!(listing.order, [ChapterId(3), ChapterId(2), ChapterId(1)]);
+        assert_eq!(selection.len(), 1);
+        assert!(selection.has(ChapterId(1)));
+        selection.extend(&listing.order, 0, false);
+        selection.extend(&listing.order, 1, false);
+        assert_eq!(
+            selection.list(listing.order.iter().copied()),
+            [ChapterId(3), ChapterId(2)]
+        );
+        listing.arrange(&chapters, &Look::default(), &mut selection);
+        assert_eq!(selection.list(listing.order), [ChapterId(2), ChapterId(3)]);
     }
 }

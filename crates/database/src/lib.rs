@@ -19,6 +19,7 @@ pub use secrets::Secrets;
 
 use rusqlite::{OpenFlags, TransactionBehavior, functions::FunctionFlags};
 use std::{
+    ffi::OsStr,
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     time::Duration,
@@ -53,8 +54,29 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn destination(path: &Path) -> Result<(PathBuf, &OsStr)> {
+    let name = path
+        .file_name()
+        .or_kind(ErrorKind::Invalid, "database without a name")?;
+    let folder = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(folder)?;
+    Ok((folder.canonicalize()?, name))
+}
+
 pub(crate) fn connect(path: &Path) -> Result<Connection> {
-    let db = Connection::open_with_flags_and_vfs(path, OpenFlags::default(), VFS)?;
+    connect_with(path, OpenFlags::default())
+}
+
+// Only opening a profile may create it. A vanished file is not an empty profile.
+fn reopen(path: &Path) -> Result<Connection> {
+    connect_with(path, OpenFlags::default() - OpenFlags::SQLITE_OPEN_CREATE)
+}
+
+fn connect_with(path: &Path, flags: OpenFlags) -> Result<Connection> {
+    let db = Connection::open_with_flags_and_vfs(path, flags, VFS)?;
     db.busy_timeout(Duration::from_secs(8))?;
     db.set_prepared_statement_cache_capacity(192);
     db.pragma_update(None, "foreign_keys", true)?;
@@ -86,18 +108,16 @@ impl Database {
     /// Open the file, creating or upgrading it. An existing file is copied aside
     /// before its schema changes.
     pub fn open(path: &Path) -> Result<Self> {
-        let folder = path
-            .parent()
-            .or_kind(ErrorKind::Invalid, "database without a folder")?;
-        std::fs::create_dir_all(folder)?;
-        let path = folder.canonicalize()?.join(
-            path.file_name()
-                .or_kind(ErrorKind::Invalid, "database without a name")?,
-        );
+        let (folder, name) = destination(path)?;
+        let path = folder.join(name);
         let mut writer = connect(&path)?;
+        // Changing journal mode writes the file, even if we then refuse its schema.
+        let version = migrate::version(&writer)?;
         writer.pragma_update(None, "journal_mode", "WAL")?;
         writer.pragma_update(None, "journal_size_limit", 67_108_864)?;
-        migrate::upgrade(&mut writer, &path)?;
+        if version < LATEST {
+            migrate::upgrade(&mut writer, &path)?;
+        }
         Ok(Self(Arc::new(Inner {
             path,
             writer: Mutex::new(writer),
@@ -114,17 +134,13 @@ impl Database {
 
     /// Run a query. The closure sees one consistent state of the whole database.
     pub fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        let lease = self.lease()?;
+        let mut lease = self.lease()?;
         let _timer = Metric::DbRead.timer();
-        let db = lease.connection()?;
-        // Deferred: takes its snapshot with the first statement and never locks.
-        db.execute_batch("BEGIN")?;
-        let result = f(db);
-        let ended = db.execute_batch("COMMIT");
-        if ended.is_err() {
-            let _ = db.execute_batch("ROLLBACK");
-        }
-        result
+        // Deferred: takes its snapshot with the first statement.
+        let tx = lease.connection()?.transaction()?;
+        let value = f(&tx)?;
+        tx.commit()?;
+        Ok(value)
     }
 
     /// Change something. Everything the closure does is kept, or nothing if it fails.
@@ -151,7 +167,7 @@ impl Database {
             if readers.open < READERS {
                 readers.open += 1;
                 drop(readers);
-                let opened = connect(&self.0.path).and_then(|db| {
+                let opened = reopen(&self.0.path).and_then(|db| {
                     db.pragma_update(None, "query_only", true)?;
                     Ok(db)
                 });
@@ -189,9 +205,9 @@ struct Lease<'a> {
     connection: Option<Connection>,
 }
 impl Lease<'_> {
-    fn connection(&self) -> Result<&Connection> {
+    fn connection(&mut self) -> Result<&mut Connection> {
         self.connection
-            .as_ref()
+            .as_mut()
             .ok_or_else(|| Error::new(ErrorKind::Internal, "reader already returned"))
     }
 }

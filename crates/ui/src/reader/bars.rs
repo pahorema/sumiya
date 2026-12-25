@@ -56,26 +56,29 @@ impl Reader {
         }
         let reader = &ui.settings().reader;
         let (clock, battery) = (reader.show_clock, reader.show_battery);
+        if clock && now >= self.chrome.clock_due {
+            let time = Timestamp::now();
+            let minute = sumiya_i18n::time(time);
+            self.chrome.clock_due = now + (60 - time.0.rem_euclid(60)) as f64;
+            dirty |= minute != self.chrome.minute;
+            self.chrome.minute = minute;
+        }
+        if battery && now >= self.chrome.power_asked {
+            self.chrome.power_asked = now + 30.;
+            let power = ui.app.conditions().power;
+            let level = power
+                .battery
+                .map(|b| (b, power.charging || !power.on_battery));
+            dirty |= level != self.chrome.battery;
+            self.chrome.battery = level;
+        }
         if clock || battery {
-            tx.wake_after_key(CLOCK, Duration::from_secs(10));
-            let minute = if clock {
-                sumiya_i18n::time(Timestamp::now())
-            } else {
-                String::new()
+            let next = match (clock, battery) {
+                (true, true) => self.chrome.clock_due.min(self.chrome.power_asked),
+                (true, _) => self.chrome.clock_due,
+                _ => self.chrome.power_asked,
             };
-            if minute != self.chrome.minute {
-                self.chrome.minute = minute;
-                dirty = true;
-            }
-            if battery && (now - self.chrome.power_asked > 30. || self.chrome.power_asked == 0.) {
-                self.chrome.power_asked = now.max(0.001);
-                let power = sumiya_platform::power();
-                let level = power
-                    .battery
-                    .map(|b| (b, power.charging || !power.on_battery));
-                dirty |= level != self.chrome.battery;
-                self.chrome.battery = level;
-            }
+            tx.wake_after_key(CLOCK, Duration::from_secs_f64(next - now));
         }
         dirty
     }
@@ -550,13 +553,18 @@ impl Reader {
         let Some(book) = self.book() else {
             return bar.child(el().grow(1.).h_full().window_drag());
         };
-        let title = book.open.manga.title.clone();
-        let chapter = book.open.chapter.title.clone();
+        let title = &book.open.manga.title;
+        let chapter = &book.open.chapter.title;
+        let distinct = !chapter.trim().is_empty() && chapter != title;
         // The names open the list of chapters: that is what one looks for there.
         let mut names = row()
             .key("reader-names")
             .role("button")
-            .label(format!("{title}, {chapter}"))
+            .label(if distinct {
+                format!("{title}, {chapter}")
+            } else {
+                title.clone()
+            })
             .has_popup(rune::HasPopup::Dialog)
             .expanded(self.is_open(Panel::Chapters))
             .focusable(true)
@@ -579,20 +587,20 @@ impl Reader {
             .on_press(|ui: &mut Ui, tx: &mut Tx| {
                 act(ui, |r, ui| r.set_panel(ui, tx, Some(Panel::Chapters)))
             });
-        if !slim || !reader.show_chapter {
+        if !slim || !reader.show_chapter || !distinct {
             names = names.child(
                 label(title.clone(), body(13.5, 600.), c.ink)
                     .shrink()
                     .truncate(),
             );
         }
-        if reader.show_chapter && chapter != title {
+        if reader.show_chapter && distinct {
             if !slim {
                 names = names.child(el().size(1., 14.).fill(c.line_strong).a11y_hidden());
             }
             names = names.child(
                 label(
-                    chapter,
+                    chapter.clone(),
                     body(13.5, if slim { 600. } else { 480. }),
                     if slim { c.ink } else { c.ink2 },
                 )
@@ -1069,8 +1077,8 @@ impl Reader {
                 let page = page_of(e.x, e.w);
                 let mut changed = false;
                 act(ui, |r, _| {
-                    r.warm_thumbs(page);
                     if r.chrome.slider.is_none_or(|s| !s.1 && s.0 != page) {
+                        r.warm_thumbs(page);
                         r.chrome.slider = Some((page, false));
                         changed = true;
                     }
@@ -1102,8 +1110,8 @@ impl Reader {
     fn scrubbed(&mut self, ui: &mut Ui, tx: &mut Tx, page: u32, done: bool, cancelled: bool) {
         self.touch();
         if !done {
-            self.warm_thumbs(page);
             if self.chrome.slider != Some((page, true)) {
+                self.warm_thumbs(page);
                 self.movement.scrubbing(self.clock);
                 self.chrome.slider = Some((page, true));
             }
@@ -1121,8 +1129,7 @@ impl Reader {
         };
         let here = book.open.manga.source.is_local() || book.open.chapter.offline;
         if here {
-            let sizes = book.shapes.iter().map(|s| s.size).collect();
-            self.thumbs.fill(self.chapter, sizes, around, frame().scale);
+            self.thumbs.fill(self.chapter, around, frame().scale);
         }
     }
     /// The page under the pointer on the slider.

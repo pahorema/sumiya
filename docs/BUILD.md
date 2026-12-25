@@ -83,14 +83,16 @@ real notifications and opens a link.
 
 ## Screenshots without a window
 
-Development builds with `--features headless` draw a screen to a file and can play a script:
+Build with `--features headless` to draw a screen to a file and play a script, including with optimisations on.
+A normal build rejects these flags rather than opening a window. Do not distribute tooling builds.
 
 ```powershell
+cargo build --locked -p sumiya --features headless
 $env:MANGA_DATA = "C:\scratch"; $env:MANGA_SCREEN = "library"
 target\debug\sumiya.exe --size 1920x1080 --scale 1 --realtime --fps 15 --at 2.5 --snap library.png
 ```
 
-`MANGA_FAKE=usual` adds made-up sources that answer without a network. Neither exists in release builds.
+`MANGA_FAKE=usual` adds made-up sources that answer without a network. Neither exists in the distributed builds.
 
 ## Publishing a version
 
@@ -98,10 +100,10 @@ target\debug\sumiya.exe --size 1920x1080 --scale 1 --realtime --fps 15 --at 2.5 
 cargo xtask key                              # only once: the key stays in .secrets/
 cargo xtask components                       # reduced Java and the bridge, with a signed list
 cargo xtask dist --full --notes notes.txt    # archives, update, digests, manifest in dist/
-cargo xtask verify dist\Sumiya-0.3.2-win-x64.zip
+cargo xtask verify dist\Sumiya-0.3.3-win-x64.zip
 ```
 
-On Linux the same commands make `Sumiya-0.3.2-linux-x64.tar.gz` (or `linux-aarch64`; `dist --target x86_64-unknown-linux-gnu` builds the one for the other
+On Linux the same commands make `Sumiya-0.3.3-linux-x64.tar.gz` (or `linux-aarch64`; `dist --target x86_64-unknown-linux-gnu` builds the one for the other
 processor, given its compiler and libraries), with `SHA256SUMS-linux-x64.txt` and `manifest-linux-x64.json`, and
 the part of `dist/update` for that system. A program runs on the glibc it was built with and on newer ones, so releases are built on the oldest
 distribution they are for; the CI uses Ubuntu 22.04. `components` is only needed on Windows: the bridge is the same everywhere, and Java for Linux comes

@@ -11,7 +11,7 @@ use super::{
     online::{
         Barrier, Split,
         art::{Art, HasArt},
-        barrier, barrier_note, faces, start,
+        barrier, barrier_note, change_view, faces, language_choices, start,
     },
     sources::emblem,
 };
@@ -36,6 +36,23 @@ enum Tab {
     Repositories,
 }
 
+/// An offer belongs to the repository whose certificate the reader is inspecting.
+/// Only an installed extension can be addressed just by its package.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Open {
+    Installed(PackageName),
+    Offer(RepoId, PackageName),
+}
+impl Open {
+    fn offer<'a>(&self, offers: &'a [Available]) -> Option<&'a Available> {
+        let Self::Offer(repo, package) = self else {
+            return None;
+        };
+        offers
+            .iter()
+            .find(|a| a.repo == *repo && a.package == *package)
+    }
+}
 pub struct ExtensionsScreen {
     ctx: Ctx,
     tab: Tab,
@@ -56,7 +73,7 @@ pub struct ExtensionsScreen {
     version: u64,
     asked: u64,
     /// The extension whose details are open.
-    open: Option<PackageName>,
+    open: Option<Open>,
     stale: bool,
     busy: bool,
     /// Repositories being asked for news.
@@ -70,7 +87,14 @@ static PRESET: Mutex<Option<PackageName>> = Mutex::new(None);
 /// Go to an extension, wherever one is.
 pub fn show(ui: &mut Ui, package: PackageName) {
     if *ui.route() == Route::Extensions {
-        screen(ui, |s, _| s.open = Some(package));
+        screen(ui, |s, ui| {
+            s.tab = Tab::Installed;
+            if !s.search.text.is_empty() {
+                s.search = TextEdit::new("");
+                s.narrow(ui);
+            }
+            s.open = Some(Open::Installed(package));
+        });
         return;
     }
     *PRESET.lock().unwrap_or_else(PoisonError::into_inner) = Some(package);
@@ -98,7 +122,11 @@ impl ExtensionsScreen {
             shown: Vec::new(),
             version: 0,
             asked: 0,
-            open: PRESET.lock().unwrap_or_else(PoisonError::into_inner).take(),
+            open: PRESET
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+                .map(Open::Installed),
             stale: false,
             busy: false,
             refreshing: false,
@@ -166,6 +194,14 @@ impl ExtensionsScreen {
             .collect();
         // Those with news first.
         self.shown.sort_by_key(|i| !waits(&self.installed[*i]));
+        if let Some(Open::Installed(package)) = &self.open
+            && !self
+                .shown
+                .iter()
+                .any(|&i| self.installed[i].installed.package == *package)
+        {
+            self.open = None;
+        }
         self.version += 1;
         self.asked += 1;
         let (asked, page) = (self.asked, self.ctx.page);
@@ -177,11 +213,24 @@ impl ExtensionsScreen {
             only_updates: false,
         };
         let fresh = self.fresh_only;
+        let installed = (fresh && self.repos.len() > 1).then(|| {
+            self.installed
+                .iter()
+                .map(|e| e.installed.package.clone())
+                .collect::<std::collections::HashSet<_>>()
+        });
         let (app, extensions) = (ui.app.clone(), ui.app.extensions().clone());
         let work = async move {
             app.query(move |_| {
                 let mut list = extensions.available(&query)?;
-                list.retain(|a| !fresh || a.installed.is_none());
+                if fresh {
+                    list.retain(|a| {
+                        a.installed.is_none()
+                            && installed
+                                .as_ref()
+                                .is_none_or(|own| !own.contains(&a.package))
+                    });
+                }
                 Ok(list)
             })
             .await
@@ -194,19 +243,17 @@ impl ExtensionsScreen {
                 match result {
                     Ok(list) => {
                         s.offers = list;
+                        if let Some(open @ Open::Offer(..)) = &s.open
+                            && open.offer(&s.offers).is_none()
+                        {
+                            s.open = None;
+                        }
                         s.version += 1;
                     }
                     Err(e) => ui.report(&e),
                 }
             });
         });
-    }
-    fn save_view(&mut self, ui: &mut Ui) {
-        let (app, view) = (ui.app.clone(), self.view.clone());
-        ui.act(
-            async move { app.save_sources_view(view).await },
-            |_, (), _| {},
-        );
     }
     fn updates(&self) -> Vec<(RepoId, PackageName)> {
         self.installed
@@ -288,7 +335,11 @@ impl ExtensionsScreen {
                                 s.view.hide_adult = false;
                                 s.repo = None;
                                 s.fresh_only = false;
-                                s.save_view(ui);
+                                change_view(ui, |view| {
+                                    view.offered_languages.clear();
+                                    view.hide_adult = false;
+                                    true
+                                });
                                 s.narrow(ui);
                             });
                         })
@@ -363,14 +414,13 @@ impl ExtensionsScreen {
     fn row(
         &self,
         key: String,
-        package: &PackageName,
+        target: Open,
         icon_url: Option<&str>,
         name: &str,
         detail: String,
         dim: bool,
     ) -> El {
-        let open = self.open.as_ref() == Some(package);
-        let own = package.clone();
+        let open = self.open.as_ref() == Some(&target);
         let face = line(key)
             .role("button")
             .label(format!("{name}, {detail}"))
@@ -380,13 +430,8 @@ impl ExtensionsScreen {
             .child(emblem(&self.art, icon_url, name, 38.).opacity(if dim { 0.45 } else { 1. }))
             .child(words(name.to_owned(), detail).opacity(if dim { 0.6 } else { 1. }));
         faces::opened(face, open).on_press(move |ui: &mut Ui| {
-            let own = own.clone();
             screen(ui, |s, _| {
-                s.open = if s.open.as_ref() == Some(&own) {
-                    None
-                } else {
-                    Some(own)
-                }
+                s.open = (s.open.as_ref() != Some(&target)).then(|| target.clone());
             });
         })
     }
@@ -410,7 +455,7 @@ impl ExtensionsScreen {
         }
         let mut face = self.row(
             format!("extension-{}", i.package),
-            &i.package,
+            Open::Installed(i.package.clone()),
             e.icon.as_deref(),
             &i.name,
             detail.join(" · "),
@@ -426,7 +471,7 @@ impl ExtensionsScreen {
                     let (repo, package) = (i.repo, i.package.clone());
                     button(format!("update-{package}"), t("update"))
                         .disabled(barrier(ui).is_some())
-                        .on(move |ui, _| install(ui, repo, package.clone()))
+                        .on(move |ui, _| install(ui, repo, package.clone(), Install::Update))
                         .help(t_args(
                             "extension-update-to",
                             &[("version", &new.version_name)],
@@ -455,7 +500,7 @@ impl ExtensionsScreen {
         }
         let mut face = self.row(
             format!("offer-{}-{}", a.repo, a.package),
-            &a.package,
+            Open::Offer(a.repo, a.package.clone()),
             a.icon.as_deref(),
             &a.name,
             detail.join(" · "),
@@ -472,12 +517,30 @@ impl ExtensionsScreen {
         if let Some(now) = ui.app.installing(&a.package) {
             return progress(now, &a.package, width);
         }
+        if a.installed.is_none()
+            && self.repos.len() > 1
+            && self
+                .installed
+                .iter()
+                .any(|e| e.installed.package == a.package && e.installed.repo != a.repo)
+        {
+            return label(t("extensions-installed-one"), body(12.5, 500.), c.ink3)
+                .nowrap()
+                .help(t("error-extension-owner"));
+        }
         let (repo, package) = (a.repo, a.package.clone());
         let blocked = barrier(ui).is_some();
         match a.installed {
-            Some(_) if a.update => button(format!("update-{package}"), t("update"))
-                .disabled(blocked)
-                .on(move |ui, _| install(ui, repo, package.clone())),
+            Some(_)
+                if a.update
+                    && self.installed.iter().any(|e| {
+                        e.installed.repo == repo && e.installed.package == package && waits(e)
+                    }) =>
+            {
+                button(format!("update-{package}"), t("update"))
+                    .disabled(blocked)
+                    .on(move |ui, _| install(ui, repo, package.clone(), Install::Update))
+            }
             Some(_) => row()
                 .gap(6.)
                 .center_y()
@@ -496,7 +559,7 @@ impl ExtensionsScreen {
                 .help(t("extensions-unsupported")),
             None => button(format!("install-{package}"), t("install"))
                 .disabled(blocked)
-                .on(move |ui, _| install(ui, repo, package.clone())),
+                .on(move |ui, _| install(ui, repo, package.clone(), Install::New)),
         }
     }
 
@@ -554,16 +617,7 @@ impl ExtensionsScreen {
             [one] => language_name(one),
             many => t_args("languages-count", &[("count", &many.len().to_string())]),
         };
-        let choices = self
-            .languages
-            .iter()
-            .map(|(code, n)| Choice {
-                name: language_name(code),
-                on: wanted.contains(code),
-                count: Some(*n),
-                value: code.clone(),
-            })
-            .collect();
+        let choices = language_choices(self.languages.iter().cloned(), wanted);
         out.push(pick_many(
             ui,
             "offer-languages",
@@ -579,7 +633,11 @@ impl ExtensionsScreen {
                         Some(i) => drop(list.remove(i)),
                         None => list.push(code),
                     }
-                    s.save_view(ui);
+                    let languages = list.clone();
+                    change_view(ui, move |view| {
+                        view.offered_languages = languages;
+                        true
+                    });
                     s.narrow(ui);
                 });
             },
@@ -627,7 +685,11 @@ impl ExtensionsScreen {
             |ui, _| {
                 screen(ui, |s, ui| {
                     s.view.hide_adult ^= true;
-                    s.save_view(ui);
+                    let hide = s.view.hide_adult;
+                    change_view(ui, move |view| {
+                        view.hide_adult = hide;
+                        true
+                    });
                     s.narrow(ui);
                 });
             },
@@ -638,7 +700,7 @@ impl ExtensionsScreen {
 
 /// A newer version is there and the reader wants it.
 fn waits(e: &Extension) -> bool {
-    e.installed.update.is_some() && !e.installed.pinned && e.supported
+    e.installed.update.is_some() && !e.installed.pinned
 }
 fn languages(all: &[Available]) -> Vec<(String, usize)> {
     let mut count: BTreeMap<&str, usize> = BTreeMap::new();
@@ -725,11 +787,21 @@ fn progress(now: Installing, package: &PackageName, width: f32) -> El {
         ))
 }
 
+enum Install {
+    New,
+    /// Never reinstall an extension removed while the request was waiting.
+    Update,
+}
 /// Install an extension or bring it up to date, and say how it went.
-fn install(ui: &mut Ui, repo: RepoId, package: PackageName) {
+fn install(ui: &mut Ui, repo: RepoId, package: PackageName, how: Install) {
     let app = ui.app.clone();
     ui.act(
-        async move { app.install_extension(repo, &package).await },
+        async move {
+            match how {
+                Install::New => app.install_extension(repo, &package).await,
+                Install::Update => app.update_extension(repo, &package).await,
+            }
+        },
         |ui, done, _| {
             let source = done.sources.first().map(|s| s.id);
             let text = t_args("notice-extension-installed", &[("name", &done.name)]);
@@ -821,8 +893,8 @@ impl Screen for ExtensionsScreen {
             .min_h(0.)
             .child(self.list(ui, split.list, (g, split.right)));
         let mut content = row().w_full().grow(1.).shrink().min_h(0.).child(main);
-        if let Some(package) = &self.open
-            && let Some(view) = self.detail(ui, package, split.panel)
+        if let Some(target) = &self.open
+            && let Some(view) = self.detail(ui, target, split.panel)
         {
             content = content.child(split.place(view));
         }
@@ -884,9 +956,8 @@ mod tests {
     use sumiya_core::SourceId;
     use sumiya_extensions::CatalogSource;
 
-    #[test]
-    fn languages_are_counted_once_for_each_extension() {
-        let offer = |codes: &[&str]| Available {
+    fn offer(codes: &[&str]) -> Available {
+        Available {
             repo: RepoId(1),
             package: PackageName("p".into()),
             name: "P".into(),
@@ -907,7 +978,25 @@ mod tests {
                 .collect(),
             installed: None,
             update: false,
+        }
+    }
+
+    #[test]
+    fn same_package_does_not_redirect_details_to_another_repository() {
+        let first = offer(&["en"]);
+        let second = Available {
+            repo: RepoId(2),
+            name: "Other".into(),
+            ..first.clone()
         };
+        let selected = Open::Offer(second.repo, second.package.clone());
+        let list = [first, second];
+        assert_eq!(selected.offer(&list).unwrap().name, "Other");
+        assert!(selected.offer(&list[..1]).is_none());
+    }
+
+    #[test]
+    fn languages_are_counted_once_for_each_extension() {
         let all = [offer(&["en", "en", "it"]), offer(&["it"]), offer(&["ja"])];
         assert_eq!(
             languages(&all),

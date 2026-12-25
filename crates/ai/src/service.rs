@@ -3,7 +3,6 @@ use crate::{
     clean::{Filler, Ground, Patch, ground, painted},
     dictionary::{Dictionary, Kanji, Lookup, Ruby, Word},
     fonts::Fonts,
-    geometry::Rect,
     language::Language,
     panels::{Layout, Panels},
     raster::Rgb,
@@ -570,22 +569,18 @@ impl Ai {
 impl PageText {
     /// The region at a point of the page and the character of its text there.
     pub fn character_at(&self, x: f32, y: f32) -> Option<(usize, usize)> {
-        let at = self
+        let (_, along, at, region, line) = self
             .regions
             .iter()
-            .position(|r| r.area.grown(2.).contains(x, y))?;
-        let region = &self.regions[at];
-        let far = |a: &Rect| (x - x.clamp(a.x, a.right())).hypot(y - y.clamp(a.y, a.bottom()));
-        let line = region
-            .lines
-            .iter()
-            .min_by(|a, b| far(&a.area).total_cmp(&far(&b.area)))?;
-        let a = &line.area;
-        let along = if region.vertical {
-            (y - a.y) / a.h.max(1.)
-        } else {
-            (x - a.x) / a.w.max(1.)
-        };
+            .enumerate()
+            .filter(|(_, r)| r.area.grown(2.).contains(x, y))
+            .flat_map(|(at, region)| {
+                region.lines.iter().map(move |line| {
+                    let (distance, along) = line.position(x, y, region.vertical);
+                    (distance, along, at, region, line)
+                })
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))?;
         let near = |i: &usize| (line.marks[*i] - along).abs();
         let letter = (0..line.marks.len()).min_by(|i, j| near(i).total_cmp(&near(j)))?;
         // A corrected text may be shorter than what was read.
@@ -606,7 +601,7 @@ pub fn located(root: &Path) -> Locate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{clean::tests::region, read::TextLine};
+    use crate::{clean::tests::region, geometry::Rect, read::TextLine};
     use std::collections::HashSet;
 
     #[test]
@@ -638,6 +633,30 @@ mod tests {
             assert!(!part.proof().is_empty() && part.size >= part.download());
         }
     }
+    #[test]
+    fn a_letter_on_the_second_slanted_line() {
+        let slanted = |y| {
+            let place = crate::geometry::Leaning {
+                center: (100., y),
+                half: (50., 5.),
+                along: (0.8, 0.6),
+            };
+            let mut r = region(place.bounds());
+            r.lines[0].corners = Some(place.corners());
+            r.lines[0].marks = vec![0.125, 0.375, 0.625, 0.875];
+            r
+        };
+        let page = PageText {
+            regions: vec![slanted(100.), slanted(120.)],
+            language: None,
+            width: 200,
+            height: 200,
+        };
+        // Both boxes contain this point, but only the second line does.
+        assert_eq!(page.character_at(90., 112.5), Some((1, 1)));
+        assert_eq!(page.character_at(110., 107.5), Some((0, 2)));
+    }
+
     #[test]
     fn a_letter_under_the_pointer() {
         let line = |x: f32, text: &str, start| TextLine {

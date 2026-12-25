@@ -20,7 +20,8 @@ pub struct NetworkWatch {
     _watch: os::network::Watch,
 }
 impl NetworkWatch {
-    /// `changed` runs on a thread of its own, possibly several times for one change.
+    /// Reports the current connection after registration, then any changes.
+    /// The first call may happen before this returns; subsequent calls run off-thread.
     pub fn new(changed: impl Fn(Connection) + Send + 'static) -> Result<Self> {
         os::network::Watch::new(changed).map(|watch| Self { _watch: watch })
     }
@@ -34,6 +35,13 @@ mod tests {
         let started = std::time::Instant::now();
         let now = connection();
         println!("{now:?} in {:?}", started.elapsed());
-        drop(NetworkWatch::new(|_| ()).unwrap());
+        let (send, receive) = std::sync::mpsc::channel();
+        let _watch = NetworkWatch::new(move |connection| {
+            let _ = send.send(connection);
+        })
+        .unwrap();
+        receive
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
     }
 }

@@ -8,13 +8,12 @@ use std::collections::HashMap;
 use sumiya_core::{
     Chapter, ChapterId, CollectionId, ContentKind, Event, Manga, MangaDetails, MangaId,
     MangaSummary, PackageName, Publication, ReadingState, Result, SourceChapter, SourceDetails,
-    SourceId, SourceInfo, SourceManga, Timestamp, ensure, text,
+    SourceId, SourceInfo, SourceManga, Timestamp, URL_BYTES, ensure, text,
 };
 use sumiya_database::{Connection, OptionalExtension, Transaction, params};
 
 /// A source that lists more chapters than this is broken.
 const CHAPTERS: usize = 20_000;
-const URL_BYTES: usize = 8192;
 
 /// What a refresh brought.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -230,7 +229,7 @@ impl Library {
             let mut ids = Vec::with_capacity(items.len());
             for item in items {
                 ensure!(
-                    !item.url.is_empty() && item.url.len() <= URL_BYTES,
+                    item.has_usable_url(),
                     Invalid,
                     "a listed title has no usable address"
                 );
@@ -533,11 +532,6 @@ fn merge_chapters(
     list: &[SourceChapter],
     change: &mut DetailsChange,
 ) -> Result<()> {
-    let old = row::load_chapters(tx, manga.id)?;
-    if list.is_empty() {
-        // An empty answer is far more often a broken site than a title without chapters.
-        return Ok(());
-    }
     let mut seen = std::collections::HashSet::new();
     let incoming: Vec<Incoming<'_>> = list
         .iter()
@@ -545,6 +539,11 @@ fn merge_chapters(
         .take(CHAPTERS)
         .map(Incoming::new)
         .collect();
+    if incoming.is_empty() {
+        // An empty or unusable answer is far more often a broken site than a title without chapters.
+        return Ok(());
+    }
+    let old = row::load_chapters(tx, manga.id)?;
     let by_url: HashMap<&str, &Chapter> = old.iter().map(|c| (c.url.as_str(), c)).collect();
 
     // Addresses change when a site is redone. A chapter that vanished and one that
@@ -574,6 +573,9 @@ fn merge_chapters(
     let now = Timestamp::now();
     let mut order: Vec<(ChapterId, Option<f64>)> = Vec::with_capacity(incoming.len());
     let mut matched = std::collections::HashSet::new();
+    // Insert triggers can advance the latest arrival but a correction or removal
+    // can move it back. Include every retained chapter as we merge the list.
+    let mut latest = None;
     for c in &incoming {
         let uploaded = c.source.uploaded_at();
         let existing = by_url
@@ -582,6 +584,7 @@ fn merge_chapters(
             .or_else(|| renamed(c));
         let id = if let Some(was) = existing {
             matched.insert(was.id);
+            latest = latest.max(was.fetched.or(uploaded).or(was.uploaded));
             let same = was.url == c.source.url
                 && was.title == c.title
                 && was.number == c.number
@@ -610,7 +613,8 @@ fn merge_chapters(
         } else {
             change.changed = true;
             // The first time a title is opened its chapters did not just arrive.
-            let fetched = (known || uploaded.is_none()).then_some(now.0);
+            let fetched = (known || uploaded.is_none()).then_some(now);
+            latest = latest.max(fetched.or(uploaded));
             let id = ChapterId(
                 tx.prepare_cached(
                     "INSERT INTO chapter(manga,url,title,number,volume,scanlator,uploaded,fetched,memo,position)
@@ -625,7 +629,7 @@ fn merge_chapters(
                         c.volume,
                         c.scanlator,
                         uploaded.map(|t| t.0),
-                        fetched,
+                        fetched.map(Timestamp::get),
                         c.source.memo
                     ],
                     |r| r.get(0),
@@ -659,12 +663,18 @@ fn merge_chapters(
             change.changed = true;
             continue;
         }
+        latest = latest.max(c.fetched.or(c.uploaded));
         // Back to its place among the others: before the first older one.
         let place = c
             .number
             .and_then(|n| order.iter().position(|(_, o)| o.is_some_and(|o| o < n)));
         order.insert(place.unwrap_or(order.len()), (c.id, c.number));
     }
+    change.changed |= row::execute(
+        tx,
+        "UPDATE manga_stat SET latest=?1 WHERE manga=?2 AND latest IS NOT ?1",
+        &[&latest.map(Timestamp::get), &manga.id.0],
+    )? > 0;
     let places: HashMap<ChapterId, i64> = old.iter().map(|c| (c.id, c.position)).collect();
     for (position, (id, _)) in order.iter().enumerate() {
         let position = position as i64;
@@ -756,6 +766,50 @@ mod tests {
             [3., 2., 1.]
         );
         assert_eq!(page.manga.cover_revision, 1);
+    }
+
+    #[test]
+    fn latest_arrival_follows_corrected_and_withdrawn_chapters() {
+        let t = Fixture::new();
+        let id = t
+            .lib
+            .upsert_listing(&info(7, "en"), &[item("/t", "T")])
+            .unwrap()[0];
+        let mut details = SourceDetails {
+            manga: item("/t", "T"),
+            chapters: vec![chapter("/2", "Ch. 2", 2.), chapter("/1", "Ch. 1", 1.)],
+        };
+        details.chapters[0].uploaded = 300_000;
+        details.chapters[1].uploaded = 200_000;
+        let refresh = |details: &SourceDetails| {
+            t.lib.upsert_details(id, details).unwrap();
+            t.lib.summary(id).unwrap().unwrap().counts.latest
+        };
+        assert_eq!(refresh(&details), Some(Timestamp(300)));
+        details.chapters[0].uploaded = 100_000;
+        details.chapters[1].uploaded = 0; // Unknown now: keep the previously supplied date.
+        assert_eq!(refresh(&details), Some(Timestamp(200)));
+        details.chapters.pop();
+        assert_eq!(refresh(&details), Some(Timestamp(100)));
+        details.chapters.push(chapter("/3", "Ch. 3", 3.));
+        let received = refresh(&details);
+        assert_eq!(received, t.lib.chapters(id).unwrap()[1].fetched);
+        details.chapters[1].uploaded = 5_000;
+        assert_eq!(refresh(&details), received);
+    }
+
+    #[test]
+    fn a_response_without_usable_chapters_does_not_remove_them() {
+        let t = Fixture::new();
+        let id = t.title(&["2", "1"]);
+        let before = t.lib.chapters(id).unwrap();
+        let details = SourceDetails {
+            manga: item("/t", "T"),
+            chapters: vec![chapter("", "Ch. 3", 3.)],
+        };
+        let change = t.lib.upsert_details(id, &details).unwrap();
+        assert_eq!(change.removed, 0);
+        assert_eq!(t.lib.chapters(id).unwrap(), before);
     }
 
     #[test]

@@ -42,6 +42,9 @@ pub struct NewChapters {
 #[derive(Clone, Debug, Default)]
 pub struct UpdateReport {
     pub checked: u32,
+    /// Successful lookups, including titles without new chapters. A cancelled
+    /// update must not clear problems for titles it never reached.
+    pub checked_titles: Vec<MangaId>,
     pub new: Vec<NewChapters>,
     pub failed: Vec<(DueTitle, Error)>,
     /// Titles whose source is not installed, turned off, or stopped answering.
@@ -216,7 +219,7 @@ impl Library {
                     match self.update_title(gateway.as_ref(), &due, ctl).await {
                         Ok(chapters) => {
                             failures = 0;
-                            part.checked += 1;
+                            part.checked_titles.push(due.manga);
                             if !chapters.is_empty() {
                                 found.fetch_add(chapters.len() as u32, Ordering::Relaxed);
                                 part.new.push(NewChapters { manga: due.manga, title: due.title, chapters });
@@ -253,13 +256,14 @@ impl Library {
         }))
         .buffer_unordered(pace.sources.max(1));
         while let Some(part) = parts.next().await {
-            report.checked += part.checked;
+            report.checked_titles.extend(part.checked_titles);
             report.new.extend(part.new);
             report.failed.extend(part.failed);
             report.skipped.extend(part.skipped);
             report.cancelled |= part.cancelled;
         }
         drop(parts);
+        report.checked = report.checked_titles.len() as u32;
         report.new.sort_by(|a, b| a.title.cmp(&b.title));
         if report.found() > 0 {
             self.emit(Event::Library);
@@ -310,7 +314,7 @@ mod tests {
         running: Mutex<HashMap<i64, u32>>,
         peak: AtomicU32,
         asked: Mutex<Vec<String>>,
-        stop: Option<CancellationToken>,
+        stop: Option<(CancellationToken, usize)>,
     }
     #[async_trait::async_trait]
     impl SourceGateway for Site {
@@ -334,10 +338,14 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
             *self.running.lock().unwrap().get_mut(&source.0).unwrap() -= 1;
-            self.asked.lock().unwrap().push(manga.url.clone());
-            if let Some(stop) = &self.stop {
+            let mut asked = self.asked.lock().unwrap();
+            asked.push(manga.url.clone());
+            if let Some((stop, after)) = &self.stop
+                && asked.len() == *after
+            {
                 stop.cancel();
             }
+            drop(asked);
             if manga.url.contains("bad") {
                 return Err(Error::new(ErrorKind::Network, "no answer"));
             }
@@ -529,13 +537,18 @@ mod tests {
         for n in 0..5 {
             t.title_of(7, &format!("/a{n}"), &format!("A{n}"), &["1"]);
         }
-        let ctl = Ctl::new(Priority::Background);
-        let site = Arc::new(Site {
-            stop: Some(ctl.cancel.clone()),
-            ..Site::default()
-        });
-        let report = run(&t, site.clone(), UpdateScope::Library, &ctl);
-        assert!(report.cancelled);
-        assert_eq!(site.asked.lock().unwrap().len(), 1);
+        for after in [1, 2] {
+            let ctl = Ctl::new(Priority::Background);
+            let site = Arc::new(Site {
+                stop: Some((ctl.cancel.clone(), after)),
+                ..Site::default()
+            });
+            let report = run(&t, site.clone(), UpdateScope::Library, &ctl);
+            assert!(report.cancelled);
+            assert_eq!(site.asked.lock().unwrap().len(), after);
+            assert_eq!(report.checked as usize, after - 1);
+            let found: Vec<_> = report.new.iter().map(|title| title.manga).collect();
+            assert_eq!(report.checked_titles, found);
+        }
     }
 }

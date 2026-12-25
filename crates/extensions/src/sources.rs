@@ -167,6 +167,7 @@ impl Extensions {
         allow: bool,
         ctl: &Ctl,
     ) -> Result<()> {
+        let _open = self.exclusive(package, ctl).await?;
         let name = package.clone();
         self.disk(ctl, move |this| {
             let key = note("this-computer", &name);
@@ -178,6 +179,7 @@ impl Extensions {
         })
         .await?;
         self.0.pool.retire(package).await;
+        self.forget_answers(None);
         self.changed();
         Ok(())
     }
@@ -293,11 +295,11 @@ impl Extensions {
         self.0.pool.retire(&at.package).await;
         self.forget_answers(None);
         lock(&self.0.compared).remove(&at.hash);
-        self.compare_later(&at);
+        self.compare_later(source, &at);
     }
     /// An extension can offer other sources than when it was installed: some have one for
     /// each server the reader sets up. Looked at once for each version and start.
-    pub(crate) fn compare_later(&self, at: &Artifact) {
+    pub(crate) fn compare_later(&self, source: SourceId, at: &Artifact) {
         if !lock(&self.0.compared).insert(at.hash) {
             return;
         }
@@ -305,6 +307,14 @@ impl Extensions {
         self.0.exec.spawn(async move {
             let ctl = Ctl::new(Priority::Adjacent);
             let result = async {
+                // Never restart a retired worker from a delayed comparison after an
+                // update, removal or change of permissions.
+                let door = this.door(&at.package);
+                let _open = door.read().await;
+                let current = this.disk(&ctl, move |this| this.artifact(source)).await?;
+                if current != at {
+                    return Ok(());
+                }
                 let sources = this.0.pool.open(&at, &ctl).await?;
                 let changed = this
                     .disk(&ctl, move |this| this.adopt(&at, &sources))

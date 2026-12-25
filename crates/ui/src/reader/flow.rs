@@ -121,18 +121,17 @@ impl Flow {
         self.arrange();
         true
     }
-    /// The size of a page became known. Returns whether anything moved.
-    pub fn learn(&mut self, page: PageId, size: Size) -> bool {
-        let Some(i) = self.sections.iter().position(|s| s.chapter == page.chapter) else {
-            return false;
-        };
-        match self.sections[i].sizes.get_mut(page.index as usize) {
-            Some(known) if *known != Some(size) => {
-                *known = Some(size);
-                self.strip.set_size(self.starts[i] + page.index, size)
-            }
-            _ => false,
-        }
+    /// Apply a batch of new sizes, ignoring chapters that have since left the strip.
+    pub fn learn(&mut self, sizes: &[(PageId, Size)]) -> bool {
+        self.strip
+            .set_sizes(sizes.iter().filter_map(|&(page, size)| {
+                let i = self
+                    .sections
+                    .iter()
+                    .position(|s| s.chapter == page.chapter)?;
+                *self.sections[i].sizes.get_mut(page.index as usize)? = Some(size);
+                Some((self.starts[i] + page.index, size))
+            }))
     }
 
     fn cell(&self, part: Part) -> Option<u32> {
@@ -202,7 +201,7 @@ impl Flow {
         ))
     }
     /// What shows at least one pixel between two heights.
-    pub fn seen(&self, from: f64, to: f64) -> Vec<Seen> {
+    pub fn seen(&self, from: f64, to: f64) -> impl ExactSizeIterator<Item = Seen> + '_ {
         self.strip
             .visible(from, (to - from) as f32)
             .map(|cell| Seen {
@@ -210,7 +209,6 @@ impl Flow {
                 top: self.strip.top(cell),
                 height: f64::from(self.strip.height(cell)),
             })
-            .collect()
     }
 }
 
@@ -259,7 +257,7 @@ mod tests {
         );
         assert_eq!(flow.offset_of(mark), Some(2000. + 100. + 2500.));
         assert_eq!(flow.span(ChapterId(2)), Some((2100., 6100.)));
-        let seen: Vec<_> = flow.seen(6050., 6300.).iter().map(|s| s.part).collect();
+        let seen: Vec<_> = flow.seen(6050., 6300.).map(|s| s.part).collect();
         assert_eq!(
             seen,
             [
@@ -285,8 +283,8 @@ mod tests {
         let mark = flow
             .mark_at(flow.top_of(page(1, 2)).unwrap() + 600.)
             .unwrap();
-        assert!(flow.learn(page(1, 0), (800, 12_000)));
-        assert!(!flow.learn(page(1, 0), (800, 12_000)) && !flow.learn(page(9, 0), (1, 1)));
+        assert!(flow.learn(&[(page(1, 0), (800, 12_000))]));
+        assert!(!flow.learn(&[(page(1, 0), (800, 12_000)), (page(9, 0), (1, 1))]));
         let top = flow.top_of(page(1, 2)).unwrap();
         assert_eq!(flow.offset_of(mark), Some(top + 600.));
         assert!(top > 12_000.);
@@ -294,7 +292,7 @@ mod tests {
     #[test]
     fn nothing_and_empty_chapters() {
         let flow = Flow::new(Vec::new(), M);
-        assert!(flow.mark_at(5.).is_none() && flow.seen(0., 100.).is_empty());
+        assert!(flow.mark_at(5.).is_none() && flow.seen(0., 100.).next().is_none());
         let flow = Flow::new(vec![section(1, &[])], Measures { end: 50., ..M });
         assert_eq!(flow.page_at(10.), None);
         assert_eq!(flow.top_of(page(1, 0)), None);
@@ -321,13 +319,13 @@ mod tests {
                 prop_assert!((into(&flow) - before).abs() < 0.51);
             }
             for (chapter, index, w, h) in learned {
-                flow.learn(page(chapter, index), (w, h));
+                flow.learn(&[(page(chapter, index), (w, h))]);
                 let y = flow.offset_of(mark).unwrap();
-                let seen = flow.seen(y - 0.5, y + 0.5);
-                prop_assert!(seen.is_empty() || seen.iter().any(|s| s.part == mark.part) || mark.fraction == 1. || mark.fraction == 0.);
+                let mut seen = flow.seen(y - 0.5, y + 0.5);
+                prop_assert!(seen.len() == 0 || seen.any(|s| s.part == mark.part) || mark.fraction == 1. || mark.fraction == 0.);
             }
             // Parts follow one another on whole pixels.
-            let seen = flow.seen(0., flow.height());
+            let seen: Vec<_> = flow.seen(0., flow.height()).collect();
             for pair in seen.windows(2) {
                 prop_assert_eq!(pair[1].top, pair[0].top + pair[0].height + f64::from(gap));
                 prop_assert_eq!(pair[1].top.fract(), 0.);

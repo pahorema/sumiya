@@ -1379,6 +1379,7 @@ downloads-cancel = Remove from queue
 downloads-progress = { $done } of { $total } pages
 downloads-speed = { $speed }, { $time } left
 downloads-retry-at = Next attempt { $date }
+downloads-retry-in = Next attempt in { $time }
 downloads-attempts = { $count ->
     [one] 1 attempt
    *[other] { NUMBER($count) } attempts
@@ -2577,6 +2578,8 @@ backup-exported = { $count ->
 sync-password-hint = It stays on this computer, protected by Windows
 sync-password-hint-linux = It stays on this computer, protected by the keyring of the desktop
 sync-words = Secret phrase
+sync-forget-words = Forget saved passphrase?
+sync-forget-words-body = This location is not encrypted. If you sync here, changes will be sent without encryption. To return to an encrypted location, enter its passphrase again.
 sync-words-hint = Optional: encrypts everything that leaves this computer. Every computer needs the same one.
 sync-save = Save and synchronise
 sync-stop = Disconnect
@@ -2681,6 +2684,7 @@ diagnostics-memory = Memory
 diagnostics-graphics = Graphics card
 diagnostics-graphics-memory = Graphics memory
 diagnostics-free = { $free } free of { $total }
+diagnostics-shared = { $free } available of { $total } shared
 diagnostics-screen = Screen
 diagnostics-screen-value = { $width } × { $height }, { $rate } Hz, scale { $scale }
 diagnostics-hdr = HDR

@@ -192,21 +192,32 @@ impl Stage {
         self.look();
         self.publish();
     }
-    /// The size of a page became known: what is read does not move.
-    pub fn learn(&mut self, page: PageId, size: (u32, u32)) -> bool {
+    /// Anchor once, before the batch changes even the guessed heights of other pages.
+    pub fn learn(&mut self, sizes: &[(PageId, (u32, u32))]) -> bool {
         let line = self.line();
         let Some(flow) = &mut self.flow else {
             return false;
         };
         let mark = flow.mark_at(line);
-        let top = flow.top_of(page);
-        if !flow.learn(page, size) {
+        let top = mark.and_then(|m| match m.part {
+            Part::Page(page) if sizes.iter().any(|s| s.0 == page) => flow.top_of(page),
+            _ => None,
+        });
+        if !flow.learn(sizes) {
             return false;
         }
         let place = match (mark, top) {
             // The page under the eye was a guess: what counts is how far down it one is,
             // unless a place on it was asked for.
-            (Some(m), Some(top)) if m.part == Part::Page(page) => match self.hold {
+            (
+                Some(
+                    m @ Mark {
+                        part: Part::Page(page),
+                        ..
+                    },
+                ),
+                Some(top),
+            ) => match self.hold {
                 Some(hold) if hold.part == m.part => flow.offset_of(hold),
                 _ => flow.top_of(page).map(|now| now + line - top),
             },
@@ -235,34 +246,35 @@ impl Stage {
         };
         // Pages that have gone out of sight cost nothing where they are. Only one that is
         // about to come in, and is not there yet, is worth drawing everything again.
-        let near = around(OVER / 2.);
-        if !near.is_empty() && near.iter().all(|s| self.seen.contains(s)) {
-            return false;
-        }
-        let seen = around(OVER);
-        if seen == self.seen {
-            return false;
-        }
-        self.origin = seen.first().map_or(0., |s| s.top);
         let width = flow.measures().width;
-        self.sheet = Spread {
-            size: [width, flow.height()],
-            pages: seen
-                .iter()
-                .filter_map(|s| match s.part {
-                    Part::Page(page) => Some(Placed {
-                        page,
-                        x: 0.,
-                        y: s.top,
-                        w: width,
-                        h: s.height,
-                        columns: None,
-                    }),
-                    _ => None,
-                })
-                .collect(),
-        };
-        self.seen = seen;
+        let size = [width, flow.height()];
+        if self.sheet.size == size {
+            let mut near = around(OVER / 2.);
+            if near.len() != 0 && near.all(|s| self.seen.contains(&s)) {
+                return false;
+            }
+            if around(OVER).eq(self.seen.iter().copied()) {
+                return false;
+            }
+        }
+        self.seen.clear();
+        self.seen.extend(around(OVER));
+        self.origin = self.seen.first().map_or(0., |s| s.top);
+        self.sheet.size = size;
+        self.sheet.pages.clear();
+        self.sheet
+            .pages
+            .extend(self.seen.iter().filter_map(|s| match s.part {
+                Part::Page(page) => Some(Placed {
+                    page,
+                    x: 0.,
+                    y: s.top,
+                    w: width,
+                    h: s.height,
+                    columns: None,
+                }),
+                _ => None,
+            }));
         true
     }
 
@@ -459,7 +471,7 @@ mod tests {
         // Its top is in sight: that is what stays.
         s.camera.jump([0., top - 100.]);
         let before = s.camera.at()[1];
-        assert!(s.learn(page, (800, 12_000)));
+        assert!(s.learn(&[(page, (800, 12_000))]));
         assert!((s.camera.at()[1] - before).abs() < 1e-6);
         // Resumed half way down: half way down it is, once the page is known.
         strip(&mut s, &[Some((800, 1200)), None, None], None);
@@ -470,7 +482,10 @@ mod tests {
         let y = s.flow.as_ref().unwrap().offset_of(mark).unwrap();
         s.camera.jump([0., y - s.camera.view()[1] * LINE]);
         s.hold = Some(mark);
-        s.learn(page, (800, 12_000));
+        s.learn(&[
+            (PageId::new(ChapterId(1), 0), (800, 7200)),
+            (page, (800, 12_000)),
+        ]);
         let now = s.flow.as_ref().unwrap().page_at(s.line()).unwrap();
         assert!(now.0 == page && (now.1 - 0.5).abs() < 0.001, "{now:?}");
     }
@@ -493,7 +508,7 @@ mod tests {
             p.y + s.camera.corner()[1]
         };
         let before = place(&s);
-        assert!(s.learn(PageId::new(ChapterId(1), 2), (800, 15_000)));
+        assert!(s.learn(&[(PageId::new(ChapterId(1), 2), (800, 15_000))]));
         s.look();
         assert_eq!(place(&s), before);
         assert!(!s.look());

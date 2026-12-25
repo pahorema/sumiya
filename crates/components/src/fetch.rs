@@ -91,7 +91,9 @@ impl Fetcher {
         let (ready, target) = (done.clone(), folder.to_owned());
         let present = exec
             .disk(ctl, move || {
-                std::fs::create_dir_all(target)?;
+                if !crate::unpack::directory(&target)? {
+                    std::fs::create_dir_all(target)?;
+                }
                 Ok(ready.is_file())
             })
             .await?;
@@ -152,13 +154,29 @@ impl Fetcher {
         size: u64,
         progress: &impl Fn(u64),
     ) -> Result<()> {
-        let mut have = tokio::fs::metadata(part).await.map_or(0, |m| m.len());
+        let mut have = match tokio::fs::symlink_metadata(part).await {
+            Ok(meta) => {
+                ensure!(
+                    meta.is_file(),
+                    Integrity,
+                    "{} is not a file",
+                    part.display()
+                );
+                meta.len()
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(e) => return Err(e.into()),
+        };
         if have > size {
             tokio::fs::remove_file(part).await?;
             have = 0;
         }
         progress(have);
         if have == size {
+            // An empty release file still needs a file to verify and publish.
+            if size == 0 {
+                tokio::fs::write(part, []).await?;
+            }
             return Ok(());
         }
         let mut request = self.client.get(url.clone());
@@ -206,6 +224,12 @@ impl Fetcher {
     async fn verify(&self, exec: &Exec, path: &Path, sha256: ContentHash, ctl: &Ctl) -> Result<()> {
         let (path, inner) = (path.to_owned(), ctl.clone());
         exec.disk(ctl, move || {
+            ensure!(
+                std::fs::symlink_metadata(&path)?.is_file(),
+                Integrity,
+                "{} is not a file",
+                path.display()
+            );
             let (found, _) = crate::unpack::digest_file(&path, &inner)?;
             ensure!(
                 found == sha256,

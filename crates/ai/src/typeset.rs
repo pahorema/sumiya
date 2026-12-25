@@ -1,7 +1,7 @@
 //! Writing a translation where the text was.
 use crate::{
     clean::{Ground, thickness},
-    fonts::Font,
+    fonts::{Font, attached},
     geometry::Rect,
     language::Language,
     raster::Rgb,
@@ -65,17 +65,19 @@ impl Room {
     fn bottom(&self) -> f32 {
         self.top + self.rows.len() as f32
     }
-    /// Half the width around `middle` free over the whole height of a line.
-    fn half(&self, middle: f32, from: f32, to: f32) -> f32 {
+    /// The span free over the whole height of a line. The original text need
+    /// not have been centred in the balloon.
+    fn span(&self, from: f32, to: f32) -> (f32, f32) {
         if from < self.top || to > self.bottom() {
-            return 0.;
+            return (0., 0.);
         }
         let first = (from - self.top) as usize;
         let last = ((to - self.top).ceil() as usize).min(self.rows.len());
         self.rows[first.min(last)..last]
             .iter()
-            .map(|(l, r)| (middle - l).min(r - middle))
-            .fold(f32::MAX, f32::min)
+            .copied()
+            .reduce(|(l, r), (a, b)| (l.max(a), r.min(b)))
+            .unwrap_or_default()
     }
     fn center(&self) -> (f32, f32) {
         let mut sum = (0., 0., 0.);
@@ -229,92 +231,148 @@ impl Room {
     }
 }
 
-/// A piece of text that is not broken, and what joins it to the next one.
-#[derive(Clone, Debug, PartialEq)]
-struct Piece {
-    text: String,
-    width: f32,
-    /// Followed by a space, unless the line ends here.
-    space: bool,
-    /// Followed by a hyphen when the line ends here.
-    hyphen: bool,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Break {
+    Free,
+    Space,
+    Hyphen,
+    Required,
 }
 
-fn pieces(text: &str, language: Language, font: &Font, hyphens: bool) -> Vec<Piece> {
-    let mut out: Vec<Piece> = Vec::new();
-    for word in text.split_whitespace() {
-        let mut parts: Vec<(String, bool)> = Vec::new();
-        if language.is_dense() {
-            for c in word.chars() {
-                // Some marks may not begin a line and others may not end one.
-                let stays = matches!(
-                    c,
-                    '、' | '。'
-                        | '，'
-                        | '．'
-                        | '！'
-                        | '？'
-                        | '!'
-                        | '?'
-                        | '…'
-                        | 'ー'
-                        | '」'
-                        | '』'
-                        | '）'
-                        | ')'
-                        | '～'
-                        | '〜'
-                        | 'っ'
-                        | 'ゃ'
-                        | 'ゅ'
-                        | 'ょ'
-                        | 'ッ'
-                        | 'ャ'
-                        | 'ュ'
-                        | 'ョ'
-                        | '：'
-                        | '；'
-                        | '”'
-                        | '·'
-                        | '・'
-                ) || c.is_ascii_alphanumeric()
-                    && parts
-                        .last()
-                        .is_some_and(|(p, _)| p.ends_with(|l: char| l.is_ascii_alphanumeric()));
-                match parts.last_mut() {
-                    Some((last, _)) if stays || last.ends_with(['「', '『', '（', '(', '“']) => {
-                        last.push(c)
-                    }
-                    _ => parts.push((c.to_string(), false)),
-                }
+/// Unbreakable text. Positions in em let us try different line endings without
+/// building the strings. `end` includes a discretionary hyphen but no trailing space.
+struct Piece<'a> {
+    text: &'a str,
+    start: f64,
+    end: f64,
+    after: Break,
+}
+
+fn joined(before: char, c: char) -> bool {
+    let latin =
+        |c: char| c.is_ascii_alphanumeric() || matches!(c, 'Ａ'..='Ｚ' | 'ａ'..='ｚ' | '０'..='９');
+    let digit = |c: char| c.is_ascii_digit() || matches!(c, '０'..='９');
+    // Opening marks stay on the right, closing marks and small kana on the left.
+    matches!(
+        before,
+        '「' | '『'
+            | '（'
+            | '('
+            | '“'
+            | '‘'
+            | '〈'
+            | '《'
+            | '【'
+            | '〔'
+            | '〖'
+            | '〘'
+            | '〚'
+            | '［'
+            | '['
+            | '｛'
+            | '{'
+            | '｢'
+            | '\u{200d}'
+    ) || matches!(c,
+            '、' | '。' | '，' | '．' | '！' | '？' | '!' | '?' | '…' | '‥' | 'ー'
+            | '」' | '』' | '）' | ')' | '～' | '〜' | '：' | '；' | '”' | '’' | '·' | '・'
+            | '〉' | '》' | '】' | '〕' | '〗' | '〙' | '〛' | '］' | ']' | '｝' | '}'
+            | ',' | '.' | ':' | ';' | '%' | '％' | '-' | '－' | '‐' | '々' | 'ゝ' | 'ゞ' | 'ヽ' | 'ヾ'
+            | 'ぁ' | 'ぃ' | 'ぅ' | 'ぇ' | 'ぉ' | 'っ' | 'ゃ' | 'ゅ' | 'ょ' | 'ゎ' | 'ゕ' | 'ゖ'
+            | 'ァ' | 'ィ' | 'ゥ' | 'ェ' | 'ォ' | 'ッ' | 'ャ' | 'ュ' | 'ョ' | 'ヮ' | 'ヵ' | 'ヶ'
+            | 'ㇰ'..='ㇿ' | '｡' | '｣' | '､' | '･' | 'ｧ'..='ｰ' | 'ﾞ' | 'ﾟ')
+        || attached(c)
+        || latin(before) && latin(c)
+        || matches!(before, '.' | ',' | ':' | '．' | '，' | '：') && digit(c)
+        || matches!(before, '\'' | '’') && latin(c)
+        || latin(before) && c == '\''
+        || nonbreaking(before)
+        || nonbreaking(c)
+}
+
+fn nonbreaking(c: char) -> bool {
+    matches!(
+        c,
+        '\u{a0}' | '\u{2007}' | '\u{2011}' | '\u{202f}' | '\u{2060}'
+    )
+}
+
+fn characters(mut word: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        let mut chars = word.char_indices();
+        let (_, mut previous) = chars.next()?;
+        for (i, c) in chars {
+            if !joined(previous, c) {
+                let (part, rest) = word.split_at(i);
+                word = rest;
+                return Some(part);
             }
-        } else {
-            parts = syllables(word, language, hyphens);
+            if !attached(c) || c == '\u{200d}' {
+                previous = c;
+            }
         }
-        let count = parts.len();
-        for (i, (part, hyphen)) in parts.into_iter().enumerate() {
-            out.push(Piece {
-                width: font.width(&part),
-                space: i + 1 == count,
-                hyphen,
-                text: part,
-            });
+        Some(std::mem::take(&mut word))
+    })
+}
+
+fn pieces<'a>(text: &'a str, language: Language, font: &Font, hyphens: bool) -> Vec<Piece<'a>> {
+    let mut out = Vec::new();
+    let mut measure = font.measure();
+    let space = f64::from(measure(" "));
+    let dash = f64::from(measure("-"));
+    let mut at = 0.;
+    let by_character = language.is_dense() || language == Language::Korean && hyphens;
+    for line in text.split(['\n', '\r', '\u{2028}', '\u{2029}']) {
+        for word in line
+            .split(|c: char| c.is_whitespace() && !nonbreaking(c))
+            .filter(|w| !w.is_empty())
+        {
+            let mut push = |part: &'a str, after: Break| {
+                let start = at;
+                at += f64::from(measure(part));
+                out.push(Piece {
+                    text: part,
+                    start,
+                    end: at + if after == Break::Hyphen { dash } else { 0. },
+                    after,
+                });
+            };
+            if by_character {
+                for part in characters(word) {
+                    push(part, Break::Free);
+                }
+            } else {
+                syllables(word, language, hyphens, |part, hyphen| {
+                    push(part, if hyphen { Break::Hyphen } else { Break::Free });
+                });
+            }
+            if let Some(last) = out.last_mut() {
+                last.after = Break::Space;
+                at += space;
+            }
+        }
+        if let Some(last) = out.last_mut() {
+            last.after = Break::Required;
         }
     }
     out
 }
 /// A word cut where it may be divided. The flag says that a hyphen is needed there.
-fn syllables(word: &str, language: Language, hyphens: bool) -> Vec<(String, bool)> {
-    let mut out: Vec<(String, bool)> = Vec::new();
+fn syllables<'a>(
+    word: &'a str,
+    language: Language,
+    hyphens: bool,
+    mut push: impl FnMut(&'a str, bool),
+) {
     // "Forty-two" can be divided after its own hyphen.
     let mut rest = word;
     while let Some(at) = rest
         .char_indices()
         .skip(2)
-        .find(|(i, c)| *c == '-' && i + 3 < rest.len())
+        .find(|(i, c)| *c == '-' && rest[i + 1..].chars().nth(2).is_some())
         .map(|(i, _)| i)
     {
-        out.push((rest[..=at].to_owned(), false));
+        push(&rest[..=at], false);
         rest = &rest[at + 1..];
     }
     let letters = rest.trim_matches(|c: char| !c.is_alphabetic());
@@ -326,106 +384,221 @@ fn syllables(word: &str, language: Language, hyphens: bool) -> Vec<(String, bool
     let Some(lang) = lang.filter(|_| {
         hyphens && letters.chars().count() >= 6 && letters.chars().all(char::is_alphabetic)
     }) else {
-        out.push((rest.to_owned(), false));
-        return out;
+        push(rest, false);
+        return;
     };
     let lower: String = letters
         .chars()
         .map(|c| c.to_lowercase().next().unwrap_or(c))
         .collect();
-    let sizes: Vec<usize> = hypher::hyphenate(&lower, lang)
-        .map(|s| s.chars().count())
-        .collect();
-    let before: String = rest[..rest.find(letters).unwrap_or(0)].to_owned();
-    let after = &rest[before.len() + letters.len()..];
+    let offset = rest.find(letters).unwrap_or(0);
     let mut chars = letters.chars();
-    let count = sizes.len();
-    for (i, size) in sizes.into_iter().enumerate() {
-        let mut part: String = chars.by_ref().take(size).collect();
-        if i == 0 {
-            part.insert_str(0, &before);
+    let mut start = 0;
+    for part in hypher::hyphenate(&lower, lang) {
+        // Lowercasing can change the number of bytes, so advance by characters.
+        for _ in part.chars() {
+            chars.next();
         }
-        if i + 1 == count {
-            part.push_str(after);
+        if chars.as_str().is_empty() {
+            break;
         }
-        out.push((part, i + 1 < count));
+        let end = offset + letters.len() - chars.as_str().len();
+        push(&rest[start..end], true);
+        start = end;
     }
-    out
+    push(&rest[start..], false);
 }
 
-/// Fill lines of the given height from the top. `None` when the text does not fit.
-fn fill(
-    pieces: &[Piece],
-    room: &Room,
-    middle: (f32, f32),
-    size: f32,
-    count: usize,
-    dash: f32,
-) -> Option<Vec<LetterLine>> {
-    let step = size * LEADING;
-    let top = middle.1 - step * count as f32 / 2.;
-    let mut out = Vec::with_capacity(count);
-    let mut next = 0;
-    for i in 0..count {
-        let y = top + step * i as f32;
-        // The letters are a little lower than their line is high.
-        let most = room.half(middle.0, y + size * 0.08, y + size) * 2.;
-        let mut text = String::new();
-        let mut width = 0.;
-        let mut best = None;
-        let mut at = next;
-        while let Some(piece) = pieces.get(at) {
-            let end = width + piece.width + if piece.hyphen { dash } else { 0. };
-            if end * size > most {
-                // Inside a word more syllables are looked at only while they fit.
-                break;
-            }
-            text.push_str(&piece.text);
-            width += piece.width;
-            at += 1;
-            best = Some((text.len(), end, at, piece.hyphen));
-            if piece.space {
-                text.push(' ');
-                width += dash * 0.8;
-            }
+struct Row {
+    pieces: std::ops::Range<usize>,
+    left: f32,
+    right: f32,
+    y: f32,
+}
+
+fn width(pieces: &[Piece], size: f32) -> f32 {
+    (pieces[pieces.len() - 1].end - pieces[0].start) as f32 * size
+}
+
+/// A hyphen can be wider than the last letter of the word. Even when the
+/// hyphen would stick out, the rest of the word may still fit.
+fn take_line(pieces: &[Piece], size: f32, available: f32) -> usize {
+    let mut end = 0;
+    for (i, piece) in pieces.iter().enumerate() {
+        if width(&pieces[..=i], size) <= available {
+            end = i + 1;
+        } else if piece.after != Break::Hyphen {
+            break;
         }
-        if let Some((length, end, at, hyphen)) = best {
-            text.truncate(length);
-            if hyphen {
-                text.push('-');
-            }
-            next = at;
-            out.push(LetterLine {
-                text,
-                x: middle.0 - end * size / 2.,
-                y,
-                width: end * size,
-            });
-        } else if out.is_empty() {
-            // The balloon is too narrow at the top: leave the line empty.
-            continue;
-        } else {
-            return None;
-        }
-        if next == pieces.len() {
-            return Some(out);
+        if piece.after == Break::Required {
+            break;
         }
     }
-    None
+    end
 }
+
 fn fit(
     pieces: &[Piece],
     room: &Room,
     middle: (f32, f32),
     size: f32,
-    dash: f32,
-) -> Option<Vec<LetterLine>> {
-    let most = (room.rows.len() as f32 / (size * LEADING)) as usize;
-    let total: f32 = pieces.iter().map(|p| p.width).sum();
-    let widest = room.rows.iter().map(|(l, r)| r - l).fold(1f32, f32::max);
-    let least = ((total * size / widest) as usize).max(1);
-    // The fewest lines that hold the text; they then stand in the widest part.
-    (least..=most.min(least + 24)).find_map(|count| fill(pieces, room, middle, size, count, dash))
+    widest: f32,
+) -> Option<Vec<Row>> {
+    if pieces.is_empty() {
+        return Some(Vec::new());
+    }
+    let step = size * LEADING;
+    let most = ((room.rows.len() as f32 / step) as usize).min(pieces.len());
+    // Even in a rectangle, we need at least this many lines.
+    let mut least = 0;
+    let mut remaining = pieces;
+    while !remaining.is_empty() {
+        let taken = take_line(remaining, size, widest);
+        if taken == 0 || least == most {
+            return None;
+        }
+        remaining = &remaining[taken..];
+        least += 1;
+    }
+    let mut rows = Vec::with_capacity(least);
+    for count in least..=most {
+        let height = step * count as f32;
+        let top = (middle.1 - height / 2.).clamp(room.top, (room.bottom() - height).max(room.top));
+        let mut start = 0;
+        rows.clear();
+        for i in 0..count {
+            let y = top + step * i as f32;
+            let (left, right) = room.span(y + size * 0.08, y + size);
+            let end = start + take_line(&pieces[start..], size, right - left);
+            if end == start {
+                if rows.is_empty() {
+                    continue;
+                }
+                break;
+            }
+            rows.push(Row {
+                pieces: start..end,
+                left,
+                right,
+                y,
+            });
+            if end == pieces.len() {
+                return Some(rows);
+            }
+            start = end;
+        }
+    }
+    None
+}
+
+/// At the smallest readable size use as much height as needed. A count limit
+/// here could discard the entire translation. Keep it on the page when possible.
+fn overflow(
+    pieces: &[Piece],
+    size: f32,
+    mut available: f32,
+    middle: (f32, f32),
+    page: (u32, u32),
+) -> Vec<Row> {
+    let step = size * LEADING;
+    let (w, h) = (page.0 as f32, page.1 as f32);
+    available = pieces
+        .iter()
+        .map(|p| width(std::slice::from_ref(p), size))
+        .fold(available, f32::max);
+    let mut rows = Vec::new();
+    let mut start = 0;
+    while start < pieces.len() {
+        let end = start + take_line(&pieces[start..], size, available);
+        rows.push(Row {
+            pieces: start..end,
+            left: 0.,
+            right: w,
+            y: 0.,
+        });
+        start = end;
+        // A very tall translation may still fit the page if allowed its full width.
+        if rows.len() as f32 * step > h && available < w {
+            available = w;
+            rows.clear();
+            start = 0;
+        }
+    }
+    let height = step * rows.len() as f32;
+    let top = (middle.1 - height / 2.).clamp(0., (h - height).max(0.));
+    for (i, row) in rows.iter_mut().enumerate() {
+        row.y = top + i as f32 * step;
+    }
+    rows
+}
+
+/// Move words back from a crowded line to a short one. Don't introduce a
+/// hyphen, cross a reader's line break or outgrow either span to do it.
+fn draw(pieces: &[Piece], mut rows: Vec<Row>, size: f32, center: f32) -> Vec<LetterLine> {
+    for i in (1..rows.len()).rev() {
+        let (before, after) = rows.split_at_mut(i);
+        let (a, b) = (&mut before[i - 1], &mut after[0]);
+        if pieces[a.pieces.end - 1].after == Break::Required {
+            continue;
+        }
+        let difference = |end: usize| {
+            width(&pieces[a.pieces.start..end], size) - width(&pieces[end..b.pieces.end], size)
+        };
+        let mut best = difference(a.pieces.end);
+        if best <= 0. {
+            continue;
+        }
+        for end in (a.pieces.start + 1..a.pieces.end).rev() {
+            if width(&pieces[end..b.pieces.end], size) > b.right - b.left {
+                break;
+            }
+            if pieces[end - 1].after == Break::Hyphen {
+                continue;
+            }
+            let delta = difference(end);
+            if delta.abs() < best {
+                a.pieces.end = end;
+                b.pieces.start = end;
+                best = delta.abs();
+            }
+            if delta <= 0. {
+                break;
+            }
+        }
+    }
+    // Keep the lines on one axis if the whole block can slide into place.
+    let (left, right) = rows.iter().fold((f32::MIN, f32::MAX), |(l, r), row| {
+        let half = width(&pieces[row.pieces.clone()], size) / 2.;
+        (l.max(row.left + half), r.min(row.right - half))
+    });
+    let center = if left <= right {
+        center.clamp(left, right)
+    } else {
+        center
+    };
+    rows.into_iter()
+        .map(|row| {
+            let parts = &pieces[row.pieces];
+            let width = width(parts, size);
+            let mut text = String::new();
+            for (i, p) in parts.iter().enumerate() {
+                text.push_str(p.text);
+                if i + 1 == parts.len() {
+                    if p.after == Break::Hyphen {
+                        text.push('-');
+                    }
+                } else if p.after == Break::Space {
+                    text.push(' ');
+                }
+            }
+            LetterLine {
+                text,
+                x: (center - width / 2.).clamp(row.left, (row.right - width).max(row.left)),
+                y: row.y,
+                width,
+            }
+        })
+        .collect()
 }
 
 /// Find the largest letters that fit and place them. `scale` is what the reader set.
@@ -457,7 +630,7 @@ pub fn letter(
     let least = (page.0.max(page.1) as f32 / 1600. * SMALLEST).min(own.max(6.)) * scale.min(1.);
     // Latin letters look smaller than characters that fill their square.
     let most = (own * if language.is_dense() { 1. } else { 1.08 } * scale).max(least);
-    let dash = font.width("-");
+    let widest = room.rows.iter().map(|(l, r)| r - l).fold(0., f32::max);
     let middle = {
         let (x, y) = room.center();
         let (own_x, own_y) = region.area.center();
@@ -468,12 +641,11 @@ pub fn letter(
             (own_x, own_y)
         }
     };
-    let largest = |hyphens: bool| {
-        let pieces = pieces(text, language, font, hyphens);
+    let largest = |parts: &[Piece]| {
         let mut size = most;
         loop {
-            if let Some(lines) = fit(&pieces, room, middle, size, dash) {
-                return Some((size, lines));
+            if let Some(rows) = fit(parts, room, middle, size, widest) {
+                return Some((size, rows));
             }
             if size <= least {
                 return None;
@@ -481,42 +653,28 @@ pub fn letter(
             size = (size * 0.95).max(least);
         }
     };
-    let plain = largest(false);
+    let mut parts = pieces(text, language, font, false);
+    let mut found = largest(&parts);
     // Divided words are harder to read: only for clearly larger letters.
-    let found = if plain.as_ref().is_some_and(|(s, _)| *s >= most * 0.7) {
-        plain
-    } else {
-        match (plain, largest(true)) {
-            (Some(p), Some(h)) if h.0 < p.0 * 1.25 => Some(p),
-            (p, h) => h.or(p),
+    if !language.is_dense() && found.as_ref().is_none_or(|(s, _)| *s < most * 0.7) {
+        let divided = pieces(text, language, font, true);
+        if divided.len() > parts.len() {
+            let better = largest(&divided);
+            if found
+                .as_ref()
+                .is_none_or(|(s, _)| better.as_ref().is_some_and(|(b, _)| *b >= *s * 1.25))
+            {
+                parts = divided;
+                found = better;
+            }
         }
-    };
+    }
     let crowded = found.is_none();
-    let (size, lines) = found.unwrap_or_else(|| {
-        // Better too long than unreadable: as wide as the place, or as the longest word that
-        // cannot be divided, and as high as it needs.
-        let pieces = pieces(text, language, font, true);
-        let word = pieces
-            .iter()
-            .map(|p| p.width + if p.hyphen { dash } else { 0. })
-            .fold(0., f32::max);
-        let width = room
-            .rows
-            .iter()
-            .map(|(l, r)| r - l)
-            .fold((own * 4.).max(word * least + 1.), f32::max);
-        let height = page.1 as f32;
-        let open = Room::rectangle(Rect::new(
-            middle.0 - width / 2.,
-            middle.1 - height,
-            width,
-            height * 2.,
-        ));
-        (
-            least,
-            fit(&pieces, &open, middle, least, dash).unwrap_or_default(),
-        )
+    let (size, rows) = found.unwrap_or_else(|| {
+        let available = widest.max(own * 4.).min(page.0 as f32);
+        (least, overflow(&parts, least, available, middle, page))
     });
+    let lines = draw(&parts, rows, size, middle.0);
     Lettering {
         region: region.id,
         font: font.family.clone(),
@@ -547,11 +705,9 @@ mod tests {
     #[test]
     fn words_are_divided_where_the_language_allows() {
         let parts = |w, l| {
-            syllables(w, l, true)
-                .into_iter()
-                .map(|p| p.0)
-                .collect::<Vec<_>>()
-                .join("|")
+            let mut out = Vec::new();
+            syllables(w, l, true, |part, _| out.push(part));
+            out.join("|")
         };
         assert_eq!(
             parts("straordinario!", Language::Italian),
@@ -576,7 +732,7 @@ mod tests {
         };
         let list = pieces("「逃げろ！」早く", Language::Japanese, &font, true);
         assert_eq!(
-            list.iter().map(|p| p.text.as_str()).collect::<Vec<_>>(),
+            list.iter().map(|p| p.text).collect::<Vec<_>>(),
             ["「逃", "げ", "ろ！」", "早", "く"]
         );
     }
@@ -612,10 +768,142 @@ mod tests {
             .join(" ");
         assert_eq!(joined.replace("- ", ""), text);
         for l in &out.lines {
-            let half = room.half(l.x + l.width / 2., l.y + out.size * 0.08, l.y + out.size);
-            assert!(l.width / 2. <= half + 0.5, "{l:?}");
+            let (left, right) = room.span(l.y + out.size * 0.08, l.y + out.size);
+            assert!(l.x >= left - 0.5 && l.x + l.width <= right + 0.5, "{l:?}");
         }
         assert!(out.lines[0].width < 290.);
+    }
+    #[test]
+    fn no_break_inside_marks_numbers_or_small_kana() {
+        assert_eq!(
+            characters("【第１２．５話】やったぁ！葛\u{e0100}か\u{3099}《山々》")
+                .collect::<Vec<_>>(),
+            [
+                "【第",
+                "１２．５",
+                "話】",
+                "やっ",
+                "たぁ！",
+                "葛\u{e0100}",
+                "か\u{3099}",
+                "《山々》"
+            ]
+        );
+        assert_eq!(
+            characters("次は『Don’t』だ。").collect::<Vec<_>>(),
+            ["次", "は", "『Don’t』", "だ。"]
+        );
+    }
+
+    #[test]
+    fn a_long_korean_word_can_wrap_without_a_hyphen() {
+        // Use the ordinary Latin face so this also exercises missing-glyph widths
+        // on systems without a Korean font.
+        let font = Fonts::default().get("", Language::English).unwrap();
+        let text = "안녕하세요!";
+        let area = Rect::new(0., 0., 38., 80.);
+        let mut region = region(area);
+        region.lines[0].area.h = 18.;
+        let result = letter(
+            text,
+            Language::Korean,
+            &region,
+            &plain(area),
+            &Room::rectangle(area),
+            &font,
+            1.,
+            (1000, 1600),
+        );
+        assert!(!result.crowded);
+        assert!(result.lines.len() > 1);
+        assert_eq!(
+            result
+                .lines
+                .iter()
+                .map(|l| l.text.as_str())
+                .collect::<String>(),
+            text
+        );
+        assert!(result.lines.last().unwrap().text.ends_with("요!"));
+    }
+
+    #[test]
+    fn the_readers_breaks_and_the_fonts_spaces_survive() {
+        let font = Fonts::default().get("", Language::English).unwrap();
+        let area = Rect::new(0., 0., 300., 100.);
+        let region = region(Rect::new(0., 0., 10., 20.));
+        let result = letter(
+            "Wait here.\r\nNo,\u{a0}really!",
+            Language::English,
+            &region,
+            &plain(area),
+            &Room::rectangle(area),
+            &font,
+            1.,
+            (1000, 1600),
+        );
+        assert_eq!(
+            result
+                .lines
+                .iter()
+                .map(|l| l.text.as_str())
+                .collect::<Vec<_>>(),
+            ["Wait here.", "No,\u{a0}really!"]
+        );
+        assert!(!result.crowded);
+        let mut measure = font.measure();
+        for line in &result.lines {
+            assert!((line.width - measure(&line.text) * result.size).abs() < 0.01);
+            assert!(line.x >= area.x && line.y >= area.y);
+        }
+    }
+
+    #[test]
+    fn a_short_last_line_shares_the_words_above_it() {
+        let font = Fonts::default().get("", Language::English).unwrap();
+        let parts = pieces("go go go go", Language::English, &font, false);
+        let w = width(&parts[..3], 12.) + 0.1;
+        let room = Room::rectangle(Rect::new(0., 0., w, 36.));
+        let rows = fit(&parts, &room, room.center(), 12., w).unwrap();
+        let lines = draw(&parts, rows, 12., w / 2.);
+        assert_eq!(
+            lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(),
+            ["go go", "go go"]
+        );
+    }
+
+    #[test]
+    fn many_wide_words_do_not_erase_a_translation() {
+        let font = Fonts::default().get("", Language::English).unwrap();
+        let word = "MMMM1MMMM";
+        let area = Rect::new(0., 0., font.measure()(word) * SMALLEST * 1.6, 12.);
+        let mut region = region(area);
+        region.lines[0].area.h = 18.;
+        let text = [word; 90].join(" ");
+        let result = letter(
+            &text,
+            Language::English,
+            &region,
+            &plain(area),
+            &Room::rectangle(area),
+            &font,
+            1.,
+            (900, 1600),
+        );
+        assert!(result.crowded);
+        assert_eq!(
+            result
+                .lines
+                .iter()
+                .map(|l| l.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" "),
+            text
+        );
+        assert!(result.lines.iter().all(|l| l.x >= 0.
+            && l.y >= 0.
+            && l.x + l.width <= 900.
+            && l.y + result.size <= 1600.));
     }
     #[test]
     fn a_long_word_in_a_small_place_stays() {

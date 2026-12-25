@@ -58,8 +58,8 @@ impl Queue {
         loop {
             tokio::select! {
                 biased;
-                turn = &mut called => return turn.map_err(|_| Error::cancelled()),
                 () = ctl.cancel.cancelled() => return Err(Error::cancelled()),
+                turn = &mut called => return turn.map_err(|_| Error::cancelled()),
                 // A waiting request may have become urgent in the meantime.
                 () = tokio::time::sleep(Duration::from_millis(50)) => self.advance(),
             }
@@ -123,6 +123,26 @@ impl Drop for Turn {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancellation_wins_over_a_turn_granted_before_the_next_poll() {
+        let queue = Queue::default();
+        let ctl = Ctl::new(Priority::Background);
+        let mut held = Vec::new();
+        for _ in 0..RELAXED {
+            held.push(queue.turn(&ctl).await.unwrap());
+        }
+        let mut waiting = std::pin::pin!(queue.turn(&ctl));
+        tokio::select! {
+            biased;
+            _ = &mut waiting => panic!("a background place was not free"),
+            () = std::future::ready(()) => {}
+        }
+        ctl.cancel.cancel();
+        drop(held);
+        assert!(waiting.await.is_err_and(|e| e.is_cancelled()));
+        assert!(queue.is_idle());
+    }
 
     #[tokio::test]
     async fn urgent_requests_overtake() {

@@ -20,6 +20,7 @@ hypher = { version = "=0.1.8", default-features = false, features = ["alloc", "e
 regex = "=1.13.2"
 serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 ttf-parser = "=0.25.1"
@@ -35,7 +36,6 @@ image.workspace = true
 proptest.workspace = true
 sumiya-i18n.workspace = true
 sumiya-services.workspace = true
-tempfile.workspace = true
 
 [lints]
 workspace = true

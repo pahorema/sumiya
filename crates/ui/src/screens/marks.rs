@@ -21,9 +21,10 @@ use std::{
     rc::Rc,
 };
 use sumiya_core::{
-    Ctl, Error, Event, MarkId, MarkKind, NoticeLevel, PageId, PageMark, Priority, text::fold,
+    Ctl, Error, Event, MarkKind, NoticeLevel, PageId, PageMark, Priority, text::fold,
 };
 use sumiya_i18n::{date_short, number, t, t_args};
+use sumiya_library::MarkKey;
 
 const MAX: f32 = 1900.;
 /// Small pages kept in memory.
@@ -39,10 +40,10 @@ pub struct MarksScreen {
     plan: Rc<Plan>,
     cols: usize,
     version: u64,
-    selection: Selection<MarkId>,
+    selection: Selection<MarkKey>,
     /// Pages already here; nothing for one that cannot be shown.
-    pages: HashMap<MarkId, Option<Small>>,
-    asked: HashSet<MarkId>,
+    pages: HashMap<PageId, Option<Small>>,
+    asked: HashSet<PageId>,
     exporting: bool,
     place: Place,
 }
@@ -92,8 +93,10 @@ impl MarksScreen {
             ui.with_page::<Self, _>(page, |s, _| match result {
                 Ok(marks) => {
                     s.failed = None;
-                    let known: HashSet<MarkId> = marks.iter().map(|m| m.id).collect();
-                    s.selection.retain(|id| known.contains(&id));
+                    if !s.selection.is_empty() {
+                        let known: HashSet<MarkKey> = marks.iter().map(MarkKey::from).collect();
+                        s.selection.retain(|id| known.contains(&id));
+                    }
                     s.marks = Some(marks);
                     s.arrange(s.cols);
                 }
@@ -118,16 +121,16 @@ impl MarksScreen {
             .as_ref()?
             .get(*self.plan.cells.get(cell)? as usize)
     }
-    fn listed(&self) -> Vec<MarkId> {
+    fn listed(&self) -> Vec<MarkKey> {
         (0..self.plan.count())
             .filter_map(|i| self.at(i))
-            .map(|m| m.id)
+            .map(MarkKey::from)
             .collect()
     }
     fn chosen(&self) -> Vec<PageMark> {
         (0..self.plan.count())
             .filter_map(|i| self.at(i))
-            .filter(|m| self.selection.has(m.id))
+            .filter(|m| self.selection.has(MarkKey::from(*m)))
             .cloned()
             .collect()
     }
@@ -135,7 +138,7 @@ impl MarksScreen {
     /// Load the pages near the viewport.
     fn want(&mut self, ui: &mut Ui, lines: Span<usize>) {
         let to = (lines.end + 2).min(self.plan.lines.len());
-        let cells: Vec<usize> = self.plan.lines[lines.start.min(to)..to]
+        let near: Vec<PageId> = self.plan.lines[lines.start.min(to)..to]
             .iter()
             .flat_map(|l| {
                 if let Line::Cells(a, b) = l {
@@ -144,19 +147,16 @@ impl MarksScreen {
                     0..0
                 }
             })
-            .collect();
-        let near: Vec<(MarkId, PageId)> = cells
-            .into_iter()
             .filter_map(|i| self.at(i))
-            .map(|m| (m.id, PageId::new(m.chapter, m.page)))
+            .map(|m| PageId::new(m.chapter, m.page))
             .collect();
         if self.pages.len() > KEEP {
-            let keep: HashSet<MarkId> = near.iter().map(|(id, _)| *id).collect();
+            let keep: HashSet<PageId> = near.iter().copied().collect();
             self.pages.retain(|id, _| keep.contains(id));
         }
         let side = (320. * frame().scale) as u32;
-        for (id, at) in near {
-            if self.pages.contains_key(&id) || !self.asked.insert(id) {
+        for at in near {
+            if self.pages.contains_key(&at) || !self.asked.insert(at) {
                 continue;
             }
             let app = ui.app.clone();
@@ -185,8 +185,8 @@ impl MarksScreen {
                         }
                     };
                     ui.with_page::<Self, _>(page, |s, _| {
-                        s.asked.remove(&id);
-                        s.pages.insert(id, image);
+                        s.asked.remove(&at);
+                        s.pages.insert(at, image);
                     });
                 },
             );
@@ -241,17 +241,17 @@ impl MarksScreen {
     fn tile(&self, m: &PageMark, w: f32) -> El {
         let c = p();
         let h = (w * 1.5).round();
-        let id = m.id;
+        let id = MarkKey::from(m);
         let active = self.selection.is_active();
         let on = self.selection.has(id);
-        let key = format!("mark-{id}");
+        let key = format!("mark-{}", id.id);
         let mut face = el()
             .size(w, h)
             .radius(3.)
             .clip_rounded(3.)
             .fill(c.surface)
             .center();
-        face = match self.pages.get(&id) {
+        face = match self.pages.get(&id.page) {
             Some(Some(page)) => face.child(
                 el().key("page")
                     .absolute(0., 0.)
@@ -389,7 +389,7 @@ impl MarksScreen {
         })
     }
     fn menu(&self, m: &PageMark) -> Vec<Item> {
-        let list = if self.selection.has(m.id) {
+        let list = if self.selection.has(MarkKey::from(m)) {
             self.chosen()
         } else {
             vec![m.clone()]
@@ -655,13 +655,13 @@ fn remove(ui: &mut Ui, marks: Vec<PageMark>) {
 
 /// Words about a page.
 struct Note {
-    id: MarkId,
+    id: MarkKey,
     edit: TextEdit,
 }
 impl Note {
     fn open(ui: &mut Ui, tx: &mut Tx, m: &PageMark) {
         ui.overlays().show(Self {
-            id: m.id,
+            id: MarkKey::from(m),
             edit: TextEdit::new(&m.note),
         });
         tx.focus_when_shown("mark-note", true);
@@ -853,7 +853,7 @@ impl Screen for MarksScreen {
                     .parse::<i64>()
                     .ok()
             })
-            .and_then(|id| order.iter().position(|m| m.0 == id));
+            .and_then(|id| order.iter().position(|m| m.id.0 == id));
         use super::library::plan::Step;
         let step = match (&e.key, here) {
             (Key::Escape, _) if self.selection.is_active() => {
@@ -898,7 +898,7 @@ impl Screen for MarksScreen {
         if let Some(line) = self.plan.line_of(to) {
             tx.scroll_into_view(format!("marks-{}-{line}", self.cols));
         }
-        tx.focus_when_shown(format!("mark-{}", order[to]), true);
+        tx.focus_when_shown(format!("mark-{}", order[to].id), true);
         true
     }
     fn tick(&mut self, ui: &mut Ui, _: &mut Tx) -> bool {
@@ -915,7 +915,7 @@ impl Screen for MarksScreen {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sumiya_core::MangaId;
+    use sumiya_core::{MangaId, MarkId};
     #[test]
     fn pages_stay_with_their_title() {
         let mark = |manga: i64, kind: MarkKind, note: &str| PageMark {

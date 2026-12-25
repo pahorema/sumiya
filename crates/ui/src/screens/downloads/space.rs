@@ -9,7 +9,7 @@ use crate::{
 };
 use std::path::{Path, PathBuf};
 use sumiya_core::{ChapterId, Error, MangaId, NoticeLevel};
-use sumiya_downloads::{Export, SpaceUsage, Target};
+use sumiya_downloads::{Export, SpaceUsage, Target, TitleSpace};
 use sumiya_i18n::{bytes, number, t, t_args};
 use sumiya_services::{CacheKind, Damaged, Finished, SavedCheck, TaskKind};
 
@@ -25,6 +25,8 @@ pub struct Space {
     failed: Option<Error>,
     busy: bool,
     pub stale: bool,
+    version: u64,
+    changing: bool,
     all: bool,
     check: Option<SavedCheck>,
     place: Place,
@@ -32,7 +34,12 @@ pub struct Space {
 
 impl Space {
     pub fn load(&mut self, ui: &mut Ui, ctx: &Ctx) {
+        if self.busy {
+            self.stale = true;
+            return;
+        }
         self.busy = true;
+        self.changing = changing_space(ui);
         self.stale = false;
         let (app, page) = (ui.app.clone(), ctx.page);
         let work = async move {
@@ -53,6 +60,7 @@ impl Space {
                         Ok((usage, online, finished)) => {
                             s.failed = None;
                             s.usage = Some(usage);
+                            s.version += 1;
                             s.online = online;
                             s.finished = finished;
                         }
@@ -62,6 +70,13 @@ impl Space {
             },
         );
     }
+    /// A progress notification redraws the bar. Only the end of a disk operation
+    /// calls for another inventory (which also flushes reading progress).
+    pub(super) fn task_changed(&mut self, ui: &Ui) {
+        let changing = changing_space(ui);
+        self.stale |= self.changing && !changing;
+        self.changing = changing;
+    }
     pub fn tick(&mut self, ui: &mut Ui, ctx: &Ctx) {
         if self.stale && !self.busy {
             self.load(ui, ctx);
@@ -70,6 +85,9 @@ impl Space {
 
     pub fn view(&self, ui: &Ui, width: f32, g: f32) -> El {
         if let Some(e) = &self.failed {
+            if self.busy {
+                return col().w_full().px(g).child(skeleton());
+            }
             return trouble(e, g, |ui, _| {
                 screen(ui, |s, ui| {
                     let ctx = s.ctx.clone();
@@ -92,15 +110,15 @@ impl Space {
         } else {
             col().w_full().gap(12.)
         };
-        let left = col()
-            .w(main)
-            .gap(12.)
-            .child(self.titles(ui, usage))
-            .child(self.sources(usage));
         let right = col().w(side).child(self.care(ui));
         body = if usage.chapters == 0 {
             body.child(right.w(width.min(760.)))
         } else {
+            let left = col()
+                .w(main)
+                .gap(12.)
+                .child(self.titles(usage))
+                .child(self.sources(usage));
             body.child(left).child(right)
         };
         scroller_at(
@@ -136,20 +154,35 @@ impl Space {
             .child(big(number(usage.titles.len() as f64), "space-titles"))
             .child(big(bytes(self.online.1), "space-online"))
     }
-    fn titles(&self, ui: &Ui, usage: &SpaceUsage) -> El {
+    fn titles(&self, usage: &SpaceUsage) -> El {
+        fn title(ui: &Ui, i: usize) -> Option<&TitleSpace> {
+            ui.screen::<DownloadsScreen>()?
+                .space
+                .usage
+                .as_ref()?
+                .titles
+                .get(i)
+        }
+
         let count = usage.titles.len();
-        let shown = if self.all {
-            count.min(400)
-        } else {
-            count.min(FIRST)
-        };
-        let list = usage.titles[..shown]
-            .iter()
-            .map(|one| {
+        let shown = if self.all { count } else { count.min(FIRST) };
+        // The inventory is sorted by size. Even a row built far down the list
+        // compares with the largest, not the first one in the viewport.
+        let most = usage.titles.first().map_or(0., |one| one.bytes as f64);
+        let tall = (46. * frame().text).round();
+        let wide = (tall * 0.7).round();
+        let height = tall + dense(12., 9., 6.);
+        let list = rows(
+            shown,
+            height,
+            (self.version, shown, height.to_bits()),
+            |ui, i| title(ui, i).map_or_else(String::new, |one| format!("space-{}", one.manga)),
+            move |ui, i| {
+                let Some(one) = title(ui, i) else {
+                    return el();
+                };
                 let id = one.manga;
-                let tall = (46. * frame().text).round();
-                let wide = (tall * 0.7).round();
-                Part {
+                let entry = Part {
                     key: format!("space-{id}"),
                     name: one.title.clone(),
                     value: bytes(one.bytes),
@@ -157,31 +190,35 @@ impl Space {
                     amount: one.bytes as f64,
                     lead: Some(cover(ui.covers.get(id, 0, wide), &one.title, wide, tall)),
                     press: Some(Box::new(move |ui, tx| menu(ui, tx, id))),
-                }
-            })
-            .collect();
+                };
+                col()
+                    .w_full()
+                    .h(height)
+                    .child(chart::part(entry, most, i == 0))
+            },
+        )
+        .key("space-titles")
+        .role("list")
+        .label(t("space-by-title"));
         let mut block = col()
             .w_full()
             .gap(14.)
             .child(group(t("space-by-title")))
-            .child(chart::parts(
-                "space-titles",
-                t("space-by-title").into_owned(),
-                list,
-            ));
-        if count > shown {
-            block = block.child(
-                row().child(
-                    button(
-                        "space-all",
-                        t_args("space-show-all", &[("count", &count.to_string())]),
-                    )
-                    .quiet()
-                    .on(|ui, _| {
-                        screen(ui, |s, _| s.space.all = true);
-                    }),
-                ),
-            );
+            .child(list);
+        if count > FIRST {
+            let label = if self.all {
+                t("less")
+            } else {
+                t_args("space-show-all", &[("count", &count.to_string())]).into()
+            };
+            block = block.child(row().child(button("space-all", label).quiet().on(|ui, tx| {
+                screen(ui, |s, _| {
+                    s.space.all ^= true;
+                    if !s.space.all {
+                        tx.scroll_into_view("space-titles".to_owned());
+                    }
+                });
+            })));
         }
         block
     }
@@ -375,6 +412,17 @@ impl Space {
     }
 }
 
+fn changing_space(ui: &Ui) -> bool {
+    [
+        TaskKind::Move,
+        TaskKind::Repair,
+        TaskKind::Export,
+        TaskKind::Enhance,
+    ]
+    .into_iter()
+    .any(|kind| ui.app.task(kind).is_some())
+}
+
 /// Long work: how far it is, and a way to stop it.
 pub fn working_on(
     key: &str,
@@ -394,11 +442,8 @@ pub fn working_on(
     } else {
         t("working").into_owned()
     };
-    col()
+    let block = col()
         .key(format!("task-{key}"))
-        .role("progressbar")
-        .label(title.clone())
-        .range_value(f64::from(task.done), 0., f64::from(task.total.max(1)))
         .w_full()
         .min_h(dense(56., 48., 40.))
         .justify_center()
@@ -410,7 +455,12 @@ pub fn working_on(
                 .gap(10.)
                 .center_y()
                 .child(spinner(15., c.accent_ink))
-                .child(label(title, body(13.5, 560.), c.ink).truncate().shrink())
+                .child(
+                    label(title.clone(), body(13.5, 560.), c.ink)
+                        .truncate()
+                        .shrink()
+                        .help_when_truncated(title.clone()),
+                )
                 .child(el().grow(1.))
                 .child(label(count, figures(13.5, 500.), c.ink2).nowrap())
                 .child(tool(
@@ -419,16 +469,25 @@ pub fn working_on(
                     t("stop"),
                     move |ui, _| ui.app.stop_task(kind),
                 )),
+        );
+    if task.total == 0 {
+        block
+    } else {
+        block.child(
+            meter(task.fraction())
+                .role("progressbar")
+                .label(title)
+                .range_value(f64::from(task.done), 0., f64::from(task.total)),
         )
-        .child(meter(task.fraction()))
+    }
 }
 
 fn check(ui: &mut Ui, target: Target) {
-    screen(ui, |s, _| s.space.check = None);
+    let page = ui.page().key;
     let app = ui.app.clone();
     ui.act(
         async move { app.check_saved(target).await },
-        |ui, check, _| {
+        move |ui, check, _| {
             let bad = check.damaged.len();
             let level = if bad == 0 {
                 NoticeLevel::Success
@@ -439,15 +498,16 @@ fn check(ui: &mut Ui, target: Target) {
                 level,
                 t_args("downloads-check-done", &[("count", &bad.to_string())]),
             );
-            screen(ui, |s, _| s.space.check = Some(check));
+            ui.with_page::<DownloadsScreen, _>(page, |s, _| s.space.check = Some(check));
         },
     );
 }
 fn repair(ui: &mut Ui, list: Vec<Damaged>) {
+    let page = ui.page().key;
     let app = ui.app.clone();
     ui.act(
         async move { app.repair_saved(list).await },
-        |ui, (whole, failed), _| {
+        move |ui, (whole, failed), _| {
             if whole > 0 {
                 ui.overlays().toast(
                     NoticeLevel::Success,
@@ -465,7 +525,7 @@ fn repair(ui: &mut Ui, list: Vec<Damaged>) {
                 );
                 ui.overlays().toast(NoticeLevel::Error, text);
             }
-            screen(ui, |s, _| {
+            ui.with_page::<DownloadsScreen, _>(page, |s, _| {
                 if let Some(check) = &mut s.space.check {
                     check.damaged = failed.into_iter().map(|(one, _)| one).collect();
                 }

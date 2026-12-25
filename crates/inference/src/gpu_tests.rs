@@ -1,7 +1,7 @@
 //! Tests that need the card, the libraries in `runtime/` and the official networks.
 //! They run one provider per process: `SUMIYA_TEST_PROVIDER=rtx|cuda|directml|webgpu`.
 use crate::{
-    Area, Engine, Network, NetworkOptions, OrtRuntime, Tensor, TileUpdate, UpscaleRequest,
+    Area, Engine, Network, NetworkOptions, OrtRuntime, Tensor, TileUpdate, Updates, UpscaleRequest,
     Upscaler,
     models::{Arch, Model, official_models},
     tiles::{Canvas, Margins, Plan, pack},
@@ -94,7 +94,6 @@ pub(crate) fn drawing(w: u32, h: u32, gray: bool) -> Picture {
 }
 fn request(picture: Picture, factor: u8, profile: Profile) -> UpscaleRequest {
     UpscaleRequest {
-        page: None,
         content: ContentHash::of(picture.pixels()),
         picture,
         factor,
@@ -131,7 +130,14 @@ impl Bench {
             margins,
             factor,
         );
-        let mut canvas = Canvas::new(picture.clone(), plan.clone(), gray, false, usize::MAX / 2);
+        let mut canvas = Canvas::new(
+            picture.clone(),
+            plan.clone(),
+            gray,
+            false,
+            usize::MAX / 2,
+            network.model.arch,
+        );
         let engine = self.upscaler.engine();
         self.exec.block_on(async {
             engine.prepare(&ctl).await?;
@@ -139,9 +145,9 @@ impl Bench {
                 .session(&network.spec(provider(), side), &ctl)
                 .await?;
             let mut last = None;
+            let mut buffers = network.buffers_for(side as usize, session.io_half);
             // Backwards, so that borders are met from the unusual side too.
             for tile in (0..plan.count()).rev() {
-                let mut buffers = network.buffers(side as usize);
                 pack(
                     picture,
                     &plan,
@@ -151,7 +157,7 @@ impl Bench {
                     &mut buffers.input,
                 )?;
                 let net = network.clone();
-                let buffers = engine
+                buffers = engine
                     .turn(&ctl, session.clone(), move |s| {
                         net.run(s, &mut buffers)?;
                         Ok(buffers)
@@ -313,6 +319,23 @@ fn every_official_network_runs() {
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
+#[test]
+#[ignore = "needs a GPU, the runtime and the official networks"]
+fn flat_greys_stay_flat_with_the_official_manga_networks() {
+    let bench = setup();
+    for part in ["2x_MangaJaNai_1200p", "4x_MangaJaNai_1600p"] {
+        let net = bench.network(model(part));
+        let source = Picture::solid(201, 49, [128, 128, 128, 255]).unwrap();
+        let enlarged = bench
+            .tiled(&net, &source, 192, net.model.margins(), true)
+            .unwrap();
+        assert!(
+            enlarged.quads().iter().all(|p| *p == [128, 128, 128, 255]),
+            "{part}"
+        );
+    }
+}
+
 /// What a card without 16-bit arithmetic gets on WebGPU. The picture is the same, except
 /// for the last digit of a number.
 #[test]
@@ -409,7 +432,10 @@ fn pages_from_request_to_disk() {
     bench.exec.block_on(async {
         assert!(up.cached(&wanted, &ctl).await.unwrap().is_none());
         let (updates, sink) = collect();
-        let result = up.upscale(&wanted, &ctl, sink).await.unwrap();
+        let result = up
+            .upscale(&wanted, &ctl, Updates::Tiles(Box::new(sink)))
+            .await
+            .unwrap();
         assert_eq!((result.size(), result.provider), ((2000, 2800), provider()));
         let picture = result.picture().unwrap().clone();
         {
@@ -433,7 +459,7 @@ fn pages_from_request_to_disk() {
         assert_eq!(stored.picture().unwrap(), &picture);
         // A tall one comes in bands that a texture can hold.
         let tall = request(drawing(700, 10_000, false), 2, Profile::Speed);
-        let out = up.upscale(&tall, &ctl, |_| {}).await.unwrap();
+        let out = up.upscale(&tall, &ctl, Updates::None).await.unwrap();
         let heights: Vec<u32> = out.bands().iter().map(Picture::height).collect();
         assert_eq!(heights, [4096, 4096, 4096, 4096, 3616]);
         up.settle().await;
@@ -445,7 +471,7 @@ fn pages_from_request_to_disk() {
         );
         // A gray page comes back gray, and a transparent one transparent.
         let gray = request(drawing(700, 1000, true), 2, Profile::Speed);
-        let out = up.upscale(&gray, &ctl, |_| {}).await.unwrap();
+        let out = up.upscale(&gray, &ctl, Updates::None).await.unwrap();
         assert!(out.model.contains("MangaJaNai_1200p") && out.picture().unwrap().is_gray());
         let clear = Picture::new(
             90,
@@ -461,7 +487,7 @@ fn pages_from_request_to_disk() {
         )
         .unwrap();
         let out = up
-            .upscale(&request(clear, 2, Profile::Speed), &ctl, |_| {})
+            .upscale(&request(clear, 2, Profile::Speed), &ctl, Updates::None)
             .await
             .unwrap();
         let out = out.picture().unwrap();
@@ -486,14 +512,14 @@ fn a_visible_page_interrupts_and_cancelling_stops() {
     short.overrides.tile = 256;
     bench.exec.block_on(async {
         let ready = Ctl::new(Priority::Visible);
-        up.upscale(&request(drawing(64, 64, false), 2, Profile::Speed), &ready, |_| {})
+        up.upscale(&request(drawing(64, 64, false), 2, Profile::Speed), &ready, Updates::None)
             .await
             .unwrap();
         let (updates, sink) = collect();
         let behind = Ctl::new(Priority::Prefetch);
         let (page, work, ctl) = (up.clone(), long.clone(), behind.clone());
         let background = exec.spawn(async move {
-            let result = page.upscale(&work, &ctl, sink).await;
+            let result = page.upscale(&work, &ctl, Updates::Tiles(Box::new(sink))).await;
             (Instant::now(), result)
         });
         while updates.lock().unwrap().len() < 5 {
@@ -501,7 +527,7 @@ fn a_visible_page_interrupts_and_cancelling_stops() {
         }
         let before = updates.lock().unwrap().len();
         let start = Instant::now();
-        up.upscale(&short, &Ctl::new(Priority::Visible), |_| {}).await.unwrap();
+        up.upscale(&short, &Ctl::new(Priority::Visible), Updates::None).await.unwrap();
         let urgent = Instant::now();
         let between = updates.lock().unwrap().len() - before;
         let (end, result) = background.await.unwrap();
@@ -531,7 +557,7 @@ fn a_visible_page_interrupts_and_cancelling_stops() {
             sink(u);
             cancel.cancel();
         };
-        let result = up.refresh(&long, &stop, sink).await;
+        let result = up.refresh(&long, &stop, Updates::Tiles(Box::new(sink))).await;
         assert!(result.unwrap_err().is_cancelled());
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(updates.lock().unwrap().len() <= 4);
@@ -552,7 +578,7 @@ fn requests_for_the_same_page_share_the_work() {
         up.upscale(
             &request(drawing(64, 64, false), 2, Profile::Speed),
             &ctl,
-            |_| {},
+            Updates::None,
         )
         .await
         .unwrap();
@@ -562,15 +588,24 @@ fn requests_for_the_same_page_share_the_work() {
             while one.lock().unwrap().len() < 10 {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
-            up.upscale(&page, &ctl, second).await
+            up.upscale(&page, &ctl, Updates::Tiles(Box::new(second)))
+                .await
         };
-        let (a, b) = tokio::join!(up.upscale(&page, &early, first), late);
+        let (a, b) = tokio::join!(
+            up.upscale(&page, &early, Updates::Tiles(Box::new(first))),
+            late
+        );
         let (a, b) = (a.unwrap(), b.unwrap());
         assert!(Arc::ptr_eq(&a, &b));
         let (one, two) = (one.lock().unwrap(), two.lock().unwrap());
         let tiles = one[0].tiles as usize;
         assert_eq!(one.len(), tiles, "made once");
         // The second one saw everything too, however late it came.
+        assert_eq!(
+            two.len(),
+            tiles,
+            "no duplicates between replay and live updates"
+        );
         assert!(paint(&two, 3000, 6000) == a.picture().unwrap().pixels()[..]);
     });
 }
@@ -589,11 +624,15 @@ fn a_very_long_strip_goes_through_the_disk() {
         let updates_len = updates.clone();
         let start = Instant::now();
         let out = up
-            .upscale(&strip, &ctl, move |mut u| {
-                // Keep the place only; the pixels are 512 MB.
-                u.picture = u.picture.crop(0, 0, 1, 1).unwrap();
-                sink(u);
-            })
+            .upscale(
+                &strip,
+                &ctl,
+                Updates::Tiles(Box::new(move |mut u| {
+                    // Keep the place only; the pixels are 512 MB.
+                    u.picture = u.picture.crop(0, 0, 1, 1).unwrap();
+                    sink(u);
+                })),
+            )
             .await
             .unwrap();
         println!(
@@ -624,7 +663,7 @@ fn a_very_long_strip_goes_through_the_disk() {
         assert_eq!(stored.rows(5000, 64).unwrap(), out.rows(5000, 64).unwrap());
         let mut huge = strip.clone();
         huge.factor = 4;
-        let e = up.upscale(&huge, &ctl, |_| {}).await.unwrap_err();
+        let e = up.upscale(&huge, &ctl, Updates::None).await.unwrap_err();
         assert_eq!(e.kind(), ErrorKind::Unsupported);
     });
 }
@@ -672,7 +711,7 @@ fn other_networks_and_added_ones() {
 
         // Without files the error says what to install.
         let page = request(drawing(200, 200, false), 2, Profile::Speed);
-        let e = up.upscale(&page, &ctl, |_| {}).await.unwrap_err();
+        let e = up.upscale(&page, &ctl, Updates::None).await.unwrap_err();
         assert_eq!(e.message_key(), "error-models-missing");
         let junk = added.path().join("junk.onnx");
         std::fs::write(&junk, b"not a network").unwrap();
@@ -692,7 +731,7 @@ fn other_networks_and_added_ones() {
         );
         let mut page = request(drawing(300, 200, false), 2, Profile::Quality);
         page.overrides.color_model = Some("Mine 2x.onnx".into());
-        let out = up.upscale(&page, &ctl, |_| {}).await.unwrap();
+        let out = up.upscale(&page, &ctl, Updates::None).await.unwrap();
         assert_eq!(
             (out.model.as_str(), out.size()),
             ("Mine 2x.onnx", (600, 400))
@@ -712,13 +751,13 @@ fn several_networks_stay_open() {
     bench.exec.block_on(async {
         let ctl = Ctl::new(Priority::Visible);
         let start = Instant::now();
-        up.refresh(&color, &ctl, |_| {}).await.unwrap();
+        up.refresh(&color, &ctl, Updates::None).await.unwrap();
         println!("FIRST,{},{:.0} ms", provider(), start.elapsed().as_secs_f64() * 1000.);
         let ahead = {
             let (up, gray) = (up.clone(), gray.clone());
             bench.exec.spawn(async move {
                 let start = Instant::now();
-                up.refresh(&gray, &Ctl::new(Priority::Prefetch), |_| {})
+                up.refresh(&gray, &Ctl::new(Priority::Prefetch), Updates::None)
                     .await
                     .unwrap();
                 start.elapsed()
@@ -728,7 +767,7 @@ fn several_networks_stay_open() {
         let mut pages = 0;
         while !ahead.is_finished() {
             let start = Instant::now();
-            up.refresh(&color, &ctl, |_| {}).await.unwrap();
+            up.refresh(&color, &ctl, Updates::None).await.unwrap();
             worst = worst.max(start.elapsed());
             pages += 1;
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -745,7 +784,7 @@ fn several_networks_stay_open() {
             for (page, list) in [&color, &gray].into_iter().zip(&mut times) {
                 up.settle().await;
                 let start = Instant::now();
-                up.refresh(page, &ctl, |_| {}).await.unwrap();
+                up.refresh(page, &ctl, Updates::None).await.unwrap();
                 list.push(start.elapsed().as_secs_f64() * 1000.);
             }
         }
@@ -843,13 +882,15 @@ fn providers_side_by_side() {
         engine.release(&ctl).await.unwrap();
         let (updates, sink) = collect();
         let (other, behind) = (up.clone(), Ctl::new(Priority::Prefetch));
-        let running = bench
-            .exec
-            .spawn(async move { other.upscale(&slow, &behind, sink).await });
+        let running = bench.exec.spawn(async move {
+            other
+                .upscale(&slow, &behind, Updates::Tiles(Box::new(sink)))
+                .await
+        });
         while updates.lock().unwrap().is_empty() {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
-        let out = up.upscale(&late, &ctl, |_| {}).await.unwrap();
+        let out = up.upscale(&late, &ctl, Updates::None).await.unwrap();
         assert_eq!(out.provider, Provider::Rtx);
         assert_eq!(running.await.unwrap().unwrap().provider, Provider::Directml);
     });
@@ -871,7 +912,7 @@ fn graphs_are_compiled_once() {
         assert_eq!(up.compile_ahead(2, &ctl).await.unwrap(), 0);
         // What was used last opens by itself at the next start.
         let page = request(drawing(200, 200, false), 2, Profile::Speed);
-        up.upscale(&page, &Ctl::new(Priority::Visible), |_| {})
+        up.upscale(&page, &Ctl::new(Priority::Visible), Updates::None)
             .await
             .unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;

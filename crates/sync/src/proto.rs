@@ -193,7 +193,10 @@ pub(crate) fn walk<'a>(
         for n in 0..10 {
             let (first, rest) = raw.split_first()?;
             *raw = rest;
-            out |= u64::from(first & 0x7f).checked_shl(n * 7)?;
+            if n == 9 && *first > 1 {
+                return None;
+            }
+            out |= u64::from(first & 0x7f) << (n * 7);
             if first & 0x80 == 0 {
                 return Some(out);
             }
@@ -202,8 +205,11 @@ pub(crate) fn walk<'a>(
     }
     while !raw.is_empty() {
         let start = raw;
-        let tag = varint(&mut raw)?;
-        let number = u32::try_from(tag >> 3).ok().filter(|n| *n > 0)?;
+        let tag = u32::try_from(varint(&mut raw)?).ok()?;
+        let number = tag >> 3;
+        if number == 0 {
+            return None;
+        }
         let content = match tag & 7 {
             0 => {
                 varint(&mut raw)?;

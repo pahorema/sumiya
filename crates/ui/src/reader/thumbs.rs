@@ -26,14 +26,13 @@ struct Small {
 }
 struct Arrival {
     page: PageId,
+    cancel: CancellationToken,
     image: Option<Image>,
     bytes: u64,
 }
-/// Pages to have beyond those in sight: all those of a chapter, beginning around one.
-#[derive(Clone, Debug, PartialEq)]
+/// Neighbours to prepare while the slider or overview is open.
 struct Rest {
     chapter: ChapterId,
-    sizes: Vec<Option<Size>>,
     around: u32,
 }
 
@@ -76,22 +75,29 @@ impl Thumbs {
         self.wanted.borrow_mut().push((page, size));
         self.have.get(&page)?.image.as_ref().map(Image::pixels)
     }
-    /// Make all the pages of a chapter. Only for chapters that are on this computer:
-    /// a source should not be asked for pages nobody reads.
-    pub fn fill(&mut self, chapter: ChapterId, sizes: Vec<Option<Size>>, around: u32, scale: f32) {
-        self.rest = Some(Rest {
-            chapter,
-            sizes,
-            around,
-        });
+    /// Only for chapters on this computer: never download pages for speculative previews.
+    pub fn fill(&mut self, chapter: ChapterId, around: u32, scale: f32) {
+        self.rest = Some(Rest { chapter, around });
         self.side = ((TALL * scale).ceil() as u32).clamp(160, 640);
     }
 
     /// Take what has arrived and start what is missing. True when something new can be
     /// drawn.
-    pub fn poll(&mut self) -> bool {
+    pub(super) fn poll(&mut self, book: Option<&super::Book>) -> bool {
+        let Some(book) = book else {
+            self.rest = None;
+            self.wanted.get_mut().clear();
+            for (_, ctl) in self.pending.drain() {
+                ctl.cancel.cancel();
+            }
+            self.arrivals.1.try_iter().for_each(drop);
+            return false;
+        };
         let mut changed = false;
         while let Ok(arrival) = self.arrivals.1.try_recv() {
+            if arrival.cancel.is_cancelled() {
+                continue;
+            }
             self.pending.remove(&arrival.page);
             changed |= arrival.image.is_some();
             self.have.insert(
@@ -115,10 +121,10 @@ impl Thumbs {
             // Scrolled past before they were made: something else is wanted now.
             self.pending.retain(|page, ctl| {
                 let keep = sight.contains(page)
-                    || self
-                        .rest
-                        .as_ref()
-                        .is_some_and(|r| r.chapter == page.chapter);
+                    || self.rest.as_ref().is_some_and(|r| {
+                        r.chapter == page.chapter
+                            && page.index.abs_diff(r.around) <= PARALLEL as u32
+                    });
                 if !keep {
                     ctl.cancel.cancel();
                 }
@@ -128,20 +134,25 @@ impl Thumbs {
                 self.start(page, size, Priority::Thumbnail);
             }
         }
-        if let Some(rest) = self.rest.take() {
-            for page in outwards(rest.around, rest.sizes.len() as u32) {
+        // A hover should not decode a whole archive. The overview asks for visible
+        // pages above; keep just one wave on each side of the pointer ahead of it.
+        if let Some(Rest { chapter, around }) = self.rest
+            && chapter == book.open.chapter.id
+        {
+            for page in outwards(around, book.pages()).take(2 * PARALLEL + 1) {
                 if self.pending.len() >= PARALLEL {
                     break;
                 }
                 self.start(
-                    PageId::new(rest.chapter, page),
-                    rest.sizes[page as usize],
+                    PageId::new(chapter, page),
+                    book.size(page),
                     Priority::Background,
                 );
             }
-            self.rest = Some(rest);
         }
-        self.forget();
+        if changed {
+            self.forget();
+        }
         changed
     }
     fn start(&mut self, page: PageId, size: Option<Size>, priority: Priority) {
@@ -179,7 +190,12 @@ impl Thumbs {
                 let (w, h) = p.size();
                 images.rgba(w, h, p.into_pixels())
             });
-            let _ = send.send(Arrival { page, image, bytes });
+            let _ = send.send(Arrival {
+                page,
+                cancel: ctl.cancel,
+                image,
+                bytes,
+            });
             desk.wake();
         });
     }

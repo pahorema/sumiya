@@ -3,7 +3,7 @@
 //! AndroidCompat keeps preferences and cookies in memory and writes whole files, so two
 //! workers on one folder would undo each other's changes. The lock is a file, `worker.lock`, as in
 //! version 0.2. Whoever waits for it also holds a shared lock on `worker.want`, and the
-//! owner gives way once its worker is idle. Windows drops both when a process ends.
+//! owner gives way once its worker is idle. The system drops both when a process ends.
 use std::{
     fs::{File, OpenOptions, TryLockError},
     path::Path,
@@ -33,34 +33,50 @@ fn taken(result: std::result::Result<(), TryLockError>) -> Result<bool> {
     }
 }
 
+fn busy() -> Error {
+    Error::new(ErrorKind::Busy, "another window is using this extension")
+        .key("error-extension-busy")
+}
+
 impl Lease {
     pub async fn take(home: &Path, cancel: &CancellationToken, limit: Duration) -> Result<Self> {
-        let lock = open(&home.join("worker.lock"))?;
-        let want = open(&home.join("worker.want"))?;
-        if !taken(lock.try_lock())? {
-            return Ok(Self { _lock: lock, want });
+        if cancel.is_cancelled() {
+            return Err(Error::cancelled());
         }
-        let mut announced = false;
         let end = Instant::now() + limit;
-        loop {
-            // Several may wait. The owner takes this lock for an instant to look at it, so
-            // the first attempt can fail.
-            announced = announced || want.try_lock_shared().is_ok();
-            tokio::select! {
-                () = cancel.cancelled() => return Err(Error::cancelled()),
-                () = tokio::time::sleep(Duration::from_millis(40)) => {}
-            }
-            if !taken(lock.try_lock())? {
-                let _ = want.unlock();
-                return Ok(Self { _lock: lock, want });
-            }
+        let wait = async || {
             if Instant::now() >= end {
-                return Err(
-                    Error::new(ErrorKind::Busy, "another window is using this extension")
-                        .key("error-extension-busy"),
-                );
+                return Err(busy());
             }
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => Err(Error::cancelled()),
+                () = tokio::time::sleep(Duration::from_millis(40)) => Ok(()),
+            }
+        };
+        // Announce before opening worker.lock: nobody may remove the folder while
+        // we hold an open handle to a lock we have yet to acquire.
+        let want = loop {
+            let want = open(&home.join("worker.want"))?;
+            if !taken(want.try_lock_shared())? {
+                break want;
+            }
+            wait().await?;
+        };
+        let lock = open(&home.join("worker.lock"))?;
+        while taken(lock.try_lock())? {
+            wait().await?;
         }
+        want.unlock()?;
+        Ok(Self { _lock: lock, want })
+    }
+    /// For removal only. Keep other windows from opening the lock we are about to
+    /// delete, or refuse if one has already opened it.
+    pub fn exclude_waiters(&self) -> Result<()> {
+        if taken(self.want.try_lock())? {
+            return Err(busy());
+        }
+        Ok(())
     }
     /// Whether another process waits for this folder.
     pub fn wanted(&self) -> bool {
@@ -95,12 +111,16 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert!(!second.is_finished());
+        assert_eq!(first.exclude_waiters().unwrap_err().kind(), ErrorKind::Busy);
         drop(first);
         let second = second.await.unwrap().unwrap();
         assert!(!second.wanted());
         let e = Lease::take(&home, &cancel, Duration::from_millis(60)).await;
         assert_eq!(e.err().unwrap().kind(), ErrorKind::Busy);
         cancel.cancel();
+        let e = Lease::take(&home, &cancel, limit).await;
+        assert!(e.err().unwrap().is_cancelled());
+        drop(second);
         let e = Lease::take(&home, &cancel, limit).await;
         assert!(e.err().unwrap().is_cancelled());
     }

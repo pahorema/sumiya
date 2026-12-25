@@ -111,29 +111,29 @@ impl App {
             });
         }
         let _ticket = Ticket(self.clone(), kind);
+        // A disk worker can outlive its future. Retire its progress callback before
+        // the ticket releases this name for another task.
+        let _retire = cancel.clone().drop_guard();
         self.exec().emit(Event::Task);
         let app = self.clone();
+        let ctl = Ctl::new(Priority::Background).cancel_with(cancel.clone());
         let step: Step = Arc::new(move |done, total| {
-            let mut due = done == total;
-            if let Some(r) = app
-                .tasks_now()
-                .list()
-                .iter_mut()
-                .find(|r| r.task.kind == kind)
-            {
-                r.task.done = done;
-                r.task.total = total;
-                // Ten times a second is enough for a bar.
-                due |= r.told.elapsed() >= Duration::from_millis(100);
-                if due {
-                    r.told = Instant::now();
-                }
+            let mut list = app.tasks_now().list();
+            if cancel.is_cancelled() {
+                return;
             }
-            if due {
+            let Some(r) = list.iter_mut().find(|r| r.task.kind == kind) else {
+                return;
+            };
+            r.task.done = done;
+            r.task.total = total;
+            // Ten times a second is enough for a bar.
+            if done == total || r.told.elapsed() >= Duration::from_millis(100) {
+                r.told = Instant::now();
+                drop(list);
                 app.exec().emit(Event::Task);
             }
         });
-        let ctl = Ctl::new(Priority::Background).cancel_with(cancel);
         work(ctl, step).await
     }
 }
@@ -143,6 +143,24 @@ mod tests {
     use super::*;
     use crate::testing::Bench;
 
+    #[test]
+    fn a_late_worker_cannot_finish_the_next_tasks_progress_bar() {
+        let b = Bench::new(0);
+        let app = &b.app;
+        b.run(async {
+            let old = app
+                .run_task(TaskKind::Backup, |_, step| async move { Ok(step) })
+                .await?;
+            app.run_task(TaskKind::Backup, |_, step| async move {
+                step(1, 4);
+                old(8, 8);
+                assert_eq!(app.task(TaskKind::Backup).unwrap().fraction(), 0.25);
+                Ok(())
+            })
+            .await
+        })
+        .unwrap();
+    }
     #[test]
     fn one_of_a_kind_seen_from_anywhere_and_stopped() {
         let b = Bench::new(1);

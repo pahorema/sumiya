@@ -3,7 +3,10 @@
 //! A page turn only notes the position in memory. One write a moment later carries the
 //! last position of every chapter that moved, and closing the application waits for it.
 use crate::{Library, chapters, lock, row};
-use std::{sync::atomic::Ordering, time::Duration};
+use std::{
+    sync::{MutexGuard, atomic::Ordering},
+    time::Duration,
+};
 use sumiya_core::{ChapterId, Ctl, Event, MangaId, Priority, Result, Timestamp};
 use sumiya_database::{OptionalExtension, params};
 
@@ -25,18 +28,18 @@ pub(crate) struct Pending {
     last: Progress,
     at: Timestamp,
     finished: bool,
-    /// Nothing while it was not known whether the reader wants to be remembered.
-    allowed: Option<bool>,
+    /// Only the settings revision at the time of the turn may authorise it.
+    unverified: bool,
 }
 
 impl Library {
     /// Remember the position in a chapter. Returns at once, from any thread.
     pub fn progress(&self, now: Progress) {
-        let allowed = self.policy_now().map(|p| !p.incognito);
-        if allowed == Some(false) || now.pages == 0 {
+        let (policy, revision) = self.policy_now();
+        if policy.is_some_and(|p| p.incognito) || now.pages == 0 {
             return;
         }
-        if allowed.is_none() {
+        if policy.is_none() {
             self.warm();
         }
         let page = now.page.min(now.pages - 1);
@@ -53,10 +56,10 @@ impl Library {
             },
             at: Timestamp::now(),
             finished: page + 1 == now.pages,
-            allowed,
+            unverified: policy.is_none(),
         };
         lock(&self.0.pending)
-            .entry(now.chapter)
+            .entry((revision, now.chapter))
             .and_modify(|p| {
                 *p = Pending {
                     finished: p.finished || next.finished,
@@ -87,18 +90,35 @@ impl Library {
 
     /// Write the positions noted so far, now.
     pub fn flush_progress(&self) -> Result<()> {
-        let _settling = lock(&self.0.settling);
-        let mut batch: Vec<Pending> = std::mem::take(&mut *lock(&self.0.pending))
-            .into_values()
-            .collect();
+        self.settle_progress().map(drop)
+    }
+
+    /// Keep later turns queued until the caller finishes changing history.
+    pub(super) fn settle_progress(&self) -> Result<MutexGuard<'_, ()>> {
+        let settling = lock(&self.0.settling);
+        self.write_progress()?;
+        Ok(settling)
+    }
+
+    fn write_progress(&self) -> Result<()> {
+        let mut batch = std::mem::take(&mut *lock(&self.0.pending));
         if batch.is_empty() {
             return Ok(());
         }
-        let policy = self.policy();
-        batch.retain(|p| p.allowed.unwrap_or(!policy.incognito));
+        let (policy, revision) = self.read_policy();
+        batch.retain(|(at, _), p| {
+            if p.unverified && (*at != revision || policy.incognito) {
+                return false;
+            }
+            p.unverified = false;
+            true
+        });
+        if batch.is_empty() {
+            return Ok(());
+        }
         let mut touched: Vec<(MangaId, ChapterId)> = Vec::with_capacity(batch.len());
         let written = self.write(|tx| {
-            for p in &batch {
+            for p in batch.values() {
                 let manga = tx
                     .prepare_cached(
                         "UPDATE chapter SET progress=?1,offset=?2,visited=?3,pages=?4,finished=max(finished,?5) WHERE id=?6
@@ -115,6 +135,7 @@ impl Library {
                 }
             }
             touched.sort_unstable();
+            touched.dedup();
             if policy.auto_state {
                 for same in touched.chunk_by(|a, b| a.0 == b.0) {
                     chapters::auto_state(tx, same[0].0, true)?;
@@ -123,10 +144,14 @@ impl Library {
             Ok(())
         });
         if let Err(e) = written {
-            // Keep them for the next attempt, unless the reader has moved on.
+            // A newer position wins, but reaching the end is sticky even across
+            // a failed write and a turn back to an earlier page.
             let mut pending = lock(&self.0.pending);
-            for p in batch {
-                pending.entry(p.last.chapter).or_insert(p);
+            for (key, p) in batch {
+                pending
+                    .entry(key)
+                    .and_modify(|newer| newer.finished |= p.finished)
+                    .or_insert(p);
             }
             return Err(e);
         }
@@ -153,7 +178,8 @@ pub(crate) fn recount(db: &sumiya_database::Connection, id: MangaId) -> Result<(
     row::execute(
         db,
         "INSERT OR REPLACE INTO manga_stat(manga,total,unread,saved,bookmarks,visited,latest)
-         SELECT ?1,count(*),coalesce(sum(NOT finished),0),coalesce(sum(offline!=0),0),coalesce(sum(bookmark!=0),0),
+         SELECT ?1,coalesce(sum(NOT hidden),0),coalesce(sum(NOT finished AND NOT hidden),0),
+           coalesce(sum(offline!=0),0),coalesce(sum(bookmark!=0),0),
            max(visited),max(coalesce(fetched,uploaded)) FROM chapter WHERE manga=?1",
         &[&id.0],
     )?;
@@ -219,6 +245,48 @@ mod tests {
             })
             .unwrap();
         assert_eq!(saved, 8);
+    }
+
+    #[test]
+    fn private_turns_cannot_finish_an_earlier_public_position() {
+        let t = Fixture::new();
+        let id = t.title(&["1"]);
+        let chapter = t.lib.chapters(id).unwrap()[0].id;
+        let mut settings = sumiya_core::Settings::default();
+        t.lib.apply_settings(&settings);
+        turn(&t, chapter, 3);
+        settings.privacy.incognito = true;
+        t.lib.apply_settings(&settings);
+        turn(&t, chapter, 19);
+        settings.privacy.incognito = false;
+        t.lib.apply_settings(&settings);
+        let resume = t.lib.resume(id).unwrap().unwrap();
+        assert_eq!(
+            (resume.chapter, resume.page, resume.offset),
+            (chapter, 3, 0.25)
+        );
+        assert_eq!(t.lib.get(id).unwrap().counts.unread, 1);
+    }
+
+    #[test]
+    fn recount_after_a_move_still_excludes_hidden_releases() {
+        let t = Fixture::new();
+        let id = t.title(&["2", "1"]);
+        let c = t.lib.chapters(id).unwrap();
+        t.lib
+            .database()
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE chapter SET scanlator='Other' WHERE id=?",
+                    [c[0].id.0],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        t.lib.hide_group(id, "Other", true).unwrap();
+        t.lib.database().write(|tx| recount(tx, id)).unwrap();
+        let counts = t.lib.summary(id).unwrap().unwrap().counts;
+        assert_eq!((counts.total, counts.unread), (1, 1));
     }
 
     #[test]

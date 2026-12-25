@@ -41,6 +41,10 @@ enum Task {
         /// Use the programs already in `target/release`.
         #[arg(long)]
         no_build: bool,
+        /// Build archives for offline signing. Embed only this public key and do not
+        /// create an update or access the private key on this machine.
+        #[arg(long, conflicts_with_all = ["no_build", "notes"])]
+        public_key: Option<String>,
         /// On Linux, build for the other processor: `x86_64-unknown-linux-gnu` or
         /// `aarch64-unknown-linux-gnu`.
         #[arg(long)]
@@ -73,9 +77,17 @@ fn main() -> ExitCode {
             full,
             notes,
             no_build,
+            public_key,
             target,
-        } => dist::Target::new(target.as_deref())
-            .and_then(|target| dist::dist(full, notes, no_build, &target)),
+        } => dist::Target::new(target.as_deref()).and_then(|target| {
+            dist::dist(
+                full,
+                notes,
+                no_build,
+                public_key.as_deref().map(str::parse).transpose()?,
+                &target,
+            )
+        }),
         Task::Verify { archive } => verify::verify(&archive),
         Task::Licences { output } => {
             dist::Target::new(None).and_then(|target| licences::write(&output, &target))

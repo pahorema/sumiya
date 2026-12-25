@@ -3,12 +3,12 @@ use crate::{App, Change, Undo};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use sumiya_core::{
-    Ctl, Error, Feed, Field, FieldControl, FieldValue, LibraryQuery, MangaDetails, MangaId,
-    MangaSummary, PackageName, Priority, Result, SourceGateway, SourceId, SourceInfo, SourceManga,
+    Ctl, Error, Feed, Field, FieldControl, FieldValue, MangaDetails, MangaId, MangaSummary,
+    PackageName, Priority, RepoId, Result, SourceGateway, SourceId, SourceInfo, SourceManga,
     Timestamp, text,
 };
 use sumiya_database::{Database, OptionalExtension};
-use sumiya_extensions::{CatalogQuery, Installed, WebTexts};
+use sumiya_extensions::{Installed, WebTexts};
 
 /// A title of a source is asked for again only after this long.
 const FRESH: i64 = 600;
@@ -52,6 +52,17 @@ pub(super) fn known<'a>(
     })
 }
 
+/// Cross-source matches need only the folded titles, not a fully decorated and
+/// sorted shelf for every page a source returns.
+pub(super) fn kept_names(db: &Database) -> Result<HashSet<String>> {
+    db.read(|db| {
+        let mut stmt = db.prepare_cached("SELECT title_key(title) FROM manga WHERE favorite=1")?;
+        Ok(stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<std::result::Result<_, _>>()?)
+    })
+}
+
 /// One page of what a source lists.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Listing {
@@ -77,6 +88,9 @@ pub struct FilterSet {
     #[serde(default)]
     pub query: String,
     pub values: Vec<(String, String, FieldValue)>,
+    /// Menu entries can move too. Older sets have only the numeric values.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    choices: HashMap<String, String>,
 }
 impl FilterSet {
     pub fn new(
@@ -85,28 +99,67 @@ impl FilterSet {
         fields: &[Field],
         values: &[(String, FieldValue)],
     ) -> Self {
-        let titled = |(key, value): &(String, FieldValue)| {
-            let field = fields.iter().find(|f| f.key == *key)?;
-            Some((key.clone(), field.title.clone(), value.clone()))
-        };
-        Self {
+        let mut set = Self {
             name,
             query,
-            values: values.iter().filter_map(titled).collect(),
+            ..Self::default()
+        };
+        for (key, value) in values {
+            let Some(field) = fields.iter().find(|f| f.key == *key) else {
+                continue;
+            };
+            if let (FieldControl::Select { choices, .. }, FieldValue::Select(n)) =
+                (&field.control, value)
+                && let Some(label) = usize::try_from(*n).ok().and_then(|i| choices.get(i))
+            {
+                set.choices.insert(key.clone(), label.clone());
+            }
+            set.values
+                .push((key.clone(), field.title.clone(), value.clone()));
         }
+        set
     }
     /// The values for the controls as they are now, and how many no longer have one.
     pub fn apply(&self, fields: &[Field]) -> (Vec<(String, FieldValue)>, usize) {
         let mut out = Vec::new();
         let mut lost = 0;
         for (key, title, value) in &self.values {
-            let named = |f: &&Field| f.title == *title && takes(&f.control, value);
+            let restore = |field: &Field| {
+                if field.title != *title {
+                    return None;
+                }
+                let value = match self.choices.get(key) {
+                    Some(label) => {
+                        let (FieldControl::Select { choices, .. }, FieldValue::Select(old)) =
+                            (&field.control, value)
+                        else {
+                            return None;
+                        };
+                        let i = usize::try_from(*old).ok()?;
+                        if choices.get(i) == Some(label) {
+                            value.clone()
+                        } else {
+                            let mut matches =
+                                choices.iter().enumerate().filter(|(_, s)| *s == label);
+                            let (now, _) = matches.next()?;
+                            // An ambiguous label is not enough to pick a different option.
+                            if matches.next().is_some() {
+                                return None;
+                            }
+                            FieldValue::Select(now as i64)
+                        }
+                    }
+                    None if takes(&field.control, value) => value.clone(),
+                    None => return None,
+                };
+                Some((field.key.clone(), value))
+            };
             let found = fields
                 .iter()
-                .find(|f| f.key == *key && named(f))
-                .or_else(|| fields.iter().find(named));
+                .find(|f| f.key == *key && f.title == *title)
+                .map_or_else(|| fields.iter().find_map(restore), restore);
             match found {
-                Some(field) => out.push((field.key.clone(), value.clone())),
+                Some(edit) => out.push(edit),
                 None => lost += 1,
             }
         }
@@ -159,9 +212,6 @@ fn sets_key(source: SourceId) -> String {
 pub struct Extension {
     pub installed: Installed,
     pub icon: Option<String>,
-    /// The interface it was made for, and whether the host implements it.
-    pub library: String,
-    pub supported: bool,
     /// Still among those the repository offers.
     pub offered: bool,
 }
@@ -178,23 +228,32 @@ impl App {
     /// Installed extensions by name, those turned off included.
     pub async fn installed_extensions(&self) -> Result<Vec<Extension>> {
         let extensions = self.extensions().clone();
+        let db = self.database().clone();
         self.exec()
             .disk(&Ctl::new(Priority::Visible), move || {
-                let offers: HashMap<_, _> = extensions
-                    .available(&CatalogQuery::default())?
-                    .into_iter()
-                    .map(|a| ((a.repo, a.package.clone()), a))
-                    .collect();
+                // A new release may target a different interface. Only the icon and
+                // presence in the catalogue describe the installed version too.
+                let mut offers = db.read(|db| {
+                    let mut stmt = db.prepare_cached(
+                        "SELECT i.repo,i.package,c.icon_url FROM install i
+                         JOIN catalog_entry c ON c.repo=i.repo AND c.package=i.package",
+                    )?;
+                    let rows = stmt.query_map([], |r| {
+                        Ok((
+                            (RepoId(r.get(0)?), PackageName(r.get(1)?)),
+                            r.get::<_, Option<String>>(2)?,
+                        ))
+                    })?;
+                    Ok(rows.collect::<std::result::Result<HashMap<_, _>, _>>()?)
+                })?;
                 Ok(extensions
                     .installed()?
                     .into_iter()
                     .map(|installed| {
-                        let offer = offers.get(&(installed.repo, installed.package.clone()));
+                        let icon = offers.remove(&(installed.repo, installed.package.clone()));
                         Extension {
-                            icon: offer.and_then(|o| o.icon.clone()),
-                            library: offer.map(|o| o.library.clone()).unwrap_or_default(),
-                            supported: offer.is_none_or(|o| o.supported),
-                            offered: offer.is_some(),
+                            offered: icon.is_some(),
+                            icon: icon.flatten(),
                             installed,
                         }
                     })
@@ -239,17 +298,20 @@ impl App {
         let items: Vec<SourceManga> = found
             .items
             .into_iter()
-            .filter(|m| !m.url.is_empty() && seen.insert(m.url.clone()))
+            .filter(|m| m.has_usable_url() && seen.insert(m.url.clone()))
             .collect();
+        if items.is_empty() {
+            ctl.check()?;
+            return Ok(Listing {
+                more: found.more,
+                ..Listing::default()
+            });
+        }
         let (titles, kept) = self
             .query_with(ctl, move |library| {
                 let ids = library.upsert_listing(&source, &items)?;
                 let titles = library.summaries_of(&ids)?;
-                let own: HashSet<String> = library
-                    .summaries(&LibraryQuery::default())?
-                    .iter()
-                    .map(|m| text::title_key(&m.title))
-                    .collect();
+                let own = kept_names(library.database())?;
                 let kept = titles
                     .iter()
                     .filter(|m| m.favorite || own.contains(&text::title_key(&m.title)))
@@ -271,31 +333,49 @@ impl App {
         &self,
         titles: Vec<(SourceId, SourceManga)>,
     ) -> Result<Vec<(SourceId, String, MangaSummary)>> {
+        Ok(self
+            .identify_with(titles, &Ctl::new(Priority::Visible))
+            .await?
+            .into_iter()
+            .flatten()
+            .collect())
+    }
+
+    /// Keep a slot for each input: a vanished source must not shift another work's
+    /// caption onto its neighbour. Writes are still batched by source.
+    pub(super) async fn identify_with(
+        &self,
+        titles: Vec<(SourceId, SourceManga)>,
+        ctl: &Ctl,
+    ) -> Result<Vec<Option<(SourceId, String, MangaSummary)>>> {
         let gateway = self.gateway().clone();
-        self.query(move |library| {
-            let sources: HashMap<SourceId, SourceInfo> =
-                gateway.sources()?.into_iter().map(|s| (s.id, s)).collect();
-            let mut by_source: Vec<(SourceId, Vec<SourceManga>)> = Vec::new();
-            for (source, manga) in titles {
-                match by_source.iter_mut().find(|(s, _)| *s == source) {
-                    Some((_, list)) => list.push(manga),
-                    None => by_source.push((source, vec![manga])),
+        let cancel = ctl.clone();
+        self.query_with(ctl, move |library| {
+            let mut out = vec![None; titles.len()];
+            let mut batches: HashMap<SourceId, (Vec<usize>, Vec<SourceManga>)> = HashMap::new();
+            for (at, (source, manga)) in titles.into_iter().enumerate() {
+                if manga.has_usable_url() {
+                    let (positions, items) = batches.entry(source).or_default();
+                    positions.push(at);
+                    items.push(manga);
                 }
             }
-            let mut out = Vec::new();
-            for (id, items) in by_source {
-                let Some(source) = sources.get(&id) else {
+            for source in gateway.sources()? {
+                let Some((positions, items)) = batches.remove(&source.id) else {
                     continue;
                 };
-                let ids = library.upsert_listing(source, &items)?;
-                let mut found: HashMap<MangaId, MangaSummary> = library
-                    .summaries_of(&ids)?
-                    .into_iter()
-                    .map(|m| (m.id, m))
-                    .collect();
-                for (item, manga) in items.into_iter().zip(ids) {
-                    if let Some(m) = found.remove(&manga) {
-                        out.push((id, item.url, m));
+                cancel.check()?;
+                let ids = library.upsert_listing(&source, &items)?;
+                cancel.check()?;
+                // summaries_of returns the first occurrence of each surviving id in order.
+                let mut found = library.summaries_of(&ids)?.into_iter().peekable();
+                let mut first = HashMap::new();
+                for ((at, item), id) in positions.into_iter().zip(items).zip(ids) {
+                    if let Some(summary) = found.next_if(|m| m.id == id) {
+                        out[at] = Some((source.id, item.url, summary));
+                        first.insert(id, at);
+                    } else if let Some(&previous) = first.get(&id) {
+                        out[at] = out[previous].clone();
                     }
                 }
             }
@@ -388,10 +468,17 @@ impl App {
             })
             .await
     }
-    pub async fn save_sources_view(&self, view: SourcesView) -> Result<()> {
+    /// Separate tabs edit different parts of this preference. Read, merge and write
+    /// within the same transaction so one cannot restore the other's stale snapshot.
+    pub async fn change_sources_view(
+        &self,
+        edit: impl FnOnce(&mut SourcesView) -> bool + Send + 'static,
+    ) -> Result<()> {
         let db = self.database().clone();
         self.exec()
-            .disk(&Ctl::new(Priority::Visible), move || db.set(VIEW, &view))
+            .disk(&Ctl::new(Priority::Visible), move || {
+                db.change_setting(VIEW, edit)
+            })
             .await
     }
 
@@ -503,6 +590,89 @@ mod tests {
         assert_eq!(lost, 1);
     }
     #[test]
+    fn saved_menu_choices_follow_the_label_not_a_reordered_index() {
+        let menu = |key: &str, labels: &[&str]| {
+            field(
+                key,
+                "Order",
+                FieldControl::Select {
+                    value: 0,
+                    choices: labels.iter().map(|s| (*s).into()).collect(),
+                },
+            )
+        };
+        let set = FilterSet::new(
+            "New".into(),
+            String::new(),
+            &[menu("0", &["Popular", "Latest"])],
+            &[("0".into(), FieldValue::Select(1))],
+        );
+        let set: FilterSet = serde_json::from_str(&serde_json::to_string(&set).unwrap()).unwrap();
+        assert_eq!(
+            set.apply(&[menu("2", &["Popular", "Title", "Latest"])]),
+            (vec![("2".into(), FieldValue::Select(2))], 0)
+        );
+        assert_eq!(set.apply(&[menu("0", &["Popular", "Title"])]), (vec![], 1));
+        let old: FilterSet =
+            serde_json::from_str(r#"{"name":"old","values":[["0","Order",1]]}"#).unwrap();
+        assert_eq!(
+            old.apply(&[menu("0", &["Popular", "Latest"])]),
+            (vec![("0".into(), FieldValue::Select(1))], 0)
+        );
+    }
+
+    #[test]
+    fn identity_keeps_interleaved_sources_duplicates_and_valid_neighbours() {
+        let b = Bench::new(1);
+        b.app
+            .database()
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO source(id,package,name,language) VALUES(8,'pkg','Other','it')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let title = |source, url: &str| {
+            (
+                SourceId(source),
+                SourceManga {
+                    title: "Listed".into(),
+                    url: url.into(),
+                    ..SourceManga::default()
+                },
+            )
+        };
+        let list = vec![
+            title(7, "/0"),
+            title(8, "/0"),
+            title(9, "/gone"),
+            title(7, ""),
+            title(8, &"x".repeat(sumiya_core::URL_BYTES + 1)),
+            title(7, "/1"),
+            title(7, "/0"),
+        ];
+        let found = b.run(b.app.identify(list)).unwrap();
+        let order: Vec<_> = found
+            .iter()
+            .map(|(s, url, m)| {
+                assert_eq!(m.source, *s);
+                (s.0, url.as_str())
+            })
+            .collect();
+        assert_eq!(order, [(7, "/0"), (8, "/0"), (7, "/1"), (7, "/0")]);
+        assert_eq!(found[0].2.id, b.titles[0]);
+        assert_eq!(found[0], found[3]);
+        assert_ne!(found[0].2.id, found[1].2.id);
+        assert!(found[0].2.favorite && !found[1].2.favorite);
+        assert_eq!(
+            kept_names(b.app.database()).unwrap(),
+            HashSet::from(["title 0".into()])
+        );
+    }
+
+    #[test]
     fn titles_met_before_are_recognised() {
         let b = Bench::new(3);
         let db = b.app.database();
@@ -528,7 +698,16 @@ mod tests {
                 picked: HashMap::from([(PackageName("a".into()), SourceId(3))]),
                 ..SourcesView::default()
             };
-            b.app.save_sources_view(view.clone()).await?;
+            tokio::try_join!(
+                b.app.change_sources_view(|v| {
+                    v.languages = vec!["it".into()];
+                    true
+                }),
+                b.app.change_sources_view(|v| {
+                    v.picked.insert(PackageName("a".into()), SourceId(3));
+                    true
+                })
+            )?;
             assert_eq!(b.app.sources_view().await?, view);
             let set = FilterSet {
                 name: "A".into(),

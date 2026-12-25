@@ -8,26 +8,69 @@ use serde::{Deserialize, Serialize};
 use std::{
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU8, Ordering},
     },
     time::Duration,
 };
 
+#[derive(Debug)]
+struct Level {
+    priority: AtomicU8,
+    // Only allocated if someone actually waits for a promotion.
+    changed: Mutex<Option<CancellationToken>>,
+}
+
 /// A priority that can still rise while the work waits or runs: a page fetched ahead
 /// becomes the page on screen.
 #[derive(Clone, Debug)]
-pub struct Urgency(Arc<AtomicU8>);
+pub struct Urgency(Arc<Level>);
 impl Urgency {
     pub fn new(priority: Priority) -> Self {
-        Self(Arc::new(AtomicU8::new(priority as u8)))
+        Self(Arc::new(Level {
+            priority: AtomicU8::new(priority as u8),
+            changed: Mutex::default(),
+        }))
     }
     pub fn get(&self) -> Priority {
-        Priority::ALL[usize::from(self.0.load(Ordering::Relaxed)).min(Priority::ALL.len() - 1)]
+        Priority::ALL[usize::from(self.0.priority.load(Ordering::Relaxed))]
+    }
+    fn changed(&self) -> MutexGuard<'_, Option<CancellationToken>> {
+        self.0
+            .changed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
     /// Make the work at least this urgent. It never becomes less so.
     pub fn raise(&self, to: Priority) {
-        self.0.fetch_min(to as u8, Ordering::Relaxed);
+        if to >= self.get() {
+            return;
+        }
+        let signal = {
+            let mut changed = self.changed();
+            if to >= self.get() {
+                return;
+            }
+            self.0.priority.store(to as u8, Ordering::Relaxed);
+            changed.take()
+        };
+        if let Some(signal) = signal {
+            signal.cancel();
+        }
+    }
+    /// Wait until the priority is higher than `from`, even if it rose before the wait.
+    pub async fn raised(&self, from: Priority) -> Priority {
+        loop {
+            let signal = {
+                let mut changed = self.changed();
+                let now = self.get();
+                if now < from {
+                    return now;
+                }
+                changed.get_or_insert_with(CancellationToken::new).clone()
+            };
+            signal.cancelled().await;
+        }
     }
 }
 
@@ -69,6 +112,9 @@ impl Ctl {
     }
 }
 
+/// Maximum stored length of a source's title, cover or chapter address.
+pub const URL_BYTES: usize = 8192;
+
 /// A title as a source describes it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -83,6 +129,13 @@ pub struct SourceManga {
     pub genres: Vec<String>,
     /// Private state of the extension, returned to it untouched.
     pub memo: Option<String>,
+}
+impl SourceManga {
+    /// An extension may use a relative address or a private identifier, but not an
+    /// empty or oversized one: it is part of the title's identity.
+    pub fn has_usable_url(&self) -> bool {
+        !self.url.is_empty() && self.url.len() <= URL_BYTES
+    }
 }
 impl From<&Manga> for SourceManga {
     fn from(m: &Manga) -> Self {

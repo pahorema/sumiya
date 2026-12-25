@@ -1,5 +1,5 @@
 //! The graphics card: what it is, what is missing to use it, which networks run on it.
-use super::{SettingsScreen, line, screen};
+use super::{SettingsScreen, line, parts, screen};
 use crate::{Ui, kit::*, overlay::Question, screens::Ctx};
 use sumiya_core::{NoticeLevel, Settings};
 use sumiya_i18n::{bytes, number, t, t_args};
@@ -19,9 +19,9 @@ impl Graphics {
     pub fn load(&mut self, ui: &Ui, ctx: &Ctx) {
         let (app, page) = (ui.app.clone(), ctx.page);
         let work = async move {
-            let speed = app.measurements().await.unwrap_or_default();
+            let mut speed = app.measurements().await.unwrap_or_default();
+            order_measurements(&mut speed);
             let own = app.custom_models().await.unwrap_or_default();
-            app.query(move |_| Ok(())).await?;
             let look = app.clone();
             let (card, parts) = app
                 .query(move |_| Ok((look.graphics_card(), look.components().status())))
@@ -29,11 +29,12 @@ impl Graphics {
             Ok::<_, sumiya_core::Error>((card, speed, own, parts))
         };
         ui.work(&ctx.scope, work, move |ui, result, _| {
-            ui.with_page::<SettingsScreen, _>(page, |s, _| {
-                if let Ok((card, speed, own, parts)) = result {
+            ui.with_page::<SettingsScreen, _>(page, |s, ui| match result {
+                Ok((card, speed, own, parts)) => {
                     let g = &mut s.graphics;
                     (g.card, g.speed, g.own, g.parts) = (Some(card), speed, own, parts);
                 }
+                Err(e) => ui.report(&e),
             });
         });
     }
@@ -61,7 +62,7 @@ fn install(ui: &mut Ui, ids: Vec<String>) {
             }
             Ok(())
         },
-        |ui, (), _| reload(ui),
+        |_, (), _| {},
     );
 }
 
@@ -100,18 +101,11 @@ pub fn engine(s: &SettingsScreen, ui: &Ui) -> El {
             .children(ready.then(|| tag(t("graphics-ready")))),
     );
     let missing = wanted(&g.parts);
-    let running = missing
-        .iter()
-        .find_map(|x| match ui.app.component_phase(&x.id) {
-            Some(sumiya_core::ComponentPhase::Downloading { bytes, total }) => {
-                Some((x.title.clone(), bytes, total))
-            }
-            Some(
-                sumiya_core::ComponentPhase::Verifying | sumiya_core::ComponentPhase::Installing,
-            ) => Some((x.title.clone(), 1, 1)),
-            _ => None,
-        });
-    if let Some((title, done, total)) = running {
+    let running = missing.iter().find_map(|x| {
+        let phase = ui.app.component_phase(&x.id)?;
+        parts::progress(&phase).map(|progress| (&x.title, progress))
+    });
+    if let Some((title, (text, fraction))) = running {
         block = block.child(
             col()
                 .w_full()
@@ -123,17 +117,16 @@ pub fn engine(s: &SettingsScreen, ui: &Ui) -> El {
                         .gap(10.)
                         .center_y()
                         .child(spinner(15., c.accent_ink))
-                        .child(label(t(&title), body(13., 540.), c.ink).grow(1.))
-                        .child(label(
-                            t_args(
-                                "component-downloading",
-                                &[("done", &bytes(done)), ("total", &bytes(total))],
-                            ),
-                            figures(13., 500.),
-                            c.ink2,
-                        )),
+                        .flex_wrap()
+                        .child(
+                            label(t(title), body(13., 540.), c.ink)
+                                .grow(1.)
+                                .shrink()
+                                .wrap(),
+                        )
+                        .child(label(text, figures(13., 500.), c.ink2).wrap()),
                 )
-                .child(meter(done as f32 / total.max(1) as f32)),
+                .children(fraction.map(meter)),
         );
     } else if !missing.is_empty() {
         let size: u64 = missing.iter().map(|x| x.download).sum();
@@ -149,13 +142,10 @@ pub fn engine(s: &SettingsScreen, ui: &Ui) -> El {
             format!("{}. {}", names.join(", "), t("graphics-licence")).into(),
             &[],
             None,
-            button(
-                "graphics-install",
-                t_args("component-install-now", &[("size", &bytes(size))]),
-            )
-            .glyph(&icons::DOWNLOAD)
-            .primary()
-            .on(move |ui, _| install(ui, ids.clone())),
+            button("graphics-install", parts::install_label(size))
+                .glyph(&icons::DOWNLOAD)
+                .primary()
+                .on(move |ui, _| install(ui, ids.clone())),
         ));
     }
     block
@@ -199,7 +189,7 @@ pub fn color_model(ui: &Ui) -> El {
 }
 
 /// The networks the reader added.
-pub fn models(s: &SettingsScreen) -> El {
+pub fn models(s: &SettingsScreen, ui: &Ui) -> El {
     let c = p();
     let g = &s.graphics;
     let mut block = col().w_full();
@@ -267,24 +257,30 @@ pub fn models(s: &SettingsScreen) -> El {
         button("model-add", t("model-add-button"))
             .glyph(&icons::PLUS)
             .busy(g.adding)
-            .on(|_, tx| {
+            .disabled(g.adding || !ui.app.can_enhance())
+            .on(|ui, tx| {
+                let page = ui.page().key;
                 tx.open_file(
                     crate::files::options("model-add").filter("ONNX", &["onnx"]),
-                    |ui: &mut Ui, answer: rune::FileDialogResult, _| {
+                    move |ui: &mut Ui, answer: rune::FileDialogResult, _| {
                         let Ok(Some(path)) = answer else { return };
-                        screen(ui, |s, _| s.graphics.adding = true);
+                        ui.with_page::<SettingsScreen, _>(page, |s, _| s.graphics.adding = true);
                         let (app, desk) = (ui.app.clone(), ui.desk());
                         ui.app.exec().spawn(async move {
                             let result = app.add_model(path).await;
                             desk.put(move |ui, _| {
-                                screen(ui, |s, _| s.graphics.adding = false);
+                                ui.with_page::<SettingsScreen, _>(page, |s, ui| {
+                                    s.graphics.adding = false;
+                                    if result.is_ok() {
+                                        s.graphics.load(ui, &s.ctx);
+                                    }
+                                });
                                 match result {
                                     Ok(m) => {
                                         ui.overlays().toast(
                                             NoticeLevel::Success,
                                             t_args("component-ready", &[("name", &m.name)]),
                                         );
-                                        reload(ui);
                                     }
                                     Err(e) => ui.report(&e),
                                 }
@@ -294,6 +290,20 @@ pub fn models(s: &SettingsScreen) -> El {
                 );
             }),
     ))
+}
+
+/// Opening a session alone is not a tile measurement. Put failures, including
+/// those for a whole provider, before the limit on the number of rows shown.
+fn order_measurements(rows: &mut Vec<GpuProfile>) {
+    rows.retain(|r| r.error.is_some() || (!r.model.is_empty() && r.tile_ms > 0.));
+    rows.sort_unstable_by(|a, b| {
+        (a.error.is_none(), &a.model, a.provider.as_str(), a.tile).cmp(&(
+            b.error.is_none(),
+            &b.model,
+            b.provider.as_str(),
+            b.tile,
+        ))
+    });
 }
 
 /// How fast the card is, measured, and work to do ahead.
@@ -333,19 +343,14 @@ pub fn speed(s: &SettingsScreen, ui: &Ui) -> El {
                 ),
             None => button("graphics-measure", t("graphics-measure"))
                 .glyph(&icons::PULSE)
+                .disabled(!ui.app.can_enhance())
                 .on(|ui, _| {
                     let app = ui.app.clone();
                     ui.act(async move { app.calibrate().await }, |ui, _, _| reload(ui));
                 }),
         },
     ));
-    let mut failed = false;
-    let mut rows: Vec<&GpuProfile> = g.speed.iter().filter(|r| !r.model.is_empty()).collect();
-    rows.sort_by(|a, b| {
-        (&a.model, a.provider.as_str(), a.tile).cmp(&(&b.model, b.provider.as_str(), b.tile))
-    });
-    for r in rows.iter().take(24) {
-        failed |= r.error.is_some();
+    for r in g.speed.iter().take(24) {
         let time = match &r.error {
             Some(_) => t("graphics-failed").into_owned(),
             None => t_args(
@@ -354,47 +359,51 @@ pub fn speed(s: &SettingsScreen, ui: &Ui) -> El {
             ),
         };
         let name = r.model.trim_end_matches(".onnx").replace('_', " ");
-        block = block.child(
-            row()
-                .w_full()
-                .py(6.)
-                .gap(14.)
-                .center_y()
-                .border_sides([0., 0., 1., 0.], c.line)
-                .child(
-                    label(name, body(12.5, 480.), c.ink2)
-                        .grow(1.)
-                        .shrink()
-                        .min_w(0.)
-                        .truncate(),
-                )
-                .child(label(r.provider.title(), body(12., 480.), c.ink3).nowrap())
-                .child(label(format!("{} px", r.tile), figures(12.5, 480.), c.ink3).nowrap())
-                .child(
-                    label(
-                        time,
-                        figures(13., 560.),
-                        if r.error.is_some() { c.danger } else { c.ink },
+        block =
+            block.child(
+                row()
+                    .w_full()
+                    .py(6.)
+                    .gap(14.)
+                    .center_y()
+                    .border_sides([0., 0., 1., 0.], c.line)
+                    .child(
+                        label(name, body(12.5, 480.), c.ink2)
+                            .grow(1.)
+                            .shrink()
+                            .min_w(0.)
+                            .truncate(),
                     )
-                    .nowrap()
-                    .help(r.error.clone().unwrap_or_default()),
-                ),
-        );
+                    .child(label(r.provider.title(), body(12., 480.), c.ink3).nowrap())
+                    .children((r.tile != 0).then(|| {
+                        label(format!("{} px", r.tile), figures(12.5, 480.), c.ink3).nowrap()
+                    }))
+                    .child(
+                        label(
+                            time,
+                            figures(13., 560.),
+                            if r.error.is_some() { c.danger } else { c.ink },
+                        )
+                        .nowrap(),
+                    ),
+            );
     }
-    if failed {
+    if g.speed.first().is_some_and(|r| r.error.is_some()) {
         block = block.child(line(
             "graphics-again",
             t("graphics-again"),
             t("graphics-again-hint"),
             &[],
             None,
-            button("graphics-again", t("retry")).on(|ui, _| {
-                let app = ui.app.clone();
-                ui.act(
-                    async move { app.forget_gpu_failures().await },
-                    |ui, (), _| reload(ui),
-                );
-            }),
+            button("graphics-again", t("retry"))
+                .disabled(running.is_some() || !ui.app.can_enhance())
+                .on(|ui, _| {
+                    let app = ui.app.clone();
+                    ui.act(
+                        async move { app.forget_gpu_failures().await },
+                        |ui, (), _| reload(ui),
+                    );
+                }),
         ));
     }
     block
@@ -424,32 +433,38 @@ pub fn text_parts(s: &SettingsScreen, ui: &Ui) -> El {
         .filter(|x| PARTS.contains(&x.id.as_str()))
     {
         let here = matches!(x.state, PartState::Installed | PartState::Bundled);
-        let busy = matches!(
-            ui.app.component_phase(&x.id),
-            Some(
-                sumiya_core::ComponentPhase::Downloading { .. }
-                    | sumiya_core::ComponentPhase::Verifying
-                    | sumiya_core::ComponentPhase::Installing
-            )
-        );
+        let running = ui
+            .app
+            .component_phase(&x.id)
+            .as_ref()
+            .and_then(parts::progress);
         let id = x.id.clone();
-        let control = if here {
+        let control = if let Some((text, _)) = running {
+            row()
+                .gap(6.)
+                .center_y()
+                .child(spinner(16., c.accent_ink))
+                .child(label(text, body(12.5, 500.), c.ink2).wrap())
+        } else if here {
             row()
                 .gap(6.)
                 .center_y()
                 .child(icon(&icons::CHECK, 14.).color(c.success))
-                .child(label(t("component-installed"), body(12.5, 500.), c.ink2))
-        } else if busy {
-            spinner(18., c.accent_ink)
+                .child(label(
+                    t(if x.state == PartState::Bundled {
+                        "component-bundled"
+                    } else {
+                        "component-installed"
+                    }),
+                    body(12.5, 500.),
+                    c.ink2,
+                ))
         } else if let PartState::Incompatible(why) = x.state {
             label(t(why), body(12.5, 480.), c.ink3)
         } else {
-            button(
-                format!("{id}-install"),
-                t_args("component-install-now", &[("size", &bytes(x.download))]),
-            )
-            .glyph(&icons::DOWNLOAD)
-            .on(move |ui, _| install(ui, vec![id.clone()]))
+            button(format!("{id}-install"), parts::install_label(x.download))
+                .glyph(&icons::DOWNLOAD)
+                .on(move |ui, _| install(ui, vec![id.clone()]))
         };
         block = block.child(line(
             &format!("text-part-{}", x.id),
@@ -466,4 +481,41 @@ pub fn text_parts(s: &SettingsScreen, ui: &Ui) -> El {
             .wrap()
             .pt(10.),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sumiya_core::{Provider, Timestamp};
+
+    #[test]
+    fn failures_are_visible_even_after_many_successes() {
+        let success = GpuProfile {
+            device: String::new(),
+            provider: Provider::Webgpu,
+            model: "a.onnx".into(),
+            tile: 256,
+            open_ms: 20.,
+            tile_ms: 1.,
+            error: None,
+            measured: Timestamp(0),
+        };
+        let mut rows = vec![success.clone(); 25];
+        let mut opening = success.clone();
+        opening.tile_ms = 0.;
+        rows.push(opening);
+        for model in ["z.onnx", ""] {
+            rows.push(GpuProfile {
+                model: model.to_owned(),
+                error: Some("failure".to_owned()),
+                tile: 0,
+                tile_ms: 0.,
+                ..success.clone()
+            });
+        }
+        order_measurements(&mut rows);
+        assert_eq!(rows[0].model, "");
+        assert_eq!(rows[1].model, "z.onnx");
+        assert!(rows[2..].iter().all(|r| r.tile_ms > 0.));
+    }
 }

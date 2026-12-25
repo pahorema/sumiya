@@ -349,7 +349,6 @@ fn the_page_on_screen_comes_first() {
     let enlarge = |n: usize, priority| {
         let (upscaler, picture) = (upscaler.clone(), picture(n));
         let request = sumiya_inference::UpscaleRequest {
-            page: None,
             content: ContentHash::of(picture.pixels()),
             picture,
             factor: 2,
@@ -361,7 +360,11 @@ fn the_page_on_screen_comes_first() {
         async move {
             let start = Instant::now();
             upscaler
-                .upscale(&request, &Ctl::new(priority), |_| {})
+                .upscale(
+                    &request,
+                    &Ctl::new(priority),
+                    sumiya_inference::Updates::None,
+                )
                 .await
                 .unwrap();
             start.elapsed()
@@ -463,18 +466,23 @@ fn pages_from_folders() {
             let image = image::open(&file).unwrap().to_rgba8();
             let picture =
                 Picture::inspect(image.width(), image.height(), image.into_raw()).unwrap();
-            let start = Instant::now();
-            let text = b
-                .exec
-                .block_on(b.ai.text(
-                    id(n),
-                    &picture,
-                    Some(language),
-                    language == "ja",
-                    &visible(),
-                ))
-                .unwrap();
-            let time = start.elapsed().as_millis() as u32;
+            let read = || {
+                let start = Instant::now();
+                let text = b
+                    .exec
+                    .block_on(b.ai.text(
+                        id(n),
+                        &picture,
+                        Some(language),
+                        language == "ja",
+                        &visible(),
+                    ))
+                    .unwrap();
+                (text, start.elapsed().as_millis())
+            };
+            // First read of this page, then the same page from the profile.
+            let (text, cold) = read();
+            let (_, warm) = read();
             let regions: Vec<_> = text
                 .regions
                 .iter()
@@ -482,7 +490,7 @@ fn pages_from_folders() {
                 .collect();
             println!(
                 "{}",
-                serde_json::json!({"file": file, "language": language, "cold": time, "warm": time, "regions": regions})
+                serde_json::json!({"file": file, "language": language, "cold": cold, "warm": warm, "regions": regions})
             );
         }
     }

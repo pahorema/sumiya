@@ -8,9 +8,50 @@ pub mod start;
 pub mod web;
 
 use crate::{Route, Ui, kit::*};
-use sumiya_core::{ComponentPhase, Error, ErrorKind};
-use sumiya_i18n::{bytes, t, t_args};
-use sumiya_services::online::ONLINE_PART;
+use sumiya_core::{ComponentPhase, Error, ErrorKind, PackageName, SourceId};
+use sumiya_i18n::{bytes, language_name, t, t_args};
+use sumiya_services::online::{ONLINE_PART, SourcesView};
+
+/// The two lists and individual source pages share a preference. Change only the
+/// part edited here, not the snapshot from when this page was opened.
+pub(super) fn change_view(ui: &Ui, edit: impl FnOnce(&mut SourcesView) -> bool + Send + 'static) {
+    let app = ui.app.clone();
+    ui.act(
+        async move { app.change_sources_view(edit).await },
+        |_, (), _| {},
+    );
+}
+pub(super) fn remember(ui: &Ui, package: PackageName, id: SourceId) {
+    change_view(ui, move |v| v.picked.insert(package, id) != Some(id));
+}
+
+/// A language may disappear with the last source that used it. Leave it in the
+/// picker while selected, so it can still be turned off.
+pub(super) fn language_choices(
+    all: impl IntoIterator<Item = (String, usize)>,
+    wanted: &[String],
+) -> Vec<Choice> {
+    let mut choices: Vec<_> = all
+        .into_iter()
+        .map(|(code, n)| Choice {
+            name: language_name(&code),
+            on: wanted.contains(&code),
+            count: Some(n),
+            value: code,
+        })
+        .collect();
+    for code in wanted {
+        if !choices.iter().any(|o| &o.value == code) {
+            choices.push(Choice {
+                name: language_name(code),
+                on: true,
+                count: Some(0),
+                value: code.clone(),
+            });
+        }
+    }
+    choices
+}
 
 /// What keeps every source from answering.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -265,6 +306,13 @@ pub fn remedies(e: &Error) -> &'static [Remedy] {
 mod tests {
     use super::*;
 
+    #[test]
+    fn last_source_removed_still_leaves_its_language_deselectable() {
+        let options = language_choices([("it".into(), 1)], &["en".into(), "it".into()]);
+        let missing = options.iter().find(|o| o.value == "en").unwrap();
+        assert!(missing.on && missing.count == Some(0));
+        assert_eq!(options.iter().filter(|o| o.value == "it").count(), 1);
+    }
     #[test]
     fn every_failure_has_a_way_out() {
         let of = |kind| Error::new(kind, "");

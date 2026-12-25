@@ -9,12 +9,12 @@ use crate::{
         chapter_key, manga_key, thousandths,
     },
 };
-use flate2::{Compression, read::GzDecoder, write::GzEncoder};
+use flate2::{Compression, read::MultiGzDecoder, write::GzEncoder};
 use prost::Message;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::File,
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
@@ -87,7 +87,7 @@ fn open(path: &Path) -> Result<Vec<u8>> {
     let gzip = source.fill_buf()?.starts_with(&[0x1f, 0x8b]);
     let mut raw = Vec::new();
     let input: &mut dyn Read = if gzip {
-        &mut GzDecoder::new(source)
+        &mut MultiGzDecoder::new(source)
     } else {
         &mut source
     };
@@ -107,15 +107,33 @@ fn open(path: &Path) -> Result<Vec<u8>> {
 fn split(raw: &[u8]) -> Result<(Vec<&[u8]>, Metadata)> {
     let mut titles = Vec::new();
     let mut rest = Vec::new();
+    let mut metadata_fields = 0;
+    let mut invalid_title = false;
     walk(raw, &mut |number, content, whole| {
         match (number, content) {
             (TITLE, Some(content)) => titles.push(content),
-            _ => rest.extend_from_slice(whole),
+            (TITLE, None) => {
+                invalid_title = true;
+                return false;
+            }
+            _ => {
+                metadata_fields += 1;
+                rest.extend_from_slice(whole);
+            }
         }
-        titles.len() <= MAX_TITLES
+        titles.len() <= MAX_TITLES && metadata_fields <= MAX_TITLES
     })
     .ok_or_else(broken)?;
+    if invalid_title {
+        return Err(broken());
+    }
     ensure!(titles.len() <= MAX_TITLES, Unsupported, "too many titles");
+    // Empty category and preference messages cost only a few bytes on disk.
+    ensure!(
+        metadata_fields <= MAX_TITLES,
+        Unsupported,
+        "too many metadata entries"
+    );
     let metadata = Metadata::decode(rest.as_slice()).map_err(|_| broken())?;
     if titles.is_empty() && metadata.categories.is_empty() {
         return Err(broken());
@@ -123,15 +141,27 @@ fn split(raw: &[u8]) -> Result<(Vec<&[u8]>, Metadata)> {
     Ok((titles, metadata))
 }
 fn title(raw: &[u8]) -> Result<proto::Title> {
-    let mut chapters = 0;
+    let (mut chapters, mut other) = (0, 0);
     walk(raw, &mut |number, _, _| {
-        chapters += usize::from(number == TITLE_CHAPTER);
-        chapters <= MAX_CHAPTERS
+        if number == TITLE_CHAPTER {
+            chapters += 1;
+        } else {
+            // History and tracking are repeated messages too.
+            other += 1;
+        }
+        chapters <= MAX_CHAPTERS && other <= MAX_TITLES
     })
     .ok_or_else(broken)?;
     ensure!(chapters <= MAX_CHAPTERS, Unsupported, "too many chapters");
+    ensure!(other <= MAX_TITLES, Unsupported, "too many title fields");
     let title = proto::Title::decode(raw).map_err(|_| broken())?;
     ensure!(!title.url.is_empty(), Corrupt, "a title without an address");
+    // From here on each chapter's key also contains its title's address.
+    ensure!(
+        title.url.len().saturating_mul(chapters) <= MAX_BYTES as usize,
+        Unsupported,
+        "chapter addresses are too large"
+    );
     Ok(title)
 }
 
@@ -165,6 +195,11 @@ pub fn inspect_mihon(db: &Database, path: &Path, ctl: &Ctl) -> Result<MihonConte
             }
             let key = manga_key(t.source, &t.url);
             out.chapters += t.chapters.len() as u32;
+            ensure!(
+                out.chapters as usize <= MAX_ALL_CHAPTERS,
+                Unsupported,
+                "too many chapters"
+            );
             out.history += t.history.len() as u32;
             out.tracking += t.tracking.len() as u32;
             *per_source.entry(t.source).or_default() += 1;
@@ -477,6 +512,7 @@ pub fn import_mihon(
         };
         let mut tables = Tables::new(tx, scope);
         for c in categories(&metadata) {
+            ctl.check()?;
             let name = c.name.trim();
             let mut fields = vec![("name".to_owned(), name.into())];
             for (field, value) in [("position", c.order), ("flags", c.flags)] {
@@ -490,7 +526,7 @@ pub fn import_mihon(
         let mut chapters = 0;
         for raw in titles {
             ctl.check()?;
-            let t = title(raw)?;
+            let mut t = title(raw)?;
             // Folders on a telephone cannot be opened from here.
             if t.source == 0 {
                 continue;
@@ -504,6 +540,20 @@ pub fn import_mihon(
             let key = manga_key(t.source, &t.url);
             if choice.titles.as_ref().is_some_and(|c| !c.contains(&key)) {
                 continue;
+            }
+            // The link and its last known progress must follow the same rule.
+            // `synced IS NULL` also includes existing, locally edited entries.
+            if choice.rule != crate::Rule::Replace
+                && choice.sections.contains(&Section::Tracking)
+                && !t.tracking.is_empty()
+                && let Some(manga) = tables.manga_id(&key)?
+            {
+                let known = tx
+                    .prepare_cached("SELECT service FROM tracking WHERE manga=?")?
+                    .query_map([manga], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<HashSet<_>>>()?;
+                t.tracking
+                    .retain(|entry| !known.contains(&service_name(entry.service)));
             }
             for record in from_title(&t, &by_order)? {
                 restore(&mut tables, &record, choice, now, &mut report)?;
@@ -521,7 +571,7 @@ pub fn import_mihon(
                 report.without_source += u32::from(unbound);
             }
         }
-        Ok(())
+        ctl.check()
     })?;
     Ok(report)
 }
@@ -557,7 +607,7 @@ fn keep_time(tx: &Transaction<'_>, manga: i64, t: &proto::Title) -> Result<u32> 
     for h in &t.history {
         let sum = sums.entry(&h.url).or_default();
         sum.0 = sum.0.max(h.last_read / 1000);
-        sum.1 += h.duration.max(0) / 1000;
+        sum.1 = sum.1.saturating_add(h.duration.max(0) / 1000);
     }
     let mut added = 0;
     for (url, (last, total)) in sums {
@@ -1091,6 +1141,19 @@ mod tests {
             std::fs::write(&file, raw).unwrap();
             assert!(inspect_mihon(&db, &file, &ctl()).is_err(), "{raw:?}");
         }
+        // A title with the wrong wire type cannot be skipped as unknown metadata.
+        let mut bad_field = encode(&titles[..1], &metadata);
+        bad_field.extend_from_slice(&[0x08, 0x01]);
+        std::fs::write(&file, bad_field).unwrap();
+        assert!(import_mihon(&db, &file, &Choice::default(), &ctl()).is_err());
+        assert_eq!(number(&db, "SELECT count(*) FROM manga"), 0);
+        // A varint with a 65th bit must not wrap into a valid title tag.
+        let mut overflow = vec![0x8a];
+        overflow.extend_from_slice(&[0x80; 8]);
+        overflow.push(2);
+        overflow.extend_from_slice(&encode(&titles[..1], &metadata)[1..]);
+        std::fs::write(&file, overflow).unwrap();
+        assert!(inspect_mihon(&db, &file, &ctl()).is_err());
         // Chapters of two bytes each would take a thousand times that in memory.
         let bomb: Vec<u8> = [0x82, 0x01, 0x00].repeat(MAX_CHAPTERS + 1);
         let mut raw = Vec::new();
@@ -1100,6 +1163,93 @@ mod tests {
             inspect_mihon(&db, &file, &ctl()).unwrap_err().kind(),
             ErrorKind::Unsupported
         );
+    }
+
+    #[test]
+    fn tiny_repeated_messages_and_amplified_keys_are_bounded() {
+        let categories = [0x12, 0x00].repeat(MAX_TITLES + 1);
+        assert_eq!(
+            split(&categories).unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
+        let history = [0xc2, 0x06, 0x00].repeat(MAX_TITLES + 1);
+        assert_eq!(title(&history).unwrap_err().kind(), ErrorKind::Unsupported);
+        let t = proto::Title {
+            source: 5,
+            url: "x".repeat(1 << 16),
+            chapters: vec![proto::Chapter::default(); 4097],
+            ..Default::default()
+        };
+        assert_eq!(
+            title(&t.encode_to_vec()).unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
+    }
+
+    #[test]
+    fn extreme_durations_respect_the_existing_month_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = profile(dir.path());
+        let file = dir.path().join("time.tachibk");
+        let (mut titles, metadata) = sample();
+        titles[0].history = vec![
+            proto::History {
+                url: "1".into(),
+                last_read: 1_750_000_000_000,
+                duration: i64::MAX,
+            };
+            1001
+        ];
+        std::fs::write(&file, encode(&titles, &metadata)).unwrap();
+        import_mihon(&db, &file, &Choice::default(), &ctl()).unwrap();
+        assert_eq!(number(&db, "SELECT sum(seconds) FROM session"), 30 * 86_400);
+    }
+
+    #[test]
+    fn importing_does_not_replace_unsynced_tracking_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("entry.tachibk");
+        let (titles, metadata) = sample();
+        std::fs::write(&file, encode(&titles, &metadata)).unwrap();
+        let db = profile(dir.path());
+        import_mihon(&db, &file, &Choice::default(), &ctl()).unwrap();
+        sql(
+            &db,
+            "UPDATE tracking SET progress=42,score=95,private=1 WHERE service='anilist'",
+        );
+        for (rule, expected) in [
+            (Rule::KeepHere, "42.0:95:1"),
+            (Rule::Combine, "42.0:95:1"),
+            (Rule::Replace, "2.0:85:0"),
+        ] {
+            let choice = Choice {
+                rule,
+                ..Choice::default()
+            };
+            import_mihon(&db, &file, &choice, &ctl()).unwrap();
+            assert_eq!(
+                text(
+                    &db,
+                    "SELECT progress||':'||score||':'||private FROM tracking WHERE service='anilist'"
+                ),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn damaged_gzip_tail_does_not_commit_a_valid_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = profile(dir.path());
+        let file = dir.path().join("prefix.tachibk");
+        let (titles, metadata) = sample();
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(&encode(&titles, &metadata)).unwrap();
+        let mut bytes = gz.finish().unwrap();
+        bytes.extend_from_slice(&[0x1f, 0x8b, 0x08]);
+        std::fs::write(&file, bytes).unwrap();
+        assert!(import_mihon(&db, &file, &Choice::default(), &ctl()).is_err());
+        assert_eq!(number(&db, "SELECT count(*) FROM manga"), 0);
     }
 
     #[test]

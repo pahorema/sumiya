@@ -1,6 +1,6 @@
 //! The queue as lines: what is on its way in its order, then what failed, then what is done.
 //! Chapters of one title that follow each other stand under that title.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use sumiya_core::{ChapterId, Download, DownloadState, MangaId};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -32,54 +32,77 @@ pub enum Line {
     },
     Job(usize),
 }
+impl Line {
+    pub fn indices(&self) -> &[usize] {
+        match self {
+            Self::Head(..) => &[],
+            Self::Title { jobs, .. } => jobs,
+            Self::Job(i) => std::slice::from_ref(i),
+        }
+    }
+}
 
 /// Runs this long are shown whole from the start.
 const SHORT: usize = 5;
 
-/// `shut` says which finished parts are folded away, `open` what the reader opened or
-/// closed by hand.
+/// `done_open` shows the completed titles; `open` records individual folds.
 pub fn arrange(list: &[Download], done_open: bool, open: &HashMap<RunKey, bool>) -> Vec<Line> {
     let mut out = Vec::new();
     for part in [Part::Waiting, Part::Failed, Part::Done] {
-        let jobs: Vec<usize> = (0..list.len())
-            .filter(|i| Part::of(list[*i].state) == part)
-            .collect();
-        if jobs.is_empty() {
-            continue;
-        }
-        out.push(Line::Head(part, jobs.len()));
-        if part == Part::Done && !done_open {
-            continue;
-        }
         let mut runs: Vec<(MangaId, Vec<usize>)> = Vec::new();
-        for i in jobs {
-            let id = list[i].manga;
-            // The order only matters for what still has to come.
-            let run = if part == Part::Waiting {
-                runs.last_mut().filter(|r| r.0 == id)
-            } else {
-                runs.iter_mut().find(|r| r.0 == id)
-            };
-            match run {
-                Some((_, jobs)) => jobs.push(i),
-                None => runs.push((id, vec![i])),
+        let mut places = HashMap::new();
+        let mut count = 0;
+        for (i, job) in list.iter().enumerate() {
+            if Part::of(job.state) != part {
+                continue;
             }
+            count += 1;
+            if part == Part::Done && !done_open {
+                continue;
+            }
+            // Waiting chapters keep their order. The others meet at the first
+            // appearance of their title, even when they were far apart.
+            let id = job.manga;
+            let at = if part == Part::Waiting {
+                if runs.last().is_none_or(|r| r.0 != id) {
+                    runs.push((id, Vec::new()));
+                }
+                runs.len() - 1
+            } else {
+                *places.entry(id).or_insert_with(|| {
+                    runs.push((id, Vec::new()));
+                    runs.len() - 1
+                })
+            };
+            runs[at].1.push(i);
         }
+        if count == 0 {
+            continue;
+        }
+        out.push(Line::Head(part, count));
         for (id, jobs) in runs {
             let key = (part, id, list[jobs[0]].chapter);
             let usual = part != Part::Done && jobs.len() <= SHORT;
             let open = open.get(&key).copied().unwrap_or(usual);
-            out.push(Line::Title {
-                key,
-                jobs: jobs.clone(),
-                open,
-            });
-            if open {
-                out.extend(jobs.into_iter().map(Line::Job));
-            }
+            let children = if open { jobs.clone() } else { Vec::new() };
+            out.push(Line::Title { key, jobs, open });
+            out.extend(children.into_iter().map(Line::Job));
         }
     }
     out
+}
+
+/// A shift-selection follows the screen, not the database priority of failed jobs.
+/// Count a folded title once, just as when it is open and shows its children.
+pub fn chapter_order(lines: &[Line], jobs: &[Download]) -> Vec<ChapterId> {
+    lines
+        .iter()
+        .flat_map(|line| match line {
+            Line::Title { jobs, .. } => jobs.as_slice(),
+            _ => &[],
+        })
+        .map(|i| jobs[*i].chapter)
+        .collect()
 }
 
 /// The chapters in their new order once `moved` are put before `target`; nothing when
@@ -89,49 +112,31 @@ pub fn reorder(
     moved: &[ChapterId],
     target: ChapterId,
 ) -> Option<Vec<ChapterId>> {
-    let carried: Vec<ChapterId> = order
-        .iter()
-        .copied()
-        .filter(|c| moved.contains(c))
-        .collect();
-    // Dropped on one of themselves: before the first one that stays after it.
-    let from = order.iter().position(|c| *c == target)?;
-    let before = order[from..].iter().copied().find(|c| !moved.contains(c));
-    let mut out: Vec<ChapterId> = order
-        .iter()
-        .copied()
-        .filter(|c| !moved.contains(c))
-        .collect();
-    let at = before
-        .and_then(|b| out.iter().position(|c| *c == b))
-        .unwrap_or(out.len());
-    out.splice(at..at, carried);
+    let at = order.iter().position(|c| *c == target)?;
+    insert(order, &moved.iter().copied().collect(), at)
+}
+
+fn insert(order: &[ChapterId], moved: &HashSet<ChapterId>, at: usize) -> Option<Vec<ChapterId>> {
+    // Emit the carried chapters together in queue order, skipping their old places.
+    let stays = |id: &&ChapterId| !moved.contains(*id);
+    let mut out = Vec::<ChapterId>::with_capacity(order.len());
+    out.extend(order[..at].iter().filter(stays));
+    out.extend(order.iter().filter(|id| moved.contains(*id)));
+    out.extend(order[at..].iter().filter(stays));
     (out != order).then_some(out)
 }
 /// One place up or down among the others.
 pub fn nudge(order: &[ChapterId], moved: &[ChapterId], down: bool) -> Option<Vec<ChapterId>> {
-    let places: Vec<usize> = (0..order.len())
-        .filter(|i| moved.contains(&order[*i]))
-        .collect();
-    let (first, last) = (*places.first()?, *places.last()?);
-    let target = if down {
-        order.get(last + 2).copied()
+    let moved: HashSet<_> = moved.iter().copied().collect();
+    let at = if down {
+        (order.iter().rposition(|c| moved.contains(c))? + 2).min(order.len())
     } else {
-        Some(order[first.checked_sub(1)?])
+        order
+            .iter()
+            .position(|c| moved.contains(c))?
+            .checked_sub(1)?
     };
-    match target {
-        Some(target) => reorder(order, moved, target),
-        // Past the last one.
-        None => {
-            let mut out: Vec<ChapterId> = order
-                .iter()
-                .copied()
-                .filter(|c| !moved.contains(c))
-                .collect();
-            out.extend(order.iter().copied().filter(|c| moved.contains(c)));
-            (out != order).then_some(out)
-        }
-    }
+    insert(order, &moved, at)
 }
 
 #[cfg(test)]
@@ -215,6 +220,79 @@ mod tests {
             ]
         );
     }
+    #[test]
+    fn ranges_skip_unrelated_failures_and_follow_regrouped_titles() {
+        use DownloadState::*;
+        let jobs = [
+            job(1, 1, Queued),
+            job(2, 2, Failed),
+            job(3, 1, Paused),
+            job(4, 3, Failed),
+            job(5, 2, Failed),
+            job(6, 1, Done),
+        ];
+        let open = HashMap::from([((Part::Waiting, MangaId(1), ChapterId(1)), false)]);
+        let lines = arrange(&jobs, false, &open);
+        assert_eq!(chapter_order(&lines, &jobs), ids(&[1, 3, 2, 5, 4]));
+        let lines = arrange(&jobs, true, &HashMap::new());
+        assert_eq!(chapter_order(&lines, &jobs), ids(&[1, 3, 2, 5, 4, 6]));
+    }
+    #[test]
+    fn mixed_selection_resumes_only_paused_jobs_and_counts_only_cancellable_jobs() {
+        use super::super::ACTIONS;
+        use DownloadState::*;
+        let mut waiting = job(6, 1, Queued);
+        waiting.ready = Some(sumiya_core::Timestamp(500));
+        let jobs = [
+            job(1, 1, Active),
+            job(2, 1, Paused),
+            job(3, 1, Failed),
+            job(4, 1, Done),
+            job(5, 1, Queued),
+            waiting,
+        ];
+        let targets = |key| {
+            ACTIONS
+                .iter()
+                .find(|action| action.key == key)
+                .unwrap()
+                .targets(jobs.iter())
+        };
+        assert_eq!(targets("resume"), ids(&[2]));
+        assert_eq!(targets("retry"), ids(&[3, 6]));
+        assert_eq!(targets("pause"), ids(&[1, 5, 6]));
+        assert_eq!(targets("top"), ids(&[2, 5, 6]));
+        assert_eq!(targets("cancel"), ids(&[1, 2, 3, 5, 6]));
+        assert_eq!(targets("clear"), ids(&[4]));
+    }
+
+    #[test]
+    fn short_backoff_shows_time_until_retry_not_relative_past() {
+        use super::super::retry_notice;
+        use sumiya_core::Timestamp;
+        let mut queued = job(1, 1, DownloadState::Queued);
+        queued.ready = Some(Timestamp(105));
+        let text = retry_notice(&queued, Timestamp(100)).unwrap();
+        assert!(text.contains(&sumiya_i18n::duration(5)));
+        assert_eq!(retry_notice(&queued, Timestamp(105)), None);
+        assert_eq!(retry_notice(&queued, Timestamp(106)), None);
+    }
+
+    #[test]
+    fn old_failure_rows_never_expose_technical_details_or_unfilled_arguments() {
+        use super::super::why;
+        use sumiya_i18n::t;
+        assert_eq!(
+            why(Some("error-offline\ntechnical detail")),
+            t("error-offline")
+        );
+        assert_eq!(why(Some("error-source-down\nHTTP 500")), t("error-network"));
+        assert_eq!(
+            why(Some("failed to open /private/file")),
+            t("error-internal")
+        );
+    }
+
     #[test]
     fn moving_about() {
         let order = ids(&[1, 2, 3, 4, 5]);

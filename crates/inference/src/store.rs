@@ -271,7 +271,7 @@ fn join(first: u32, second: u32, length: u64) -> u32 {
 }
 
 /// Compress a complete picture, given as bands of rows, on several threads.
-pub(crate) fn encode(layout: Layout, bands: &[Picture]) -> Result<Vec<u8>> {
+pub(crate) fn compress(layout: Layout, bands: &[Picture]) -> Result<Vec<Segment>> {
     let mut rows = Vec::new();
     for band in bands {
         rows.extend(band.pixels().chunks(layout.width as usize * 4 * ROWS));
@@ -281,7 +281,10 @@ pub(crate) fn encode(layout: Layout, bands: &[Picture]) -> Result<Vec<u8>> {
         Internal,
         "bands do not match the segments"
     );
-    let segments = spread(rows.len(), |i| squeeze(layout, i, rows[i]))?;
+    spread(rows.len(), |i| squeeze(layout, i, rows[i]))
+}
+pub(crate) fn encode(layout: Layout, bands: &[Picture]) -> Result<Vec<u8>> {
+    let segments = compress(layout, bands)?;
     let size: usize = segments.iter().map(|s| s.data.len()).sum();
     let mut out = Vec::with_capacity(size + segments.len() * 40 + 256);
     let parts: Vec<Part> = segments.iter().map(Part::Memory).collect();
@@ -349,6 +352,20 @@ pub(crate) struct Saved {
     segments: Vec<(u64, u32, u32)>,
 }
 impl Saved {
+    /// The indexed cache file already is a PNG. Copy from the open handle without
+    /// changing its cursor or materialising the decompressed strip.
+    pub fn copy_to(&self, out: &mut impl Write) -> Result<()> {
+        let size = self.file.metadata()?.len();
+        let mut buffer = vec![0; 128 << 10];
+        let mut at = 0;
+        while at < size {
+            let count = buffer.len().min((size - at) as usize);
+            read_at(&self.file, at, &mut buffer[..count])?;
+            out.write_all(&buffer[..count])?;
+            at += count as u64;
+        }
+        Ok(())
+    }
     /// Fails for a PNG written by another program, which has no index.
     pub fn open(path: &Path) -> Result<Self> {
         let file = File::open(path)?;
@@ -357,10 +374,17 @@ impl Saved {
         let mut head = [0u8; 33];
         read_at(&file, 0, &mut head)?;
         let number = |b: &[u8]| b.iter().fold(0u64, |n, b| n << 8 | u64::from(*b));
+        let mut crc = Crc::new();
+        crc.update(&head[12..29]);
         ensure!(
-            head[..8] == SIGNATURE && head[12..16] == *b"IHDR",
+            head[..8] == SIGNATURE
+                && number(&head[8..12]) == 13
+                && head[12..16] == *b"IHDR"
+                && head[24] == 8
+                && head[26..29] == [0; 3]
+                && number(&head[29..]) == u64::from(crc.sum()),
             Corrupt,
-            "not a PNG"
+            "damaged PNG header"
         );
         let (gray, opaque) = match head[25] {
             0 => (true, true),
@@ -392,16 +416,19 @@ impl Saved {
             Corrupt,
             "no index"
         );
-        let mut index = vec![0u8; length as usize + 4];
-        read_at(&file, size - 16 - length - 4, &mut index)?;
+        let index_at = size - length - 24;
+        let mut index = vec![0u8; length as usize + 8];
+        read_at(&file, index_at, &mut index)?;
         let mut crc = Crc::new();
-        crc.update(&index);
+        crc.update(&index[4..]);
         ensure!(
-            index[..4] == INDEX && u64::from(crc.sum()) == number(&tail[4..8]),
+            number(&index[..4]) == length
+                && index[4..8] == INDEX
+                && u64::from(crc.sum()) == number(&tail[4..8]),
             Corrupt,
             "damaged index"
         );
-        let index = &index[4..];
+        let index = &index[8..];
         ensure!(
             index[0] == VERSION
                 && number(&index[1..5]) == ROWS as u64
@@ -409,25 +436,34 @@ impl Saved {
             Unsupported,
             "written by another version"
         );
-        let segments: Vec<(u64, u32, u32)> = index[9..index.len() - 4]
+        // One contiguous IDAT per segment. A stale index must not replay a different
+        // band, or dictate how much memory to allocate from the file size alone.
+        let mut segments = Vec::with_capacity(layout.segments());
+        let mut next = head.len() as u64;
+        let line = u64::from(layout.width) * layout.channels() as u64 + 1;
+        for (i, entry) in index[9..index.len() - 4]
             .as_chunks::<16>()
             .0
             .iter()
-            .map(|e| {
-                (
-                    number(&e[..8]),
-                    number(&e[8..12]) as u32,
-                    number(&e[12..]) as u32,
-                )
-            })
-            .collect();
-        ensure!(
-            segments
-                .iter()
-                .all(|(at, length, _)| at.saturating_add(u64::from(*length)) <= size),
-            Corrupt,
-            "damaged index"
-        );
+            .enumerate()
+        {
+            let at = number(&entry[..8]);
+            let length = number(&entry[8..12]);
+            let raw = line * layout.rows(i) as u64;
+            // Each chunk has a length, name and CRC. The first also has the zlib
+            // header. Allow ample room for deflate overhead and the sync flush.
+            ensure!(
+                at == next + 8 + if i == 0 { 2 } else { 0 }
+                    && length > 0
+                    && length <= raw + raw / 4 + 64,
+                Corrupt,
+                "invalid segment"
+            );
+            segments.push((at, length as u32, number(&entry[12..]) as u32));
+            next = at + length + 4;
+        }
+        // The last IDAT includes the Adler-32 of the entire stream.
+        ensure!(next + 4 == index_at, Corrupt, "misplaced index");
         Ok(Self {
             file,
             layout,
@@ -607,6 +643,9 @@ mod tests {
             let foreign = image::load_from_memory(&raw).unwrap().into_rgba8();
             assert_eq!(foreign.as_raw().as_slice(), &p.pixels()[..]);
             let saved = Saved::open(file.path()).unwrap();
+            let mut exported = Vec::new();
+            saved.copy_to(&mut exported).unwrap();
+            assert_eq!(exported, raw);
             assert_eq!(saved.rows(0..700).unwrap(), p);
             assert_eq!(
                 saved.rows(120..390).unwrap(),
@@ -634,6 +673,33 @@ mod tests {
             .unwrap();
         assert!(Saved::open(file.path()).is_err());
     }
+    #[test]
+    fn an_index_cannot_replay_another_band() {
+        let (file, mut raw) = save(&page(48, 256, true, true));
+        // Copy both the first segment's address and its checksum, and give the
+        // changed index a valid CRC. The rows themselves would pass their checksum.
+        let end = raw.len() - 16;
+        let index = end - (4 + 13 + 2 * 16);
+        let first = index + 4 + 9;
+        raw.copy_within(first..first + 16, first + 16);
+        let mut crc = Crc::new();
+        crc.update(&raw[index..end]);
+        raw[end..end + 4].copy_from_slice(&crc.sum().to_be_bytes());
+        std::fs::write(file.path(), raw).unwrap();
+        assert!(Saved::open(file.path()).is_err());
+    }
+
+    #[test]
+    fn a_tiny_page_cannot_claim_an_oversized_compressed_buffer() {
+        let picture = page(1, 1, true, true);
+        let layout = layout(&picture);
+        let mut segment = squeeze(layout, 0, picture.pixels()).unwrap();
+        segment.data.resize(4096, 0);
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        assemble(layout, &[Part::Memory(&segment)], &mut file).unwrap();
+        assert!(Saved::open(file.path()).is_err());
+    }
+
     proptest! {
         #[test]
         fn checksums_join(a in proptest::collection::vec(any::<u8>(), 0..400), b in proptest::collection::vec(any::<u8>(), 0..400)) {

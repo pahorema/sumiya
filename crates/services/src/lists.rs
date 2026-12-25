@@ -17,25 +17,29 @@ pub struct Shelf {
     /// For each title, every name it can be found by.
     keys: Vec<String>,
 }
+/// A tile and all its searchable names, prepared together off the UI thread.
+pub struct ShelfUpdate {
+    pub title: MangaSummary,
+    key: String,
+}
+
+fn shelf_key(m: &MangaSummary, aliases: &HashMap<MangaId, Vec<String>>) -> String {
+    let mut key = String::new();
+    let names = std::iter::once(&m.title)
+        .chain(aliases.get(&m.id).into_iter().flatten())
+        .chain([&m.author, &m.artist].into_iter().flatten());
+    for name in names {
+        for form in text::search_forms(name) {
+            key.push('\n');
+            key.push_str(&form);
+        }
+    }
+    key
+}
+
 impl Shelf {
     fn new(titles: Vec<MangaSummary>, aliases: &HashMap<MangaId, Vec<String>>) -> Self {
-        let keys = titles
-            .iter()
-            .map(|m| {
-                let mut key = String::new();
-                let names =
-                    std::iter::once(&m.title).chain(aliases.get(&m.id).into_iter().flatten());
-                for form in names.flat_map(|name| text::search_forms(name)) {
-                    key.push('\n');
-                    key.push_str(&form);
-                }
-                for name in [&m.author, &m.artist].into_iter().flatten() {
-                    key.push('\n');
-                    key.push_str(&text::title_key(name));
-                }
-                key
-            })
-            .collect();
+        let keys = titles.iter().map(|m| shelf_key(m, aliases)).collect();
         Self { titles, keys }
     }
     /// Places of the titles that contain every word of `typed`, in their order.
@@ -57,9 +61,12 @@ impl Shelf {
             })
             .collect()
     }
-    /// A title changed: its new row takes the place of the old one.
-    pub fn replace(&mut self, at: usize, title: MangaSummary) {
-        self.titles[at] = title;
+    /// Replace a tile in place. True when a search may now have different results.
+    pub fn replace(&mut self, at: usize, update: ShelfUpdate) -> bool {
+        let changed = self.keys[at] != update.key;
+        self.titles[at] = update.title;
+        self.keys[at] = update.key;
+        changed
     }
 }
 
@@ -315,19 +322,32 @@ impl App {
         query.text.clear();
         self.query(move |library| {
             let titles = ordered(library, &query)?;
-            let mut aliases: HashMap<MangaId, Vec<String>> = HashMap::new();
-            library.database().read(|db| {
-                let mut stmt = db.prepare_cached("SELECT manga,title FROM manga_alias")?;
-                let mut rows = stmt.query([])?;
+            Ok(Shelf::new(titles, &library.all_aliases()?))
+        })
+        .await
+    }
+    /// Refresh only the titles that changed, including aliases absent from summaries.
+    pub async fn shelf_updates(&self, ids: Vec<MangaId>) -> Result<HashMap<MangaId, ShelfUpdate>> {
+        self.query(move |library| {
+            let titles = library.summaries_of(&ids)?;
+            let aliases = library.database().read(|db| {
+                let mut aliases: HashMap<MangaId, Vec<String>> = HashMap::new();
+                let mut stmt = db.prepare_cached(
+                    "SELECT manga,title FROM manga_alias WHERE manga IN (SELECT value FROM json_each(?))",
+                )?;
+                let mut rows = stmt.query([serde_json::to_string(&ids)?])?;
                 while let Some(r) = rows.next()? {
-                    aliases
-                        .entry(MangaId(r.get(0)?))
-                        .or_default()
-                        .push(r.get(1)?);
+                    aliases.entry(MangaId(r.get(0)?)).or_default().push(r.get(1)?);
                 }
-                Ok(())
+                Ok(aliases)
             })?;
-            Ok(Shelf::new(titles, &aliases))
+            Ok(titles
+                .into_iter()
+                .map(|title| {
+                    let key = shelf_key(&title, &aliases);
+                    (title.id, ShelfUpdate { title, key })
+                })
+                .collect())
         })
         .await
     }
@@ -455,6 +475,43 @@ mod tests {
         }
         assert_eq!(find("author 0"), b.titles[..1]);
         assert!(find("nothing like it").is_empty());
+    }
+
+    #[test]
+    fn shelf_search_follows_edits_and_replaced_aliases() {
+        let b = Bench::new(2);
+        let id = b.titles[1];
+        let library = b.app.library();
+        let alias = |name: &str| Alias {
+            title: name.into(),
+            language: None,
+        };
+        library.set_aliases(id, &[alias("Sunrise")]).unwrap();
+        let mut shelf = b.run(b.app.shelf(LibraryQuery::default())).unwrap();
+        let update = || {
+            b.run(b.app.shelf_updates(vec![id]))
+                .unwrap()
+                .remove(&id)
+                .unwrap()
+        };
+        library
+            .edit(
+                id,
+                vec![
+                    sumiya_library::FieldEdit::Title("New Name".into()),
+                    sumiya_library::FieldEdit::Author(Some("ナルト".into())),
+                ],
+            )
+            .unwrap();
+        assert!(shelf.replace(1, update()));
+        assert!(shelf.find("title 1").is_empty());
+        assert!(shelf.find("author 1").is_empty());
+        assert_eq!(shelf.find("sunrise new naruto"), [1]);
+        library.set_aliases(id, &[alias("Sunset")]).unwrap();
+        assert!(shelf.replace(1, update()));
+        assert!(shelf.find("sunrise").is_empty());
+        assert_eq!(shelf.find("sunset"), [1]);
+        assert_eq!(shelf.find("title 0"), [0]);
     }
 
     #[test]

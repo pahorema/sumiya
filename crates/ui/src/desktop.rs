@@ -34,6 +34,9 @@ pub struct Desktop {
     /// The tray's menu offers to resume rather than to pause.
     paused: bool,
     jump: Option<JumpList>,
+    /// Serialize desktop entry writes. A later privacy change must win over a slow query.
+    jump_busy: bool,
+    jump_again: bool,
 }
 
 /// What a right click on the icon of the application offers on Linux, which has no jump
@@ -124,7 +127,7 @@ impl Ui {
             TrayEvent::Activate { .. } => self.come_forward(tx),
             TrayEvent::Menu(id) => match id.as_str() {
                 "open" => self.come_forward(tx),
-                "resume" => self.launch(Launch::Resume, tx),
+                "resume" => self.launch(Launch::Resume, tx, false),
                 "pause" => self.pause_downloads(true),
                 "go-on" => self.pause_downloads(false),
                 "quit" => tx.quit(),
@@ -153,6 +156,7 @@ impl Ui {
         } else if let Some(handle) = &self.desktop.handle {
             self.desktop.open = true;
             handle.open();
+            self.with_current(|screen, ui| screen.shown(ui));
         }
     }
     pub fn opened(&mut self) {
@@ -203,13 +207,14 @@ impl Ui {
                 let Ok(progress) = progress else { return };
                 let all = progress.all;
                 let paused = all.active + all.queued == 0 && all.paused > 0;
-                let shown = if !wanted || all.active + all.queued == 0 {
-                    Progress::None
-                } else if matches!(progress.hold, Some(Hold::Space)) {
-                    Progress::Failed(1000)
-                } else {
-                    Progress::running(u64::from(all.pages_done), u64::from(all.pages))
-                };
+                let shown =
+                    if !ui.settings().windows.taskbar_progress || all.active + all.queued == 0 {
+                        Progress::None
+                    } else if matches!(progress.hold, Some(Hold::Space)) {
+                        Progress::Failed(1000)
+                    } else {
+                        Progress::running(u64::from(all.pages_done), u64::from(all.pages))
+                    };
                 ui.desktop.taskbar.set(shown);
                 if let Some(tray) = &ui.desktop.tray {
                     let tip = if all.active + all.queued > 0 {
@@ -231,6 +236,11 @@ impl Ui {
     }
 
     pub(crate) fn refresh_jump_list(&mut self) {
+        if self.desktop.jump_busy {
+            self.desktop.jump_again = true;
+            return;
+        }
+        self.desktop.jump_busy = true;
         let settings = self.settings();
         let private = settings.privacy.incognito || !settings.windows.jump_list;
         let app = self.app.clone();
@@ -244,8 +254,19 @@ impl Ui {
                     .unwrap_or_default()
             };
             #[cfg(not(windows))]
-            on_icon(&app, &recent).await;
+            {
+                let settings = app.settings();
+                if settings.privacy.incognito || !settings.windows.jump_list {
+                    on_icon(&app, &[]).await;
+                } else {
+                    on_icon(&app, &recent).await;
+                }
+            }
             desk.put(move |ui, _| {
+                ui.desktop.jump_busy = false;
+                if std::mem::take(&mut ui.desktop.jump_again) {
+                    return ui.refresh_jump_list();
+                }
                 let link = |launch: Launch| launch.link().unwrap_or_default();
                 let list = JumpList::new()
                     .task(JumpItem::new(t("jump-resume"), link(Launch::Resume)))
@@ -269,26 +290,26 @@ impl Ui {
     /// The command line of a later start: files, links of the jump list or of a
     /// notification, or nothing but the wish to see the window.
     pub fn requested(&mut self, request: Request, tx: &mut Tx) {
-        if request.launches.is_empty() && !request.new_window {
-            return self.come_forward(tx);
-        }
-        if request.new_window {
-            self.enter(Some(MAIN));
-            let route = match request.launches.first() {
-                Some(Launch::Manga(id)) => Route::Manga(*id),
-                Some(Launch::Chapter(chapter)) => Route::Read(Reading {
-                    chapter: *chapter,
-                    at: At::Resume,
-                }),
-                _ => Route::Home,
-            };
-            crate::shell::open_window(self, tx, route);
+        if request.launches.is_empty() {
+            if request.new_window {
+                crate::shell::open_window(self, tx, Route::Home);
+            } else {
+                self.come_forward(tx);
+            }
         }
         for launch in request.launches {
-            self.launch(launch, tx);
+            self.launch(launch, tx, request.new_window);
         }
     }
-    pub fn launch(&mut self, launch: Launch, tx: &mut Tx) {
+    pub(crate) fn launch(&mut self, launch: Launch, tx: &mut Tx, new_window: bool) {
+        let show = move |ui: &mut Ui, route, tx: &mut Tx| {
+            if new_window {
+                crate::shell::open_window(ui, tx, route);
+            } else {
+                ui.come_forward(tx);
+                ui.go(route);
+            }
+        };
         let route = match launch {
             Launch::Save(chapters) => {
                 let app = self.app.clone();
@@ -319,29 +340,34 @@ impl Ui {
                 at: At::Resume,
             }),
             Launch::Resume => {
-                self.come_forward(tx);
-                return self.resume();
+                let app = self.app.clone();
+                return self.act(
+                    async move { app.resume_last().await },
+                    move |ui, chapter, tx| {
+                        let route = chapter.map_or(Route::Library, |chapter| {
+                            Route::Read(Reading {
+                                chapter,
+                                at: At::Resume,
+                            })
+                        });
+                        show(ui, route, tx);
+                    },
+                );
             }
             Launch::Open(path) => {
-                self.come_forward(tx);
-                return crate::files::open_path(self, path);
+                if !new_window {
+                    self.come_forward(tx);
+                    return crate::files::open_path(self, path);
+                }
+                let app = self.app.clone();
+                return self.act(
+                    async move { app.open_path(path).await },
+                    move |ui, reading, tx| {
+                        show(ui, Route::Read(reading.into()), tx);
+                    },
+                );
             }
         };
-        self.come_forward(tx);
-        self.go(route);
-    }
-    /// Go on with the last chapter that was not finished.
-    pub fn resume(&mut self) {
-        let app = self.app.clone();
-        self.act(
-            async move { app.resume_last().await },
-            |ui, chapter, _| match chapter {
-                Some(chapter) => ui.go(Route::Read(Reading {
-                    chapter,
-                    at: At::Resume,
-                })),
-                None => ui.go(Route::Library),
-            },
-        );
+        show(self, route, tx);
     }
 }

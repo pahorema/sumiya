@@ -1380,6 +1380,7 @@ downloads-cancel = Togli dalla coda
 downloads-progress = { $done } pagine su { $total }
 downloads-speed = { $speed }, ancora { $time }
 downloads-retry-at = Nuovo tentativo { $date }
+downloads-retry-in = Nuovo tentativo tra { $time }
 downloads-attempts = { $count ->
     [one] 1 tentativo
    *[other] { NUMBER($count) } tentativi
@@ -2578,6 +2579,8 @@ backup-exported = { $count ->
 sync-password-hint = Resta su questo computer, protetta da Windows
 sync-password-hint-linux = Resta su questo computer, protetta dal portachiavi del desktop
 sync-words = Frase segreta
+sync-forget-words = Dimenticare la frase segreta salvata?
+sync-forget-words-body = Questa posizione non è cifrata. Se sincronizzi qui, le modifiche verranno inviate senza cifratura. Per tornare a una posizione cifrata, inserisci di nuovo la sua frase segreta.
 sync-words-hint = Facoltativa: cifra tutto ciò che esce da questo computer. Serve la stessa su ogni computer.
 sync-save = Salva e sincronizza
 sync-stop = Scollega
@@ -2682,6 +2685,7 @@ diagnostics-memory = Memoria
 diagnostics-graphics = Scheda grafica
 diagnostics-graphics-memory = Memoria grafica
 diagnostics-free = { $free } liberi su { $total }
+diagnostics-shared = { $free } disponibili su { $total } condivisi
 diagnostics-screen = Schermo
 diagnostics-screen-value = { $width } × { $height }, { $rate } Hz, scala { $scale }
 diagnostics-hdr = HDR

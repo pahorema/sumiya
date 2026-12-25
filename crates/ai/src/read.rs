@@ -15,7 +15,7 @@ use sumiya_inference::Engine;
 use tokio::sync::OnceCell;
 
 /// Changes when the same page would be read differently.
-pub const ENGINE: &str = "ppocr6-manga-1";
+pub const ENGINE: &str = "ppocr6-manga-2";
 
 /// One line as it lies on the page, in pixels of the original picture.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -30,6 +30,33 @@ pub struct TextLine {
     /// Where the middle of each letter is, as a part of the line's length.
     pub marks: Vec<f32>,
     pub sure: f32,
+}
+impl TextLine {
+    /// Squared distance to the line and position along it, in the coordinates in
+    /// which the letters were read. Adjacent slanted lines can have overlapping bounds.
+    pub(crate) fn position(&self, x: f32, y: f32, vertical: bool) -> (f32, f32) {
+        let (u, v, distance) = if let Some([(x0, y0), right, _, down]) = self.corners {
+            let project = |(x1, y1): (f32, f32)| {
+                let (dx, dy) = (x1 - x0, y1 - y0);
+                let length2 = (dx * dx + dy * dy).max(1.);
+                let t = ((x - x0) * dx + (y - y0) * dy) / length2;
+                let outside = t - t.clamp(0., 1.);
+                (t, outside * outside * length2)
+            };
+            let (u, a) = project(right);
+            let (v, b) = project(down);
+            (u, v, a + b)
+        } else {
+            let a = self.area;
+            let (dx, dy) = (x - x.clamp(a.x, a.right()), y - y.clamp(a.y, a.bottom()));
+            (
+                (x - a.x) / a.w.max(1.),
+                (y - a.y) / a.h.max(1.),
+                dx * dx + dy * dy,
+            )
+        };
+        (distance, if vertical { v } else { u })
+    }
 }
 /// A balloon, a caption or a sign.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -147,8 +174,12 @@ impl Reader {
             Language::English | Language::Italian => 1,
             _ => 0,
         };
-        let crops = self.crops(&page, &lines, &blocks, ctl).await?;
-        let readings = self.letters(which, ctl).await?.read(crops, ctl).await?;
+        let list = blocks
+            .iter()
+            .flat_map(|b| b.lines.iter().flatten().map(|i| (lines[*i], b.vertical)))
+            .collect();
+        let crops = self.crops(&page, list, ctl).await?;
+        let readings = self.letters(which, ctl).await?.read(&crops, ctl).await?;
         let mut readings = readings.into_iter();
         let mut regions: Vec<Region> = blocks
             .into_iter()
@@ -191,59 +222,31 @@ impl Reader {
     async fn crops(
         &self,
         page: &Arc<Rgb>,
-        lines: &[Found],
-        blocks: &[Block],
+        list: Vec<(Found, bool)>,
         ctl: &Ctl,
-    ) -> Result<Vec<Rgb>> {
-        let list: Vec<(Found, bool)> = blocks
-            .iter()
-            .flat_map(|b| b.lines.iter().flatten().map(|i| (lines[*i], b.vertical)))
-            .collect();
+    ) -> Result<Arc<Vec<Rgb>>> {
         let page = page.clone();
         self.engine
             .exec()
             .cpu(ctl, move || {
-                Ok(list
-                    .iter()
-                    .map(|(line, vertical)| {
-                        let cut = page.straight(&line.place);
-                        // Columns are read lying on their left side.
-                        if *vertical { cut.turned() } else { cut }
-                    })
-                    .collect())
+                Ok(Arc::new(
+                    list.iter()
+                        .map(|(line, vertical)| {
+                            let cut = page.straight(&line.place);
+                            // Columns are read lying on their left side.
+                            if *vertical { cut.turned() } else { cut }
+                        })
+                        .collect(),
+                ))
             })
             .await
     }
     /// Read a few of the longest lines with both alphabets and see which makes sense.
     async fn guess(&self, page: &Arc<Rgb>, lines: &[Found], ctl: &Ctl) -> Result<Language> {
-        let mut some: Vec<Found> = lines.to_vec();
-        let longest = |f: &Found| f.place.half.0.max(f.place.half.1);
-        some.sort_by(|a, b| longest(b).total_cmp(&longest(a)));
-        some.truncate(8);
-        let columns = some
-            .iter()
-            .filter(|l| l.place.half.1 > l.place.half.0 * 1.3)
-            .count()
-            * 2
-            > some.len();
-        let list = (0..some.len()).map(|i| Block {
-            area: Rect::default(),
-            balloon: None,
-            free: false,
-            vertical: columns,
-            lines: vec![vec![i]],
-            ruby: Vec::new(),
-        });
-        let crops = self
-            .crops(page, &some, &list.collect::<Vec<_>>(), ctl)
-            .await?;
+        let crops = self.crops(page, samples(lines), ctl).await?;
         let mut best = (0., Language::Japanese);
         for which in [0, 2] {
-            let read = self
-                .letters(which, ctl)
-                .await?
-                .read(crops.clone(), ctl)
-                .await?;
+            let read = self.letters(which, ctl).await?.read(&crops, ctl).await?;
             let sure = read.iter().map(|r| r.sure).sum::<f32>() / read.len().max(1) as f32;
             let text: String = read.iter().flat_map(|r| [r.text.as_str(), " "]).collect();
             let Some(language) = Language::of(&text, None) else {
@@ -255,6 +258,25 @@ impl Reader {
         }
         Ok(best.1)
     }
+}
+
+fn samples(lines: &[Found]) -> Vec<(Found, bool)> {
+    let mut some: Vec<_> = lines.iter().map(|&line| (line, false)).collect();
+    let longest = |f: &Found| f.place.half.0.max(f.place.half.1);
+    some.sort_by(|(a, _), (b, _)| longest(b).total_cmp(&longest(a)));
+    some.truncate(8);
+    let columns = some
+        .iter()
+        .filter(|(l, _)| l.place.half.1 > l.place.half.0 * 1.3)
+        .count()
+        * 2
+        > some.len();
+    // Only ambiguous pieces need the majority's direction.
+    for (line, vertical) in &mut some {
+        let (w, h) = line.place.half;
+        *vertical = h > w * 1.3 || columns && w <= h * 1.3;
+    }
+    some
 }
 
 /// Doubtful letters on a drawing are usually part of the drawing.
@@ -368,6 +390,19 @@ pub fn join(text: &mut String, next: &str, language: Language) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mixed_pages_are_sampled_in_both_directions() {
+        let line = |w, h| Found {
+            place: crate::geometry::Leaning::upright(Rect::new(0., 0., w, h)),
+            sure: 1.,
+        };
+        let list = samples(&[line(30., 10.), line(10., 50.), line(40., 10.)]);
+        assert_eq!(
+            list.iter().map(|(_, v)| *v).collect::<Vec<_>>(),
+            [true, false, false]
+        );
+    }
+
     #[test]
     fn lines_become_sentences() {
         let all = |lines: &[&str], language| {

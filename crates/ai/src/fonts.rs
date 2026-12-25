@@ -73,6 +73,30 @@ fn usual(language: Language) -> &'static [&'static str] {
     }
 }
 
+// The reader draws translations at weight 600, including on variable faces.
+const WEIGHT: fontdb::Weight = fontdb::Weight(600);
+
+/// Marks that belong to the preceding character, including ideographic variants.
+pub(super) fn attached(c: char) -> bool {
+    matches!(c, '\u{0300}'..='\u{036f}' | '\u{3099}' | '\u{309a}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}'
+        | '\u{200c}' | '\u{200d}' | '\u{20d0}'..='\u{20ff}' | '\u{1f3fb}'..='\u{1f3ff}')
+}
+
+fn missing(c: char) -> f32 {
+    if attached(c) || matches!(c, '\u{200b}' | '\u{2060}') {
+        0.
+    } else if sumiya_core::text::is_cjk(c)
+        || sumiya_core::text::is_kana(c)
+        || matches!(c, '가'..='힣' | '\u{3000}'..='\u{303f}' | '\u{ff01}'..='\u{ff60}'
+            | '\u{20000}'..='\u{323af}')
+    {
+        1.
+    } else {
+        0.6
+    }
+}
+
 /// Widths in parts of the font size.
 #[derive(Debug)]
 pub struct Font {
@@ -82,26 +106,32 @@ pub struct Font {
     index: u32,
 }
 impl Font {
-    pub fn width(&self, text: &str) -> f32 {
+    /// Measure a run of words or individual characters. Open the face at most once
+    /// per run, even when every character is new.
+    pub fn measure(&self) -> impl FnMut(&str) -> f32 + '_ {
         let mut widths = self.widths.lock().unwrap_or_else(PoisonError::into_inner);
-        if text.chars().any(|c| !widths.contains_key(&c)) {
-            let face = ttf_parser::Face::parse(&self.data, self.index).ok();
-            for c in text.chars() {
-                let wide = sumiya_core::text::is_cjk(c)
-                    || sumiya_core::text::is_kana(c)
-                    || matches!(c, '가'..='힣');
-                let known = face.as_ref().and_then(|f| {
-                    let glyph = f.glyph_index(c)?;
-                    Some(f32::from(f.glyph_hor_advance(glyph)?) / f32::from(f.units_per_em()))
-                });
-                widths
-                    .entry(c)
-                    .or_insert(known.unwrap_or(if wide { 1. } else { 0.6 }));
-            }
+        let face = std::cell::LazyCell::new(move || {
+            let mut face = ttf_parser::Face::parse(&self.data, self.index).ok()?;
+            let _ = face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), f32::from(WEIGHT.0));
+            Some(face)
+        });
+        move |text: &str| {
+            text.chars()
+                .map(|c| {
+                    *widths.entry(c).or_insert_with(|| {
+                        face.as_ref()
+                            .and_then(|f| {
+                                let glyph = f.glyph_index(c)?;
+                                Some(
+                                    f32::from(f.glyph_hor_advance(glyph)?)
+                                        / f32::from(f.units_per_em()),
+                                )
+                            })
+                            .unwrap_or_else(|| missing(c))
+                    })
+                })
+                .sum()
         }
-        text.chars()
-            .map(|c| widths.get(&c).copied().unwrap_or(0.6))
-            .sum()
     }
 }
 
@@ -155,6 +185,7 @@ impl Fonts {
         let named = names.filter_map(|name| {
             let query = fontdb::Query {
                 families: &[fontdb::Family::Name(name)],
+                weight: WEIGHT,
                 ..fontdb::Query::default()
             };
             open(name, all.query(&query)?)

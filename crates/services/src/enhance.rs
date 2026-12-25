@@ -22,7 +22,7 @@ use sumiya_core::{
 use sumiya_downloads::{PageData, PageProcessor, PageSupplier};
 use sumiya_inference::{
     Area, CalibrationStep, CustomModel, DirectMl, Engine, EngineStats, GpuInfo, GpuProfile,
-    OrtRuntime, Overrides, Timing, UpscaleRequest, Upscaled, Upscaler, official_models,
+    OrtRuntime, Overrides, Timing, Updates, UpscaleRequest, Upscaled, Upscaler, official_models,
 };
 
 /// Results larger than this would not fit in memory next to everything else.
@@ -127,7 +127,7 @@ fn recipe(app: &App) -> String {
     let s = &app.settings().upscaling;
     let model = |m: &Option<String>| m.clone().unwrap_or_default();
     format!(
-        "{}/{:?}/{:?}/{}/{}",
+        "4/{}/{:?}/{:?}/{}/{}",
         s.download_factor,
         s.profile,
         s.noise,
@@ -179,17 +179,27 @@ impl App {
                     .key("error-page-too-tall"),
             );
         }
+        self.make_request(picture, factor, ctl).await
+    }
+    async fn make_request(
+        &self,
+        picture: &Picture,
+        factor: u8,
+        ctl: &Ctl,
+    ) -> Result<UpscaleRequest> {
         let source = picture.clone();
         let content = self
             .exec()
             .cpu(ctl, move || {
-                let size = [source.width().to_le_bytes(), source.height().to_le_bytes()].concat();
-                Ok(ContentHash::of_parts([size.as_slice(), source.pixels()]))
+                let size = [source.width().to_le_bytes(), source.height().to_le_bytes()];
+                Ok(ContentHash::of_parts([
+                    size.as_flattened(),
+                    source.pixels(),
+                ]))
             })
             .await?;
         let s = &self.settings().upscaling;
         Ok(UpscaleRequest {
-            page: None,
             content,
             picture: picture.clone(),
             factor,
@@ -223,9 +233,7 @@ impl App {
         let upscaler = gpu.upscaler.clone();
         let mut work = self.exec().spawn(async move {
             upscaler
-                .upscale(&request, &own, move |tile| {
-                    tell.send_replace(tile.done as f32 / tile.tiles.max(1) as f32);
-                })
+                .upscale(&request, &own, Updates::Progress(tell))
                 .await
         });
         let mut told = true;
@@ -363,19 +371,17 @@ impl App {
         ensure!(matches!(factor, 2 | 4), Invalid, "2 or 4, not {factor}");
         let gpu = self.ready_gpu()?;
         let ctl = Ctl::new(Priority::Visible);
-        let picture = self
-            .exec()
-            .cpu(&ctl, move || crate::decode_picture(&std::fs::read(input)?))
-            .await?;
-        let mut request = self.request(&picture, factor, &ctl).await?;
+        let picture = self.decode_file(input, &ctl).await?;
+        // File export handles disk-backed results. Do not silently downgrade an
+        // explicit 4× request to 2× just to fit the interactive reader's budget.
+        let mut request = self.make_request(&picture, factor, &ctl).await?;
         request.profile = profile.unwrap_or(request.profile);
         request.overrides.provider = provider.unwrap_or(request.overrides.provider);
-        let made = gpu.upscaler.refresh(&request, &ctl, |_| {}).await?;
+        let made = gpu.upscaler.refresh(&request, &ctl, Updates::None).await?;
         let (model, (width, height)) = (made.model.clone(), made.size());
-        let whole = self.whole(made, &ctl).await?;
         self.exec()
-            .cpu(&ctl, move || {
-                Ok(std::fs::write(output, crate::reading::png(&whole)?)?)
+            .disk(&ctl, move || {
+                crate::reading::write_picture(&output, |out| made.write_png(out))
             })
             .await?;
         Ok(Enlarged {
@@ -538,10 +544,16 @@ impl App {
                     () = stop.cancelled() => return,
                     () = tokio::time::sleep(Duration::from_secs(60)) => {}
                 }
+                let ctl = Ctl::new(Priority::Background).cancel_with(stop.clone());
+                // Reuse the maintenance wake-up, including on machines without ONNX.
+                if let Ok((total, free)) =
+                    app.exec().disk(&ctl, sumiya_platform::system_memory).await
+                {
+                    app.update_ram(total, free);
+                }
                 let Some(gpu) = app.gpu().filter(|g| g.is_ready()) else {
                     continue;
                 };
-                let ctl = Ctl::new(Priority::Background).cancel_with(stop.clone());
                 let settings = app.settings();
                 let quiet = app.is_idle(QUIET) && app.may_enhance();
                 // Compiling takes seconds for each network, and spares them later.
@@ -684,7 +696,7 @@ fn version(driver: &str) -> Option<(u32, u32)> {
 impl Enhance for App {
     async fn enhance(
         &self,
-        page: PageId,
+        _page: PageId,
         picture: &Picture,
         factor: u8,
         rows: Option<(f32, f32)>,
@@ -692,7 +704,6 @@ impl Enhance for App {
         ctl: &Ctl,
     ) -> Result<Picture> {
         let mut request = self.request(picture, factor, ctl).await?;
-        request.page = Some(page);
         let (w, h) = picture.size();
         request.focus = rows.map(|(from, to)| {
             let top = (from.clamp(0., 1.) * h as f32) as u32;
@@ -723,14 +734,7 @@ impl Enhance for App {
 #[async_trait]
 impl PageProcessor for App {
     async fn process(&self, _page: PageId, file: PathBuf, ctl: &Ctl) -> Result<()> {
-        let bytes = self
-            .exec()
-            .disk(ctl, move || Ok(std::fs::read(file)?))
-            .await?;
-        let picture = self
-            .exec()
-            .cpu(ctl, move || crate::decode_picture(&bytes))
-            .await?;
+        let picture = self.decode_file(file, ctl).await?;
         self.prepare_picture(&picture, ctl).await
     }
 }

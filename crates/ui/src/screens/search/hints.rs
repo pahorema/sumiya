@@ -13,20 +13,21 @@ pub struct Hints {
     list: Vec<SearchHint>,
     /// The one the arrows are on.
     at: Option<usize>,
-    open: bool,
     /// The pointer is on the list, so losing the focus does not close it.
     held: bool,
     asking: CancellationToken,
+    history: CancellationToken,
     pub recent: Vec<String>,
 }
 impl Hints {
     pub fn close(&mut self) {
-        self.open = false;
-        self.at = None;
         self.asking.cancel();
+        self.held = false;
+        self.at = None;
+        self.list.clear();
     }
     pub fn is_open(&self) -> bool {
-        self.open && !self.list.is_empty()
+        !self.list.is_empty()
     }
     /// Move the mark among the hints. False when there are none on show.
     pub fn step(&mut self, by: isize) -> bool {
@@ -45,18 +46,15 @@ impl Hints {
         true
     }
     pub fn chosen(&self) -> Option<String> {
-        self.is_open().then_some(())?;
         Some(self.list.get(self.at?)?.text.clone())
     }
     pub fn ask(&mut self, ui: &Ui, ctx: &Ctx, text: &str) {
-        self.asking.cancel();
-        self.at = None;
+        self.close();
         if text.is_empty() {
-            self.list.clear();
-            self.open = false;
             return;
         }
         self.asking = ctx.scope.child_token();
+        let request = self.asking.clone();
         let (app, page, text) = (ui.app.clone(), ctx.page, text.to_owned());
         ui.work(
             &self.asking,
@@ -67,22 +65,32 @@ impl Hints {
             move |ui, found, _| {
                 ui.with_page::<SearchScreen, _>(page, |s, _| {
                     if let Ok(found) = found {
-                        s.hints.list = found;
-                        s.hints.open = true;
+                        s.hints.accept(&request, found);
                     }
                 });
             },
         );
     }
-    pub fn recent(&self, ui: &Ui, ctx: &Ctx) {
+    fn accept(&mut self, request: &CancellationToken, found: Vec<SearchHint>) {
+        // A reply already on the desk can outlive a keystroke, Escape or a blur.
+        if !request.is_cancelled() {
+            self.list = found;
+        }
+    }
+    pub fn recent(&mut self, ui: &Ui, ctx: &Ctx) {
+        self.history.cancel();
+        self.history = ctx.scope.child_token();
+        let request = self.history.clone();
         let (app, page) = (ui.app.clone(), ctx.page);
         ui.work(
-            &ctx.scope,
+            &self.history,
             async move { app.query(|library| library.recent_searches(12)).await },
             move |ui, found, _| {
-                ui.with_page::<SearchScreen, _>(page, |s, _| {
-                    s.hints.recent = found.unwrap_or_default()
-                });
+                if !request.is_cancelled()
+                    && let Ok(found) = found
+                {
+                    ui.with_page::<SearchScreen, _>(page, |s, _| s.hints.recent = found);
+                }
             },
         );
     }
@@ -128,7 +136,6 @@ impl Hints {
                         .truncate(),
                 )
                 .on_press(move |ui: &mut Ui| {
-                    let text = text.clone();
                     screen(ui, |s, ui| s.search_for(ui, &text));
                 })
         });
@@ -159,7 +166,6 @@ impl Hints {
 impl SearchScreen {
     pub(super) fn search_for(&mut self, ui: &mut Ui, text: &str) {
         self.field = TextEdit::new(text);
-        self.hints.held = false;
         self.submit(ui);
     }
     /// What there is before anything is typed: the searches made lately.
@@ -181,7 +187,7 @@ impl SearchScreen {
             .wrap(),
         );
         if !self.hints.recent.is_empty() {
-            let clear = button("recent-clear", t("clear"))
+            let clear = button("recent-clear", t("search-recent-clear"))
                 .quiet()
                 .on(|ui, _| forget(ui, None));
             let mut list = col().w_full();
@@ -212,8 +218,7 @@ impl SearchScreen {
                             )],
                         ))
                         .on_press(move |ui: &mut Ui| {
-                            let text = again.clone();
-                            screen(ui, |s, ui| s.search_for(ui, &text));
+                            screen(ui, |s, ui| s.search_for(ui, &again));
                         }),
                 );
             }
@@ -235,14 +240,14 @@ impl SearchScreen {
     }
 }
 fn forget(ui: &mut Ui, one: Option<String>) {
-    let app = ui.app.clone();
+    let (app, page) = (ui.app.clone(), ui.page().key);
     ui.act(
         async move {
             app.query(move |library| library.forget_searches(one.as_deref()))
                 .await
         },
-        |ui, (), _| {
-            screen(ui, |s, ui| s.hints.recent(ui, &s.ctx));
+        move |ui, (), _| {
+            ui.with_page::<SearchScreen, _>(page, |s, ui| s.hints.recent(ui, &s.ctx));
         },
     );
 }
@@ -259,7 +264,6 @@ mod tests {
         };
         let mut h = Hints {
             list: vec![hint("a"), hint("b")],
-            open: true,
             ..Hints::default()
         };
         assert_eq!(h.chosen(), None);
@@ -272,5 +276,28 @@ mod tests {
         assert!(h.step(-1) && h.chosen().as_deref() == Some("b"));
         h.close();
         assert!(!h.step(1) && h.chosen().is_none());
+    }
+
+    #[test]
+    fn editing_or_dismissing_rejects_an_already_queued_hint() {
+        let hint = |text: &str| SearchHint {
+            text: text.into(),
+            past: true,
+        };
+        let mut h = Hints::default();
+        let first = h.asking.clone();
+        h.accept(&first, vec![hint("one")]);
+        h.step(1);
+        h.close();
+        assert_eq!(h.chosen(), None);
+        h.asking = CancellationToken::new();
+        let second = h.asking.clone();
+        h.accept(&second, vec![hint("two")]);
+        h.accept(&first, vec![hint("one")]);
+        h.step(1);
+        assert_eq!(h.chosen().as_deref(), Some("two"));
+        h.close();
+        h.accept(&second, vec![hint("two")]);
+        assert!(!h.is_open());
     }
 }

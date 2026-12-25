@@ -1,5 +1,5 @@
 //! Copies of saved chapters as CBZ files, for other readers and other people.
-use crate::{Downloads, PageData, Step, Target, names, storage};
+use crate::{Downloads, PageData, Step, Target, check, names, storage};
 use futures_util::future::BoxFuture;
 use std::{path::PathBuf, sync::Arc};
 use sumiya_core::{ChapterId, Context, Ctl, Error, ErrorKind, MangaId, PageId, Result, ensure};
@@ -133,7 +133,14 @@ impl Downloads {
                         None => self.page(part.chapter, index, ctl).await,
                     };
                     let raw = match page {
-                        Ok(page) => self.disk(ctl, move |_| page.read()).await,
+                        Ok(page) => {
+                            self.disk(ctl, move |_| {
+                                let raw = page.read()?;
+                                check::complete(&raw, index)?;
+                                Ok(raw)
+                            })
+                            .await
+                        }
                         Err(e) => Err(e),
                     };
                     let failed = raw.is_err();

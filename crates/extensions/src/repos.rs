@@ -197,7 +197,7 @@ impl Extensions {
                 })
             })
             .await?;
-        self.changed();
+        self.catalog_changed();
         self.disk(ctl, move |this| this.repository(id)).await
     }
 
@@ -225,6 +225,16 @@ impl Extensions {
         let repository = self
             .disk(ctl, move |this| {
                 this.0.db.write(|tx| {
+                    // SQLite may have reused the id after this repository was removed
+                    // while we were waiting for the network.
+                    let same: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM repo WHERE id=? AND url=? AND fingerprint=?)",
+                        params![id.get(), url, key],
+                        |r| r.get(0),
+                    )?;
+                    if !same {
+                        return Err(key_changed());
+                    }
                     if let Some((store, validators)) = &news {
                         tx.execute(
                             "UPDATE repo SET validators=?,name=?,refreshed=unixepoch() WHERE id=?",
@@ -243,7 +253,7 @@ impl Extensions {
             })
             .await?;
         if changed {
-            self.changed();
+            self.catalog_changed();
         }
         Ok(repository)
     }
@@ -276,10 +286,11 @@ impl Extensions {
         validators: &Validators,
         ctl: &Ctl,
     ) -> Result<Option<(Store, Validators)>> {
-        ensure!(!self.0.http.is_offline(), Offline, "offline mode is on");
         let retries = lock(&self.0.settings).network.retries;
         let mut attempt = 0;
         loop {
+            ctl.check()?;
+            ensure!(!self.0.http.is_offline(), Offline, "offline mode is on");
             let work = ext_repo::fetch(self.0.http.client(), url, validators);
             let result = tokio::select! {
                 result = work => result.map_err(Error::from),
@@ -287,7 +298,10 @@ impl Extensions {
             };
             match result {
                 Err(e) if e.kind().is_transient() && attempt < retries => {
-                    tokio::time::sleep(std::time::Duration::from_millis(500 << attempt)).await;
+                    tokio::select! {
+                        () = ctl.cancel.cancelled() => return Err(Error::cancelled()),
+                        () = tokio::time::sleep(std::time::Duration::from_millis(500 << attempt)) => {}
+                    }
                     attempt += 1;
                 }
                 Ok(Some((store, _))) if !usable(&store) => {
@@ -303,16 +317,17 @@ impl Extensions {
     pub fn repositories(&self) -> Result<Vec<Repository>> {
         self.0.db.read(|db| {
             db.prepare_cached(&format!("{REPOSITORY} ORDER BY r.id"))?
-                .query_map([], repository)?
+                .query_map(LIBRARIES, repository)?
                 .map(|r| Ok(r?))
                 .collect()
         })
     }
     fn repository(&self, id: RepoId) -> Result<Repository> {
         self.0.db.read(|db| {
+            let [first, second, third] = LIBRARIES;
             Ok(db.query_row(
-                &format!("{REPOSITORY} WHERE r.id=?"),
-                [id.get()],
+                &format!("{REPOSITORY} WHERE r.id=?4"),
+                params![first, second, third, id.get()],
                 repository,
             )?)
         })
@@ -337,8 +352,15 @@ impl Extensions {
             tx.execute("DELETE FROM repo WHERE id=?", [id.get()])?;
             Ok(())
         })?;
-        self.changed();
+        self.catalog_changed();
         Ok(())
+    }
+
+    fn catalog_changed(&self) {
+        // The persisted timestamp has only second precision. Even the repository
+        // id can be the same after removing and adding a different repository.
+        *lock(&self.0.catalog) = None;
+        self.changed();
     }
 
     /// What the repositories offer, by name.
@@ -364,9 +386,9 @@ impl Extensions {
                 }
             };
             let installed = db
-                .prepare_cached("SELECT package,repo,version FROM install")?
-                .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
-                .collect::<Result<std::collections::HashMap<String, (i64, i64)>, _>>()?;
+                .prepare_cached("SELECT package,repo,version,pinned FROM install")?
+                .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?))))?
+                .collect::<Result<std::collections::HashMap<String, (i64, i64, bool)>, _>>()?;
             Ok((rows, installed))
         })?;
         let words: Vec<String> = text::title_key(&query.text)
@@ -392,11 +414,12 @@ impl Extensions {
             .map(|row| {
                 let installed = installed
                     .get(row.entry.package.as_str())
-                    .filter(|(repo, _)| *repo == row.entry.repo.get())
-                    .map(|(_, version)| *version);
+                    .filter(|(repo, _, _)| *repo == row.entry.repo.get());
                 Available {
-                    installed,
-                    update: installed.is_some_and(|v| v < row.entry.version) && row.entry.supported,
+                    installed: installed.map(|(_, version, _)| *version),
+                    update: installed.is_some_and(|(_, version, pinned)| {
+                        !pinned && *version < row.entry.version && row.entry.supported
+                    }),
                     ..row.entry.clone()
                 }
             })
@@ -465,7 +488,7 @@ impl Extensions {
 const REPOSITORY: &str = "SELECT r.id,r.name,r.url,r.fingerprint,r.refreshed,
     (SELECT count(*) FROM catalog_entry WHERE repo=r.id),
     (SELECT count(*) FROM install i JOIN catalog_entry c ON c.repo=i.repo AND c.package=i.package
-     WHERE i.repo=r.id AND c.version>i.version AND NOT i.pinned) FROM repo r";
+     WHERE i.repo=r.id AND c.version>i.version AND NOT i.pinned AND c.lib IN (?1,?2,?3)) FROM repo r";
 
 fn repository(r: &sumiya_database::Row<'_>) -> sumiya_database::rusqlite::Result<Repository> {
     Ok(Repository {
@@ -478,7 +501,7 @@ fn repository(r: &sumiya_database::Row<'_>) -> sumiya_database::rusqlite::Result
         updates: r.get(6)?,
     })
 }
-fn key_changed() -> Error {
+pub(crate) fn key_changed() -> Error {
     Error::new(
         ErrorKind::Integrity,
         "the repository signs with another key than the one accepted",
@@ -604,8 +627,8 @@ impl Extensions {
         let found = self.0.db.read(|db| {
             Ok(db.query_row(
                 "SELECT count(*) FROM install i JOIN catalog_entry c ON c.repo=i.repo AND c.package=i.package
-                 WHERE c.version>i.version AND NOT i.pinned",
-                [],
+                 WHERE c.version>i.version AND NOT i.pinned AND c.lib IN (?1,?2,?3)",
+                LIBRARIES,
                 |r| r.get::<_, i64>(0),
             )?)
         })?;

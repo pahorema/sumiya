@@ -1,20 +1,42 @@
 //! Ctrl+K: type what you want to do or read.
 use crate::{Route, Ui, commands, kit::*};
 use rune::{Key, TextEdit, text_input};
-use sumiya_core::{CancellationToken, MangaSummary, text::fold};
+use sumiya_core::{CancellationToken, MangaId, MangaSummary, text::fold};
 use sumiya_i18n::t;
 
 pub struct Palette {
     field: TextEdit,
-    chosen: usize,
+    /// Follow the best hit until the reader explicitly picks one with the arrows.
+    chosen: Option<Choice>,
     titles: Vec<MangaSummary>,
     search: CancellationToken,
+}
+impl Drop for Palette {
+    fn drop(&mut self) {
+        self.search.cancel();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Choice {
+    Command(&'static str),
+    Title(MangaId),
+    Search,
 }
 enum Hit<'a> {
     Command(&'static commands::Command),
     Title(&'a MangaSummary),
     /// Look for what was typed in every source.
     Search,
+}
+impl Hit<'_> {
+    fn choice(&self) -> Choice {
+        match self {
+            Self::Command(c) => Choice::Command(c.id),
+            Self::Title(m) => Choice::Title(m.id),
+            Self::Search => Choice::Search,
+        }
+    }
 }
 
 pub fn open(ui: &mut Ui, tx: &mut Tx) {
@@ -24,7 +46,7 @@ pub fn open(ui: &mut Ui, tx: &mut Tx) {
     ui.overlays().close();
     ui.overlays().palette = Some(Palette {
         field: TextEdit::new(""),
-        chosen: 0,
+        chosen: None,
         titles: Vec::new(),
         search: CancellationToken::new(),
     });
@@ -32,26 +54,54 @@ pub fn open(ui: &mut Ui, tx: &mut Tx) {
     tx.focus_when_shown("palette-input", false);
 }
 fn refresh(ui: &mut Ui) {
+    let window = ui.window_key();
     let Some(palette) = &mut ui.overlays().palette else {
         return;
     };
-    palette.chosen = 0;
-    palette.search.cancel();
-    palette.search = CancellationToken::new();
-    let (scope, text) = (palette.search.clone(), palette.field.text.trim().to_owned());
+    let request = palette.begin();
+    let text = palette.field.text.trim().to_owned();
     let app = ui.app.clone();
     ui.work(
-        &scope,
+        &request.clone(),
         async move { app.quick_titles(text, 8).await },
-        |ui, found, _| {
-            if let (Some(palette), Ok(found)) = (&mut ui.overlays().palette, found) {
+        move |ui, found, tx| {
+            // Any window can drain the desk, even after this palette has been replaced.
+            let Some(palette) = ui
+                .windows
+                .get_mut(&window)
+                .and_then(|w| w.overlays.palette.as_mut())
+            else {
+                return;
+            };
+            if request.is_cancelled() {
+                return;
+            }
+            if let Ok(found) = found {
                 palette.titles = found;
+                if palette.chosen.is_some()
+                    && window == tx.window_key().unwrap_or(crate::state::MAIN)
+                    && let Some(palette) = &ui.window().overlays.palette
+                {
+                    tx.scroll_into_view(format!("hit-{}", palette.selected(&palette.hits(ui))));
+                }
             }
         },
     );
 }
 
 impl Palette {
+    fn begin(&mut self) -> CancellationToken {
+        self.search.cancel();
+        self.search = CancellationToken::new();
+        self.chosen = None;
+        self.titles.clear();
+        self.search.clone()
+    }
+    fn selected(&self, hits: &[Hit<'_>]) -> usize {
+        self.chosen
+            .and_then(|chosen| hits.iter().position(|hit| hit.choice() == chosen))
+            .unwrap_or(0)
+    }
     fn hits(&self, ui: &Ui) -> Vec<Hit<'_>> {
         let needle = fold(self.field.text.trim());
         let words: Vec<&str> = needle.split_whitespace().collect();
@@ -59,6 +109,9 @@ impl Palette {
         let commands = commands::all()
             .filter(|c| (c.when)(ui) && c.id != "palette")
             .filter(|c| {
+                if words.is_empty() {
+                    return true;
+                }
                 let name = fold(&name(c));
                 words.iter().all(|w| name.contains(w))
             })
@@ -79,15 +132,16 @@ impl Palette {
         let f = frame();
         let width = (f.w - 32.).min(620.);
         let hits = self.hits(ui);
-        let mut list = col().w_full();
+        let chosen = self.selected(&hits);
+        let mut list = col().role("listbox").label(t("command-palette")).w_full();
         for (i, hit) in hits.iter().enumerate() {
-            let on = i == self.chosen;
+            let on = i == chosen;
             let mut line = row()
                 .key(format!("hit-{i}"))
                 .role("option")
                 .checked(on)
                 .w_full()
-                .min_h(42.)
+                .min_h((42. * f.text).round().max(42.))
                 .px(10.)
                 .gap(12.)
                 .center_y()
@@ -123,8 +177,13 @@ impl Palette {
                         28.,
                         40.,
                     ))
-                    .child(words(m.title.clone(), m.author.clone().unwrap_or_default()))
-                    .child(label(m.source_name.clone(), body(12., 480.), c.ink3).nowrap()),
+                    .child(words(m.title.clone(), m.author.clone().unwrap_or_default()).min_w(0.))
+                    .child(
+                        label(m.source_name.clone(), body(12., 480.), c.ink3)
+                            .max_w(width * 0.32)
+                            .truncate()
+                            .help_when_truncated(m.source_name.clone()),
+                    ),
                 Hit::Search => {
                     let title = sumiya_i18n::t_args(
                         "search-everywhere-for",
@@ -144,7 +203,8 @@ impl Palette {
                         )
                 }
             };
-            list = list.child(line.on_press(move |ui: &mut Ui, tx: &mut Tx| run(ui, tx, i)));
+            let choice = hit.choice();
+            list = list.child(line.on_press(move |ui: &mut Ui, tx: &mut Tx| run(ui, tx, choice)));
         }
         el().key("palette-scrim")
             .absolute(0., 0.)
@@ -170,13 +230,13 @@ impl Palette {
                     .child(
                         row()
                             .w_full()
-                            .h(46.)
+                            .h((46. * f.text).round())
                             .px(10.)
                             .gap(12.)
                             .center_y()
                             .child(icon(&icons::SEARCH, 18.).color(c.accent_ink))
                             .child(
-                                text_input(&self.field, body(16., 480.).lh(24.))
+                                text_input(&self.field, body(16., 480.).lh((24. * f.text).round()))
                                     .key("palette-input")
                                     .label(t("command-palette"))
                                     .placeholder(t("palette-hint"), c.ink3)
@@ -186,32 +246,46 @@ impl Palette {
                                     .single_line()
                                     .grow(1.)
                                     .shrink()
-                                    .h(40.)
-                                    .py(8.)
+                                    .h((40. * f.text).round())
+                                    .py((8. * f.text).round())
                                     .on_edit_opt(|ui: &mut Ui| {
                                         ui.overlays().palette.as_mut().map(|p| &mut p.field)
                                     })
-                                    .on_input_change(|ui: &mut Ui, _: &mut Tx| refresh(ui))
+                                    .on_input_change(|ui: &mut Ui, tx: &mut Tx| {
+                                        tx.scroll_to_instant("palette-list", 0., 0.);
+                                        refresh(ui);
+                                    })
                                     .on_submit(|ui: &mut Ui, tx: &mut Tx| {
-                                        let i =
-                                            ui.overlays().palette.as_ref().map_or(0, |p| p.chosen);
-                                        run(ui, tx, i);
+                                        if let Some(palette) = &ui.window().overlays.palette {
+                                            let hits = palette.hits(ui);
+                                            if let Some(hit) = hits.get(palette.selected(&hits)) {
+                                                let choice = hit.choice();
+                                                run(ui, tx, choice);
+                                            }
+                                        }
                                     })
                                     .on_input_key(|ui: &mut Ui, e, tx| {
-                                        let by = match e.key {
-                                            Key::Down => 1,
-                                            Key::Up => -1,
-                                            _ => return false,
-                                        };
-                                        let window = ui.window();
-                                        let Some(palette) = &window.overlays.palette else {
+                                        if !matches!(
+                                            e.key,
+                                            Key::Down | Key::Up | Key::PageDown | Key::PageUp
+                                        ) {
+                                            return false;
+                                        }
+                                        let Some(palette) = &ui.window().overlays.palette else {
                                             return false;
                                         };
-                                        let n = palette.hits(ui).len().max(1) as isize;
-                                        let next =
-                                            (palette.chosen as isize + by).rem_euclid(n) as usize;
+                                        let hits = palette.hits(ui);
+                                        let n = hits.len();
+                                        let here = palette.selected(&hits);
+                                        let next = match e.key {
+                                            Key::Down => (here + 1) % n,
+                                            Key::Up => (here + n - 1) % n,
+                                            Key::PageDown => (here + 6).min(n - 1),
+                                            _ => here.saturating_sub(6),
+                                        };
+                                        let choice = hits[next].choice();
                                         if let Some(palette) = &mut ui.overlays().palette {
-                                            palette.chosen = next;
+                                            palette.chosen = Some(choice);
                                         }
                                         tx.scroll_into_view(format!("hit-{next}"));
                                         true
@@ -227,25 +301,53 @@ impl Palette {
 fn name(command: &commands::Command) -> Cow<'static, str> {
     sumiya_i18n::command(command.id)
 }
-fn run(ui: &mut Ui, tx: &mut Tx, i: usize) {
-    enum Go {
-        Run(fn(&mut Ui, &mut Tx)),
-        To(Route),
-    }
-    let go = {
-        let Some(palette) = &ui.window().overlays.palette else {
-            return;
-        };
-        match palette.hits(ui).into_iter().nth(i) {
-            Some(Hit::Command(command)) => Go::Run(command.run),
-            Some(Hit::Title(m)) => Go::To(Route::Manga(m.id)),
-            Some(Hit::Search) => Go::To(Route::Search(palette.field.text.trim().to_owned())),
-            None => return,
-        }
+fn run(ui: &mut Ui, tx: &mut Tx, choice: Choice) {
+    let Some(palette) = ui.overlays().palette.take() else {
+        return;
     };
-    ui.overlays().palette = None;
-    match go {
-        Go::Run(run) => run(ui, tx),
-        Go::To(route) => ui.go(route),
+    match choice {
+        Choice::Command(id) => {
+            if let Some(command) = commands::find(id) {
+                (command.run)(ui, tx);
+            }
+        }
+        Choice::Title(id) => ui.go(Route::Manga(id)),
+        Choice::Search => ui.go(Route::Search(palette.field.text.trim().to_owned())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn late_titles_follow_the_query_not_the_highlight() {
+        let mut palette = Palette {
+            field: TextEdit::new("one"),
+            chosen: Some(Choice::Title(MangaId(3))),
+            titles: vec![MangaSummary {
+                id: MangaId(3),
+                ..Default::default()
+            }],
+            search: CancellationToken::new(),
+        };
+        let old = palette.search.clone();
+        let request = palette.begin();
+        assert!(old.is_cancelled());
+        assert!(
+            palette.titles.is_empty(),
+            "Return must not open the previous title"
+        );
+        let title = MangaSummary::default();
+        let hits = [Hit::Title(&title), Hit::Search];
+        assert_eq!(palette.selected(&hits), 0);
+        palette.chosen = Some(Choice::Search);
+        assert_eq!(
+            palette.selected(&hits),
+            1,
+            "an explicit choice survives insertion"
+        );
+        drop(palette);
+        assert!(request.is_cancelled());
     }
 }

@@ -98,13 +98,8 @@ pub struct Want {
 }
 
 impl Want {
-    /// The bands this wish needs of a target, top to bottom.
-    fn bands(&self, size: (u32, u32)) -> Vec<(u32, u32)> {
-        let all = bands(size);
-        let Some((from, to)) = self.rows else {
-            return all;
-        };
-        all.into_iter().filter(|b| b.0 < to && b.1 > from).collect()
+    fn exact(&self) -> Option<(u32, u32)> {
+        self.target.filter(|&(w, h)| w > 0 && h > 0 && w <= WIDEST)
     }
 }
 
@@ -115,15 +110,17 @@ const WHOLE: u64 = 12_000_000;
 /// Wider than this the GPU scales the whole picture instead.
 const WIDEST: u32 = 8192;
 
-/// How a page of this size on screen is cut.
-fn bands((w, h): (u32, u32)) -> Vec<(u32, u32)> {
-    if u64::from(w) * u64::from(h) <= WHOLE && h <= 3 * BAND {
-        return vec![(0, h)];
-    }
-    (0..h)
-        .step_by(BAND as usize)
-        .map(|from| (from, h.min(from + BAND)))
-        .collect()
+/// Jump straight to the first band in sight, even at the end of a long strip.
+fn bands((w, h): (u32, u32), rows: Option<(u32, u32)>) -> impl Iterator<Item = (u32, u32)> {
+    let step = if u64::from(w) * u64::from(h) <= WHOLE && h <= 3 * BAND {
+        h.max(1)
+    } else {
+        BAND
+    };
+    let (from, to) = rows.unwrap_or((0, h));
+    (from / step * step..to.min(h))
+        .step_by(step as usize)
+        .map(move |start| (start, h.min(start.saturating_add(step))))
 }
 fn near(a: (u32, u32), b: (u32, u32)) -> bool {
     a.0.abs_diff(b.0) <= 1 && a.1.abs_diff(b.1) <= 1
@@ -145,10 +142,7 @@ pub struct Fitted<T> {
 impl<T> Fitted<T> {
     /// Nothing is missing between these rows.
     pub fn covers(&self, (from, to): (u32, u32)) -> bool {
-        bands(self.size)
-            .iter()
-            .filter(|b| b.0 < to && b.1 > from)
-            .all(|b| self.bands.iter().any(|have| have.from == b.0))
+        bands(self.size, Some((from, to))).all(|b| self.bands.iter().any(|have| have.from == b.0))
     }
 }
 /// What to draw for a page.
@@ -194,20 +188,16 @@ impl<T: Clone> Layers<T> {
     pub fn is_empty(&self) -> bool {
         self.full.is_none() && self.fitted.as_ref().is_none_or(|f| f.bands.is_empty())
     }
-    /// What a wish still needs: bands, and the whole picture.
-    fn lacks(&self, want: &Want) -> (Vec<(u32, u32)>, bool) {
-        let target = want.target.filter(|t| t.0 > 0 && t.1 > 0 && t.0 <= WIDEST);
-        let missing = target.map_or_else(Vec::new, |size| {
+    fn missing(&self, want: &Want) -> impl Iterator<Item = (u32, u32)> {
+        want.exact().into_iter().flat_map(|size| {
             let have = self.fitted.as_ref().filter(|f| near(f.size, size));
-            want.bands(have.map_or(size, |f| f.size))
-                .into_iter()
-                .filter(|b| !have.is_some_and(|f| f.bands.iter().any(|h| h.from == b.0)))
-                .collect()
-        });
+            bands(have.map_or(size, |f| f.size), want.rows)
+                .filter(move |b| !have.is_some_and(|f| f.bands.iter().any(|h| h.from == b.0)))
+        })
+    }
+    fn needs_full(&self, want: &Want) -> bool {
         // Too large to be made exactly: the whole picture stands in.
-        let full =
-            (want.full || (want.target.is_some() && target.is_none())) && self.full.is_none();
-        (missing, full)
+        self.full.is_none() && (want.full || (want.target.is_some() && want.exact().is_none()))
     }
 }
 
@@ -255,6 +245,8 @@ struct Job {
 }
 struct Slot<T> {
     view: View<T>,
+    /// During a crop change these may still be drawn, but never satisfy the new wish.
+    previous: Option<Layers<T>>,
     want: Want,
     job: Option<Job>,
     serial: u64,
@@ -346,8 +338,9 @@ impl<T: Clone + Send + Sync + 'static> Engine<T> {
     }
     /// Enhanced pages are made with other choices from now on: let go of the old ones.
     pub fn forget_better(&self) {
+        let mut state = self.state();
         self.0.pictures.retain(|key, _| key.2 == 0);
-        for slot in self.state().slots.values_mut() {
+        for slot in state.slots.values_mut() {
             slot.view.better = Layers::default();
             slot.view.enhanced = Enhanced::None;
             slot.want.factor = None;
@@ -398,6 +391,7 @@ impl<T: Clone + Send + Sync + 'static> Engine<T> {
                 let serial = state.serial;
                 let slot = state.slots.entry(want.page).or_insert_with(|| Slot {
                     view: View::default(),
+                    previous: None,
                     want,
                     job: None,
                     serial,
@@ -414,10 +408,12 @@ impl<T: Clone + Send + Sync + 'static> Engine<T> {
                     ..want
                 } != slot.want;
                 if slot.want.trim != want.trim {
-                    // Another picture altogether; keep showing the old one until then.
+                    if !slot.view.plain.is_empty() {
+                        slot.previous = Some(std::mem::take(&mut slot.view.plain));
+                    }
                     slot.view.size = None;
                 }
-                if slot.want.factor != want.factor {
+                if slot.want.factor != want.factor || slot.want.trim != want.trim {
                     slot.view.enhanced = Enhanced::None;
                     slot.view.better = Layers::default();
                 }
@@ -456,7 +452,17 @@ impl<T: Clone + Send + Sync + 'static> Engine<T> {
 
     /// What there is of a page right now.
     pub fn view(&self, page: PageId) -> Option<View<T>> {
-        self.state().slots.get(&page).map(|s| s.view.clone())
+        let state = self.state();
+        let slot = state.slots.get(&page)?;
+        let mut view = slot.view.clone();
+        if let Some(previous) = &slot.previous {
+            view.plain = previous.clone();
+        }
+        Some(view)
+    }
+    /// Read layout metadata without cloning the page's texture handles and band lists.
+    pub fn size(&self, page: PageId) -> Option<(u32, u32)> {
+        self.state().slots.get(&page)?.view.size
     }
     /// Try a failed page again.
     pub fn retry(&self, page: PageId) {
@@ -552,7 +558,15 @@ impl<T: Clone + Send + Sync + 'static> Engine<T> {
         let Some(slot) = state.slots.get_mut(&page).filter(|s| s.serial == serial) else {
             return false;
         };
+        // A wish can change while a GPU submission or a resample is finishing.
+        // Check under the same lock as want/forget_better, not before acquiring it.
+        if slot.job.as_ref().is_none_or(|job| job.step.is_cancelled()) {
+            return false;
+        }
         change(slot);
+        if slot.previous.is_some() && (!slot.view.plain.is_empty() || slot.view.failed.is_some()) {
+            slot.previous = None;
+        }
         drop(state);
         self.0.version.fetch_add(1, Ordering::AcqRel);
         (self.0.wake)();
@@ -578,13 +592,10 @@ impl<T: Clone + Send + Sync + 'static> Engine<T> {
             let Some(slot) = state.slots.get_mut(&page).filter(|s| s.serial == serial) else {
                 return;
             };
-            let failed = result.as_ref().is_err_and(|e| !e.is_cancelled());
-            if !failed
-                && !ctl.cancel.is_cancelled()
-                && (Want {
-                    priority: want.priority,
-                    ..slot.want
-                }) != want
+            // A → B → A still cancelled the first A. Comparing only the wishes leaves
+            // the page without a job, and no further change to restart it.
+            if !ctl.cancel.is_cancelled()
+                && slot.job.as_ref().is_some_and(|job| job.step.is_cancelled())
             {
                 continue;
             }
@@ -598,6 +609,7 @@ impl<T: Clone + Send + Sync + 'static> Engine<T> {
                 Err(e) if e.is_cancelled() => {}
                 Err(e) => {
                     tracing::warn!(?page, "page failed: {e:#}");
+                    slot.previous = None;
                     slot.view.failed = Some(e);
                 }
             }
@@ -661,9 +673,14 @@ impl<T: Clone + Send + Sync + 'static> Engine<T> {
                     .await
                 {
                     Ok(picture) => {
+                        // Serialize cache publication with recipe invalidation. An old
+                        // network may return success after its token was cancelled.
+                        let state = self.state();
+                        step.check()?;
                         self.0
                             .pictures
                             .insert(key, picture.clone(), picture.bytes());
+                        drop(state);
                         picture
                     }
                     Err(e) if e.is_cancelled() => return Err(e),
@@ -740,7 +757,8 @@ impl<T: Clone + Send + Sync + 'static> Engine<T> {
             } else {
                 &slot.view.plain
             };
-            let (missing, full) = layers.lacks(&want);
+            let missing: Vec<_> = layers.missing(&want).collect();
+            let full = layers.needs_full(&want);
             // One pixel more or less does not deserve another picture.
             let kept = layers
                 .fitted
@@ -811,8 +829,7 @@ impl<T: Clone> Slot<T> {
     /// Nothing left to do for the present wish.
     fn complete(&self) -> bool {
         let done = |layers: &Layers<T>| {
-            let (missing, full) = layers.lacks(&self.want);
-            missing.is_empty() && !full
+            !layers.needs_full(&self.want) && layers.missing(&self.want).next().is_none()
         };
         self.view.failed.is_some()
             || (self.view.size.is_some()
@@ -837,8 +854,11 @@ impl<T: Clone> Slot<T> {
                     b.from < to.saturating_add(BAND) && b.to.saturating_add(BAND) > from
                 });
             }
-            let (missing, _) = layers.lacks(&want);
-            if !want.full && want.target.is_some_and(|t| t.0 <= WIDEST) && missing.is_empty() {
+            if !want.full
+                && layers.full.is_some()
+                && want.exact().is_some()
+                && layers.missing(&want).next().is_none()
+            {
                 layers.full = None;
             }
         }
@@ -972,6 +992,7 @@ mod tests {
         assert_eq!(view.size, Some((80, 180)));
         assert!(matches!(view.enhanced, Enhanced::Ready(2)));
         assert_eq!(view.better.full, Some((160, 360)));
+        assert_eq!(view.plain.full, Some((80, 180)));
         // The margins came off the picture that was already here.
         assert_eq!(disk.reads.load(Ordering::SeqCst), 2);
         // Without the zoom the whole picture goes away again.
@@ -984,8 +1005,12 @@ mod tests {
 
     #[test]
     fn tall_pages_come_in_bands() {
-        assert_eq!(bands((800, 6000)), [(0, 6000)]);
-        let cut = bands((1000, 15_555));
+        assert!(bands((800, 6000), Some((2100, 2300))).eq([(0, 6000)]));
+        assert!(
+            bands((800, u32::MAX), Some((u32::MAX - 1, u32::MAX)))
+                .eq([(u32::MAX - 2047, u32::MAX)])
+        );
+        let cut: Vec<_> = bands((1000, 15_555), None).collect();
         assert_eq!(
             (cut.len(), cut[0], cut[7]),
             (8, (0, 2048), (14_336, 15_555))
@@ -1054,6 +1079,62 @@ mod tests {
         let view = engine.view(blind[0].page).unwrap();
         assert!(view.size.is_some() && view.edge.is_some() && view.plain.is_empty());
         assert!(engine.version() > version);
+        exec.shutdown(Duration::from_secs(1));
+    }
+
+    #[test]
+    fn changing_the_network_and_returning_to_the_same_wish_discards_old_work() {
+        struct Delayed {
+            running: tokio::sync::Notify,
+            release: tokio::sync::Notify,
+        }
+        #[async_trait]
+        impl Enhance for Delayed {
+            async fn enhance(
+                &self,
+                _: PageId,
+                _: &Picture,
+                _: u8,
+                _: Option<(f32, f32)>,
+                _: &(dyn Fn(f32) + Send + Sync),
+                _: &Ctl,
+            ) -> Result<Picture> {
+                self.running.notify_one();
+                self.release.notified().await;
+                // The GPU already had the submission when the network changed.
+                Picture::solid(200, 400, [1, 1, 1, 255])
+            }
+        }
+        let (engine, _, exec) = engine(0);
+        let old = Arc::new(Delayed {
+            running: Default::default(),
+            release: Default::default(),
+        });
+        let wanted = [Want {
+            factor: Some(2),
+            ..want(0, Priority::Visible)
+        }];
+        engine.set_enhancer(Some(old.clone()));
+        engine.want(&wanted);
+        exec.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), old.running.notified())
+                .await
+                .unwrap();
+        });
+        engine.set_enhancer(Some(Arc::new(Double)));
+        engine.forget_better();
+        engine.want(&wanted);
+        old.release.notify_one();
+        settle(&engine, &wanted);
+        let page = wanted[0].page;
+        assert!(matches!(
+            engine.view(page).unwrap().enhanced,
+            Enhanced::Ready(2)
+        ));
+        assert_eq!(
+            engine.enhanced_picture(page, false, 2).unwrap().pixel(0, 0),
+            [9, 9, 9, 255]
+        );
         exec.shutdown(Duration::from_secs(1));
     }
 

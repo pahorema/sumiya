@@ -63,10 +63,13 @@ pub fn write_cbz(
         .suffix(".part")
         .tempfile_in(&folder)?;
     let pages = pages.into_iter();
-    // Readers that sort by letter need every name as long as the others.
-    let digits = pages.size_hint().0.max(1).ilog10().max(3) as usize + 1;
+    // A stream's lower bound can be zero even in a book of 10,000 pages.
+    // Leave room for every page so sorting by letter still works.
+    let upper = pages.size_hint().1.unwrap_or(MAX_PAGES).clamp(1, MAX_PAGES);
+    let digits = upper.ilog10().max(3) as usize + 1;
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
     let mut described = Vec::new();
+    let mut count = 0;
     {
         let mut writer = ZipWriter::new(BufWriter::with_capacity(1 << 20, file.as_file_mut()));
         for (i, page) in pages.enumerate() {
@@ -87,14 +90,17 @@ pub fn write_cbz(
                 )
                 .map_err(zip_failed)?;
             writer.write_all(&page)?;
-            described.push(PageInfo {
-                image: i as u32,
-                bytes: Some(page.len() as u64),
-                size: probe(&page).ok().map(|head| head.size()),
-                ..PageInfo::default()
-            });
+            count += 1;
+            if info.is_some() {
+                described.push(PageInfo {
+                    image: i as u32,
+                    bytes: Some(page.len() as u64),
+                    size: probe(&page).ok().map(|head| head.size()),
+                    ..PageInfo::default()
+                });
+            }
         }
-        ensure!(!described.is_empty(), Invalid, "a book without pages");
+        ensure!(count > 0, Invalid, "a book without pages");
         if let Some(info) = info {
             let mut info = info.clone();
             info.page_count = Some(i32::try_from(described.len())?);
@@ -105,7 +111,7 @@ pub fn write_cbz(
                     new.bookmark = old.bookmark;
                 }
             }
-            info.pages.clone_from(&described);
+            info.pages = described;
             writer
                 .start_file(
                     "ComicInfo.xml",
@@ -139,7 +145,7 @@ pub fn write_cbz(
     }
     Ok(WrittenBook {
         path: target.to_path_buf(),
-        pages: described.len() as u32,
+        pages: count,
         bytes,
     })
 }

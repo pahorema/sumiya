@@ -9,9 +9,9 @@ use super::{
     library::trouble,
     online::{
         art::{Art, HasArt},
-        barrier_note, health,
+        barrier_note, change_view, health,
         health::Verdict,
-        start,
+        language_choices, remember, start,
         web::{Check, Preferences},
     },
 };
@@ -38,6 +38,25 @@ impl Group {
     }
     fn key(&self) -> String {
         format!("source-{}", self.members[0].id)
+    }
+    /// All active filters must describe one and the same source. The language
+    /// picker, the health line and the action on the row use these members too.
+    fn matching<'a>(
+        &'a self,
+        languages: &'a [String],
+        needle: &'a str,
+        only: Only,
+    ) -> impl Iterator<Item = &'a SourceInfo> + Clone {
+        let by_name = needle.is_empty() || fold(&self.name).contains(needle);
+        self.members.iter().filter(move |s| {
+            speaks(s, languages)
+                && (by_name || fold(&language_name(&s.language)).starts_with(needle))
+                && match only {
+                    Only::All => true,
+                    Only::Favourites => s.favorite,
+                    Only::Trouble => Verdict::of(&s.health).is_trouble(),
+                }
+        })
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -157,7 +176,7 @@ impl SourcesScreen {
     fn load(&mut self, ui: &mut Ui) {
         self.stale = false;
         self.busy = true;
-        let (app, page) = (ui.app.clone(), self.ctx.page);
+        let (app, page, version) = (ui.app.clone(), self.ctx.page, self.version);
         let work = async move {
             Ok((
                 app.installed_extensions().await?,
@@ -175,7 +194,9 @@ impl SourcesScreen {
                         Ok((list, view, footing)) => {
                             s.failed = None;
                             s.groups = group(list);
-                            s.view = view;
+                            if s.version == version {
+                                s.view = view;
+                            }
                             s.footing = Some(footing);
                             s.narrow();
                         }
@@ -191,20 +212,9 @@ impl SourcesScreen {
         let shown: Vec<usize> = (0..self.groups.len())
             .filter(|i| {
                 let g = &self.groups[*i];
-                g.members.iter().any(|s| speaks(s, &self.view.languages))
-                    && (needle.is_empty()
-                        || fold(&g.name).contains(&needle)
-                        || g.members
-                            .iter()
-                            .any(|s| fold(&language_name(&s.language)).starts_with(&needle)))
-                    && match self.only {
-                        Only::All => true,
-                        Only::Favourites => g.is_favourite(),
-                        Only::Trouble => g
-                            .members
-                            .iter()
-                            .any(|s| Verdict::of(&s.health).is_trouble()),
-                    }
+                g.matching(&self.view.languages, &needle, self.only)
+                    .next()
+                    .is_some()
             })
             .collect();
         let favourites = shown
@@ -221,32 +231,12 @@ impl SourcesScreen {
         }
         self.version += 1;
     }
-    /// The member of a group the line is about: the one used last, else the first in a
-    /// language the reader wants.
-    fn member<'a>(&self, g: &'a Group) -> &'a SourceInfo {
-        let wanted = |s: &&SourceInfo| speaks(s, &self.view.languages);
-        self.view
-            .picked
-            .get(&g.package)
-            .and_then(|id| g.members.iter().find(|s| s.id == *id))
-            .filter(wanted)
-            .or_else(|| g.members.iter().find(|s| s.favorite && wanted(s)))
-            // Nobody chose: the language of the application, then the most common one.
-            .or_else(|| {
-                let own = sumiya_i18n::current().tag();
-                [own, "en"]
-                    .into_iter()
-                    .find_map(|l| g.members.iter().find(|s| s.language == l && wanted(s)))
-            })
-            .or_else(|| g.members.iter().find(wanted))
-            .unwrap_or(&g.members[0])
-    }
-    fn save_view(&mut self, ui: &mut Ui) {
-        let (app, view) = (ui.app.clone(), self.view.clone());
-        ui.act(
-            async move { app.save_sources_view(view).await },
-            |_, (), _| {},
-        );
+    fn save_languages(&self, ui: &Ui) {
+        let languages = self.view.languages.clone();
+        change_view(ui, move |view| {
+            view.languages = languages;
+            true
+        });
     }
 
     /// Put a group before another one, or at the end of its part of the list.
@@ -345,31 +335,30 @@ impl SourcesScreen {
     fn group_line(&self, ui: &Ui, n: usize, i: usize, columns: Columns) -> El {
         let c = p();
         let g = &self.groups[i];
-        let s = self.member(g);
+        let needle = fold(self.search.text.trim());
+        let shown = g.matching(&self.view.languages, &needle, self.only);
+        let Some(s) = member(shown.clone(), self.view.picked.get(&g.package).copied()) else {
+            return el();
+        };
         let id = s.id;
         let key = g.key();
         let verdict = Verdict::of(&s.health);
         let on = s.enabled && !g.off;
-        let languages = if g.members.len() > 1 {
-            t_args(
-                "languages-count",
-                &[("count", &g.members.len().to_string())],
-            )
+        let count = shown.clone().count();
+        let languages = if count > 1 && columns.language {
+            t_args("languages-count", &[("count", &count.to_string())])
         } else {
             language_name(&s.language)
+        };
+        let state = if on {
+            health::line(&s.health)
+        } else {
+            t("sources-off").into_owned()
         };
         let detail = if columns.health {
             languages
         } else {
-            format!(
-                "{} · {}",
-                if g.members.len() > 1 {
-                    s.language.to_uppercase()
-                } else {
-                    languages
-                },
-                health::line(&s.health)
-            )
+            format!("{languages} · {state}")
         };
         let mut face = line(key.clone())
             .role("button")
@@ -385,42 +374,31 @@ impl SourcesScreen {
             )
             .child(words(g.name.clone(), detail).opacity(if on { 1. } else { 0.55 }));
         if columns.health {
-            let mut state = row()
-                .w(columns.health_width)
-                .gap(9.)
-                .center_y()
-                .child(health::dot(verdict));
-            state = state.child(
-                label(
-                    if on {
-                        health::line(&s.health)
-                    } else {
-                        t("sources-off").into_owned()
-                    },
-                    body(12.5, 480.),
-                    if verdict.is_trouble() && on {
-                        c.ink
-                    } else {
-                        c.ink2
-                    },
-                )
-                .shrink()
-                .truncate()
-                .help_when_truncated(health::line(&s.health)),
+            face = face.child(
+                row()
+                    .w(columns.health_width)
+                    .gap(9.)
+                    .center_y()
+                    .child(health::dot(verdict))
+                    .child(
+                        label(
+                            state.clone(),
+                            body(12.5, 480.),
+                            if verdict.is_trouble() && on {
+                                c.ink
+                            } else {
+                                c.ink2
+                            },
+                        )
+                        .shrink()
+                        .truncate()
+                        .help_when_truncated(state),
+                    ),
             );
-            face = face.child(state);
         }
-        if g.members.len() > 1 && columns.language {
-            let ids: Vec<SourceId> = g
-                .members
-                .iter()
-                .filter(|s| speaks(s, &self.view.languages))
-                .map(|s| s.id)
-                .collect();
-            let names = g
-                .members
-                .iter()
-                .filter(|s| speaks(s, &self.view.languages))
+        if count > 1 && columns.language {
+            let ids: Vec<SourceId> = shown.clone().map(|s| s.id).collect();
+            let names = shown
                 .map(|s| Cow::Owned(language_name(&s.language)))
                 .collect();
             let now = ids.iter().position(|x| *x == id);
@@ -435,8 +413,9 @@ impl SourcesScreen {
                 move |ui, k| {
                     let (package, id) = (package.clone(), ids[k]);
                     screen(ui, |s, ui| {
-                        s.view.picked.insert(package, id);
-                        s.save_view(ui);
+                        s.view.picked.insert(package.clone(), id);
+                        s.version += 1;
+                        remember(ui, package, id);
                     });
                 },
             ));
@@ -566,22 +545,14 @@ impl SourcesScreen {
             .max_w(380.),
         ];
         let all = languages(&self.groups);
-        if all.len() > 1 {
+        if all.len() > 1 || !self.view.languages.is_empty() {
             let wanted = &self.view.languages;
             let caption = match wanted.as_slice() {
                 [] => t("sources-all-languages").into_owned(),
                 [one] => language_name(one),
                 many => t_args("languages-count", &[("count", &many.len().to_string())]),
             };
-            let choices = all
-                .into_iter()
-                .map(|(code, n)| Choice {
-                    name: language_name(&code),
-                    on: wanted.contains(&code),
-                    count: Some(n),
-                    value: code,
-                })
-                .collect();
+            let choices = language_choices(all, wanted);
             out.push(pick_many(
                 ui,
                 "sources-languages",
@@ -598,7 +569,7 @@ impl SourcesScreen {
                             None => list.push(code),
                         }
                         s.narrow();
-                        s.save_view(ui);
+                        s.save_languages(ui);
                     });
                 },
             ));
@@ -620,6 +591,26 @@ impl SourcesScreen {
         out.push(pick("only-trouble", "sources-trouble", Only::Trouble));
         out
     }
+}
+/// Prefer the last selection, then a favourite, the interface language or English.
+fn member<'a>(
+    shown: impl Iterator<Item = &'a SourceInfo>,
+    picked: Option<SourceId>,
+) -> Option<&'a SourceInfo> {
+    let own = sumiya_i18n::current().tag();
+    shown.min_by_key(|s| {
+        if Some(s.id) == picked {
+            0
+        } else if s.favorite {
+            1
+        } else if s.language == own {
+            2
+        } else if s.language == "en" {
+            3
+        } else {
+            4
+        }
+    })
 }
 /// The groups with one of them moved before another. Nothing when that changes nothing,
 /// or when it would leave its part of the list.
@@ -653,7 +644,7 @@ impl Columns {
     fn of(width: f32) -> Self {
         Self {
             switch: width > 420.,
-            language: width > 620.,
+            language: width > 540.,
             health: width > 820.,
             health_width: (width * 0.27).clamp(210., 340.),
         }
@@ -824,7 +815,7 @@ impl Screen for SourcesScreen {
                         s.only = Only::All;
                         s.view.languages.clear();
                         s.narrow();
-                        s.save_view(ui);
+                        s.save_languages(ui);
                     });
                 })],
                 false,
@@ -888,7 +879,10 @@ impl Screen for SourcesScreen {
         if tx.text_focused() {
             return match e.key {
                 Key::Down => {
-                    self.keys(ui, e, tx);
+                    if let Some(first) = self.lines.iter().position(|l| matches!(l, Line::Group(_)))
+                    {
+                        self.focus(tx, first);
+                    }
                     true
                 }
                 Key::Escape => {
@@ -941,6 +935,48 @@ mod tests {
         groups.iter().map(|g| g.name.as_str()).collect()
     }
 
+    #[test]
+    fn a_group_opens_the_language_that_matched_all_filters() {
+        let mut group = one(1, "Site", true, 1);
+        let mut italian = group.members[0].clone();
+        italian.id = SourceId(2);
+        italian.language = "it".into();
+        italian.favorite = false;
+        italian.health.last_failure = Some(sumiya_core::Timestamp(1));
+        group.members.push(italian);
+        let picked = Some(SourceId(1));
+        assert_eq!(
+            member(group.matching(&[], "", Only::Trouble), picked)
+                .unwrap()
+                .id,
+            SourceId(2)
+        );
+        let query = fold(&language_name("it"));
+        assert_eq!(
+            member(group.matching(&[], &query, Only::All), picked)
+                .unwrap()
+                .id,
+            SourceId(2)
+        );
+        assert!(
+            group
+                .matching(&["en".into()], "", Only::Trouble)
+                .next()
+                .is_none()
+        );
+        assert!(
+            group
+                .matching(&["it".into()], "", Only::Favourites)
+                .next()
+                .is_none()
+        );
+        assert!(
+            group
+                .matching(&["en".into()], &query, Only::All)
+                .next()
+                .is_none()
+        );
+    }
     #[test]
     fn a_line_moves_only_within_its_part() {
         let list = [

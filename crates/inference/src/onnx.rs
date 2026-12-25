@@ -171,6 +171,10 @@ impl<'a> Fields<'a> {
                 .split_first()
                 .or_kind(ErrorKind::Corrupt, "the model ends too early")?;
             self.0 = rest;
+            // Only one bit fits in the tenth byte of a 64-bit varint.
+            if shift == 63 && byte > 1 {
+                break;
+            }
             value |= u64::from(byte & 127) << shift;
             if byte < 128 {
                 return Ok(value);
@@ -188,6 +192,11 @@ impl<'a> Fields<'a> {
     }
     fn step(&mut self) -> Result<(u64, Value<'a>)> {
         let key = self.number()?;
+        ensure!(
+            (8..=u64::from(u32::MAX)).contains(&key),
+            Corrupt,
+            "invalid field number in the model"
+        );
         let value = match key & 7 {
             0 => Value::Number(self.number()?),
             1 => Value::Fixed(self.take(8)?),
@@ -265,6 +274,18 @@ pub(crate) mod tests {
         assert!(signature(&model[..model.len() - 3]).is_err());
         assert!(signature(b"").is_err());
     }
+    #[test]
+    fn rejects_overflowing_lengths_instead_of_truncating_them() {
+        let mut raw = vec![0x3a];
+        raw.extend([0x80; 9]);
+        raw.push(2); // 2^64, not an empty graph.
+        assert!(Fields(&raw).next().unwrap().is_err());
+
+        let mut largest = [0xff; 10];
+        largest[9] = 1;
+        assert_eq!(Fields(&largest).number().unwrap(), u64::MAX);
+    }
+
     proptest! {
         #[test]
         fn never_panics(raw in proptest::collection::vec(any::<u8>(), 0..300)) {

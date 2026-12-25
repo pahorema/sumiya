@@ -352,6 +352,228 @@ fn a_login_is_renewed_once_and_missed_when_it_cannot_be() {
             .filter(|e| matches!(e, Event::Notice(n) if n.key == "error-tracking-login"))
             .count();
         assert_eq!(notices, 1);
+
+        // Reconnecting the same account releases the failed change immediately.
+        w.mal_in().await;
+        let sent = w.tracking.flush(&ctl()).await.unwrap();
+        assert_eq!((sent.sent, sent.waiting), (1, 0));
+        assert_eq!(w.mal.lock().unwrap().list[&2]["num_chapters_read"], 3);
+    });
+}
+
+#[test]
+fn another_account_does_not_inherit_the_previous_list_or_queue() {
+    let w = World::new();
+    w.run(async {
+        let al = Service::AniList;
+        w.anilist_in().await;
+        w.read_to(3);
+        w.sql("UPDATE manga SET state=2,rating=50 WHERE id=1");
+        w.tracking.link(ONE, al, "30002", &ctl()).await.unwrap();
+        w.tracking.pull(al, &ctl()).await.unwrap();
+        w.read_to(7);
+        w.tracking.changed(ONE).await.unwrap();
+        assert_eq!(w.tracking.accounts().await.unwrap()[0].waiting, 1);
+        w.al.lock().unwrap().next.push(common::ok(json!({
+            "data":{"Viewer":{"id":8,"name":"altra","mediaListOptions":{"scoreFormat":"POINT_10"}}}
+        })));
+        w.anilist_in().await;
+        let account = w.tracking.accounts().await.unwrap().remove(0);
+        assert_eq!(
+            (account.user.as_str(), account.waiting, account.synced),
+            ("8", 0, None)
+        );
+        let link = w.tracking.links(ONE).await.unwrap().remove(0);
+        assert_eq!(link.remote, "30002");
+        assert_eq!(link.entry, sumiya_tracking::Entry::default());
+        assert_eq!(w.tracking.flush(&ctl()).await.unwrap().sent, 0);
+        assert_eq!(w.al.lock().unwrap().list[&30002]["progress"], 3);
+    });
+}
+
+#[test]
+fn disconnect_forgets_private_entries_and_pending_sign_ins_but_not_links() {
+    let w = World::new();
+    w.run(async {
+        let al = Service::AniList;
+        w.anilist_in().await;
+        w.read_to(4);
+        w.tracking.link(ONE, al, "30002", &ctl()).await.unwrap();
+        w.tracking.begin_paste(al, &|_| Ok(())).await.unwrap();
+        w.tracking.sign_out(al).await.unwrap();
+        let link = w.tracking.links(ONE).await.unwrap().remove(0);
+        assert_eq!(link.remote, "30002");
+        assert_eq!(link.entry, sumiya_tracking::Entry::default());
+        let late = w
+            .tracking
+            .finish_paste(al, "#access_token=al-token&expires_in=31536000", &ctl())
+            .await;
+        assert_eq!(late.unwrap_err().kind(), ErrorKind::Invalid);
+        assert!(w.tracking.accounts().await.unwrap().is_empty());
+    });
+}
+
+#[test]
+fn a_shorter_source_does_not_rewind_the_service() {
+    let w = World::new();
+    w.run(async {
+        w.anilist_in().await;
+        w.al.lock().unwrap().list.insert(30002, json!({
+            "id":300020,"mediaId":30002,"status":"CURRENT","progress":12,"progressVolumes":2
+        }));
+        w.tracking.link(ONE, Service::AniList, "30002", &ctl()).await.unwrap();
+        assert_eq!(w.number("SELECT count(*) FROM chapter WHERE finished"), 10);
+        w.tracking.changed(ONE).await.unwrap();
+        assert!(w.tracking.links(ONE).await.unwrap()[0].waiting.is_none());
+        w.tracking.pull(Service::AniList, &ctl()).await.unwrap();
+        assert_eq!(w.al.lock().unwrap().list[&30002]["progress"], 12);
+
+        // Once the chapter is here, deliberately marking it unread still works.
+        w.sql("INSERT INTO chapter(manga,url,title,position,number,finished) VALUES(1,'c12','',-1,12,1);
+               UPDATE chapter SET finished=0 WHERE number>5");
+        w.tracking.changed(ONE).await.unwrap();
+        w.tracking.flush(&ctl()).await.unwrap();
+        assert_eq!(w.al.lock().unwrap().list[&30002]["progress"], 5);
+    });
+}
+
+#[test]
+fn a_reply_for_another_title_cannot_redirect_a_link() {
+    let w = World::new();
+    w.run(async {
+        w.anilist_in().await;
+        w.mal_in().await;
+        w.read_to(5);
+        w.al.lock().unwrap().next.push(common::ok(json!({
+            "data":{"Media":{"id":30013,"title":{"romaji":"One Piece"}}}
+        })));
+        w.mal
+            .lock()
+            .unwrap()
+            .next
+            .push(common::ok(json!({"id":13,"title":"One Piece"})));
+        for (service, id) in [(Service::AniList, "30002"), (Service::MyAnimeList, "2")] {
+            let error = w.tracking.link(ONE, service, id, &ctl()).await.unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Corrupt);
+        }
+        assert!(w.tracking.links(ONE).await.unwrap().is_empty());
+        assert!(w.al.lock().unwrap().list.is_empty());
+        assert!(w.mal.lock().unwrap().list.is_empty());
+    });
+}
+
+#[test]
+fn an_unconfirmed_first_update_remains_queued() {
+    let w = World::new();
+    w.run(async {
+        w.mal_in().await;
+        w.read_to(6);
+        w.mal.lock().unwrap().next.extend([
+            common::ok(json!({"id":2,"title":"Berserk"})),
+            common::ok(json!({"status":"reading","num_chapters_read":2})),
+        ]);
+        let link = w
+            .tracking
+            .link(ONE, Service::MyAnimeList, "2", &ctl())
+            .await;
+        assert_eq!(link.unwrap_err().kind(), ErrorKind::Corrupt);
+        let link = w.tracking.links(ONE).await.unwrap().remove(0);
+        assert_eq!(link.waiting.unwrap().progress, Some(6));
+        assert!(link.synced.is_none());
+        let sent = w.tracking.flush(&ctl()).await.unwrap();
+        assert_eq!((sent.sent, sent.waiting), (1, 0));
+        assert_eq!(w.mal.lock().unwrap().list[&2]["num_chapters_read"], 6);
+    });
+}
+
+#[test]
+fn an_acknowledgement_does_not_overwrite_newer_edits_or_lose_an_undo() {
+    let w = World::new();
+    w.run(async {
+        w.mal_in().await;
+        w.sql("UPDATE manga SET state=2,rating=50 WHERE id=1");
+        w.tracking
+            .link(ONE, Service::MyAnimeList, "2", &ctl())
+            .await
+            .unwrap();
+        w.sql("UPDATE manga SET rating=90 WHERE id=1");
+        w.tracking.changed(ONE).await.unwrap();
+        let (arrived, applied) = tokio::sync::oneshot::channel();
+        let (resume, wait) = tokio::sync::oneshot::channel();
+        {
+            let mut site = w.mal.lock().unwrap();
+            site.list.get_mut(&2).unwrap()["status"] = json!("dropped");
+            site.hold_patch = Some((arrived, wait));
+        }
+        let edit = async {
+            applied.await.unwrap();
+            // The server accepted 90, but our last confirmed rating is still 50.
+            w.sql("UPDATE manga SET state=4,rating=50 WHERE id=1");
+            w.tracking.changed(ONE).await.unwrap();
+            resume.send(()).unwrap();
+        };
+        let request = ctl();
+        let (first, ()) = tokio::join!(w.tracking.flush(&request), edit);
+        assert_eq!(first.unwrap().waiting, 1);
+        assert_eq!(w.number("SELECT state FROM manga WHERE id=1"), 4);
+        let conflict = w.tracking.conflicts().await.unwrap().remove(0);
+        assert_eq!(
+            (conflict.field, conflict.here, conflict.there),
+            (ConflictField::State, 4, 5)
+        );
+        let link = w.tracking.links(ONE).await.unwrap().remove(0);
+        assert_eq!(
+            (link.entry.score, link.waiting.unwrap().score),
+            (Some(90), Some(50))
+        );
+        assert_eq!(w.tracking.flush(&ctl()).await.unwrap().waiting, 0);
+        assert_eq!(w.mal.lock().unwrap().list[&2]["score"], 5);
+    });
+}
+
+#[test]
+fn scheduled_refresh_respects_each_services_own_delay() {
+    let w = World::new();
+    w.run(async {
+        w.anilist_in().await;
+        w.mal_in().await;
+        w.tracking
+            .link(ONE, Service::MyAnimeList, "2", &ctl())
+            .await
+            .unwrap();
+        w.settings.lock().unwrap().tracking.interval_minutes = 60;
+        w.read_to(3);
+        w.tracking.changed(ONE).await.unwrap();
+        let mut refusal = common::status(429, json!({"errors":[{"status":429}]}));
+        refusal.headers.push(("Retry-After", "90".into()));
+        w.al.lock().unwrap().next.push(refusal);
+        w.tracking.start();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let accounts = w.tracking.accounts().await.unwrap();
+                if accounts
+                    .iter()
+                    .any(|a| a.service == Service::MyAnimeList && a.synced.is_some())
+                {
+                    assert!(
+                        accounts
+                            .iter()
+                            .any(|a| a.service == Service::AniList && a.synced.is_none())
+                    );
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        // The second account was pulled, but its queue was not yet due.
+        assert_eq!(w.mal.lock().unwrap().list[&2]["num_chapters_read"], 0);
+        assert!(w.tracking.links(ONE).await.unwrap()[0].waiting.is_some());
+        // An explicit exchange, on the other hand, should acknowledge it.
+        w.tracking.pull(Service::MyAnimeList, &ctl()).await.unwrap();
+        assert_eq!(w.mal.lock().unwrap().list[&2]["num_chapters_read"], 3);
+        assert!(w.tracking.links(ONE).await.unwrap()[0].waiting.is_none());
     });
 }
 

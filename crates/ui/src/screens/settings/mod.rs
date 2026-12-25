@@ -45,6 +45,7 @@ pub struct SettingsScreen {
     machine: machine::Machine,
     parts: parts::Parts,
     graphics: graphics::Graphics,
+    components_changed: bool,
     data: data::Data,
     pattern: Option<TextEdit>,
 }
@@ -107,6 +108,9 @@ fn found(needles: &[String], texts: &[&str]) -> bool {
 }
 /// Where the words are in a text, as ranges of its bytes, joined where they touch.
 fn places(needles: &[String], text: &str) -> Vec<std::ops::Range<usize>> {
+    if needles.is_empty() {
+        return Vec::new();
+    }
     // Folding can change lengths, so it is done letter by letter.
     let mut folded = String::new();
     let mut from: Vec<usize> = Vec::new();
@@ -264,6 +268,7 @@ impl SettingsScreen {
             machine: machine::Machine::default(),
             parts: parts::Parts::default(),
             graphics: graphics::Graphics::default(),
+            components_changed: false,
             data: data::Data::default(),
             pattern: None,
         };
@@ -274,39 +279,35 @@ impl SettingsScreen {
     fn enter(&mut self, ui: &mut Ui) {
         let everything = !self.search.text.trim().is_empty();
         let on = |name: &str| everything || self.section == name;
-        let (library, reader, tracking) = (on("library"), on("reader"), on("tracking"));
-        let (cache, windows, toasts) = (on("cache"), on("windows"), on("notifications"));
-        let machine = self.section == "diagnostics" && !everything;
-        let ctx = self.ctx.clone();
-        if library {
-            self.folders.load(ui, &ctx);
+        let ctx = &self.ctx;
+        if on("library") {
+            self.folders.load(ui, ctx);
         }
-        if reader {
-            self.presets.load(ui, &ctx);
+        if on("cache") {
+            self.system.load_caches(ui, ctx);
         }
-        if tracking {
-            self.accounts.load(ui, &ctx);
+        if on("windows") {
+            self.system.load_shell(ui, ctx);
         }
-        if cache {
-            self.system.load_caches(ui, &ctx);
-        }
-        if windows {
-            self.system.load_shell(ui, &ctx);
-        }
-        if toasts {
-            self.system.load_toasts(ui, &ctx);
+        if on("notifications") {
+            self.system.load_toasts(ui, ctx);
         }
         if on("upscaling") || on("ai") {
-            self.graphics.load(ui, &ctx);
+            self.graphics.load(ui, ctx);
         }
-        if on("backup") || on("profiles") {
-            self.data.load(ui, &ctx);
-        }
-        if on("components") {
-            self.parts.load(ui, &ctx);
-        }
-        if machine {
-            self.machine.load(ui, &ctx);
+        self.components_changed = false;
+        // Search only shows links to the larger sections. In particular it should
+        // not open the backup drive, initialise sync or read the profile list.
+        if !everything {
+            match self.section {
+                "reader" => self.presets.load(ui, ctx),
+                "tracking" => self.accounts.load(ui, ctx),
+                "backup" => self.data.load(ui, ctx),
+                "profiles" => self.data.load_profiles(ui, ctx),
+                "components" => self.parts.load(ui, ctx),
+                "diagnostics" => self.machine.load(ui, ctx),
+                _ => {}
+            }
         }
         self.pattern = Some(TextEdit::new(&ui.settings().downloads.name_pattern));
     }
@@ -600,10 +601,10 @@ impl Screen for SettingsScreen {
                 edit: &self.search,
             },
             |ui: &mut Ui| ui.edit::<Self>(|s| &mut s.search),
-            |ui, _| {
+            move |ui, _| {
                 screen(ui, |s, ui| {
                     s.place.forget();
-                    if s.search.text.trim().chars().count() == 1 {
+                    if searching == s.search.text.trim().is_empty() {
                         s.enter(ui);
                     }
                 });
@@ -662,21 +663,44 @@ impl Screen for SettingsScreen {
         sheet.build()
     }
     fn event(&mut self, ui: &mut Ui, event: &Event) {
-        let ctx = self.ctx.clone();
+        let ctx = &self.ctx;
         match event {
-            Event::Library | Event::Scan { .. } => self.folders.event(ui, &ctx, event),
-            Event::Settings | Event::Tracking(_) => self.accounts.event(ui, &ctx),
-            Event::Task => self.machine.event(ui, &ctx),
-            Event::Component { .. } => {
-                self.parts.event(ui, &ctx);
-                self.graphics.load(ui, &ctx);
+            Event::Library | Event::Scan { .. } => self.folders.event(ui, ctx, event),
+            Event::Settings | Event::Tracking(_)
+                if self.section == "tracking" && self.search.text.trim().is_empty() =>
+            {
+                self.accounts.event(ui, ctx)
             }
-            Event::Sync { .. } => self.data.event(ui, &ctx),
+            Event::Settings if self.section == "backup" => {
+                self.data.follow_target(&ui.settings().backup.sync_target);
+            }
+            Event::Task if self.section == "diagnostics" => self.machine.event(ui, ctx),
+            // Progress is already available through component_phase. Only the end
+            // of a job changes what is on disk, possibly for several parts at once.
+            Event::Component { phase, .. } if parts::settled(phase) => {
+                self.components_changed = true;
+            }
+            Event::Sync { running } => {
+                self.data.event(
+                    ui,
+                    ctx,
+                    *running,
+                    self.section == "backup" && self.search.text.trim().is_empty(),
+                );
+            }
             _ => {}
         }
     }
     fn tick(&mut self, ui: &mut Ui, tx: &mut Tx) -> bool {
-        if self.section == "diagnostics" && self.search.text.is_empty() {
+        let searching = !self.search.text.trim().is_empty();
+        if std::mem::take(&mut self.components_changed) {
+            if searching || matches!(self.section, "upscaling" | "ai") {
+                self.graphics.load(ui, &self.ctx);
+            } else if self.section == "components" {
+                self.parts.load(ui, &self.ctx);
+            }
+        }
+        if self.section == "diagnostics" && !searching {
             return self.machine.tick(ui, tx);
         }
         false

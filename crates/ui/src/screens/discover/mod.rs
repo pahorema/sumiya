@@ -14,7 +14,7 @@ use super::{
     },
 };
 use crate::{Route, Ui, kit::*, state::Screen};
-use std::collections::HashSet;
+use std::{collections::HashSet, ops::Range};
 use sumiya_core::{
     Ctl, Error, Event, Feed, MangaSummary, Priority, Publication, SourceId, SourceInfo,
     text::title_key,
@@ -47,7 +47,7 @@ enum What {
 enum Content {
     /// Nobody has looked at it yet.
     Idle,
-    Loading,
+    Loading(u64),
     Titles(Row),
     Suggested(Vec<(MangaSummary, String)>),
     Entries(Vec<Entry>),
@@ -57,8 +57,15 @@ enum Content {
 struct Section {
     what: What,
     content: Content,
-    /// Answers to an earlier question are thrown away.
-    turn: u64,
+}
+impl Section {
+    /// Resetting a row also retires its outstanding request, even if the
+    /// replacement cannot run yet (for example while offline).
+    fn answer(&mut self, turn: u64, result: sumiya_core::Result<Content>) {
+        if matches!(self.content, Content::Loading(n) if n == turn) {
+            self.content = result.unwrap_or_else(Content::Failed);
+        }
+    }
 }
 
 pub struct DiscoverScreen {
@@ -72,7 +79,14 @@ pub struct DiscoverScreen {
     /// The reader asked for the catalogue, for this visit.
     asked: bool,
     sections: Vec<Section>,
+    visible: Range<usize>,
     turn: u64,
+    loading: u64,
+    genre_request: u64,
+    from_catalogue: bool,
+    blocked: bool,
+    /// Library preferences are independent of what the previous sources offered.
+    tastes: Vec<String>,
     genres: Vec<String>,
     genre: Option<String>,
     authors: Vec<String>,
@@ -92,7 +106,7 @@ fn screen(ui: &mut Ui, f: impl FnOnce(&mut DiscoverScreen, &mut Ui)) {
 struct Facts {
     footing: Footing,
     installed: Vec<SourceInfo>,
-    choice: DiscoverChoice,
+    choice: Option<DiscoverChoice>,
     genres: Vec<String>,
     authors: Vec<String>,
     own: HashSet<String>,
@@ -110,7 +124,13 @@ impl DiscoverScreen {
             feeding: Vec::new(),
             asked: false,
             sections: Vec::new(),
+            visible: 0..0,
             turn: 0,
+            loading: 0,
+            genre_request: 0,
+            from_catalogue: false,
+            blocked: false,
+            tastes: Vec::new(),
             genres: Vec::new(),
             genre: None,
             authors: Vec::new(),
@@ -125,12 +145,18 @@ impl DiscoverScreen {
         s
     }
     fn load(&mut self, ui: &mut Ui) {
-        let (app, page) = (ui.app.clone(), self.ctx.page);
+        self.loading += 1;
+        let (app, page, loading) = (ui.app.clone(), self.ctx.page, self.loading);
+        let first = self.footing.is_none();
         let work = async move {
             let (footing, installed, choice) = (
                 app.footing().await?,
                 app.sources().await?,
-                app.discover_choice().await?,
+                if first {
+                    Some(app.discover_choice().await?)
+                } else {
+                    None
+                },
             );
             let (genres, authors, own, because) = app
                 .query(|library| {
@@ -175,21 +201,32 @@ impl DiscoverScreen {
             &self.ctx.scope,
             work,
             move |ui, result: sumiya_core::Result<Facts>, _| {
-                ui.with_page::<Self, _>(page, |s, ui| match result {
-                    Ok(f) => {
-                        s.failed = None;
-                        s.footing = Some(f.footing);
-                        s.installed = f.installed;
-                        s.choice = f.choice;
-                        s.genres = f.genres;
-                        s.authors = f.authors;
-                        s.author = s.author.take().or_else(|| s.authors.first().cloned());
-                        s.own = f.own;
-                        s.because = f.because;
-                        s.compose(ui);
-                        s.meet_genres(ui);
+                ui.with_page::<Self, _>(page, |s, ui| {
+                    if loading != s.loading {
+                        return;
                     }
-                    Err(e) => s.failed = Some(e),
+                    let f = match result {
+                        Ok(f) => f,
+                        Err(e) => {
+                            s.failed = Some(e);
+                            return;
+                        }
+                    };
+                    s.failed = None;
+                    s.footing = Some(f.footing);
+                    s.installed = f.installed;
+                    if let Some(choice) = f.choice {
+                        s.choice = choice;
+                    }
+                    s.tastes = f.genres;
+                    s.authors = f.authors;
+                    if !s.author.as_ref().is_some_and(|a| s.authors.contains(a)) {
+                        s.author = s.authors.first().cloned();
+                        s.reset(What::Author);
+                    }
+                    s.own = f.own;
+                    s.because = f.because;
+                    s.compose(ui);
                 });
             },
         );
@@ -205,9 +242,22 @@ impl DiscoverScreen {
         }
     }
     /// Which rows the page has, keeping those already answered.
-    fn compose(&mut self, ui: &Ui) {
-        self.feeding = ui.app.discover_sources(&self.choice, &self.installed);
+    fn compose(&mut self, ui: &mut Ui) {
+        if self.footing.is_none() {
+            return;
+        }
+        let feeding = ui.app.discover_sources(&self.choice, &self.installed);
+        let changed = !same_feeds(&self.feeding, &feeding);
+        self.feeding = feeding;
         let catalogue = self.catalogue(ui);
+        let blocked = barrier(ui).is_some();
+        let resumed = self.blocked && !blocked;
+        self.blocked = blocked;
+        if changed || catalogue != self.from_catalogue || resumed {
+            self.from_catalogue = catalogue;
+            self.genres.clear();
+            self.meet_genres(ui);
+        }
         let mut old = std::mem::take(&mut self.sections);
         for what in plan(
             !self.feeding.is_empty(),
@@ -215,24 +265,36 @@ impl DiscoverScreen {
             self.because,
             !self.authors.is_empty(),
         ) {
-            let kept = old
-                .iter()
-                .position(|s| s.what == what && !matches!(s.content, Content::Failed(_)));
+            if what == What::Genre && self.genres.is_empty()
+                || what == What::Latest && !self.feeding.iter().any(|s| s.latest)
+            {
+                continue;
+            }
+            let kept = old.iter().position(|s| {
+                s.what == what
+                    && !(changed && matches!(what, What::Popular | What::Latest | What::Author))
+                    && !(resumed && matches!(s.content, Content::Failed(_)))
+            });
             self.sections.push(match kept {
                 Some(at) => old.swap_remove(at),
                 None => Section {
                     what,
                     content: Content::Idle,
-                    turn: 0,
                 },
             });
         }
+        self.fill_seen(ui);
     }
     /// The genres to choose from: those the sources can filter by, or the catalogue has,
     /// with the reader's own first.
     fn meet_genres(&mut self, ui: &mut Ui) {
-        let (app, page, feeding) = (ui.app.clone(), self.ctx.page, self.feeding.clone());
+        self.genre_request += 1;
+        let request = self.genre_request;
         let (catalogue, asked) = (self.catalogue(ui), self.who());
+        if !catalogue && (self.blocked || self.feeding.is_empty()) {
+            return;
+        }
+        let (app, page, feeding) = (ui.app.clone(), self.ctx.page, self.feeding.clone());
         let ctl = Ctl::new(Priority::Visible).cancel_with(self.ctx.scope.clone());
         let work = async move {
             if catalogue && let Ok(list) = app.catalogue().genres(asked, &ctl).await {
@@ -242,14 +304,17 @@ impl DiscoverScreen {
         };
         ui.work(&self.ctx.scope, work, move |ui, offered, _| {
             ui.with_page::<Self, _>(page, |s, ui| {
-                s.genres = by_taste(&s.genres, offered);
+                if s.genre_request != request {
+                    return;
+                }
+                s.genres = by_taste(&s.tastes, offered);
+                s.genres.truncate(CHIPS);
                 s.genre = s
                     .genre
                     .take()
                     .filter(|g| s.genres.contains(g))
                     .or_else(|| s.genres.first().cloned());
-                s.reset(What::Genre);
-                s.fill_seen(ui);
+                s.compose(ui);
             });
         });
     }
@@ -278,10 +343,11 @@ impl DiscoverScreen {
         let from_catalogue = self.catalogue(ui);
         let needs_sources = matches!(what, What::Popular | What::Latest | What::Author)
             || what == What::Genre && !from_catalogue;
-        if what == What::Invitation
-            || what == What::Genre && self.genre.is_none()
-            || needs_sources && barrier(ui).is_some()
-        {
+        if what == What::Invitation {
+            return;
+        }
+        if needs_sources && barrier(ui).is_some() {
+            self.blocked = true;
             return;
         }
         let (app, page, asked) = (ui.app.clone(), self.ctx.page, self.who());
@@ -293,22 +359,21 @@ impl DiscoverScreen {
         );
         self.turn += 1;
         let turn = self.turn;
-        self.sections[at].content = Content::Loading;
-        self.sections[at].turn = turn;
+        self.sections[at].content = Content::Loading(turn);
         let work = async move {
             Ok(match what {
-                What::Popular => Content::Titles(app.mixed(sources, Feed::Popular, &ctl).await),
+                What::Popular => Content::Titles(app.mixed(sources, Feed::Popular, &ctl).await?),
                 What::Latest => {
                     let fresh = sources.into_iter().filter(|s| s.latest).collect();
-                    Content::Titles(app.mixed(fresh, Feed::Latest, &ctl).await)
+                    Content::Titles(app.mixed(fresh, Feed::Latest, &ctl).await?)
                 }
                 What::Author => Content::Titles(
                     app.mixed_author(sources, author.unwrap_or_default(), &ctl)
-                        .await,
+                        .await?,
                 ),
                 What::Genre if !from_catalogue => Content::Titles(
                     app.mixed_genre(sources, genre.unwrap_or_default(), &ctl)
-                        .await,
+                        .await?,
                 ),
                 What::Genre => Content::Entries(
                     app.catalogue()
@@ -363,12 +428,8 @@ impl DiscoverScreen {
             work,
             move |ui, result: sumiya_core::Result<Content>, _| {
                 ui.with_page::<Self, _>(page, |s, _| {
-                    if let Some(section) = s
-                        .sections
-                        .iter_mut()
-                        .find(|x| x.what == what && x.turn == turn)
-                    {
-                        section.content = result.unwrap_or_else(Content::Failed);
+                    if let Some(section) = s.sections.iter_mut().find(|x| x.what == what) {
+                        section.answer(turn, result);
                     }
                 });
             },
@@ -376,10 +437,8 @@ impl DiscoverScreen {
     }
     /// Rows on screen that were emptied while they were there.
     fn fill_seen(&mut self, ui: &mut Ui) {
-        for at in 0..self.sections.len() {
-            if self.sections[at].turn > 0 || self.sections[at].what == What::Genre {
-                self.fill(ui, at);
-            }
+        for at in self.visible.clone() {
+            self.fill(ui, at);
         }
     }
     /// Everything again, from the network.
@@ -389,6 +448,9 @@ impl DiscoverScreen {
         }
         for s in &mut self.sections {
             s.content = Content::Idle;
+        }
+        if self.genres.is_empty() {
+            self.meet_genres(ui);
         }
         self.fill_seen(ui);
     }
@@ -400,12 +462,7 @@ impl DiscoverScreen {
         }
         // Nothing chosen is the usual choice again.
         self.choice.sources = (!list.is_empty()).then_some(list);
-        for what in [What::Popular, What::Latest, What::Genre, What::Author] {
-            self.reset(what);
-        }
         self.compose(ui);
-        self.fill_seen(ui);
-        self.meet_genres(ui);
         let (app, choice) = (ui.app.clone(), self.choice.clone());
         ui.act(
             async move { app.save_discover_choice(choice).await },
@@ -500,7 +557,7 @@ impl DiscoverScreen {
                 )
         };
         let block = match &s.content {
-            Content::Idle | Content::Loading => {
+            Content::Idle | Content::Loading(_) => {
                 faces::ghost_strip(key.clone(), title.clone(), self.head(what), w, width, g)
             }
             Content::Failed(e) => line(sumiya_i18n::error(e), true),
@@ -593,7 +650,8 @@ impl DiscoverScreen {
     }
     fn tools(&self, ui: &Ui) -> Vec<El> {
         let mut out = Vec::new();
-        if self.installed.len() > 1 {
+        // The last chosen source may have been removed, leaving one unchosen.
+        if self.installed.len() > 1 || self.feeding.is_empty() && !self.installed.is_empty() {
             let caption = t_args(
                 "discover-from",
                 &[("count", &self.feeding.len().to_string())],
@@ -661,6 +719,11 @@ fn suggestions(
             (s.title, why)
         })
         .collect())
+}
+/// Order affects the mixed rows, but a new health reading does not.
+fn same_feeds(before: &[SourceInfo], after: &[SourceInfo]) -> bool {
+    let identity = |s: &SourceInfo| (s.id, s.version, s.latest);
+    before.iter().map(identity).eq(after.iter().map(identity))
 }
 /// The rows a page has, for what it can ask.
 fn plan(sources: bool, catalogue: bool, because: usize, authors: bool) -> Vec<What> {
@@ -758,10 +821,7 @@ fn plain_tile(ui: &Ui, at: usize, m: &MangaSummary, w: f32, line: String, kept: 
 fn invitation(g: f32) -> El {
     let c = p();
     fn begin(ui: &mut Ui) {
-        screen(ui, |s, ui| {
-            s.compose(ui);
-            s.meet_genres(ui);
-        });
+        screen(ui, DiscoverScreen::compose);
     }
     let words = col()
         .grow(1.)
@@ -877,7 +937,10 @@ impl Screen for DiscoverScreen {
                 },
             )
             .on_visible_rows(|ui: &mut Ui, range| {
-                screen(ui, |s, ui| range.for_each(|at| s.fill(ui, at)));
+                screen(ui, |s, ui| {
+                    s.visible = range;
+                    s.fill_seen(ui);
+                });
                 false
             }),
         );
@@ -893,16 +956,17 @@ impl Screen for DiscoverScreen {
         match event {
             Event::Extensions => self.load(ui),
             // The way may be free again, or the catalogue allowed.
-            Event::Settings => {
-                self.compose(ui);
-                self.fill_seen(ui);
-            }
+            Event::Settings => self.compose(ui),
             _ => {}
         }
     }
     fn tick(&mut self, ui: &mut Ui, _: &mut Tx) -> bool {
         let ctx = self.ctx.clone();
         self.art.fetch::<Self>(ui, &ctx);
+        if self.blocked && barrier(ui).is_none() {
+            self.compose(ui);
+            return true;
+        }
         false
     }
 }
@@ -911,6 +975,45 @@ impl Screen for DiscoverScreen {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_late_genre_does_not_replace_a_reset_or_a_newer_result() {
+        let mut row = Section {
+            what: What::Genre,
+            content: Content::Idle,
+        };
+        row.answer(1, Ok(Content::Entries(Vec::new())));
+        assert!(matches!(row.content, Content::Idle));
+        row.content = Content::Loading(2);
+        row.answer(1, Ok(Content::Entries(Vec::new())));
+        assert!(matches!(row.content, Content::Loading(2)));
+        row.answer(2, Ok(Content::Titles(Row::default())));
+        row.answer(1, Ok(Content::Entries(Vec::new())));
+        assert!(matches!(row.content, Content::Titles(_)));
+    }
+    #[test]
+    fn changing_the_feed_order_or_version_invalidates_mixed_rows() {
+        let source = |id| SourceInfo {
+            id: SourceId(id),
+            package: sumiya_core::PackageName("site".into()),
+            name: "Site".into(),
+            language: "en".into(),
+            version: 1,
+            configurable: false,
+            latest: true,
+            favorite: false,
+            enabled: true,
+            order: id,
+            health: Default::default(),
+        };
+        let before = [source(1), source(2)];
+        assert!(!same_feeds(&before, &[source(2), source(1)]));
+        assert!(!same_feeds(&before, &[source(1)]));
+        let mut after = before.clone();
+        after[0].health.successes += 1;
+        assert!(same_feeds(&before, &after));
+        after[0].version += 1;
+        assert!(!same_feeds(&before, &after));
+    }
     #[test]
     fn the_page_offers_only_what_it_may_ask() {
         let nothing = plan(false, false, 3, true);

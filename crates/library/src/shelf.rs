@@ -31,23 +31,23 @@ pub(crate) fn filter(db: &Connection, query: &LibraryQuery) -> Result<rules::Fil
         values.extend(f.values);
     }
     // What was put into a collection by hand is shown there, kept or not.
-    if query.include_unsaved {
-        parts.push("(m.favorite OR m.refreshed IS NOT NULL OR t.visited IS NOT NULL)".to_owned());
-    } else if !by_hand {
-        parts.push("m.favorite=1".to_owned());
-    }
+    let scope = if by_hand {
+        search::Scope::Any
+    } else if query.include_unsaved {
+        search::Scope::Opened
+    } else {
+        search::Scope::Kept
+    };
+    parts.push(scope.sql().to_owned());
     if let Some(rule) = &query.rule {
         let f = rules::compile(db, rule, now)?;
         parts.push(f.sql);
         values.extend(f.values);
     }
     if !query.text.trim().is_empty() {
-        let hits = search::matching(db, &query.text)?;
+        let hits = search::matching(db, &query.text, scope)?;
         parts.push("m.id IN (SELECT value FROM json_each(?))".to_owned());
-        values.push(Value::Text(row::json_ids(hits)));
-    }
-    if parts.is_empty() {
-        parts.push("1".to_owned());
+        values.push(Value::Text(hits));
     }
     Ok(rules::Filter {
         sql: parts.join(" AND "),
@@ -402,6 +402,35 @@ mod tests {
         let years = t.lib.groups(&query, GroupBy::Year).unwrap();
         assert!(years.windows(2).all(|w| w[0].key > w[1].key));
         assert_eq!(years.last().unwrap().key, "");
+    }
+
+    #[test]
+    fn shelf_search_uses_the_same_visibility_as_the_shelf() {
+        let t = Fixture::new();
+        let kept = t.title_at("/kept", "Berserk", &["1"]);
+        let opened = t.title_at("/opened", "Bersrek", &["1"]);
+        t.lib.set_favorite(&[opened], false).unwrap();
+        let query = LibraryQuery {
+            text: "bersrek".into(),
+            ..Default::default()
+        };
+        // The exact match outside the shelf must not suppress typo correction.
+        assert_eq!(t.lib.summaries(&query).unwrap()[0].id, kept);
+        let listed = t
+            .lib
+            .upsert_listing(&info(7, "en"), &[item("/listed", "Unopened")])
+            .unwrap()[0];
+        let hand = t.lib.create_collection("Hand", "", None).unwrap();
+        t.lib.add_to_collection(hand, &[listed]).unwrap();
+        for include_unsaved in [false, true] {
+            let query = LibraryQuery {
+                text: "unopened".into(),
+                collection: Some(hand),
+                include_unsaved,
+                ..Default::default()
+            };
+            assert_eq!(t.lib.summaries(&query).unwrap()[0].id, listed);
+        }
     }
 
     #[test]

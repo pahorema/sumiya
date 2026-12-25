@@ -1,4 +1,20 @@
-# Status of Sumiya 0.3.2
+# Status of Sumiya 0.3.3
+
+## 0.3.3
+
+- **Linux ARM64:** Arch Linux, Apple M5 Pro, Mesa Vulkan, Wayland. Native tests, the Rune reader journeys, real JVM workers under Landlock and seccomp, and
+  signed Pepper&Carrot installation, reading, removal and rollback from the Keiyoushi repository. The base and full portable archives were checked for
+  extraction, checksums, launch and reading a CBZ.
+- **Reading:** verified frame timing on a 120 Hz screen and with a 240 fps off-screen script. The latter is not a measurement of a 240 Hz display.
+  Inspected English and Italian screens, dark, light and AMOLED, including 720 × 520 and 3840 × 2160 pixels.
+- **WebGPU:** all 22 official networks, one-tile comparisons, cancellation, sharing a request, text in five languages, corrections and translation.
+  See [measurements and limitations](docs/BENCHMARKS.md). With no Vulkan adapter, the commands refused inference.
+- **Data:** schema 9 preserves separate case-sensitive paths on Linux. A profile that had already merged two paths can recover only one history;
+  it stays with the last recorded spelling. Tested a backup and restore, SQLite integrity and foreign keys, WebDAV with and without ETags, and two profiles
+  exchanging reading progress and categories through WsgiDAV 4.4.1 on loopback.
+- **Other systems:** cross-checked the Windows x64 and Linux x64 application with `cargo check`. These builds have not been run on their target systems.
+
+## Earlier checks: 0.3.2
 
 What was tested, what was not, and the limits we know of. Updated on 22 December 2026, on Windows 11 Pro 26300, Ryzen 5 5600X, 32 GB,
 RTX 5070 with driver 621.47, 240 Hz monitor.
@@ -24,9 +40,8 @@ RTX 5070 with driver 621.47, 240 Hz monitor.
 They need hardware, accounts or situations that were not there.
 
 - AMD and Intel cards, a driver that hangs, graphics memory running out.
-- On Linux: x86-64 computers (only its command line, under emulation), cards of NVIDIA with TensorRT and CUDA, cards without 16-bit arithmetic, GNOME and other desktops, X11, real extensions from a
-  repository, an update of the application.
-- Signing in to AniList and MyAnimeList, a real WebDAV server, a backup opened in the Mihon app.
+- On Linux: x86-64 computers (only the earlier command line under emulation), NVIDIA cards with TensorRT and CUDA, cards without 16-bit arithmetic, GNOME and other desktops, X11, an update of the application.
+- Signing in to AniList and MyAnimeList, a hosted WebDAV service over TLS, a backup opened in the Mihon app.
 - Touch, pen, controllers, Narrator, HDR monitors, battery and metered networks.
 - A site's anti-bot check completed by hand in Sumiya's window.
 - Slow network shares and archives over 4 GB.
@@ -34,16 +49,18 @@ They need hardware, accounts or situations that were not there.
 ## Known limits
 
 - **Translation** is experimental. It gives the meaning, but gets names and tenses wrong. Vertical Japanese and Chinese are lettered in lines.
+- **Local books:** sync matches progress and bookmarks by file content. Paths and the favourite flag of a local title stay on each computer.
 - **Korean text:** up to 22% of characters wrong on hand-drawn comics, against 7% or less for the other languages.
 - **Covers in Explorer:** Windows has to be able to start a separate process to draw them. Where it does not allow it, as on the test
   computer, Sumiya undoes the registration and says so.
-- **4× black and white networks** can invent screentone in flat areas, with small differences along the seams.
+- **Black and white networks** can still invent screentone on gradients and near edges. Flat fills in opaque grey pages are protected; noisy scans are not flat fills.
 - **First use of a network on RTX:** TensorRT compiles it, 6 to 22 seconds. It does not happen again until the driver changes.
 - **Updates and notifications** arrive only while Sumiya is open or in the notification area.
 - **Signature:** the program has no commercial certificate, so SmartScreen may warn.
 - **Speed on Linux:** WebGPU knows nothing special about any card. An RTX card is several times faster with TensorRT.
 - **Translation on Linux** needs a card with 16-bit arithmetic: not the GeForce GTX 900 and 1000.
-- **Files that differ only in capitals**, which Linux allows in one folder, are the same book for the library.
+- **Extension isolation:** a host that already supervises system calls may not allow another seccomp listener. Check the isolation shown for the extension;
+  reduced isolation does not offer the same protection as a container.
 - **Checks of sites on Linux** open in WebKitGTK, which some sites trust less than Chrome.
 - **Covers on GNOME:** its file manager only runs programs below `/usr`. Elsewhere Sumiya says so and leaves things as they are.
 - **Fonts on Linux:** titles in Japanese, Chinese or Korean need a font with those letters, such as Noto Sans CJK.

@@ -315,8 +315,14 @@ fn jxl(b: &[u8]) -> Option<Raw> {
         .pool(jxl_oxide::JxlThreadPool::none())
         .build_uninit();
     // The header is at the start; frames would be parsed too, so feed little at a time.
-    for piece in b.chunks(4096) {
-        image.feed_bytes(piece).ok()?;
+    let mut rest = b;
+    while !rest.is_empty() {
+        // A box header crossing a chunk boundary is left for the next call.
+        let consumed = image.feed_bytes(&rest[..rest.len().min(4096)]).ok()?;
+        if consumed == 0 {
+            return None;
+        }
+        rest = &rest[consumed..];
         match image.try_init().ok()? {
             InitializeResult::NeedMoreData(more) => image = more,
             InitializeResult::Initialized(image) => {

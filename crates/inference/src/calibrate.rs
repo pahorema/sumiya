@@ -1,9 +1,9 @@
 //! Measuring this card: which provider and which tile size to use, how long a page
 //! will take, and where the time goes.
 use crate::{
-    GpuProfile, Upscaler,
+    GpuProfile, Updates, Upscaler,
     models::{Arch, Model, Use, official_models},
-    plan::{choose, tile_ms},
+    plan::{choose, open_ms, tile_ms},
     store::{Layout, Saved, encode},
     upscale::{TileNetwork, Timing, UpscaleRequest, ms},
 };
@@ -11,7 +11,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use sumiya_core::{Ctl, Error, Picture, Provider, Result};
+use sumiya_core::{Ctl, Error, Picture, Provider, Result, Timestamp};
 
 /// Seconds after the start by which each provider has to be done, in the order they are
 /// measured. What is left by then is estimated from the rest.
@@ -93,11 +93,7 @@ impl Upscaler {
         let engine = self.engine();
         engine.prepare(ctl).await?;
         let providers = engine.available()?;
-        let worker = engine.clone();
-        engine
-            .exec()
-            .disk(ctl, move || worker.profiles().reset(false))
-            .await?;
+        let device = engine.profiles().device()?;
         let mut jobs = Vec::new();
         // One provider after the other: they do not like to share the card.
         for (provider, limit) in providers.iter().zip(LIMITS) {
@@ -108,7 +104,9 @@ impl Upscaler {
         let start = Instant::now();
         let total = jobs.len() as u32;
         let mut missing: Option<Error> = None;
-        let mut rows = Vec::new();
+        // Calibration deliberately retries previous failures. Keep both new timings
+        // and new failures private until the last job finishes.
+        let mut rows: Vec<GpuProfile> = Vec::new();
         for (done, (model, provider, side, limit)) in jobs.into_iter().enumerate() {
             ctl.check()?;
             progress(CalibrationStep {
@@ -118,6 +116,14 @@ impl Upscaler {
                 model: model.name.clone(),
                 tile: side,
             });
+            let limit = Duration::from_secs(limit);
+            if start.elapsed() >= limit
+                || rows
+                    .iter()
+                    .any(|r| r.provider == provider && r.model == model.name && r.error.is_some())
+            {
+                continue;
+            }
             let network = match self.network(model, ctl).await {
                 Ok(network) => network,
                 Err(e) if e.is_cancelled() => return Err(e),
@@ -126,50 +132,49 @@ impl Upscaler {
                     continue;
                 }
             };
-            if engine.profiles().failure(provider, &model.name).is_some() {
-                continue;
-            }
-            let Some((_, page)) = choose(
-                engine,
-                &network,
-                (side - 16, side - 16),
-                &[provider],
-                side,
-                ctl.priority(),
-                &[],
-            ) else {
-                continue;
-            };
-            // Besides opening, which `page` includes, a few more tiles.
-            let tile = tile_ms(&engine.profiles().all(), model, provider, side);
-            let expected = page + tile * RUNS as f64;
-            let limit = Duration::from_secs(limit);
+            // One warm-up and the timed tiles, not a whole page with margins.
+            let tile = tile_ms(&rows, model, provider, side);
+            let expected =
+                open_ms(engine, &rows, &network, provider, side) + tile * (RUNS + 1) as f64;
             if start.elapsed() + Duration::from_secs_f64(expected / 1000.) > limit {
                 continue;
             }
             match self.measure(&network, provider, side, ctl).await {
                 Ok((open_ms, tile_ms)) => {
-                    rows.extend(engine.profiles().learn(
+                    rows.push(GpuProfile {
+                        device: device.clone(),
                         provider,
-                        &model.name,
-                        side,
-                        open_ms,
-                        Some(tile_ms),
-                    ));
+                        model: model.name.clone(),
+                        tile: side,
+                        open_ms: open_ms.unwrap_or_default(),
+                        tile_ms,
+                        error: None,
+                        measured: Timestamp::now(),
+                    });
                 }
                 Err(e) if e.is_cancelled() => return Err(e),
                 Err(e) => {
                     tracing::warn!(%provider, model = model.name, side, "{e:#}");
-                    engine.remember_failure(provider, &model.name, &e);
+                    if let Some(row) = GpuProfile::failure(&device, provider, &model.name, &e) {
+                        rows.push(row);
+                    } else {
+                        missing = missing.or(Some(e));
+                    }
                 }
             }
         }
-        if rows.is_empty()
-            && let Some(e) = missing
-        {
-            return Err(e);
+        ctl.check()?;
+        if rows.is_empty() {
+            if let Some(e) = missing {
+                return Err(e);
+            }
+        } else {
+            let (worker, stop) = (engine.clone(), ctl.clone());
+            engine
+                .exec()
+                .disk(ctl, move || worker.profiles().replace(device, rows, &stop))
+                .await?;
         }
-        engine.save_profiles(rows);
         Ok(engine.profiles().all())
     }
 
@@ -233,13 +238,13 @@ impl Upscaler {
         rounds: u32,
         ctl: &Ctl,
     ) -> Result<BenchReport> {
-        let mut result = self.refresh(request, ctl, |_| {}).await?;
+        let mut result = self.refresh(request, ctl, Updates::None).await?;
         let first = self.timing();
         let mut all = Vec::with_capacity(rounds as usize);
         for _ in 0..rounds {
             // Compressing the round before would compete for the processor.
             self.settle().await;
-            result = self.refresh(request, ctl, |_| {}).await?;
+            result = self.refresh(request, ctl, Updates::None).await?;
             all.push(self.timing());
         }
         self.settle().await;

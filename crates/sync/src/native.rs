@@ -133,6 +133,17 @@ fn from_zip(e: zip::result::ZipError) -> Error {
 fn member_name(folder: &str, key: &str) -> String {
     format!("{folder}/{}", &digest(key.as_bytes())[..32])
 }
+fn member_limit(name: &str) -> u64 {
+    if name == MANIFEST {
+        MAX_MANIFEST
+    } else if name.starts_with("records/") {
+        MAX_RECORDS
+    } else if name == EXTENSIONS || name.ends_with("/chapter.json") {
+        MAX_LINE
+    } else {
+        MAX_PICTURE
+    }
+}
 
 /// Counts and digests what passes through.
 struct Measured<W> {
@@ -151,17 +162,23 @@ impl<W: Write> Write for Measured<W> {
         self.to.flush()
     }
 }
+type Writer<'a> = ZipWriter<BufWriter<&'a mut File>>;
 struct Archive<'a> {
-    zip: ZipWriter<BufWriter<&'a mut File>>,
+    zip: Writer<'a>,
     members: Vec<Member>,
 }
-impl Archive<'_> {
+impl<'a> Archive<'a> {
     fn add(
         &mut self,
         name: String,
         method: CompressionMethod,
-        write: impl FnOnce(&mut dyn Write) -> Result<()>,
+        write: impl FnOnce(&mut Measured<&mut Writer<'a>>) -> Result<()>,
     ) -> Result<()> {
+        ensure!(
+            self.members.len() < MAX_MEMBERS - 1,
+            Unsupported,
+            "too many members"
+        );
         let options = SimpleFileOptions::default()
             .compression_method(method)
             .large_file(method == CompressionMethod::Deflated);
@@ -174,6 +191,11 @@ impl Archive<'_> {
             sha: Sha256::new(),
         };
         write(&mut out)?;
+        ensure!(
+            out.bytes <= member_limit(&name),
+            Unsupported,
+            "{name} is too large"
+        );
         self.members.push(Member {
             name,
             bytes: out.bytes,
@@ -192,6 +214,20 @@ pub fn create_backup(
     ctl: &Ctl,
     step: Option<&Step>,
 ) -> Result<BackupContents> {
+    publish(db, paths, target, options, ctl, step, inspect_backup)
+}
+
+/// Automatic backups must pass verification before they can enter rotation.
+pub(crate) fn publish(
+    db: &Database,
+    paths: &Paths,
+    target: &Path,
+    options: &BackupOptions,
+    ctl: &Ctl,
+    step: Option<&Step>,
+    check: impl FnOnce(&Path) -> Result<BackupContents>,
+) -> Result<BackupContents> {
+    ctl.check()?;
     let target = std::path::absolute(target)?;
     let exists = || {
         Error::new(ErrorKind::Conflict, "a file with this name exists")
@@ -263,8 +299,14 @@ pub fn create_backup(
                             key: row.key,
                             fields,
                         };
+                        let start = out.bytes;
                         serde_json::to_writer(&mut *out, &record)?;
                         out.write_all(b"\n")?;
+                        ensure!(
+                            out.bytes - start <= MAX_LINE,
+                            Unsupported,
+                            "a record is too long"
+                        );
                         Ok(())
                     };
                     if kind == Kind::Chapter {
@@ -304,11 +346,18 @@ pub fn create_backup(
     let mut cover_count = 0;
     for (name, path) in covers {
         ctl.check()?;
-        // A cover that left the cache in the meantime can be fetched again.
-        let Ok(raw) = fs::read(&path) else { continue };
-        archive.add(name, CompressionMethod::Stored, |out| {
-            Ok(out.write_all(&raw)?)
-        })?;
+        // Only a fetched cover can leave the cache and be fetched again.
+        let file = match File::open(&path) {
+            Ok(file) => file,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && name.starts_with("covers/fetched/") =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
+        add_picture(&mut archive, name, file)?;
         cover_count += 1;
     }
     progress(2);
@@ -339,6 +388,8 @@ pub fn create_backup(
     out.flush()?;
     drop(out);
     temp.as_file().sync_all()?;
+    let mut contents = check(temp.path())?;
+    ctl.check()?;
     temp.persist_noclobber(&target).map_err(|e| {
         if e.error.kind() == std::io::ErrorKind::AlreadyExists {
             exists()
@@ -346,7 +397,8 @@ pub fn create_backup(
             e.error.into()
         }
     })?;
-    inspect_backup(&target)
+    contents.path = target;
+    Ok(contents)
 }
 fn ensure_absent(target: &Path, error: impl FnOnce() -> Error) -> Result<()> {
     if target.exists() {
@@ -380,8 +432,7 @@ fn cover_of(
     } else {
         "covers/fetched"
     };
-    let small = path.metadata().is_ok_and(|m| m.len() <= MAX_PICTURE);
-    Ok(small.then(|| (member_name(folder, key), path)))
+    Ok(path.is_file().then(|| (member_name(folder, key), path)))
 }
 fn extensions(db: &Connection) -> Result<Extensions> {
     Ok(Extensions {
@@ -415,6 +466,20 @@ fn extensions(db: &Connection) -> Result<Extensions> {
     })
 }
 
+fn add_picture(archive: &mut Archive<'_>, name: String, file: File) -> Result<()> {
+    let len = file.metadata()?.len();
+    ensure!(
+        (1..=MAX_PICTURE).contains(&len),
+        Corrupt,
+        "{name} has {len} bytes"
+    );
+    archive.add(name, CompressionMethod::Stored, |out| {
+        let copied = std::io::copy(&mut file.take(len + 1), out)?;
+        ensure!(copied == len, Corrupt, "picture changed during backup");
+        Ok(())
+    })
+}
+
 /// Pages of one saved chapter, named by the chapter's key. Chapters kept in a folder of
 /// the reader's own are already outside the profile and are left to them.
 fn add_chapter(
@@ -439,9 +504,9 @@ fn add_chapter(
     let Some((source, manga, url, Some(pages))) = found else {
         return Ok(false);
     };
-    let files: Vec<PathBuf> = (0..pages).map(|n| paths.page(chapter, n)).collect();
-    // Half a chapter would look like a whole one after the restore.
-    if pages == 0 || !files.iter().all(|f| f.is_file()) {
+    ensure!((1..=MAX_PAGES).contains(&pages), Corrupt, "{pages} pages");
+    // Copies of a profile may not include the download folder.
+    if !(0..pages).all(|n| paths.page(chapter, n).is_file()) {
         return Ok(false);
     }
     let key = crate::tables::chapter_key(source, &manga, &url);
@@ -451,22 +516,27 @@ fn add_chapter(
         CompressionMethod::Stored,
         |out| Ok(serde_json::to_writer(out, &(key, pages))?),
     )?;
-    for (n, file) in files.iter().enumerate() {
+    for n in 0..pages {
         ctl.check()?;
-        let mut input = File::open(file)?.take(MAX_PICTURE);
-        archive.add(
-            format!("{base}/{n}.img"),
-            CompressionMethod::Stored,
-            |out| {
-                std::io::copy(&mut input, out)?;
-                Ok(())
-            },
-        )?;
+        let file = File::open(paths.page(chapter, n))?;
+        add_picture(archive, format!("{base}/{n}.img"), file)?;
     }
     Ok(true)
 }
 
 type Zip = ZipArchive<BufReader<File>>;
+fn bytes(input: impl Read, name: &str) -> Result<Vec<u8>> {
+    let limit = member_limit(name);
+    let mut raw = Vec::new();
+    input
+        .take(limit + 1)
+        .read_to_end(&mut raw)
+        .map_err(|_| damaged(name))?;
+    if raw.len() as u64 > limit {
+        return Err(damaged(name));
+    }
+    Ok(raw)
+}
 fn open(path: &Path) -> Result<(Zip, Manifest)> {
     let file = File::open(path)?;
     let mut zip = ZipArchive::new(BufReader::with_capacity(1 << 18, file)).map_err(from_zip)?;
@@ -475,8 +545,7 @@ fn open(path: &Path) -> Result<(Zip, Manifest)> {
         let member = zip.by_name(MANIFEST).map_err(|_| {
             Error::new(ErrorKind::Corrupt, "no manifest").key("error-backup-format")
         })?;
-        let mut raw = Vec::new();
-        member.take(MAX_MANIFEST).read_to_end(&mut raw)?;
+        let raw = bytes(member, MANIFEST)?;
         serde_json::from_slice(&raw)
             .map_err(|e| Error::from_cause(ErrorKind::Corrupt, e).key("error-backup-format"))?
     };
@@ -493,17 +562,16 @@ fn open(path: &Path) -> Result<(Zip, Manifest)> {
     Ok((zip, manifest))
 }
 fn small<T: DeserializeOwned>(zip: &mut Zip, name: &str) -> Result<T> {
-    let mut raw = Vec::new();
-    zip.by_name(name)
-        .map_err(from_zip)?
-        .take(MAX_LINE)
-        .read_to_end(&mut raw)?;
-    Ok(serde_json::from_slice(&raw)?)
+    let raw = bytes(zip.by_name(name).map_err(from_zip)?, name)?;
+    serde_json::from_slice(&raw).map_err(|_| damaged(name))
 }
 
 /// What a file holds, without checking its content.
 pub fn inspect_backup(path: &Path) -> Result<BackupContents> {
-    let (mut zip, manifest) = open(path)?;
+    let (zip, manifest) = open(path)?;
+    contents(path, zip, manifest)
+}
+fn contents(path: &Path, mut zip: Zip, manifest: Manifest) -> Result<BackupContents> {
     let list: Extensions = if zip.index_for_name(EXTENSIONS).is_some() {
         small(&mut zip, EXTENSIONS)?
     } else {
@@ -513,7 +581,7 @@ pub fn inspect_backup(path: &Path) -> Result<BackupContents> {
     Ok(BackupContents {
         path: path.to_owned(),
         bytes: path.metadata()?.len(),
-        app: manifest.app.clone(),
+        app: manifest.app,
         created: manifest.created,
         titles: count(Kind::Manga),
         read_chapters: count(Kind::Chapter),
@@ -527,45 +595,129 @@ pub fn inspect_backup(path: &Path) -> Result<BackupContents> {
 
 /// Compare every member with the digest noted when the file was made.
 pub fn verify_backup(path: &Path, ctl: &Ctl) -> Result<BackupContents> {
+    let (zip, manifest) = verified(path, ctl)?;
+    contents(path, zip, manifest)
+}
+
+/// Keep this handle for the restore: another file can take its place on disk.
+fn verified(path: &Path, ctl: &Ctl) -> Result<(Zip, Manifest)> {
+    ctl.check()?;
     let (mut zip, manifest) = open(path)?;
-    let known: HashSet<&str> = manifest.members.iter().map(|m| m.name.as_str()).collect();
-    ensure!(
-        known.len() == manifest.members.len(),
-        Corrupt,
-        "a member is listed twice"
-    );
-    // Nothing may hide beside what the manifest lists.
-    for name in zip.file_names() {
-        let name = name.map_err(from_zip)?;
-        if name != MANIFEST && !known.contains(&*name) {
-            return Err(damaged(name));
+    let mut remaining: HashSet<&str> = manifest.members.iter().map(|m| m.name.as_str()).collect();
+    // Every listed name must open below. Nothing else may be in the archive.
+    if remaining.len() != manifest.members.len() || zip.len() != remaining.len() + 1 {
+        return Err(damaged(MANIFEST));
+    }
+    for kind in Kind::ALL {
+        let expected = reads(kind, &manifest.sections);
+        if manifest.records.contains_key(kind.as_str()) != expected
+            || remaining.remove(format!("records/{kind}.jsonl").as_str()) != expected
+        {
+            return Err(damaged(MANIFEST));
         }
     }
+    if remaining.remove(EXTENSIONS) != manifest.sections.contains(&Section::Extensions) {
+        return Err(damaged(EXTENSIONS));
+    }
+
+    let (mut covers, mut chapters) = (0, 0);
     let mut buffer = vec![0; 1 << 18];
     for member in &manifest.members {
-        let mut input = zip
-            .by_name(&member.name)
-            .map_err(|_| damaged(&member.name))?;
+        ctl.check()?;
+        let name = member.name.as_str();
+        let records = name
+            .strip_prefix("records/")
+            .and_then(|s| s.strip_suffix(".jsonl"));
+        if member.bytes > member_limit(name) || (records.is_none() && member.bytes == 0) {
+            return Err(damaged(name));
+        }
+        let mut input = zip.by_name(name).map_err(|_| damaged(name))?;
         let mut sha = Sha256::new();
         let mut size = 0u64;
-        loop {
-            ctl.check()?;
-            let n = input.read(&mut buffer).map_err(|_| damaged(&member.name))?;
-            if n == 0 {
-                break;
-            }
-            size += n as u64;
+        let mut digest = |chunk: &[u8]| {
+            size += chunk.len() as u64;
             if size > member.bytes {
-                return Err(damaged(&member.name));
+                return Err(damaged(name));
             }
-            sha.update(&buffer[..n]);
+            sha.update(chunk);
+            Ok(())
+        };
+        if let Some(kind) = records {
+            let count = manifest.records.get(kind).ok_or_else(|| damaged(name))?;
+            read_records(input, *count, ctl, digest)?;
+        } else {
+            loop {
+                ctl.check()?;
+                let n = input.read(&mut buffer).map_err(|_| damaged(name))?;
+                if n == 0 {
+                    break;
+                }
+                digest(&buffer[..n])?;
+            }
+            drop(input);
         }
         if size != member.bytes || hex(&sha.finalize()) != member.sha256 {
-            return Err(damaged(&member.name));
+            return Err(damaged(name));
+        }
+        if name.starts_with("covers/custom/") || name.starts_with("covers/fetched/") {
+            covers += 1;
+            remaining.remove(name);
+        } else if let Some(base) = name.strip_suffix("/chapter.json") {
+            // A digest cannot tell us a page was omitted altogether.
+            let (key, pages): (String, u32) = small(&mut zip, name)?;
+            if !(1..=MAX_PAGES).contains(&pages)
+                || !matches!(parse_key(&key), Some(Name::Chapter(source, _, _)) if source != 0)
+                || member_name("pages", &key) != base
+            {
+                return Err(damaged(name));
+            }
+            for n in 0..pages {
+                if !remaining.remove(format!("{base}/{n}.img").as_str()) {
+                    return Err(damaged(name));
+                }
+            }
+            chapters += 1;
+            remaining.remove(name);
         }
     }
-    drop(zip);
-    inspect_backup(path)
+    if !remaining.is_empty() || covers != manifest.covers || chapters != manifest.chapters {
+        return Err(damaged(MANIFEST));
+    }
+    Ok((zip, manifest))
+}
+
+fn read_records(
+    input: impl Read,
+    expected: u32,
+    ctl: &Ctl,
+    mut visit: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    let mut lines = BufReader::with_capacity(1 << 18, input.take(MAX_RECORDS + 1));
+    let mut line = Vec::new();
+    let mut remaining = expected;
+    let mut total = 0u64;
+    loop {
+        ctl.check()?;
+        line.clear();
+        let n = lines
+            .by_ref()
+            .take(MAX_LINE + 1)
+            .read_until(b'\n', &mut line)
+            .map_err(|_| damaged("records"))? as u64;
+        if n == 0 {
+            break;
+        }
+        total += n;
+        if n > MAX_LINE || total > MAX_RECORDS || remaining == 0 {
+            return Err(damaged("records"));
+        }
+        remaining -= 1;
+        visit(&line)?;
+    }
+    if remaining != 0 {
+        return Err(damaged("records"));
+    }
+    Ok(())
 }
 
 /// What to bring back besides records.
@@ -599,15 +751,12 @@ pub fn restore_backup(
     ctl: &Ctl,
     step: Option<&Step>,
 ) -> Result<RestoreReport> {
-    verify_backup(path, ctl)?;
-    let (mut zip, manifest) = open(path)?;
+    let (mut zip, manifest) = verified(path, ctl)?;
     if files.safety_copy {
-        let name = format!("{SAFETY}{}.sqlite", crate::backups::stamp(Timestamp::now()));
-        let copy = paths.backups().join(name);
-        if !copy.exists() {
-            db.copy_to(&copy)?;
-        }
-        crate::backups::keep_newest(&paths.backups(), SAFETY, ".sqlite", SAFETY_KEPT)?;
+        let folder = paths.backups();
+        let copy = crate::backups::next_path(&folder, SAFETY, ".sqlite", Timestamp::now())?;
+        db.copy_to(&copy)?;
+        crate::backups::keep_newest(&folder, SAFETY, ".sqlite", SAFETY_KEPT, &copy)?;
     }
     let now = Timestamp::now().0 * 1000;
     let scope = Scope {
@@ -624,23 +773,11 @@ pub fn restore_backup(
                 continue;
             }
             let member = zip.by_name(&name).map_err(from_zip)?;
-            let mut lines = BufReader::with_capacity(1 << 18, member.take(MAX_RECORDS));
-            let mut line = Vec::new();
-            loop {
-                ctl.check()?;
-                line.clear();
-                let n = lines
-                    .by_ref()
-                    .take(MAX_LINE + 1)
-                    .read_until(b'\n', &mut line)?;
-                if n == 0 {
-                    break;
-                }
-                ensure!(n as u64 <= MAX_LINE, Corrupt, "a record is too long");
-                let record: Record = serde_json::from_slice(&line)?;
+            read_records(member, manifest.records[kind.as_str()], ctl, |line| {
+                let record: Record = serde_json::from_slice(line).map_err(|_| damaged(&name))?;
                 ensure!(record.kind == kind, Corrupt, "a record in the wrong place");
-                restore(&mut tables, &record, choice, now, &mut report)?;
-            }
+                restore(&mut tables, &record, choice, now, &mut report)
+            })?;
         }
         if choice.sections.contains(&Section::Extensions)
             && zip.index_for_name(EXTENSIONS).is_some()
@@ -662,7 +799,7 @@ pub fn restore_backup(
             [],
             |r| r.get(0),
         )?;
-        Ok(())
+        ctl.check()
     })?;
 
     let total = 1 + manifest.chapters;
@@ -676,17 +813,13 @@ pub fn restore_backup(
         report.covers = restore_covers(db, paths, &mut zip, choice, ctl)?;
     }
     if files.saved_chapters && manifest.chapters > 0 {
-        let chapters: Vec<String> = manifest
+        let chapters = manifest
             .members
             .iter()
-            .filter_map(|m| {
-                let base = m.name.strip_suffix("/chapter.json")?;
-                base.starts_with("pages/").then(|| base.to_owned())
-            })
-            .collect();
-        for (n, base) in chapters.iter().enumerate() {
+            .filter_map(|m| m.name.strip_suffix("/chapter.json"));
+        for (n, base) in chapters.enumerate() {
             ctl.check()?;
-            if restore_chapter(db, paths, &mut zip, base, choice)? {
+            if restore_chapter(db, paths, &mut zip, base, choice, ctl)? {
                 report.saved_chapters += 1;
             }
             progress(2 + n as u32);
@@ -701,6 +834,11 @@ fn restore_covers(
     choice: &Choice,
     ctl: &Ctl,
 ) -> Result<u32> {
+    ensure!(
+        !paths.covers().is_symlink() && !paths.covers().join("custom").is_symlink(),
+        Invalid,
+        "cover folder is a link"
+    );
     let titles = db.read(|db| {
         Ok(db
             .prepare("SELECT id,source,url,custom_cover,cover_revision FROM manga")?
@@ -720,31 +858,34 @@ fn restore_covers(
         if choice.titles.as_ref().is_some_and(|c| !c.contains(&key)) {
             continue;
         }
-        let read = |zip: &mut Zip, folder: &str| -> Option<Vec<u8>> {
-            let mut raw = Vec::new();
-            zip.by_name(&member_name(folder, &key))
-                .ok()?
-                .take(MAX_PICTURE)
-                .read_to_end(&mut raw)
-                .ok()?;
-            (!raw.is_empty()).then_some(raw)
-        };
-        if let Some(raw) = read(zip, "covers/custom") {
-            // The reader's present choice only gives way when the backup should win.
-            if custom && choice.rule != crate::Rule::Replace {
-                continue;
+        // The reader's present choice only gives way when the backup should win.
+        if custom && choice.rule != crate::Rule::Replace {
+            continue;
+        }
+        let read = |zip: &mut Zip, folder: &str| -> Result<Option<Vec<u8>>> {
+            let name = member_name(folder, &key);
+            match zip.by_name(&name) {
+                Ok(file) => bytes(file, &name).map(Some),
+                Err(zip::result::ZipError::FileNotFound) => Ok(None),
+                Err(e) => Err(from_zip(e)),
             }
+        };
+        if let Some(raw) = read(zip, "covers/custom")? {
             let next = revision + 1;
-            place(&custom_cover(paths, MangaId(id), next), &raw)?;
-            db.write(|tx| {
-                tx.execute(
-                    "UPDATE manga SET custom_cover=1,cover_revision=?,tint=NULL WHERE id=?",
-                    params![next, id],
+            let path = custom_cover(paths, MangaId(id), next);
+            let staged = stage(&path, &raw)?;
+            let changed = db.write(|tx| {
+                let changed = tx.execute(
+                    "UPDATE manga SET custom_cover=1,cover_revision=?,tint=NULL WHERE id=? AND cover_revision=?",
+                    params![next, id, revision],
                 )?;
-                Ok(())
+                if changed > 0 {
+                    staged.persist(&path).map_err(|e| e.error)?;
+                }
+                Ok(changed)
             })?;
-            count += 1;
-        } else if !custom && let Some(raw) = read(zip, "covers/fetched") {
+            count += changed as u32;
+        } else if !custom && let Some(raw) = read(zip, "covers/fetched")? {
             let path = paths.cover(MangaId(id), revision);
             if !path.exists() {
                 place(&path, &raw)?;
@@ -754,15 +895,18 @@ fn restore_covers(
     }
     Ok(count)
 }
-/// Write a file in one step.
-fn place(path: &Path, raw: &[u8]) -> Result<()> {
+fn stage(path: &Path, raw: &[u8]) -> Result<tempfile::NamedTempFile> {
     let folder = path
         .parent()
         .or_kind(ErrorKind::Internal, "a file needs a folder")?;
     fs::create_dir_all(folder)?;
     let mut temp = tempfile::NamedTempFile::new_in(folder)?;
     temp.write_all(raw)?;
-    temp.persist(path).map_err(|e| e.error)?;
+    Ok(temp)
+}
+/// Write a file in one step.
+fn place(path: &Path, raw: &[u8]) -> Result<()> {
+    stage(path, raw)?.persist(path).map_err(|e| e.error)?;
     Ok(())
 }
 fn restore_chapter(
@@ -771,6 +915,7 @@ fn restore_chapter(
     zip: &mut Zip,
     base: &str,
     choice: &Choice,
+    ctl: &Ctl,
 ) -> Result<bool> {
     let (key, pages): (String, u32) = small(zip, &format!("{base}/chapter.json"))?;
     ensure!((1..=MAX_PAGES).contains(&pages), Corrupt, "{pages} pages");
@@ -782,31 +927,53 @@ fn restore_chapter(
     {
         return Ok(false);
     }
-    let found: Option<i64> = db.read(|db| {
+    let target = |db: &Connection| -> Result<Option<i64>> {
         use sumiya_database::OptionalExtension;
         Ok(db
             .prepare_cached(
                 "SELECT c.id FROM chapter c JOIN manga m ON m.id=c.manga WHERE m.source=? AND m.url=? AND c.url=? AND NOT c.offline
-                 AND NOT EXISTS(SELECT 1 FROM download d WHERE d.chapter=c.id AND d.state='active') LIMIT 1",
+                 AND c.location IS NULL AND NOT EXISTS(SELECT 1 FROM download d WHERE d.chapter=c.id AND d.state='active') LIMIT 1",
             )?
             .query_row(params![source, manga, url], |r| r.get(0))
             .optional()?)
-    })?;
-    // Not restored, or saved already.
-    let Some(id) = found else { return Ok(false) };
+    };
+    let Some(id) = db.read(target)? else {
+        return Ok(false);
+    };
     let folder = paths.chapter(ChapterId(id));
-    fs::create_dir_all(&folder)?;
-    let mut bytes = 0;
+    ensure!(
+        !paths.chapters().is_symlink() && !folder.is_symlink(),
+        Invalid,
+        "chapter folder is a link"
+    );
+    fs::create_dir_all(paths.chapters())?;
+    // Don't overwrite cached pages or a concurrent download as the archive is read.
+    let staged = tempfile::tempdir_in(paths.chapters())?;
+    let mut bytes = 0i64;
     for n in 0..pages {
-        let mut raw = Vec::new();
-        zip.by_name(&format!("{base}/{n}.img"))
-            .map_err(from_zip)?
-            .take(MAX_PICTURE)
-            .read_to_end(&mut raw)?;
-        bytes += raw.len() as i64;
-        place(&folder.join(format!("{n}.img")), &raw)?;
+        ctl.check()?;
+        let name = format!("{base}/{n}.img");
+        let mut input = zip.by_name(&name).map_err(from_zip)?.take(MAX_PICTURE + 1);
+        let mut page = File::create(staged.path().join(format!("{n}.img")))?;
+        let copied = std::io::copy(&mut input, &mut page)?;
+        if !(1..=MAX_PICTURE).contains(&copied) {
+            return Err(damaged(name));
+        }
+        bytes += copied as i64;
     }
     db.write(|tx| {
+        ctl.check()?;
+        if target(tx)? != Some(id) {
+            return Ok(false);
+        }
+        if folder.exists() {
+            for n in 0..pages {
+                let name = format!("{n}.img");
+                fs::rename(staged.path().join(&name), folder.join(&name))?;
+            }
+        } else {
+            fs::rename(staged.path(), &folder)?;
+        }
         tx.execute(
             "UPDATE chapter SET offline=1,pages=?,bytes=?,location=NULL WHERE id=?",
             params![pages, bytes, id],
@@ -816,9 +983,8 @@ fn restore_chapter(
             [id.to_string()],
         )?;
         tx.execute("DELETE FROM download WHERE chapter=?", [id])?;
-        Ok(())
-    })?;
-    Ok(true)
+        Ok(true)
+    })
 }
 
 #[cfg(test)]
@@ -978,7 +1144,17 @@ mod tests {
             ),
             (0, 0, 0, 0)
         );
-        assert!(fs::read_dir(b.paths.backups()).unwrap().count() >= 1);
+        // Both restores have their own recovery point, even in one second.
+        let mut counts = fs::read_dir(b.paths.backups())
+            .unwrap()
+            .map(|entry| {
+                let copy = Connection::open(entry.unwrap().path()).unwrap();
+                copy.query_row("SELECT count(*) FROM manga", [], |r| r.get::<_, i64>(0))
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        counts.sort_unstable();
+        assert_eq!(counts, [0, 3]);
     }
 
     #[test]
@@ -1046,6 +1222,139 @@ mod tests {
         assert_eq!(b.db.settings().unwrap().language, "");
         // Restored values count as changes made now, so other computers hear of them.
         assert!(number(&b.db, "SELECT modified FROM manga WHERE id=1") > 1_700_000_000_000);
+    }
+
+    #[test]
+    fn selecting_titles_limits_visits_and_collection_items() {
+        let a = full();
+        sql(&a.db, "INSERT INTO session(manga,chapter,title,source,started,seconds,pages) VALUES(2,4,'Titolo 1',5,25,30,3);
+                    INSERT INTO collection_item VALUES(1,1,1);");
+        let file = a.dir.path().join("picked.sumiya");
+        create_backup(
+            &a.db,
+            &a.paths,
+            &file,
+            &BackupOptions::default(),
+            &ctl(),
+            None,
+        )
+        .unwrap();
+        let b = home();
+        fill(&b.db);
+        let choice = Choice {
+            titles: Some([crate::tables::manga_key(5, "/a")].into()),
+            ..Choice::default()
+        };
+        restore_backup(
+            &b.db,
+            &b.paths,
+            &file,
+            &choice,
+            RestoreFiles::default(),
+            &ctl(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(text(&b.db, "SELECT group_concat(manga) FROM session"), "1");
+        assert_eq!(
+            text(&b.db, "SELECT group_concat(manga) FROM collection_item"),
+            "1"
+        );
+    }
+
+    #[test]
+    fn cancellation_after_the_last_step_does_not_publish_a_backup() {
+        let a = full();
+        let file = a.dir.path().join("cancelled.sumiya");
+        let ctl = ctl();
+        let cancel = ctl.cancel.clone();
+        let step: Step = Arc::new(move |done, total| {
+            if done == total {
+                cancel.cancel();
+            }
+        });
+        let result = create_backup(
+            &a.db,
+            &a.paths,
+            &file,
+            &BackupOptions::default(),
+            &ctl,
+            Some(&step),
+        );
+        assert!(result.unwrap_err().is_cancelled());
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn a_bad_page_never_becomes_a_verified_prefix() {
+        let a = full();
+        let file = a.dir.path().join("incomplete.sumiya");
+        let options = BackupOptions {
+            chapters: vec![ChapterId(2)],
+            ..BackupOptions::default()
+        };
+        for size in [0, MAX_PICTURE + 1] {
+            File::create(a.paths.page(ChapterId(2), 1))
+                .unwrap()
+                .set_len(size)
+                .unwrap();
+            assert!(create_backup(&a.db, &a.paths, &file, &options, &ctl(), None).is_err());
+            assert!(!file.exists());
+        }
+    }
+
+    #[test]
+    fn an_omitted_page_fails_before_records_or_cached_pages_change() {
+        let a = full();
+        let file = a.dir.path().join("whole.sumiya");
+        let options = BackupOptions {
+            chapters: vec![ChapterId(2)],
+            ..BackupOptions::default()
+        };
+        create_backup(&a.db, &a.paths, &file, &options, &ctl(), None).unwrap();
+        // Keep all individual digests correct. Only the chapter's page count
+        // reveals that this is not a complete backup.
+        let (mut zip, mut manifest) = open(&file).unwrap();
+        manifest.members.retain(|m| !m.name.ends_with("/1.img"));
+        let bad = a.dir.path().join("missing.sumiya");
+        let mut writer = ZipWriter::new(File::create(&bad).unwrap());
+        for member in &manifest.members {
+            writer
+                .start_file(member.name.as_str(), SimpleFileOptions::default())
+                .unwrap();
+            std::io::copy(&mut zip.by_name(&member.name).unwrap(), &mut writer).unwrap();
+        }
+        writer
+            .start_file(MANIFEST, SimpleFileOptions::default())
+            .unwrap();
+        serde_json::to_writer(&mut writer, &manifest).unwrap();
+        drop(writer.finish().unwrap());
+
+        let b = home();
+        fill(&b.db);
+        let cached = b.paths.page(ChapterId(2), 0);
+        place(&cached, b"still here").unwrap();
+        assert_eq!(
+            verify_backup(&bad, &ctl()).unwrap_err().message_key(),
+            "error-backup-damaged"
+        );
+        assert!(
+            restore_backup(
+                &b.db,
+                &b.paths,
+                &bad,
+                &Choice::default(),
+                RestoreFiles::default(),
+                &ctl(),
+                None
+            )
+            .is_err()
+        );
+        assert_eq!(
+            number(&b.db, "SELECT count(*) FROM manga WHERE favorite"),
+            0
+        );
+        assert_eq!(fs::read(cached).unwrap(), b"still here");
     }
 
     #[test]

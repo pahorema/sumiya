@@ -108,12 +108,13 @@ fn with_adapters(adapters: &[Adapter]) -> Result<MachineMemory> {
     let best = adapters
         .iter()
         .filter(|a| !a.software)
-        .max_by_key(|a| a.dedicated);
+        .max_by_key(|a| (a.dedicated, a.budget));
     Ok(MachineMemory {
         ram_total,
         ram_free,
         vram_total: best.map_or(0, |a| a.dedicated),
-        vram_free: best.map_or(0, |a| a.budget.saturating_sub(a.used)),
+        // Shared heaps already count towards system RAM, not dedicated VRAM.
+        vram_free: best.map_or(0, |a| a.budget.saturating_sub(a.used).min(a.dedicated)),
     })
 }
 
@@ -138,7 +139,7 @@ mod tests {
         assert!(!m.cpu.name.is_empty());
         assert!(m.cpu.cores >= 1 && m.cpu.cores <= m.cpu.threads);
         assert!(m.memory.ram_free <= m.memory.ram_total && m.memory.ram_total > 1 << 30);
-        assert!(m.memory.vram_free <= m.memory.vram_total.max(m.memory.vram_free));
+        assert!(m.memory.vram_free <= m.memory.vram_total);
         for d in &m.displays {
             assert!(d.width > 0 && d.height > 0 && d.scale >= 1.);
         }

@@ -117,8 +117,19 @@ impl Profiles {
         }
         Ok(document)
     }
-    fn save(&self, document: &Document) -> Result<()> {
+    /// Serialise read-modify-write across windows. Lock a separate file because
+    /// saving replaces the document itself.
+    fn for_update(&self) -> Result<(fs::File, Document)> {
         fs::create_dir_all(&self.base)?;
+        let lock = fs::File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.file().with_extension("lock"))?;
+        lock.lock()?;
+        Ok((lock, self.load()?))
+    }
+    fn save(&self, document: &Document) -> Result<()> {
         let mut temp = tempfile::NamedTempFile::new_in(&self.base)?;
         temp.write_all(&serde_json::to_vec_pretty(document)?)?;
         temp.as_file().sync_all()?;
@@ -147,7 +158,7 @@ impl Profiles {
     }
     pub fn create(&self, name: &str) -> Result<Profile> {
         let name = clean(name)?;
-        let mut document = self.load()?;
+        let (_lock, mut document) = self.for_update()?;
         ensure!(
             document.profiles.len() < MAX_PROFILES,
             Invalid,
@@ -166,7 +177,7 @@ impl Profiles {
     }
     pub fn rename(&self, id: &str, name: &str) -> Result<()> {
         let name = clean(name)?;
-        let mut document = self.load()?;
+        let (_lock, mut document) = self.for_update()?;
         taken(&document, &name, Some(id))?;
         let profile = document
             .profiles
@@ -179,7 +190,7 @@ impl Profiles {
     /// Choose the profile to open. The caller closes the services of the old one and
     /// opens the new one, or restarts.
     pub fn switch(&self, id: &str) -> Result<Paths> {
-        let mut document = self.load()?;
+        let (_lock, mut document) = self.for_update()?;
         let profile = document
             .profiles
             .iter()
@@ -201,7 +212,7 @@ impl Profiles {
             .cloned()
             .ok_or_else(unknown)?;
         self.may_delete(&document, &profile)?;
-        let (files, bytes) = measure(self.paths(&profile)?.root(), 0);
+        let (files, bytes) = measure(self.paths(&profile)?.root(), 0)?;
         let token = crate::crypt::random_name()?;
         self.tokens()
             .insert(token.clone(), (profile.id.clone(), Instant::now()));
@@ -235,10 +246,19 @@ impl Profiles {
             Invalid,
             "the confirmation is too old"
         );
-        let mut document = self.load()?;
+        let (_lock, mut document) = self.for_update()?;
         self.may_delete(&document, &token.profile)?;
+        ensure!(
+            document.profiles.contains(&token.profile),
+            Conflict,
+            "the profile changed"
+        );
         let root = self.paths(&token.profile)?.root().to_owned();
-        ensure!(!root.is_symlink(), Invalid, "the folder is a link");
+        ensure!(
+            measure(&root, 0)? == (token.files, token.bytes),
+            Conflict,
+            "the profile contents changed"
+        );
         // Gone from the list first: half a profile must never be offered again.
         document.profiles.retain(|p| p.id != id);
         self.save(&document)?;
@@ -261,21 +281,32 @@ fn taken(document: &Document, name: &str, except: Option<&str>) -> Result<()> {
     }
     Ok(())
 }
-fn measure(folder: &Path, depth: u32) -> (u64, u64) {
-    let mut sum = (0, 0);
-    if depth > 32 {
-        return sum;
+fn measure(folder: &Path, depth: u32) -> Result<(u64, u64)> {
+    if depth == 0 {
+        ensure!(
+            !folder.is_symlink() && !folder.parent().is_some_and(Path::is_symlink),
+            Invalid,
+            "the profile folder is a link"
+        );
     }
-    for item in fs::read_dir(folder).into_iter().flatten().flatten() {
-        let Ok(meta) = item.metadata() else { continue };
+    ensure!(depth <= 32, Unsupported, "the profile folder is too deep");
+    let entries = match fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(e) if depth == 0 && e.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
+        Err(e) => return Err(e.into()),
+    };
+    let mut sum = (0, 0);
+    for item in entries {
+        let item = item?;
+        let meta = item.metadata()?;
         if meta.is_dir() {
-            let inside = measure(&item.path(), depth + 1);
+            let inside = measure(&item.path(), depth + 1)?;
             sum = (sum.0 + inside.0, sum.1 + inside.1);
         } else {
             sum = (sum.0 + 1, sum.1 + meta.len());
         }
     }
-    sum
+    Ok(sum)
 }
 
 #[cfg(test)]
@@ -329,6 +360,46 @@ mod tests {
         assert!(!paths.root().exists());
         assert_eq!(profiles.list().unwrap().len(), 1);
     }
+    #[test]
+    fn confirmation_does_not_cover_later_files_or_a_reused_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let profiles = Profiles::new(dir.path());
+        let profile = profiles.create("X").unwrap();
+        let paths = profiles.paths(&profile).unwrap();
+        let token = profiles.ask_delete(&profile.id).unwrap();
+        let file = paths.root().join("new.cbz");
+        fs::write(&file, b"book").unwrap();
+        assert_eq!(
+            profiles.delete(&token).unwrap_err().kind(),
+            ErrorKind::Conflict
+        );
+        assert_eq!(fs::read(&file).unwrap(), b"book");
+
+        let first = profiles.ask_delete(&profile.id).unwrap();
+        let second = profiles.ask_delete(&profile.id).unwrap();
+        profiles.delete(&first).unwrap();
+        fs::create_dir(paths.root()).unwrap();
+        fs::write(&file, b"mine").unwrap();
+        assert!(profiles.delete(&second).is_err());
+        assert_eq!(fs::read(file).unwrap(), b"mine");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_parent_cannot_redirect_a_confirmed_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let profiles = Profiles::new(dir.path());
+        let profile = profiles.create("X").unwrap();
+        let token = profiles.ask_delete(&profile.id).unwrap();
+        let folders = dir.path().join("profiles");
+        let elsewhere = dir.path().join("elsewhere");
+        fs::rename(&folders, &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &folders).unwrap();
+        assert!(profiles.delete(&token).is_err());
+        assert!(elsewhere.join(&profile.id).is_dir());
+        assert!(profiles.list().unwrap().contains(&profile));
+    }
+
     #[test]
     fn a_damaged_list_is_not_overwritten() {
         let dir = tempfile::tempdir().unwrap();

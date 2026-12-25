@@ -1,9 +1,9 @@
 //! Looking after the file: checks, copies, compaction, sizes.
-use crate::{Database, connect};
+use crate::{Database, destination, lock, reopen};
 use rusqlite::{Connection, backup::Backup};
 use serde::Serialize;
 use std::{path::Path, time::Duration};
-use sumiya_core::{Context, ErrorKind, Result, ensure};
+use sumiya_core::{Error, ErrorKind, Result, ensure};
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Health {
@@ -34,7 +34,7 @@ impl Database {
         self.examine(false)
     }
     fn examine(&self, thorough: bool) -> Result<Health> {
-        let path = self.path().to_owned();
+        let path = self.path();
         self.read(|db| {
             let mut problems = Vec::new();
             if thorough {
@@ -84,13 +84,15 @@ impl Database {
                 });
             }
             let size = |p: &Path| p.metadata().map_or(0, |m| m.len());
+            let mut wal = path.as_os_str().to_owned();
+            wal.push("-wal");
             Ok(Health {
                 ok: problems.is_empty(),
                 problems,
                 schema: number("user_version")? as u32,
                 sqlite: rusqlite::version(),
-                bytes: size(&path),
-                wal_bytes: size(&path.with_extension("sqlite-wal")),
+                bytes: size(path),
+                wal_bytes: size(Path::new(&wal)),
                 free_bytes: number("freelist_count")? * page,
                 tables,
             })
@@ -99,62 +101,116 @@ impl Database {
 
     /// Write a complete, consistent copy while the application keeps running.
     pub fn copy_to(&self, target: &Path) -> Result<()> {
-        ensure!(
-            !target.exists(),
-            Conflict,
-            "{} already exists",
-            target.display()
-        );
-        let source = connect(self.path())?;
-        copy(&source, target)
+        self.read(|source| {
+            // Pin a WAL snapshot, or each concurrent commit can restart the backup.
+            source.query_row("PRAGMA schema_version", [], |_| Ok(()))?;
+            copy(source, target)
+        })
     }
 
     /// Keep statistics for the query planner fresh and the log file short.
     pub fn tidy(&self) -> Result<()> {
-        let writer = connect(self.path())?;
+        let writer = lock(&self.0.writer);
         writer.execute_batch(
-            "PRAGMA analysis_limit=1000; PRAGMA optimize; INSERT INTO manga_fts(manga_fts,rank) VALUES('merge',200);
+            "PRAGMA optimize; INSERT INTO manga_fts(manga_fts,rank) VALUES('merge',200);
              PRAGMA wal_checkpoint(PASSIVE);",
         )?;
         Ok(())
     }
     /// Give free space back to the disk. Takes the file for itself for a while.
     pub fn compact(&self) -> Result<()> {
-        let writer = connect(self.path())?;
-        writer.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE); ANALYZE;")?;
+        let writer = lock(&self.0.writer);
+        writer.execute_batch("VACUUM; ANALYZE; PRAGMA wal_checkpoint(TRUNCATE);")?;
         Ok(())
     }
 }
 
 pub(crate) fn copy(source: &Connection, target: &Path) -> Result<()> {
-    let folder = target
-        .parent()
-        .or_kind(ErrorKind::Invalid, "copy without a folder")?;
-    std::fs::create_dir_all(folder)?;
-    let target = folder.canonicalize()?.join(
-        target
-            .file_name()
-            .or_kind(ErrorKind::Invalid, "copy without a name")?,
-    );
-    let part = target.with_extension("part");
-    if part.exists() {
-        std::fs::remove_file(&part)?;
+    let (folder, name) = destination(target)?;
+    let target = folder.join(name);
+    let exists = || {
+        Error::new(
+            ErrorKind::Conflict,
+            format!("{} already exists", target.display()),
+        )
+    };
+    if target.try_exists()? {
+        return Err(exists());
     }
+    let part = tempfile::NamedTempFile::new_in(folder)?.into_temp_path();
     {
-        let mut out = connect(&part)?;
+        let mut out = reopen(&part)?;
         Backup::new(source, &mut out)?.run_to_completion(512, Duration::from_millis(2), None)?;
         // A copy that travels alone must not depend on a side file.
         out.pragma_update(None, "journal_mode", "DELETE")?;
         let state: String = out.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
         ensure!(state == "ok", Corrupt, "the copy is damaged: {state}");
     }
-    std::fs::rename(part, target)?;
-    Ok(())
+    part.persist_noclobber(&target).map_err(|e| {
+        if e.error.kind() == std::io::ErrorKind::AlreadyExists {
+            exists()
+        } else {
+            e.error.into()
+        }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_copy_keeps_unrelated_files_and_only_committed_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("reader.sqlite")).unwrap();
+        let unrelated = dir.path().join("snapshot.part");
+        std::fs::write(&unrelated, b"unrelated").unwrap();
+        let target = dir.path().join("snapshot.sqlite");
+        db.set("value", &1).unwrap();
+        db.write(|tx| {
+            crate::settings::set(tx, "value", &2)?;
+            db.copy_to(&target)
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(unrelated).unwrap(), b"unrelated");
+        assert_eq!(
+            Database::open(&target)
+                .unwrap()
+                .get::<i32>("value")
+                .unwrap(),
+            Some(1)
+        );
+        assert_eq!(db.get::<i32>("value").unwrap(), Some(2));
+    }
+
+    #[test]
+    fn a_failed_check_leaves_no_copy_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("reader.sqlite")).unwrap();
+        db.write(|tx| {
+            tx.execute_batch(
+                "PRAGMA ignore_check_constraints=ON;
+                 INSERT INTO setting VALUES('broken','not-json');
+                 PRAGMA ignore_check_constraints=OFF;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let folder = dir.path().join("copies");
+        let err = db.copy_to(&folder.join("bad.sqlite")).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Corrupt);
+        assert!(folder.read_dir().unwrap().next().is_none());
+    }
+
+    #[test]
+    fn sizes_include_the_log_for_any_database_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("profile.db")).unwrap();
+        db.set("value", &1).unwrap();
+        let expected = dir.path().join("profile.db-wal").metadata().unwrap().len();
+        assert!(expected > 0);
+        assert_eq!(db.sizes().unwrap().wal_bytes, expected);
+    }
+
     #[test]
     fn copies_are_complete_and_checked() {
         let dir = tempfile::tempdir().unwrap();
@@ -163,7 +219,7 @@ mod tests {
             .unwrap();
         let target = dir.path().join("copies/one.sqlite");
         db.copy_to(&target).unwrap();
-        assert!(db.copy_to(&target).is_err());
+        assert_eq!(db.copy_to(&target).unwrap_err().kind(), ErrorKind::Conflict);
         let other = Database::open(&target).unwrap();
         let names: i64 = other
             .read(|c| Ok(c.query_row("SELECT count(*) FROM category", [], |r| r.get(0))?))

@@ -25,7 +25,7 @@ use ort::{
     session::{Session, builder::SessionBuilder},
 };
 use std::{
-    collections::HashMap,
+    collections::HashSet,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
@@ -145,8 +145,8 @@ const RTX_COMPUTE: (u32, u32) = (8, 6);
 struct Process {
     environment: Environment,
     dll: PathBuf,
-    /// Providers that were added, and how that went.
-    added: HashMap<Provider, Result<()>>,
+    /// Registered providers cannot be unloaded. A failed installation can be repaired.
+    added: HashSet<Provider>,
 }
 static PROCESS: Mutex<Option<Process>> = Mutex::new(None);
 
@@ -327,7 +327,7 @@ impl Loader {
         *process = Some(Process {
             environment: environment.clone(),
             dll: wanted.clone(),
-            added: HashMap::new(),
+            added: HashSet::new(),
         });
         Ok(environment)
     }
@@ -339,8 +339,8 @@ impl Loader {
         let process = process
             .as_mut()
             .or_kind(ErrorKind::Internal, "ONNX Runtime was not loaded")?;
-        if let Some(outcome) = process.added.get(&provider) {
-            return outcome.clone();
+        if process.added.contains(&provider) {
+            return Ok(());
         }
         let load = || -> Result<()> {
             let missing = || Error::new(ErrorKind::Component, format!("{provider} is missing"));
@@ -376,15 +376,14 @@ impl Loader {
                 Provider::Auto | Provider::Directml => Ok(()),
             }
         };
-        let outcome = load().map_err(|e| e.context(format!("loading {provider}")));
-        process.added.insert(provider, outcome.clone());
-        outcome
+        load().map_err(|e| e.context(format!("loading {provider}")))?;
+        process.added.insert(provider);
+        Ok(())
     }
 
-    /// Open a session. Slow: seconds when TensorRT-RTX meets a network for the first time.
+    /// The caller holds the driver gate through opening and the first run.
     pub fn open(&self, spec: &SessionSpec) -> Result<Session> {
         self.check(spec.provider)?;
-        let _inside = self.gate.enter()?;
         let environment = self.environment()?;
         self.add(&environment, spec.provider)?;
         let options = self.options(&environment, spec)?;
@@ -409,7 +408,15 @@ impl Loader {
         if let Some(file) = self.compiled.get(&key)? {
             match options.clone().commit_from_file(&file) {
                 Ok(session) => return Ok(session),
-                Err(e) => tracing::warn!("a compiled graph no longer opens, making it again: {e}"),
+                Err(e) => {
+                    let e = gpu_error(e);
+                    // Recompiling the same graph needs even more memory. Let the caller
+                    // release idle sessions before trying again.
+                    if crate::sessions::is_memory(&e) {
+                        return Err(e);
+                    }
+                    tracing::warn!("a compiled graph no longer opens, making it again: {e}");
+                }
             }
         }
         let graph = ModelCompiler::new(options.clone())
@@ -422,7 +429,10 @@ impl Loader {
             tracing::warn!("trimming compiled graphs: {e:#}");
         }
         match saved {
-            Ok(file) => options.clone().commit_from_file(file),
+            Ok(file) => {
+                drop(graph);
+                options.clone().commit_from_file(file)
+            }
             Err(e) => {
                 // The session does not depend on the copy for next time.
                 tracing::warn!("saving a compiled graph: {e:#}");

@@ -56,9 +56,6 @@ impl Look {
 }
 
 fn fits(c: &Chapter, look: &Look, words: &[&str]) -> bool {
-    if look.hides(c) {
-        return false;
-    }
     let shown = match look.show {
         Show::All => true,
         Show::Unread => !c.finished,
@@ -76,49 +73,50 @@ fn fits(c: &Chapter, look: &Look, words: &[&str]) -> bool {
     if words.is_empty() {
         return true;
     }
-    let number = c.number.map(|n| n.to_string()).unwrap_or_default();
     let name = fold(&format!(
         "{} {}",
         c.title,
         c.scanlator.as_deref().unwrap_or_default()
     ));
-    words.iter().all(|w| name.contains(w) || number == *w)
+    words.iter().all(|w| {
+        name.contains(w)
+            || c.number.is_some_and(|n| {
+                (w.parse::<f64>() == Ok(n) && n.to_string() == *w)
+                    || (w.contains([',', '.', '−']) && figure(Some(n)) == *w)
+            })
+    })
 }
 
 /// `list` comes newest first, as the library keeps it.
 pub fn arrange(list: &[Chapter], look: &Look) -> Vec<Row> {
     let needle = fold(look.text.trim());
     let words: Vec<&str> = needle.split_whitespace().collect();
-    let mut shown: Vec<usize> = (0..list.len())
-        .filter(|i| fits(&list[*i], look, &words))
-        .collect();
+    let key = |v: Option<f64>| v.map(f64::to_bits);
+    let mut shown = Vec::new();
+    let mut volumes = BTreeSet::new();
+    let mut previous = None;
+    let mut contiguous = true;
+    let mut split = false;
+    for (i, c) in list.iter().enumerate().filter(|(_, c)| !look.hides(c)) {
+        // A volume in one file is its own heading. Some sources list one
+        // group's chapters after another's; then volumes are not contiguous.
+        let volume = key(c.volume);
+        if previous == Some(volume) {
+            split = true;
+        } else {
+            contiguous &= volumes.insert(volume);
+            previous = Some(volume);
+        }
+        if fits(c, look, &words) {
+            shown.push(i);
+        }
+    }
     if look.oldest_first {
         shown.reverse();
     }
-    let key = |v: Option<f64>| v.map(f64::to_bits);
-    let volumes: BTreeSet<Option<u64>> = list
-        .iter()
-        .filter(|c| !look.hides(c))
-        .map(|c| key(c.volume))
-        .collect();
-    // Headings help only where there is more than one volume, and where each volume is
-    // in one piece: some sources list the chapters of a group after those of another.
-    let mut pieces: Vec<Option<u64>> = list
-        .iter()
-        .filter(|c| !look.hides(c))
-        .map(|c| key(c.volume))
-        .collect();
-    pieces.dedup();
-    // A volume in one file is its own heading.
-    let split = list.iter().filter(|c| !look.hides(c)).count() > volumes.len();
-    let headed = split && volumes.len() > 1 && pieces.len() == volumes.len();
+    let headed = split && volumes.len() > 1 && contiguous;
     let whole = look.show == Show::All && look.group.is_none() && words.is_empty();
-    let known: BTreeSet<i64> = list
-        .iter()
-        .filter(|c| !look.hides(c))
-        .filter_map(|c| c.number)
-        .map(|n| n.floor() as i64)
-        .collect();
+    let mut known = None;
     let mut rows = Vec::with_capacity(shown.len());
     for (n, i) in shown.iter().enumerate() {
         let c = &list[*i];
@@ -127,7 +125,14 @@ pub fn arrange(list: &[Chapter], look: &Look) -> Vec<Row> {
             let (low, high) = (a.min(b).floor() as i64, a.max(b).floor() as i64);
             // A restart of the numbers is not a hole.
             let rising = (a < b) == look.oldest_first;
-            if rising && (2..=500).contains(&(high - low)) {
+            if rising && (2..=500).contains(&high.abs_diff(low)) {
+                let known = known.get_or_insert_with(|| {
+                    shown
+                        .iter()
+                        .filter_map(|i| list[*i].number)
+                        .map(|n| n.floor() as i64)
+                        .collect::<BTreeSet<_>>()
+                });
                 let missing = (low + 1..high).filter(|n| !known.contains(n)).count();
                 if missing > 0 {
                     rows.push(Row::Gap(missing as u32));
@@ -135,9 +140,9 @@ pub fn arrange(list: &[Chapter], look: &Look) -> Vec<Row> {
             }
         }
         if headed && before.is_none_or(|b| key(b.volume) != key(c.volume)) {
-            let same = shown
+            let same = shown[n..]
                 .iter()
-                .filter(|j| key(list[**j].volume) == key(c.volume));
+                .take_while(|j| key(list[**j].volume) == key(c.volume));
             let (count, unread) = same.fold((0, 0), |(n, u), j| {
                 (n + 1, u + usize::from(!list[*j].finished))
             });
@@ -236,6 +241,63 @@ mod tests {
         assert!(
             !unread.contains(&Row::Chapter(3)) && !unread.iter().any(|r| matches!(r, Row::Gap(_)))
         );
+    }
+    #[test]
+    fn volume_counts_follow_the_visible_releases_in_both_orders() {
+        let mut all = list(&[
+            (1., Some(1.)),
+            (2., Some(1.)),
+            (3., Some(2.)),
+            (4., Some(2.)),
+        ]);
+        all[0].scanlator = Some("Hidden".into());
+        all[1].bookmark = true;
+        all[1].finished = true;
+        all[2].bookmark = true;
+        let mut look = Look {
+            hidden: vec!["Hidden".into()],
+            show: Show::Marked,
+            ..Look::default()
+        };
+        let v1 = Row::Volume {
+            number: Some(1.),
+            count: 1,
+            unread: 1,
+        };
+        let v2 = Row::Volume {
+            number: Some(2.),
+            count: 1,
+            unread: 0,
+        };
+        assert_eq!(
+            arrange(&all, &look),
+            [v2, Row::Chapter(1), v1, Row::Chapter(2)]
+        );
+        look.oldest_first = true;
+        assert_eq!(
+            arrange(&all, &look),
+            [v1, Row::Chapter(2), v2, Row::Chapter(1)]
+        );
+    }
+    #[test]
+    fn extreme_chapter_numbers_do_not_create_overflowing_gaps() {
+        let all = list(&[(-1e30, None), (1e30, None)]);
+        assert_eq!(
+            arrange(&all, &Look::default()),
+            [Row::Chapter(0), Row::Chapter(1)]
+        );
+    }
+    #[test]
+    fn a_formatted_chapter_number_can_be_pasted_into_search() {
+        let all = [Chapter {
+            number: Some(1234.5),
+            ..Chapter::default()
+        }];
+        let look = Look {
+            text: figure(all[0].number),
+            ..Look::default()
+        };
+        assert_eq!(arrange(&all, &look), [Row::Chapter(0)]);
     }
     #[test]
     fn numbers_that_start_again_are_not_holes() {

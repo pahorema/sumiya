@@ -31,14 +31,21 @@ pub struct KnownFile {
     pub stamp: Stamp,
     pub fingerprint: ContentHash,
 }
-/// The files the library already has, by path without regard to case.
+/// The files the library already has, by path as compared on this system.
 #[derive(Clone, Debug, Default)]
 pub struct KnownFiles {
-    by_path: HashMap<String, (PathBuf, KnownFile)>,
+    by_path: HashMap<String, (PathBuf, Option<KnownFile>)>,
 }
 impl KnownFiles {
     pub fn insert(&mut self, path: PathBuf, file: KnownFile) {
-        self.by_path.insert(path_key(&path), (path, file));
+        self.by_path
+            .insert(path_key(&path).into_owned(), (path, Some(file)));
+    }
+    /// A book that was missing or has no fingerprint. Report it whether it is
+    /// still absent or has to be read again.
+    pub fn recheck(&mut self, path: PathBuf) {
+        self.by_path
+            .insert(path_key(&path).into_owned(), (path, None));
     }
     pub fn len(&self) -> usize {
         self.by_path.len()
@@ -155,13 +162,13 @@ pub fn scan(
         ..ScanReport::default()
     };
 
-    let present: HashSet<String> = candidates.iter().map(|c| path_key(&c.path)).collect();
+    let present: HashSet<_> = candidates.iter().map(|c| path_key(&c.path)).collect();
     // Files that left their place, to recognise them where they turn up.
     let absent: HashMap<ContentHash, &Path> = known
         .by_path
         .iter()
-        .filter(|(key, _)| !present.contains(*key))
-        .map(|(_, (path, file))| (file.fingerprint, path.as_path()))
+        .filter(|(key, _)| !present.contains(key.as_str()))
+        .filter_map(|(_, (path, file))| Some((file.as_ref()?.fingerprint, path.as_path())))
         .collect();
 
     let total = candidates.len() as u32;
@@ -217,7 +224,7 @@ pub fn scan(
         .filter_map(|b| b.moved_from.as_deref())
         .collect();
     let under = |path: &str, folder: &Path| {
-        path.strip_prefix(&path_key(folder))
+        path.strip_prefix(path_key(folder).as_ref())
             .is_some_and(|rest| rest.is_empty() || rest.starts_with(MAIN_SEPARATOR))
     };
     report.missing = known
@@ -225,7 +232,7 @@ pub fn scan(
         .iter()
         .filter(|(key, (path, _))| {
             under(key, root)
-                && !present.contains(*key)
+                && !present.contains(key.as_str())
                 && !moved.contains(path.as_path())
                 && !report.unreadable.iter().any(|(f, _)| under(key, f))
         })
@@ -264,8 +271,10 @@ fn look(
         Some(stamp) => stamp,
         None => folder_stamp(path, ctl)?,
     };
-    let before = known.by_path.get(&path_key(path)).map(|(_, file)| file);
-    if before.is_some_and(|file| file.stamp == stamp) {
+    let before = known.by_path.get(path_key(path).as_ref());
+    if let Some((_, Some(file))) = before
+        && file.stamp == stamp
+    {
         return Ok(None);
     }
     let book = Book::open_with(path, ctl)?;
@@ -404,7 +413,7 @@ fn group(books: Vec<ScannedBook>, root: &Path) -> Vec<ScannedSeries> {
             }
         };
         series
-            .entry(path_key(&path))
+            .entry(path_key(&path).into_owned())
             .or_insert_with(|| ScannedSeries {
                 cover: None,
                 path,

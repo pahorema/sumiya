@@ -117,6 +117,7 @@ impl Http {
         Self::build(exec, db, true)
     }
     fn build(exec: &Exec, db: &Database, insecure: bool) -> Result<Self> {
+        let redirects = reqwest::redirect::Policy::limited(6);
         let client = reqwest::Client::builder()
             .https_only(!insecure)
             .user_agent(USER_AGENT)
@@ -126,7 +127,13 @@ impl Http {
             .pool_idle_timeout(Duration::from_secs(90))
             .pool_max_idle_per_host(PER_HOST)
             .tcp_keepalive(Duration::from_secs(60))
-            .redirect(reqwest::redirect::Policy::limited(6))
+            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+                if crate::allowed(attempt.url(), insecure) {
+                    redirects.redirect(attempt)
+                } else {
+                    attempt.stop()
+                }
+            }))
             .build()
             .map_err(error)?;
         let defaults = NetworkSettings::default();
@@ -162,9 +169,8 @@ impl Http {
 
     fn address(&self, raw: &str) -> Result<Url> {
         let url = Url::parse(raw).or_kind(ErrorKind::Invalid, "address")?;
-        let safe = url.scheme() == "https" || self.0.insecure;
         ensure!(
-            safe && url.username().is_empty() && url.password().is_none(),
+            crate::allowed(&url, self.0.insecure),
             Invalid,
             "an HTTPS address is needed"
         );
@@ -284,15 +290,17 @@ impl Http {
             body: Vec<u8>,
         }
         let (db, key) = (self.0.db.clone(), url.to_owned());
-        let old = self
+        let max_cached = limit.min(KEPT_ONE) as i64;
+        let mut old = self
             .0
             .exec
             .disk(ctl, move || {
                 db.read(|c| {
                     Ok(c.prepare_cached(
-                        "SELECT etag,modified,fetched,expires,body FROM http_cache WHERE url=?",
+                        "SELECT etag,modified,fetched,expires,body FROM http_cache
+                         WHERE url=? AND length(body)<=?",
                     )?
-                    .query_row([key], |r| {
+                    .query_row(params![key, max_cached], |r| {
                         Ok(Row {
                             etag: r.get(0)?,
                             modified: r.get(1)?,
@@ -307,12 +315,12 @@ impl Http {
             .await?;
         let now = Timestamp::now();
         let mut request = self.0.client.get(self.address(url)?);
-        if let Some(row) = &old {
-            if now.get() < row.expires.max(row.fetched.plus(fresh).get()) {
+        if let Some(row) = &mut old {
+            if row.expires != 0 && now.get() < row.expires.max(row.fetched.plus(fresh).get()) {
                 return Ok(Cached {
-                    body: old.map(|o| o.body).unwrap_or_default(),
+                    body: std::mem::take(&mut row.body),
                     changed: false,
-                    fetched: now,
+                    fetched: row.fetched,
                 });
             }
             if let Some(etag) = &row.etag {
@@ -324,7 +332,9 @@ impl Http {
         }
         let response = match self.send(request.build().map_err(error)?, ctl).await {
             Ok(response) => response,
-            Err(e) if e.kind().is_transient() && old.is_some() => {
+            Err(e)
+                if e.kind().is_transient() && old.as_ref().is_some_and(|row| row.expires != 0) =>
+            {
                 tracing::debug!("using an old answer: {e}");
                 let row = old.or_kind(ErrorKind::Internal, "kept answer")?;
                 return Ok(Cached {
@@ -335,46 +345,63 @@ impl Http {
             }
             Err(e) => return Err(e),
         };
-        let age = text(&response, header::CACHE_CONTROL)
-            .and_then(|v| max_age(&v))
-            .unwrap_or_default();
-        let expires = now.plus(age.min(Duration::from_secs(30 * 86_400))).get();
-        let etag = text(&response, header::ETAG);
-        let modified = text(&response, header::LAST_MODIFIED);
+        let policy = CachePolicy::read(response.headers());
+        // Zero marks a response that must be revalidated even within `fresh`.
+        let mut expires = if policy.revalidate {
+            0
+        } else {
+            now.plus(policy.age.min(Duration::from_secs(30 * 86_400)))
+                .get()
+        };
+        let mut etag = text(&response, header::ETAG);
+        let mut modified = text(&response, header::LAST_MODIFIED);
         let (body, changed) = if response.status() == StatusCode::NOT_MODIFIED {
-            Counter::HttpNotModified.add(1);
             let row = old.or_kind(ErrorKind::Network, "nothing changed since nothing")?;
+            ensure!(
+                row.etag.is_some() || row.modified.is_some(),
+                Network,
+                "unsolicited 304"
+            );
+            Counter::HttpNotModified.add(1);
+            if !response.headers().contains_key(header::CACHE_CONTROL) {
+                expires = row.expires;
+            }
+            etag = etag.or(row.etag);
+            modified = modified.or(row.modified);
             (row.body, false)
         } else {
             let body = collect(response, limit, ctl).await?;
             let same = old.is_some_and(|o| o.body == body);
             (body, !same)
         };
-        if body.len() <= KEPT_ONE {
-            let (db, key, kept) = (self.0.db.clone(), url.to_owned(), body.clone());
-            self.0
-                .exec
-                .disk(ctl, move || {
-                    db.write(|tx| {
-                        tx.execute(
-                            "INSERT INTO http_cache(url,etag,modified,fetched,expires,body)
-                             VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(url) DO UPDATE SET
-                             etag=coalesce(excluded.etag,etag),modified=coalesce(excluded.modified,modified),
-                             fetched=excluded.fetched,expires=excluded.expires,body=excluded.body",
-                            params![key, etag, modified, now.get(), expires, kept],
-                        )?;
-                        // The oldest leave once all of them together weigh too much.
-                        tx.execute(
-                            "DELETE FROM http_cache WHERE url IN (SELECT url FROM (
-                                SELECT url,sum(length(body)) OVER (ORDER BY fetched DESC,url) AS total
-                                FROM http_cache) WHERE total>?)",
-                            [KEPT],
-                        )?;
-                        Ok(())
-                    })
+        let (db, key) = (self.0.db.clone(), url.to_owned());
+        let body = self
+            .0
+            .exec
+            .disk(ctl, move || {
+                db.write(|tx| {
+                    if policy.no_store || body.len() > KEPT_ONE {
+                        tx.execute("DELETE FROM http_cache WHERE url=?", [key])?;
+                        return Ok(body);
+                    }
+                    tx.execute(
+                        "INSERT INTO http_cache(url,etag,modified,fetched,expires,body)
+                         VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(url) DO UPDATE SET
+                         etag=excluded.etag,modified=excluded.modified,
+                         fetched=excluded.fetched,expires=excluded.expires,body=excluded.body",
+                        params![key, etag, modified, now.get(), expires, body],
+                    )?;
+                    // The oldest leave once all of them together weigh too much.
+                    tx.execute(
+                        "DELETE FROM http_cache WHERE url IN (SELECT url FROM (
+                            SELECT url,sum(length(body)) OVER (ORDER BY fetched DESC,url) AS total
+                            FROM http_cache) WHERE total>?)",
+                        [KEPT],
+                    )?;
+                    Ok(body)
                 })
-                .await?;
-        }
+            })
+            .await?;
         Ok(Cached {
             body,
             changed,
@@ -457,12 +484,20 @@ impl Http {
                     .open(path)?;
                 let mut hasher = Sha256::new();
                 let mut done = 0;
+                if !resume || file.metadata()?.len() == 0 {
+                    return Ok((file, hasher, done));
+                }
                 let mut buffer = vec![0; BUFFER];
                 loop {
                     let n = file.read(&mut buffer)?;
                     if n == 0 {
                         break;
                     }
+                    ensure!(
+                        n as u64 <= limit - done,
+                        Unsupported,
+                        "partial file too large"
+                    );
                     hasher.update(&buffer[..n]);
                     done += n as u64;
                 }
@@ -470,10 +505,19 @@ impl Http {
             })
             .await?;
         let mut failures = 0;
+        let mut validator = None;
         loop {
+            // Without a known digest, join pieces only when the server can
+            // confirm that both belong to the same representation.
+            if done > 0 && !resume && validator.is_none() {
+                (file, hasher, done) = restart(&self.0.exec, file, ctl).await?;
+            }
             let mut request = self.0.client.get(url.clone());
             if done > 0 {
                 request = request.header(header::RANGE, format!("bytes={done}-"));
+                if let Some(tag) = &validator {
+                    request = request.header(header::IF_RANGE, tag);
+                }
             }
             let response = match self.send(request.build().map_err(error)?, ctl).await {
                 Ok(response) => response,
@@ -484,17 +528,37 @@ impl Http {
                 }
                 Err(e) => return Err(e),
             };
-            if done > 0 && response.status() != StatusCode::PARTIAL_CONTENT {
-                (file, hasher, done) = restart(&self.0.exec, file, ctl).await?;
-            }
-            let total = response.content_length().map(|left| left + done);
+            let total = if response.status() == StatusCode::PARTIAL_CONTENT {
+                let total = range_total(&response, done)
+                    .or_kind(ErrorKind::Integrity, "unexpected file range")?;
+                if let Some(tag) = &validator
+                    && let Some(sent) = response.headers().get(header::ETAG)
+                {
+                    ensure!(sent == tag, Integrity, "file changed during download");
+                }
+                Some(total)
+            } else {
+                ensure!(
+                    response.status() == StatusCode::OK,
+                    Integrity,
+                    "not a complete file"
+                );
+                if done > 0 {
+                    (file, hasher, done) = restart(&self.0.exec, file, ctl).await?;
+                }
+                validator = response
+                    .headers()
+                    .get(header::ETAG)
+                    .filter(|v| v.as_bytes().starts_with(b"\"") && v.as_bytes().ends_with(b"\""))
+                    .cloned();
+                response.content_length()
+            };
             ensure!(
                 total.unwrap_or(done) <= limit,
                 Unsupported,
                 "the file is larger than {limit} bytes"
             );
             progress(done, total);
-            let before = done;
             let result = self
                 .receive(
                     response,
@@ -510,13 +574,16 @@ impl Http {
             match result {
                 Ok(()) => return Ok(ContentHash::from(<[u8; 32]>::from(hasher.finalize()))),
                 Err(e) => {
-                    failures = if done > before { 0 } else { failures + 1 };
+                    failures += 1;
                     let retries = u32::from(self.0.retries.load(Ordering::Relaxed));
                     if !e.kind().is_transient() || failures > retries {
                         return Err(e);
                     }
                     tracing::debug!(done, "download broke off, going on: {e}");
-                    tokio::time::sleep(Duration::from_millis(500 << failures.min(4))).await;
+                    tokio::select! {
+                        () = tokio::time::sleep(Duration::from_millis(500 << (failures - 1).min(4))) => {}
+                        () = ctl.cancel.cancelled() => return Err(Error::cancelled()),
+                    }
                 }
             }
         }
@@ -533,7 +600,7 @@ impl Http {
         progress: &(dyn Fn(u64, Option<u64>) + Send + Sync),
         ctl: &Ctl,
     ) -> Result<()> {
-        let mut buffer: Vec<u8> = Vec::with_capacity(BUFFER);
+        let mut buffer: Vec<u8> = Vec::with_capacity(BUFFER.min(limit as usize));
         loop {
             let chunk = tokio::select! {
                 chunk = response.chunk() => chunk.map_err(error),
@@ -546,6 +613,11 @@ impl Http {
                 Err(e) => (None, Some(Err(e))),
             };
             if let Some(piece) = piece {
+                ensure!(
+                    piece.len() as u64 <= limit - *done - buffer.len() as u64,
+                    Unsupported,
+                    "the file is larger than {limit} bytes"
+                );
                 buffer.extend_from_slice(&piece);
             }
             if buffer.len() < BUFFER && end.is_none() {
@@ -553,25 +625,21 @@ impl Http {
             }
             if !buffer.is_empty() {
                 let size = buffer.len() as u64;
-                ensure!(
-                    *done + size <= limit,
-                    Unsupported,
-                    "the file is larger than {limit} bytes"
-                );
                 let mut out = file.try_clone()?;
                 let mut state = std::mem::take(hasher);
-                let bytes = std::mem::replace(&mut buffer, Vec::with_capacity(BUFFER));
+                let bytes = buffer;
                 // Not cancelled half way: the file and the digest have to agree.
                 let quiet = Ctl::new(ctl.priority());
-                *hasher = self
+                (*hasher, buffer) = self
                     .0
                     .exec
                     .disk(&quiet, move || {
                         out.write_all(&bytes)?;
                         state.update(&bytes);
-                        Ok(state)
+                        Ok((state, bytes))
                     })
                     .await?;
+                buffer.clear();
                 *done += size;
                 Counter::BytesDownloaded.add(size);
                 progress(*done, total);
@@ -606,20 +674,65 @@ fn new_host() -> Host {
         next: Instant::now(),
     }
 }
-fn max_age(control: &str) -> Option<Duration> {
-    let mut age = None;
-    for part in control.split(',').map(str::trim) {
-        if part.eq_ignore_ascii_case("no-store") || part.eq_ignore_ascii_case("no-cache") {
-            return None;
+// We asked for the whole suffix, not an arbitrary fragment. Check the
+// inclusive last byte even when the answer has no Content-Length.
+fn range_total(response: &Response, start: u64) -> Option<u64> {
+    let raw = response
+        .headers()
+        .get(header::CONTENT_RANGE)?
+        .to_str()
+        .ok()?;
+    let (unit, range) = raw.split_once(' ')?;
+    let (bytes, total) = range.split_once('/')?;
+    let (first, last) = bytes.split_once('-')?;
+    let total = total.parse::<u64>().ok()?;
+    (unit.eq_ignore_ascii_case("bytes")
+        && start > 0
+        && start < total
+        && first.parse::<u64>().ok()? == start
+        && last.parse::<u64>().ok()? == total - 1
+        && response
+            .content_length()
+            .is_none_or(|left| left == total - start))
+    .then_some(total)
+}
+
+#[derive(Default)]
+struct CachePolicy {
+    age: Duration,
+    no_store: bool,
+    revalidate: bool,
+}
+impl CachePolicy {
+    fn read(headers: &header::HeaderMap) -> Self {
+        let mut policy = Self::default();
+        for value in headers.get_all(header::CACHE_CONTROL) {
+            let Ok(control) = value.to_str() else {
+                continue;
+            };
+            for part in control.split(',').map(str::trim) {
+                let (name, value) = part.split_once('=').unwrap_or((part, ""));
+                if name.eq_ignore_ascii_case("no-store") {
+                    policy.no_store = true;
+                } else if name.eq_ignore_ascii_case("no-cache") {
+                    policy.revalidate = true;
+                } else if name.eq_ignore_ascii_case("max-age")
+                    && let Ok(seconds) = value.trim_matches('"').parse()
+                {
+                    policy.age = Duration::from_secs(seconds);
+                }
+            }
         }
-        if let Some(v) = part.strip_prefix("max-age=") {
-            age = v.parse().ok().map(Duration::from_secs);
-        }
+        policy
     }
-    age
 }
 
 async fn collect(mut response: Response, limit: usize, ctl: &Ctl) -> Result<Vec<u8>> {
+    ensure!(
+        response.status() == StatusCode::OK,
+        Integrity,
+        "not a complete answer"
+    );
     let mut body = Vec::new();
     loop {
         let chunk = tokio::select! {
@@ -770,8 +883,176 @@ mod tests {
             });
             assert_eq!(ask(Duration::ZERO).await.body, b"catalogue");
         });
-        assert_eq!(max_age("public, max-age=60"), Some(Duration::from_secs(60)));
-        assert_eq!(max_age("no-cache, max-age=60"), None);
+    }
+
+    #[test]
+    fn migrated_repository_uses_only_the_original_urls_validators() {
+        let (base, seen) = serve(|head, s| {
+            if head.starts_with("GET /repo/index.pb ") {
+                say(
+                    s,
+                    "200 OK",
+                    "ETag: \"new\"\r\n",
+                    include_bytes!("../fixtures/index.pb"),
+                );
+            } else if head.starts_with("GET /blocked/") {
+                say(s, "403 Forbidden", "", b"");
+            } else {
+                say(s, "404 Not Found", "", b"");
+            }
+        });
+        with_http(async |http, _| {
+            let saved = crate::Validators {
+                etag: Some("\"old\"".into()),
+                modified: None,
+            };
+            let url = Url::parse(&format!("{base}/repo/index.min.json")).unwrap();
+            let (data, validators) = crate::first_index(http.client(), &url, &saved)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(crate::decode(&data).unwrap().name, "Keiyoushi");
+            assert!(validators.etag.is_none());
+            let url = Url::parse(&format!("{base}/blocked/index.min.json")).unwrap();
+            assert!(
+                crate::first_index(http.client(), &url, &saved)
+                    .await
+                    .is_err()
+            );
+            let heads = lock(&seen);
+            assert!(heads[0].contains("if-none-match: \"old\""));
+            assert!(heads[1].starts_with("GET /repo/repo.json "));
+            assert!(
+                heads[1..3]
+                    .iter()
+                    .all(|head| !head.contains("if-none-match"))
+            );
+            assert_eq!(heads.len(), 4);
+        });
+    }
+
+    #[test]
+    fn cache_honours_the_current_limit_and_server_directives() {
+        let count = AtomicUsize::new(0);
+        let (base, seen) = serve(move |_, s| match count.fetch_add(1, Ordering::SeqCst) {
+            0 => say(
+                s,
+                "200 OK",
+                "Cache-Control: max-age=60\r\nETag: \"old\"\r\n",
+                b"large",
+            ),
+            1 => say(s, "200 OK", "Cache-Control: no-cache\r\n", b"new"),
+            2 => say(
+                s,
+                "200 OK",
+                "Cache-Control: public\r\nCache-Control: No-Store\r\n",
+                b"secret",
+            ),
+            _ => say(s, "200 OK", "", b"latest"),
+        });
+        with_http(async |http, _| {
+            let ask = async |limit| {
+                http.cached(&base, limit, Duration::from_secs(60), &now())
+                    .await
+                    .unwrap()
+                    .body
+            };
+            assert_eq!(ask(10).await, b"large");
+            assert_eq!(
+                http.cached(&base, 10, Duration::ZERO, &now())
+                    .await
+                    .unwrap()
+                    .body,
+                b"large"
+            );
+            assert_eq!(ask(3).await, b"new");
+            assert_eq!(ask(10).await, b"secret");
+            assert_eq!(ask(10).await, b"latest");
+            assert!(
+                lock(&seen)[1..]
+                    .iter()
+                    .all(|h| !h.contains("if-none-match"))
+            );
+        });
+    }
+
+    #[test]
+    fn unsolicited_fragments_are_never_published() {
+        let (base, _) = serve(|_, s| {
+            say(
+                s,
+                "206 Partial Content",
+                "Content-Range: bytes 0-2/8\r\n",
+                b"abc",
+            );
+        });
+        with_http(async |http, dir| {
+            assert_eq!(
+                http.bytes(&base, 10, &now()).await.unwrap_err().kind(),
+                ErrorKind::Integrity
+            );
+            let to = dir.join("package");
+            let e = http
+                .download(&base, &to, None, 10, &|_, _| {}, &now())
+                .await
+                .unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::Integrity);
+            assert!(!to.exists());
+        });
+    }
+
+    #[test]
+    fn a_changed_package_is_not_spliced_onto_the_previous_version() {
+        let count = AtomicUsize::new(0);
+        let (base, seen) = serve(move |_, s| {
+            if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                let _ =
+                    s.write_all(b"HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Length: 6\r\n\r\nold");
+            } else {
+                say(
+                    s,
+                    "206 Partial Content",
+                    "ETag: \"v2\"\r\nContent-Range: bytes 3-5/6\r\n",
+                    b"new",
+                );
+            }
+        });
+        with_http(async |http, dir| {
+            let to = dir.join("package");
+            let e = http
+                .download(&base, &to, None, 10, &|_, _| {}, &now())
+                .await
+                .unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::Integrity);
+            assert!(!to.exists());
+            assert!(lock(&seen)[1].contains("if-range: \"v1\""));
+        });
+    }
+
+    #[test]
+    fn an_interrupted_download_respects_zero_retries() {
+        let count = AtomicUsize::new(0);
+        let (base, seen) = serve(move |_, s| {
+            if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nold");
+            } else {
+                say(s, "200 OK", "", b"second");
+            }
+        });
+        with_http(async |http, dir| {
+            http.configure(&NetworkSettings {
+                retries: 0,
+                ..NetworkSettings::default()
+            });
+            let to = dir.join("package");
+            let e = http
+                .download(&base, &to, None, 10, &|_, _| {}, &now())
+                .await
+                .unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::Network);
+            assert!(!to.exists());
+            assert_eq!(lock(&seen).len(), 1);
+        });
     }
 
     #[test]
@@ -792,7 +1073,16 @@ mod tests {
                     let _ = s.write_all(head.as_bytes());
                     let _ = s.write_all(&file[..350_000]);
                 }
-                Some(from) => say(s, "206 Partial Content", "", &file[from..]),
+                Some(from) => say(
+                    s,
+                    "206 Partial Content",
+                    &format!(
+                        "Content-Range: bytes {from}-{}/{}\r\n",
+                        file.len() - 1,
+                        file.len()
+                    ),
+                    &file[from..],
+                ),
             }
         });
         with_http(async |http, dir| {

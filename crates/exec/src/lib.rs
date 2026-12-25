@@ -12,7 +12,7 @@ pub use pool::{Pool, PoolStats};
 
 use std::{
     future::Future,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
     time::{Duration, Instant},
 };
 use sumiya_core::{CancellationToken, Ctl, Event, Result};
@@ -49,11 +49,45 @@ struct Inner {
     alive: Mutex<Vec<&'static str>>,
     /// Work that must reach its end before the process does, such as a write.
     vital: TaskTracker,
+    shutdown: OnceLock<bool>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        // An early return can leave the last handle inside a task. Tokio's default
+        // destructor would block on that very runtime and panic. Normal shutdown
+        // already took the runtime after draining vital work.
+        if tokio::runtime::Handle::try_current().is_ok()
+            && let Some(runtime) = self
+                .runtime
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+        {
+            runtime.shutdown_background();
+        }
+    }
 }
 
 /// Cheap to clone; every service holds one.
 #[derive(Clone)]
 pub struct Exec(Arc<Inner>);
+
+struct Service {
+    owner: Exec,
+    name: &'static str,
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        let mut alive = self.owner.alive();
+        if let Some(at) = alive.iter().position(|name| *name == self.name) {
+            alive.swap_remove(at);
+        }
+        drop(alive);
+        tracing::debug!(service = self.name, "service ended");
+    }
+}
 
 #[derive(Clone, Copy, Debug, serde::Serialize)]
 pub struct ExecStats {
@@ -82,6 +116,7 @@ impl Exec {
             services: TaskTracker::new(),
             alive: Mutex::default(),
             vital: TaskTracker::new(),
+            shutdown: OnceLock::new(),
         })))
     }
 
@@ -134,21 +169,23 @@ impl Exec {
         F: FnOnce(CancellationToken) -> Fut,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        let work = start(self.0.stop.clone());
-        let me = self.clone();
+        // Register before calling user code. A concurrent shutdown must wait for
+        // a service still starting up, including any final writes it schedules.
+        let ticket = self.0.services.token();
+        if self.0.stop.is_cancelled() {
+            return;
+        }
         self.alive().push(name);
-        self.0.services.spawn_on(
-            async move {
-                work.await;
-                let mut alive = me.alive();
-                if let Some(at) = alive.iter().position(|n| *n == name) {
-                    alive.swap_remove(at);
-                }
-                drop(alive);
-                tracing::debug!(service = name, "service ended");
-            },
-            &self.0.handle,
-        );
+        let service = Service {
+            owner: self.clone(),
+            name,
+        };
+        let work = start(self.0.stop.clone());
+        self.0.handle.spawn(async move {
+            let _ticket = ticket;
+            let _service = service;
+            work.await;
+        });
     }
     /// Start work that shutdown must not cut short: saving progress, closing a file.
     pub fn vital<F>(&self, work: F) -> JoinHandle<F::Output>
@@ -208,30 +245,39 @@ impl Exec {
     /// Ask every service to leave, let vital work finish, then stop the threads.
     /// Returns whether everything ended within the limit.
     pub fn shutdown(&self, limit: Duration) -> bool {
-        let until = Instant::now() + limit;
+        *self.0.shutdown.get_or_init(|| self.finish(limit))
+    }
+
+    fn finish(&self, limit: Duration) -> bool {
+        let start = Instant::now();
+        let left = || limit.saturating_sub(start.elapsed());
         self.0.stop.cancel();
         self.0.services.close();
         self.0.vital.close();
+        // Keep the deadline on this thread, independent of the runtime's timer
+        // driver: even an unresponsive service must not prevent exit.
         let inner = self.0.clone();
-        let clean = self.0.handle.block_on(async move {
-            tokio::time::timeout(limit, async {
-                inner.services.wait().await;
-                inner.vital.wait().await;
-            })
-            .await
-            .is_ok()
+        let (tell, told) = std::sync::mpsc::channel();
+        self.0.handle.spawn(async move {
+            inner.services.wait().await;
+            inner.vital.wait().await;
+            let _ = tell.send(());
         });
-        // A job can be waiting for something that will not come any more, the interface for
-        // one. It may keep its thread, not the whole process.
+        let clean = told.recv_timeout(left()).is_ok();
+
+        // Stop both queues before joining either. A job can be waiting for
+        // something that will not come any more, the interface for one.
+        let cpu = self.0.cpu.stop();
+        let disk = self.0.disk.stop();
         let inner = self.0.clone();
         let (tell, told) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            inner.cpu.close();
-            inner.disk.close();
+            drop((cpu, disk));
+            inner.cpu.join();
+            inner.disk.join();
             let _ = tell.send(());
         });
-        let left = until.saturating_duration_since(Instant::now());
-        let idle = told.recv_timeout(left.max(Duration::from_millis(500)));
+        let idle = told.recv_timeout(left());
         if idle.is_err() {
             let (cpu, disk) = (self.0.cpu.stats(), self.0.disk.stats());
             tracing::warn!(?cpu, ?disk, "some jobs did not end in time");
@@ -243,12 +289,12 @@ impl Exec {
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         if let Some(runtime) = runtime {
-            runtime.shutdown_timeout(Duration::from_millis(500));
+            runtime.shutdown_timeout(left().min(Duration::from_millis(500)));
         }
         if !clean {
             tracing::warn!(services = ?self.alive(), "some services did not end in time");
         }
-        clean && idle.is_ok()
+        clean && idle.is_ok() && start.elapsed() <= limit
     }
 }
 
@@ -257,6 +303,27 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
     use sumiya_core::Priority;
+
+    #[test]
+    fn the_last_handle_can_leave_from_its_own_task() {
+        let exec = Exec::new(ExecConfig {
+            async_threads: 1,
+            cpu_threads: 1,
+            disk_threads: 1,
+        })
+        .unwrap();
+        let last = exec.clone();
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let (done, ended) = std::sync::mpsc::channel();
+        exec.spawn(async move {
+            wait.await.unwrap();
+            drop(last);
+            done.send(()).unwrap();
+        });
+        drop(exec);
+        release.send(()).unwrap();
+        ended.recv_timeout(Duration::from_secs(3)).unwrap();
+    }
 
     #[test]
     fn a_job_that_never_ends_does_not_hold_the_exit() {
@@ -281,7 +348,34 @@ mod tests {
         let start = Instant::now();
         assert!(!exec.shutdown(Duration::from_millis(300)));
         assert!(start.elapsed() < Duration::from_secs(4));
+        let late = exec.disk_pool().post(&Ctl::new(Priority::Visible), || ());
+        assert!(late.unwrap_err().is_cancelled());
         drop(hold);
+    }
+
+    #[test]
+    fn shutdown_waits_for_a_service_still_starting() {
+        let exec = Exec::new(ExecConfig {
+            async_threads: 1,
+            cpu_threads: 1,
+            disk_threads: 1,
+        })
+        .unwrap();
+        let (hold, gate) = std::sync::mpsc::channel::<()>();
+        let (tell, begun) = std::sync::mpsc::channel();
+        let other = exec.clone();
+        let starter = std::thread::spawn(move || {
+            other.service("starting", |stop| {
+                tell.send(()).unwrap();
+                let _ = gate.recv();
+                async move { stop.cancelled().await }
+            });
+        });
+        begun.recv().unwrap();
+        let clean = exec.shutdown(Duration::from_millis(100));
+        drop(hold);
+        starter.join().unwrap();
+        assert!(!clean);
     }
 
     #[test]
@@ -308,5 +402,6 @@ mod tests {
         assert_eq!(sum.unwrap(), 4);
         assert!(exec.shutdown(Duration::from_secs(5)));
         assert!(saved.load(Ordering::SeqCst) && left.load(Ordering::SeqCst));
+        assert!(exec.shutdown(Duration::from_secs(5)));
     }
 }

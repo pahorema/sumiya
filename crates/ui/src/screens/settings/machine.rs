@@ -6,10 +6,7 @@ use crate::{
     kit::{chart, *},
     screens::Ctx,
 };
-use std::{
-    collections::VecDeque,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 use sumiya_core::NoticeLevel;
 use sumiya_diagnostics::metrics::{self, Snapshot, Summary};
 use sumiya_exec::{ExecStats, PoolStats};
@@ -33,19 +30,32 @@ struct Reading {
 pub struct Machine {
     facts: Option<sumiya_platform::Machine>,
     health: Option<Health>,
-    /// Whether every page of the database was read, and not only its size.
-    checked: bool,
+    database_busy: bool,
     logs: Option<Vec<LogLine>>,
     /// Only lines at least this serious: 0 errors, 1 warnings, 4 everything.
     least: Option<u8>,
     drawn: usize,
-    past: VecDeque<Reading>,
+    now: Option<Reading>,
+    /// Only these four traces need a history, not every counter and queue.
+    memory: Vec<f64>,
+    textures: Vec<f64>,
+    frame_times: Vec<f64>,
+    page_turns: Vec<f64>,
     next: Option<Instant>,
+}
+
+fn sample(past: &mut Vec<f64>, value: f64) {
+    // At most 120 points, moved once a second to keep a slice ready for drawing.
+    if past.len() == KEPT {
+        past.remove(0);
+    }
+    past.push(value);
 }
 
 impl Machine {
     pub fn load(&mut self, ui: &Ui, ctx: &Ctx) {
         self.drawn = self.drawn.max(DRAWN);
+        self.database_busy = ui.app.task(TaskKind::Database).is_some();
         let (app, page) = (ui.app.clone(), ctx.page);
         ui.work(
             &ctx.scope,
@@ -67,12 +77,20 @@ impl Machine {
             async move { app.database_sizes().await },
             move |ui, result, _| {
                 ui.with_page::<SettingsScreen, _>(page, |s, ui| match result {
-                    Ok(health) if !s.machine.checked => s.machine.health = Some(health),
-                    Ok(_) => {}
+                    Ok(health) => s.machine.sizes(health),
                     Err(e) => ui.report(&e),
                 });
             },
         );
+    }
+    fn sizes(&mut self, mut health: Health) {
+        // A size refresh does not check integrity. Keep the last check's result,
+        // but never freeze table counts and free space at the time of the check.
+        if let Some(previous) = self.health.take() {
+            health.ok = previous.ok;
+            health.problems = previous.problems;
+        }
+        self.health = Some(health);
     }
     fn load_logs(&mut self, ui: &Ui, ctx: &Ctx) {
         let (app, page) = (ui.app.clone(), ctx.page);
@@ -88,9 +106,11 @@ impl Machine {
         );
     }
     pub fn event(&mut self, ui: &Ui, ctx: &Ctx) {
-        if self.health.is_some() && ui.app.task(TaskKind::Database).is_none() {
+        let busy = ui.app.task(TaskKind::Database).is_some();
+        if self.database_busy && !busy {
             self.load_health(ui, ctx);
         }
+        self.database_busy = busy;
     }
     /// Take a measure when a second went by. True when there is something new to draw.
     pub fn tick(&mut self, ui: &Ui, tx: &mut Tx) -> bool {
@@ -101,12 +121,19 @@ impl Machine {
         }
         self.next = Some(now + BEAT);
         tx.wake_after(BEAT);
-        if self.past.len() == KEPT {
-            self.past.pop_front();
-        }
-        self.past.push_back(Reading {
-            memory: sumiya_platform::process_memory(),
-            measured: metrics::snapshot(),
+        let memory = sumiya_platform::process_memory();
+        let measured = metrics::snapshot();
+        let last = |name| timing(&measured, name).map_or(0., |x| x.last_ms);
+        sample(&mut self.memory, memory.private as f64);
+        sample(
+            &mut self.textures,
+            sized(&measured, "render.texture_bytes") as f64,
+        );
+        sample(&mut self.frame_times, last("render.frame"));
+        sample(&mut self.page_turns, last("reader.page_turn"));
+        self.now = Some(Reading {
+            memory,
+            measured,
             work: ui.app.exec().stats(),
         });
         true
@@ -206,10 +233,9 @@ fn pool(stats: &PoolStats) -> String {
 pub fn live(s: &SettingsScreen, ui: &Ui, width: f32) -> El {
     let m = &s.machine;
     let block = col().w_full();
-    let Some(now) = m.past.back() else {
+    let Some(now) = &m.now else {
         return block.child(skeleton());
     };
-    let over = |f: &dyn Fn(&Reading) -> f64| -> Vec<f64> { m.past.iter().map(f).collect() };
     let budget = ui.app.budgets();
     let nothing = || t("diagnostics-not-yet").into_owned();
     // ── The four numbers that say how things are ──
@@ -229,7 +255,7 @@ pub fn live(s: &SettingsScreen, ui: &Ui, width: f32) -> El {
                 "diagnostics-pages-kept",
                 &[("size", &bytes(kept)), ("limit", &bytes(budget.ram))],
             ),
-            &over(&|r| r.memory.private as f64),
+            &m.memory,
             each,
         ))
         .child(gauge(
@@ -245,12 +271,12 @@ pub fn live(s: &SettingsScreen, ui: &Ui, width: f32) -> El {
                     ("limit", &bytes(budget.textures)),
                 ],
             ),
-            &over(&|r| sized(&r.measured, "render.texture_bytes") as f64),
+            &m.textures,
             each,
         ));
-    for (title, name) in [
-        ("diagnostics-frame-time", "render.frame"),
-        ("diagnostics-page-turn", "reader.page_turn"),
+    for (title, name, past) in [
+        ("diagnostics-frame-time", "render.frame", &m.frame_times),
+        ("diagnostics-page-turn", "reader.page_turn", &m.page_turns),
     ] {
         let found = timing(&now.measured, name);
         top = top.child(gauge(
@@ -259,7 +285,7 @@ pub fn live(s: &SettingsScreen, ui: &Ui, width: f32) -> El {
             found.map_or_else(nothing, |x| {
                 t_args("diagnostics-slowest", &[("time", &millis(x.p99_ms))])
             }),
-            &over(&|r| timing(&r.measured, name).map_or(0., |x| x.last_ms)),
+            past,
             each,
         ));
     }
@@ -297,7 +323,13 @@ pub fn live(s: &SettingsScreen, ui: &Ui, width: f32) -> El {
                     .on(|ui, _| {
                         metrics::reset();
                         screen(ui, |s, _| {
-                            (s.machine.past, s.machine.next) = (VecDeque::new(), None)
+                            let m = &mut s.machine;
+                            m.memory.clear();
+                            m.textures.clear();
+                            m.frame_times.clear();
+                            m.page_turns.clear();
+                            m.now = None;
+                            m.next = None;
                         });
                     }),
             ),
@@ -328,11 +360,23 @@ pub fn live(s: &SettingsScreen, ui: &Ui, width: f32) -> El {
                 ),
             ));
         for a in x.adapters.iter().filter(|a| !a.software) {
+            let shared = a.dedicated == 0 && a.shared > 0;
             let free = t_args(
-                "diagnostics-free",
+                if shared {
+                    "diagnostics-shared"
+                } else {
+                    "diagnostics-free"
+                },
                 &[
                     ("free", &bytes(a.budget.saturating_sub(a.used))),
-                    ("total", &bytes(a.dedicated)),
+                    (
+                        "total",
+                        &bytes(if shared {
+                            a.shared.max(a.budget)
+                        } else {
+                            a.memory()
+                        }),
+                    ),
                 ],
             );
             block = block.child(fact(
@@ -521,34 +565,28 @@ fn save_report(tx: &mut Tx) {
 
 // ── The database ─────────────────────────────────────────────────────────────────────
 fn check(ui: &mut Ui) {
-    let app = ui.app.clone();
+    let (app, page) = (ui.app.clone(), ui.page().key);
     ui.act(
         async move { app.check_database().await },
-        |ui, health, _| {
+        move |ui, health, _| {
             if health.ok {
                 ui.overlays()
                     .toast(NoticeLevel::Success, t("diagnostics-database-ok"));
             }
-            screen(ui, |s, _| {
-                (s.machine.health, s.machine.checked) = (Some(health), true)
-            });
+            ui.with_page::<SettingsScreen, _>(page, |s, _| s.machine.health = Some(health));
         },
     );
 }
 fn compact(ui: &mut Ui) {
-    let app = ui.app.clone();
+    let (app, page) = (ui.app.clone(), ui.page().key);
     ui.act(
         async move { app.compact_database().await },
-        |ui, freed, _| {
+        move |ui, freed, _| {
             ui.overlays().toast(
                 NoticeLevel::Success,
                 t_args("cache-cleared", &[("size", &bytes(freed))]),
             );
-            screen(ui, |s, ui| {
-                let ctx = s.ctx.clone();
-                s.machine.checked = false;
-                s.machine.load_health(ui, &ctx);
-            });
+            ui.with_page::<SettingsScreen, _>(page, |s, ui| s.machine.load_health(ui, &s.ctx));
         },
     );
 }
@@ -560,7 +598,7 @@ pub fn database(s: &SettingsScreen, ui: &Ui) -> El {
     let Some(x) = &s.machine.health else {
         return block.child(skeleton());
     };
-    if s.machine.checked && !x.ok {
+    if !x.ok {
         block = block.child(el().w_full().pt(12.).child(note(
             "database-bad",
             &icons::WARNING,
@@ -608,6 +646,7 @@ pub fn database(s: &SettingsScreen, ui: &Ui) -> El {
                 button("database-check", t("diagnostics-database-check"))
                     .glyph(&icons::PULSE)
                     .busy(busy)
+                    .disabled(busy)
                     .on(|ui, _| check(ui)),
             )
             .child(
@@ -632,10 +671,23 @@ const CUTS: [u8; 3] = [0, 1, 4];
 fn wanted(lines: &[LogLine], least: u8) -> impl Iterator<Item = &LogLine> {
     lines.iter().filter(move |l| l.level <= least)
 }
+/// The same filtered page as on screen, oldest first as in the log file.
+fn log_copy(lines: &[LogLine], least: u8, drawn: usize) -> String {
+    let mut shown: Vec<_> = wanted(lines, least)
+        .take(drawn)
+        .map(|l| l.raw.as_str())
+        .collect();
+    shown.reverse();
+    shown.join("\n")
+}
 pub fn logs(s: &SettingsScreen, width: f32) -> El {
     let c = p();
     let m = &s.machine;
     let least = m.least.unwrap_or(4);
+    let total = m
+        .logs
+        .as_deref()
+        .map_or(0, |lines| wanted(lines, least).count());
     let names = [t("log-only-errors"), t("log-only-warnings"), t("all")];
     let current = CUTS.iter().position(|l| *l == least);
     let tools = row()
@@ -661,24 +713,22 @@ pub fn logs(s: &SettingsScreen, width: f32) -> El {
                 });
             },
         ))
-        .child(tool(
-            "logs-copy",
-            &icons::COPY,
-            t("log-copy"),
-            move |ui, tx| {
-                let mut text = String::new();
-                if let Some(lines) = ui
-                    .screen::<SettingsScreen>()
-                    .and_then(|s| s.machine.logs.as_ref())
-                {
-                    // Oldest first, as in the file.
-                    let picked: Vec<&str> = wanted(lines, least).map(|l| l.raw.as_str()).collect();
-                    text = picked.into_iter().rev().collect::<Vec<_>>().join("\n");
+        .child(
+            tool("logs-copy", &icons::COPY, t("log-copy"), move |ui, tx| {
+                let Some(m) = ui.screen::<SettingsScreen>().map(|s| &s.machine) else {
+                    return;
+                };
+                let Some(lines) = &m.logs else { return };
+                let text = log_copy(lines, least, m.drawn);
+                if !text.is_empty() {
+                    tx.copy(text);
+                    ui.overlays().toast(NoticeLevel::Success, t("copied"));
                 }
-                tx.copy(text);
-                ui.overlays().toast(NoticeLevel::Success, t("copied"));
-            },
-        ))
+            })
+            .disabled(total == 0)
+            .focusable(total > 0)
+            .opacity(if total == 0 { 0.45 } else { 1. }),
+        )
         .child(tool(
             "logs-folder",
             &icons::OPEN,
@@ -692,7 +742,6 @@ pub fn logs(s: &SettingsScreen, width: f32) -> El {
     let Some(lines) = &m.logs else {
         return block.child(skeleton());
     };
-    let total = wanted(lines, least).count();
     if total == 0 {
         return block.child(label(t("log-nothing"), body(13., 480.), c.ink3).py(12.));
     }
@@ -799,5 +848,51 @@ mod tests {
         };
         let lines: Vec<LogLine> = [0, 1, 2, 4, 1].map(line).into();
         assert_eq!(CUTS.map(|l| wanted(&lines, l).count()), [1, 3, 5]);
+    }
+
+    #[test]
+    fn copying_logs_does_not_disclose_filtered_or_unexpanded_lines() {
+        let line = |level, raw: &str| LogLine {
+            at: None,
+            level,
+            text: raw.into(),
+            part: String::new(),
+            raw: raw.into(),
+        };
+        let lines = [
+            line(1, "new"),
+            line(4, "filtered"),
+            line(0, "earlier"),
+            line(0, "hidden"),
+        ];
+        assert_eq!(log_copy(&lines, 1, 2), "earlier\nnew");
+        assert_eq!(log_copy(&lines, 1, 3), "hidden\nearlier\nnew");
+        assert_eq!(log_copy(&lines[..1], 0, 2), "");
+    }
+
+    #[test]
+    fn a_size_refresh_keeps_integrity_problems_but_not_stale_counts() {
+        let mut health = Health {
+            ok: false,
+            problems: vec!["foreign key".into()],
+            schema: 1,
+            sqlite: "",
+            bytes: 800,
+            wal_bytes: 0,
+            free_bytes: 200,
+            tables: vec![],
+        };
+        let mut m = Machine {
+            health: Some(health.clone()),
+            ..Machine::default()
+        };
+        health.problems.clear();
+        health.ok = true;
+        health.free_bytes = 40;
+        m.sizes(health);
+        let fresh = m.health.unwrap();
+        assert_eq!(fresh.free_bytes, 40);
+        assert!(!fresh.ok);
+        assert_eq!(fresh.problems, ["foreign key"]);
     }
 }

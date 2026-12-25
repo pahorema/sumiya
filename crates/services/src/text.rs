@@ -379,12 +379,12 @@ impl ReadText for TextService {
             }),
             regions: text
                 .regions
-                .iter()
+                .into_iter()
                 .map(|r| TextRegion {
                     id: r.id,
                     area: part(&r.area, w, h),
-                    text: r.text.clone(),
-                    translation: r.translation.clone().filter(|_| translate),
+                    text: r.text,
+                    translation: r.translation.filter(|_| translate),
                     vertical: r.vertical,
                 })
                 .collect(),

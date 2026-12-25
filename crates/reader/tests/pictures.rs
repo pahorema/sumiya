@@ -57,6 +57,17 @@ fn lossless_formats_keep_every_pixel() {
 }
 
 #[test]
+fn lossless_webp_alpha_is_a_hint_not_a_reason_to_discard_pixels() {
+    let source = RgbaImage::from_fn(29, 18, |x, y| Rgba([35, 83, 211, (x * 7 + y) as u8]));
+    let mut raw = encode(&DynamicImage::ImageRgba8(source.clone()), F::WebP);
+    assert_eq!(&raw[12..16], b"VP8L");
+    raw[24] &= !0x10;
+    let decoded = full(&raw);
+    assert_eq!(decoded.pixels().as_ref(), source.as_raw());
+    assert!(!decoded.is_opaque());
+}
+
+#[test]
 fn deep_gray_and_palette_png() {
     let deep = image::ImageBuffer::<image::Luma<u16>, _>::from_fn(10, 4, |x, _| {
         image::Luma([x as u16 * 6000])
@@ -82,6 +93,48 @@ fn deep_gray_and_palette_png() {
     assert_eq!(p.pixel(4, 0), [255, 0, 0, 255]);
     assert!(!p.is_opaque() && !p.is_gray());
     assert!(probe(&raw).unwrap().alpha);
+}
+
+#[test]
+fn interlaced_gray_alpha_png_keeps_every_sample() {
+    use std::io::Write;
+    // Adam7 order on a 3 × 3 canvas. Each pixel carries its index and an alpha.
+    let mut data = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    for row in [&[0][..], &[2], &[6, 8], &[1], &[7], &[3, 4, 5]] {
+        data.write_all(&[0]).unwrap();
+        for &v in row {
+            data.write_all(&[v, 255 - v]).unwrap();
+        }
+    }
+    let mut raw = Vec::new();
+    let mut info = png::Info::with_size(3, 3);
+    info.color_type = png::ColorType::GrayscaleAlpha;
+    info.interlaced = true;
+    let mut writer = png::Encoder::with_info(&mut raw, info)
+        .unwrap()
+        .write_header()
+        .unwrap();
+    writer
+        .write_chunk(png::chunk::IDAT, &data.finish().unwrap())
+        .unwrap();
+    writer.finish().unwrap();
+    let picture = full(&raw);
+    for (v, pixel) in (0u8..9).zip(picture.quads()) {
+        assert_eq!(*pixel, [v, v, v, 255 - v]);
+    }
+    assert!(picture.is_gray() && !picture.is_opaque());
+    assert_eq!(
+        decode_scaled(&raw, 2).unwrap(),
+        shrink(&picture, 2).unwrap()
+    );
+}
+
+#[test]
+fn opaque_rgba_png_cover_keeps_its_opacity() {
+    let raw = encode(&corners(17, 23).into(), F::Png);
+    let small = decode_scaled(&raw, 9).unwrap();
+    assert!(small.is_opaque());
+    assert!(small.quads().iter().all(|p| p[3] == 255));
 }
 
 #[test]
@@ -156,6 +209,18 @@ fn jpeg_full_and_small() {
 }
 
 #[test]
+fn jpeg_thumbnails_keep_the_original_ratio_after_decoder_rounding() {
+    for size in [(81, 160), (160, 81)] {
+        let raw = jpeg(size.0, size.1, 1);
+        // An eighth of 81 rounds up to 11 in the codec, but to 10 on screen.
+        assert_eq!(
+            decode_scaled(&raw, 20).unwrap().size(),
+            thumbnail_size(size, 20)
+        );
+    }
+}
+
+#[test]
 fn small_versions_of_other_formats() {
     let source = drawing(900, 1300, 5);
     let whole = Picture::inspect(
@@ -180,6 +245,15 @@ fn exif(orientation: u8) -> Vec<u8> {
     out
 }
 
+fn orient(raw: &mut Vec<u8>, orientation: u8) {
+    let exif = exif(orientation);
+    let mut segment = vec![0xff, 0xe1];
+    segment.extend((exif.len() as u16 + 8).to_be_bytes());
+    segment.extend(b"Exif\0\0");
+    segment.extend(&exif);
+    raw.splice(2..2, segment);
+}
+
 #[test]
 fn turned_pictures() {
     let red = [230, 20, 20, 255];
@@ -198,12 +272,7 @@ fn turned_pictures() {
             &DynamicImage::ImageRgba8(corners(40, 64)).into_rgb8().into(),
             F::Jpeg,
         );
-        let exif = exif(orientation);
-        let mut segment = vec![0xff, 0xe1];
-        segment.extend((exif.len() as u16 + 8).to_be_bytes());
-        segment.extend(b"Exif\0\0");
-        segment.extend(&exif);
-        raw.splice(2..2, segment);
+        orient(&mut raw, orientation);
         let size = if orientation < 5 { (40, 64) } else { (64, 40) };
         assert_eq!(probe(&raw).unwrap().size(), size, "{orientation}");
         for (picture, scale) in [(full(&raw), 1), (decode_scaled(&raw, 32).unwrap(), 2)] {
@@ -273,6 +342,12 @@ fn colour_profiles() {
     writer.write_image_data(&[128; 4]).unwrap();
     writer.finish().unwrap();
     let p = full(&raw);
+    // The limit counts pixels, not bytes of the embedded profile.
+    let options = DecodeOptions {
+        max_pixels: 4,
+        ..DecodeOptions::default()
+    };
+    assert_eq!(decode(&raw, &options).unwrap(), p);
     assert!(
         p.is_gray() && (140..150).contains(&p.pixel(0, 0)[0]),
         "{:?}",
@@ -369,6 +444,23 @@ fn flat_jpeg(
     }
     out.extend([0xff, 0xd9]);
     out
+}
+
+#[test]
+fn turned_jpeg_with_height_after_the_scan() {
+    let mut raw = flat_jpeg((3, 2), &[90], None, false, None);
+    let frame = raw.windows(2).position(|m| m == [0xff, 0xc0]).unwrap();
+    raw[frame + 5..frame + 7].fill(0);
+    let end = raw.len() - 2;
+    raw.splice(end..end, [0xff, 0xdc, 0, 4, 0, 16]);
+    orient(&mut raw, 6);
+    let options = DecodeOptions {
+        max_pixels: 1024,
+        ..DecodeOptions::default()
+    };
+    let p = decode(&raw, &options).unwrap();
+    assert_eq!(p.size(), (16, 24));
+    assert!(near(p.pixel(15, 23), [90, 90, 90, 255], 1));
 }
 
 #[test]
@@ -495,6 +587,26 @@ fn jpeg_xl() {
         }
         assert_eq!(decode_scaled(&raw, 35).unwrap().size(), (35, 25));
     }
+}
+
+#[test]
+fn jpeg_xl_box_header_across_a_read_boundary() {
+    use zune_core::{bit_depth::BitDepth, colorspace::ColorSpace, options::EncoderOptions};
+    let mut stream = Vec::new();
+    let settings = EncoderOptions::new(17, 13, ColorSpace::RGB, BitDepth::Eight);
+    zune_jpegxl::JxlSimpleEncoder::new(&[25, 50, 75].repeat(17 * 13), settings)
+        .encode(&mut stream)
+        .unwrap();
+    let mut raw = b"\0\0\0\x0cJXL \r\n\x87\n\0\0\0\x14ftypjxl \0\0\0\0jxl ".to_vec();
+    // Only the size field of jxlc fits in the first 4096 bytes.
+    raw.extend((4092 - raw.len() as u32).to_be_bytes());
+    raw.extend(b"free");
+    raw.resize(4092, 0);
+    raw.extend((8 + stream.len() as u32).to_be_bytes());
+    raw.extend(b"jxlc");
+    raw.extend(&stream);
+    assert_eq!(probe(&raw).unwrap().size(), (17, 13));
+    assert_eq!(full(&raw), full(&stream));
 }
 
 #[test]

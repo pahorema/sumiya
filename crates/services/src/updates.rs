@@ -1,6 +1,9 @@
 //! Looking for new chapters, and telling about them.
 use crate::App;
-use std::{sync::PoisonError, time::Duration};
+use std::{
+    sync::{Mutex, PoisonError},
+    time::Duration,
+};
 use sumiya_core::{
     CancellationToken, Ctl, Error, ErrorKind, MangaId, Priority, Result, SourceManga,
 };
@@ -11,44 +14,58 @@ use sumiya_platform::{Launch, Toast};
 /// Titles that get a notification of their own; the others are counted together.
 const ALONE: usize = 4;
 
+/// Keep ownership of the stop button until the report has been recorded, even
+/// when two updates are requested at once. Dropping the future also releases it.
+struct Updating<'a>(&'a Mutex<Option<CancellationToken>>);
+
+impl<'a> Updating<'a> {
+    fn claim(
+        slot: &'a Mutex<Option<CancellationToken>>,
+        token: &CancellationToken,
+    ) -> Result<Self> {
+        let mut running = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        if running.is_some() {
+            return Err(Error::new(ErrorKind::Busy, "an update is already running"));
+        }
+        *running = Some(token.clone());
+        Ok(Self(slot))
+    }
+}
+impl Drop for Updating<'_> {
+    fn drop(&mut self) {
+        let token = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(token) = token {
+            token.cancel();
+        }
+    }
+}
+
 impl App {
     /// Ask the sources for new chapters, queue those the reader wants saved, and say
     /// what was found.
     pub async fn update_library(&self, scope: UpdateScope, ctl: &Ctl) -> Result<UpdateReport> {
+        ctl.check()?;
         if self.is_offline() {
             return Err(Error::new(ErrorKind::Offline, "no network"));
         }
         let by_itself = scope == UpdateScope::Due;
-        let looked = self.update_targets(scope.clone()).await;
-        let token = CancellationToken::new();
-        *self
-            .0
-            .updating
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(token.clone());
-        let inner = ctl.clone().cancel_with(token.clone());
-        let work =
-            self.library()
-                .run_update(self.gateway().clone(), scope, UpdatePace::default(), &inner);
-        let result = tokio::select! {
-            result = work => result,
-            // The caller left: what was found so far is already kept.
-            () = ctl.cancel.cancelled() => Err(Error::cancelled()),
-        };
-        *self
-            .0
-            .updating
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = None;
-        let report = result?;
-        let total = looked.len() as u32;
-        self.keep_report(looked, &report).await?;
+        let inner = ctl.clone().cancel_with(ctl.cancel.child_token());
+        let updating = Updating::claim(&self.0.updating, &inner.cancel)?;
+        // Let the library finish a partial report on cancellation rather than
+        // dropping it mid-request with its progress bar still visible.
+        let report = self
+            .library()
+            .run_update(self.gateway().clone(), scope, UpdatePace::default(), &inner)
+            .await?;
+        let report = self.keep_report(report).await?;
+        let total = report.checked + report.failed.len() as u32 + report.skipped.len() as u32;
         // Whoever shows the progress learns that it is over, stopped half way or not.
         self.exec().emit(sumiya_core::Event::LibraryUpdate {
             done: total,
             total,
             found: report.found(),
         });
+        drop(updating);
         for new in &report.new {
             self.downloads()
                 .after_update(new.manga, new.chapters.clone())
@@ -60,6 +77,7 @@ impl App {
         if by_itself {
             self.tell_releases(&report);
         }
+        ctl.check()?;
         Ok(report)
     }
     /// Stop the update that is running, if there is one. What it found stays.
@@ -158,7 +176,9 @@ impl App {
         let app = self.clone();
         self.exec().spawn(async move {
             let ctl = Ctl::new(Priority::Background).timeout(Duration::from_secs(5));
-            if let Some(id) = cover {
+            if let Some(id) = cover
+                && app.background_network()
+            {
                 toast.picture = app.cover_file(id, &ctl).await.ok();
             }
             let result = app
@@ -172,5 +192,35 @@ impl App {
                 tracing::warn!("notification: {e:#}");
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sumiya_core::Paths;
+
+    #[test]
+    fn a_second_update_cannot_steal_the_first_ones_stop_button() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::open_quietly(Paths::single(dir.path())).unwrap();
+        let ctl = Ctl::new(Priority::Visible);
+        let first = ctl.cancel.child_token();
+        let running = Updating::claim(&app.0.updating, &first).unwrap();
+        let update = || {
+            app.exec()
+                .block_on(app.update_library(UpdateScope::Library, &ctl))
+        };
+        assert_eq!(update().unwrap_err().kind(), ErrorKind::Busy);
+        app.stop_update();
+        assert!(first.is_cancelled() && !ctl.cancel.is_cancelled());
+        drop(running);
+
+        // A quiet command-line profile has no connection watch. Unknown must
+        // allow a manual request, but the explicit offline preference still wins.
+        assert_eq!(update().unwrap().checked, 0);
+        app.change_settings_here(|settings| settings.network.offline = true);
+        assert_eq!(update().unwrap_err().kind(), ErrorKind::Offline);
+        app.shutdown();
     }
 }

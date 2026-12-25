@@ -1,7 +1,7 @@
 //! A result looked at without leaving the search: what it is about, its chapters, and the
 //! choice of the source to read it from.
 use super::{
-    Address, SearchScreen, Side,
+    Address, SearchScreen, Side, on_work,
     results::{edition_name, found_words},
     screen,
 };
@@ -61,10 +61,10 @@ impl SearchScreen {
     }
     /// Ask for the description and the chapters of what the preview shows.
     pub(super) fn look_closer(&mut self, ui: &mut Ui) {
-        let Some(w) = self.open.and_then(|key| self.work(key)).cloned() else {
+        let Some(w) = self.open.and_then(|key| self.work(key)) else {
             return;
         };
-        let id = match self.chosen_offer(&w) {
+        let id = match self.chosen_offer(w) {
             Some(offer) => match self.identity(offer) {
                 Some(id) => id,
                 None => {
@@ -82,16 +82,20 @@ impl SearchScreen {
         self.peek(ui, id, false);
     }
     fn peek(&mut self, ui: &mut Ui, id: MangaId, again: bool) {
-        if self.peeks.contains_key(&id) && !again {
+        if self.peeks.get(&id).is_some_and(|p| p.is_none() || !again) {
             return;
         }
         self.peeks.insert(id, None);
         let (app, page) = (ui.app.clone(), self.ctx.page);
-        let ctl = Ctl::new(Priority::Visible).cancel_with(self.ctx.scope.clone());
+        let request = self.details.clone();
+        let ctl = Ctl::new(Priority::Visible).cancel_with(request.clone());
         ui.work(
-            &self.ctx.scope,
+            &self.details,
             async move { app.peek(id, &ctl).await },
             move |ui, result, _| {
+                if request.is_cancelled() {
+                    return;
+                }
                 ui.with_page::<Self, _>(page, |s, _| {
                     if let Ok(found) = &result {
                         // The list learns how many chapters there are.
@@ -119,8 +123,9 @@ impl SearchScreen {
         let peek = id.and_then(|id| self.peeks.get(&id));
         let found = peek.and_then(|p| p.as_ref()).and_then(|r| r.as_ref().ok());
         let art_w = if width < 380. { 104. } else { 132. };
-        let art = self
-            .face_of(w)
+        let art = found
+            .map(|p| (p.details.manga.id, p.details.manga.cover_revision))
+            .or_else(|| self.face_of(w))
             .and_then(|(id, revision)| ui.covers.get(id, revision, art_w));
         let mut facts: Vec<String> = Vec::new();
         if let Some(Peek { details, .. }) = found {
@@ -195,13 +200,37 @@ impl SearchScreen {
         if !w.offers.is_empty() {
             page = page.child(self.choice(w, offer));
         }
+        if id.is_none()
+            && let Some(o) = offer
+        {
+            let at = (o.source, o.manga.url.clone());
+            if let Some(Some(e)) = self.meeting.get(&at) {
+                let retry = button("preview-retry", t("retry")).on(move |ui, _| {
+                    screen(ui, |s, ui| {
+                        s.meeting.remove(&at);
+                        s.look_closer(ui);
+                    });
+                });
+                return page.child(note(
+                    "preview-failed",
+                    &icons::WARNING,
+                    sumiya_i18n::error(e),
+                    Some(retry),
+                ));
+            }
+        }
         match peek {
             Some(Some(Err(e))) => {
+                let retry = id.map(|id| {
+                    button("preview-retry", t("retry")).on(move |ui, _| {
+                        screen(ui, |s, ui| s.peek(ui, id, true));
+                    })
+                });
                 page = page.child(note(
                     "preview-failed",
                     &icons::WARNING,
                     sumiya_i18n::error(e),
-                    None,
+                    retry,
                 ))
             }
             Some(Some(Ok(found))) => {
@@ -255,13 +284,11 @@ impl SearchScreen {
     }
     fn actions(&self, w: &Work, offer: Option<&Offer>) -> El {
         let own = offer.is_none_or(|o| o.known.as_ref().is_some_and(|k| k.favorite));
-        let (first, second) = (w.clone(), w.clone());
+        let work_key = w.key;
         let open = |primary: bool| {
-            let first = first.clone();
             let face = button("preview-open", t("search-open-page")).glyph(&icons::OPEN);
             if primary { face.primary() } else { face }.on(move |ui, _| {
-                let w = first.clone();
-                screen(ui, |s, ui| s.open_page(ui, &w, false));
+                on_work(ui, work_key, |s, ui, w| s.open_page(ui, w, false));
             })
         };
         let mut line = row().w_full().gaps(8., 8.).flex_wrap();
@@ -279,10 +306,7 @@ impl SearchScreen {
                     button("preview-add", t(key))
                         .primary()
                         .glyph(&icons::PLUS)
-                        .on(move |ui, _| {
-                            let w = second.clone();
-                            screen(ui, |s, ui| s.keep(ui, &w));
-                        }),
+                        .on(move |ui, _| on_work(ui, work_key, Self::keep)),
                 )
                 .child(open(false));
         }

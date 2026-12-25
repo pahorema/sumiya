@@ -155,12 +155,24 @@ fn the_way_to_a_first_source_is_shown_step_by_step() {
     }
     // Then a repository, seen before it is trusted.
     let stage = Stage::empty();
+    let address = "https://example.org/index.pb";
+    // Editing the address while the first preview is in flight invalidates it.
     let scene = stage.play(
         "extensions",
         json!([
             tap(1.2, "start-repository"),
-            typed(1.8, "https://example.org/index.pb"),
+            typed(1.8, address),
             key(2.6, "Enter")
+        ]),
+    );
+    assert!(scene.has("repository-address") && !scene.has("fingerprint"));
+    // Rune sends the last character 945 ms after the first.
+    let scene = stage.play(
+        "extensions",
+        json!([
+            tap(1.2, "start-repository"),
+            typed(1.8, address),
+            key(3.0, "Enter")
         ]),
     );
     assert!(scene.has("fingerprint"));
@@ -174,13 +186,14 @@ fn the_way_to_a_first_source_is_shown_step_by_step() {
         "extensions",
         json!([
             tap(1.2, "start-repository"),
-            typed(1.8, "https://example.org/index.pb"),
-            key(2.6, "Enter"),
-            tap(3.6, "confirm")
+            typed(1.8, address),
+            key(3.0, "Enter"),
+            tap(4.0, "confirm")
         ]),
     );
     let known = stage.app(|app| app.extensions().repositories().unwrap());
     assert_eq!((known.len(), known[0].name.as_str()), (1, "Tideline"));
+    assert_eq!(known[0].url, address);
     let scene = stage.play("sources", json!([]));
     assert!(scene.has("start-extension") && !scene.has("start-repository"));
 }

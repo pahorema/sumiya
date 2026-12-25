@@ -41,12 +41,16 @@ enum Paper {
 }
 impl Paper {
     fn covers(self, p: &[u8; 4]) -> bool {
-        match self {
-            // Clear pixels show whatever is behind: they are never drawing.
-            _ if p[3] < 16 => true,
+        let paper = match self {
             Self::White => p[0].min(p[1]).min(p[2]) >= 255 - TOLERANCE,
             Self::Black => p[0].max(p[1]).max(p[2]) <= TOLERANCE,
-        }
+        };
+        // Clear pixels show whatever is behind: they are never drawing.
+        p[3] < 16 || paper
+    }
+
+    fn stains(self, line: &[[u8; 4]]) -> u32 {
+        line.iter().map(|p| u32::from(!self.covers(p))).sum()
     }
 }
 fn empty(len: u32, stains: u32) -> bool {
@@ -73,8 +77,7 @@ fn uniform(lines: impl Iterator<Item = u32>, blank: impl Fn(Paper, u32) -> bool)
 fn rows_in(picture: &Picture, columns: &Range<u32>) -> Range<u32> {
     let blank = |paper: Paper, y: u32| {
         let line = &picture.row(y).as_chunks::<4>().0[columns.start as usize..columns.end as usize];
-        let stains = line.iter().filter(|p| !paper.covers(p)).count() as u32;
-        empty(line.len() as u32, stains)
+        empty(line.len() as u32, paper.stains(line))
     };
     let h = picture.height();
     let top = uniform(0..h, blank);
@@ -82,32 +85,74 @@ fn rows_in(picture: &Picture, columns: &Range<u32>) -> Range<u32> {
     top..h - bottom
 }
 
-/// Empty columns at the left and at the right of some rows. They are counted together,
-/// row by row, because that is how memory is laid out; every other row is enough to see
-/// a drawing.
-fn columns_in(picture: &Picture, rows: &Range<u32>) -> Range<u32> {
-    let w = picture.width();
-    let mut white = vec![0u32; w as usize];
-    let mut black = vec![0u32; w as usize];
-    for y in rows.clone().step_by(2) {
-        let line = picture.row(y).as_chunks::<4>().0;
-        for ((p, white), black) in line.iter().zip(&mut white).zip(&mut black) {
-            *white += u32::from(!Paper::White.covers(p));
-            *black += u32::from(!Paper::Black.covers(p));
+/// Count neighbouring columns together for row-local reads, stopping at the
+/// first band with drawing instead of counting the whole middle of the page.
+fn column_border(picture: &Picture, rows: &Range<u32>, limit: u32, right: bool) -> (u32, Paper) {
+    const BAND: usize = 128;
+    let seen = (rows.end - rows.start).div_ceil(2);
+    let mut paper = Paper::White;
+    let mut cut = 0;
+    while cut < limit {
+        let len = BAND.min((limit - cut) as usize);
+        let start = if right {
+            (picture.width() - cut) as usize - len
+        } else {
+            cut as usize
+        };
+        let mut counts = [0u32; BAND];
+        for y in rows.clone().step_by(2) {
+            let line = &picture.row(y).as_chunks::<4>().0[start..start + len];
+            for (p, count) in line.iter().zip(&mut counts) {
+                *count += u32::from(!paper.covers(p));
+            }
+        }
+        let mut band = counts[..len].iter();
+        let ink = |&n| !empty(seen, n);
+        let first = if right {
+            band.rev().position(ink)
+        } else {
+            band.position(ink)
+        };
+        match first {
+            // Only the outermost column can choose the paper for this side.
+            Some(0) if cut == 0 && paper == Paper::White => paper = Paper::Black,
+            Some(i) => return (cut + i as u32, paper),
+            None => cut += len as u32,
         }
     }
-    let seen = (rows.end - rows.start).div_ceil(2);
-    let blank = |paper: Paper, x: u32| {
-        let counts = if paper == Paper::White {
-            &white
-        } else {
-            &black
-        };
-        empty(seen, counts[x as usize])
+    (cut, paper)
+}
+
+/// Empty columns at the left and at the right of some rows. Estimate the borders
+/// on alternate rows, then check only those borders at full resolution.
+fn columns_in(picture: &Picture, rows: &Range<u32>) -> Range<u32> {
+    let w = picture.width();
+    let (left, left_paper) = column_border(picture, rows, w, false);
+    let (right, right_paper) = column_border(picture, rows, w - left, true);
+    // On a long strip even a complete page number can look like dust when
+    // counted down a column. Don't cut anything that stands out across a row.
+    let protect = |mut cut: u32, paper: Paper, right: bool| {
+        for y in rows.clone() {
+            if cut == 0 {
+                break;
+            }
+            let line = picture.row(y).as_chunks::<4>().0;
+            let band = if right {
+                &line[(w - cut) as usize..]
+            } else {
+                &line[..cut as usize]
+            };
+            if !empty(w, paper.stains(band)) {
+                cut = if right {
+                    band.iter().rev().take_while(|p| paper.covers(p)).count()
+                } else {
+                    band.iter().take_while(|p| paper.covers(p)).count()
+                } as u32;
+            }
+        }
+        cut
     };
-    let left = uniform(0..w, blank);
-    let right = uniform((left..w).rev(), blank);
-    left..w - right
+    protect(left, left_paper, false)..w - protect(right, right_paper, true)
 }
 
 /// Find uniform white or black borders. Finds nothing when the page is blank, or when
@@ -252,6 +297,30 @@ mod tests {
             _ => ink(x, y),
         });
         assert_eq!(margins(&number).bottom, 18);
+    }
+    #[test]
+    fn small_lettering_and_single_row_strokes_survive_on_long_strips() {
+        let strip = page(160, 4000, |x, y| match (x, y) {
+            (7..17, 120..130) | (141..153, 3301) => BLACK,
+            (40..120, _) => ink(x, y),
+            _ => WHITE,
+        });
+        let kept = trimmed(&strip).unwrap();
+        assert_eq!(kept.size(), (150, 4000));
+        assert_eq!(kept.pixel(2, 120), BLACK);
+        assert_eq!(kept.pixel(147, 3301), BLACK);
+    }
+    #[test]
+    fn thin_strokes_survive_wide_mixed_borders() {
+        let p = page(700, 500, |x, y| match (x, y) {
+            (144..155, 127) => BLACK,
+            (540..549, 271) => WHITE,
+            (0..180, _) => WHITE,
+            (520.., _) => BLACK,
+            _ => ink(x, y),
+        });
+        let m = margins(&p);
+        assert_eq!((m.left, m.right), (142, 149));
     }
     #[test]
     fn blank_pages_and_small_details_stay_whole() {

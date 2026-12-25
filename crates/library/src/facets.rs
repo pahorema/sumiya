@@ -46,6 +46,29 @@ fn load(db: &Connection, sql: &str) -> Result<Vec<Facet>> {
     })
 }
 
+/// The language rule for `pt` also finds `pt-BR`. A parent sorts before every
+/// variant, so each exact count can be added to all its listed parents once.
+fn languages(db: &Connection) -> Result<Vec<Facet>> {
+    let mut list = load(
+        db,
+        "SELECT min(language),NULL,count(*) FROM manga WHERE favorite=1 AND language IS NOT NULL
+         GROUP BY language COLLATE NOCASE ORDER BY language COLLATE NOCASE",
+    )?;
+    let mut places = std::collections::HashMap::<String, usize>::new();
+    for i in 0..list.len() {
+        let key = list[i].value.to_ascii_lowercase();
+        let count = list[i].count;
+        for (end, _) in key.match_indices('-') {
+            if let Some(&parent) = places.get(&key[..end]) {
+                list[parent].count += count;
+            }
+        }
+        places.insert(key, i);
+    }
+    list.sort_unstable_by(|a, b| b.count.cmp(&a.count).then(a.value.cmp(&b.value)));
+    Ok(list)
+}
+
 impl Library {
     pub fn facets(&self) -> Result<Facets> {
         self.read(|db| {
@@ -75,15 +98,18 @@ impl Library {
                 )?,
                 authors: people(0)?,
                 artists: people(1)?,
+                // Probe favorites once per distinct pair, without building a
+                // temporary index of all pairs keyed by title for a join.
                 scanlators: load(
                     db,
                     &format!(
                         "SELECT name,NULL,count(*) AS n FROM (SELECT DISTINCT scanlator COLLATE NOCASE AS name,manga FROM chapter
-                         WHERE scanlator IS NOT NULL) JOIN manga m ON m.id=manga WHERE m.favorite=1
+                         WHERE scanlator IS NOT NULL AND NOT hidden) AS pairs
+                         WHERE EXISTS(SELECT 1 FROM manga m WHERE m.id=pairs.manga AND m.favorite=1)
                          GROUP BY name ORDER BY n DESC,name LIMIT {NAMES}"
                     ),
                 )?,
-                languages: column("language", "n DESC,language")?,
+                languages: languages(db)?,
                 sources: load(
                     db,
                     "SELECT m.source,coalesce(s.name,''),count(*) AS n FROM manga m LEFT JOIN source s ON s.id=m.source
@@ -115,6 +141,7 @@ mod tests {
             (RuleField::Author, &facets.authors),
             (RuleField::Artist, &facets.artists),
             (RuleField::Scanlator, &facets.scanlators),
+            (RuleField::Language, &facets.languages),
             (RuleField::Source, &facets.sources),
             (RuleField::Year, &facets.years),
             (RuleField::State, &facets.states),
@@ -141,6 +168,38 @@ mod tests {
                 *used.entry(format!("{field:?}")).or_insert(0) += 1;
             }
         }
-        assert_eq!(used.len(), 9);
+        assert_eq!(used.len(), 10);
+    }
+
+    #[test]
+    fn scanlator_filters_and_counts_follow_visibility_per_title() {
+        let t = Fixture::new();
+        let a = t.title_at("/a", "A", &["2", "1"]);
+        let b = t.title_at("/b", "B", &["1"]);
+        t.lib
+            .database()
+            .write(|tx| {
+                tx.execute("UPDATE chapter SET scanlator='Moon Group'", [])?;
+                Ok(())
+            })
+            .unwrap();
+        let count = |op, value: &str| {
+            t.lib
+                .count(&LibraryQuery {
+                    rule: Some(Rule::is(RuleField::Scanlator, op, value)),
+                    ..Default::default()
+                })
+                .unwrap()
+        };
+        t.lib.hide_group(a, "Moon Group", true).unwrap();
+        assert_eq!(t.lib.facets().unwrap().scanlators[0].count, 1);
+        assert_eq!(count(RuleOp::Is, "moon group"), 1);
+        assert_eq!(count(RuleOp::Contains, "Moon"), 1);
+        assert_eq!(count(RuleOp::Empty, ""), 1);
+        t.lib.hide_group(b, "Moon Group", true).unwrap();
+        assert!(t.lib.facets().unwrap().scanlators.is_empty());
+        assert_eq!(count(RuleOp::Is, "moon group"), 0);
+        t.lib.hide_group(a, "Moon Group", false).unwrap();
+        assert_eq!(t.lib.facets().unwrap().scanlators[0].count, 1);
     }
 }

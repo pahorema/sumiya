@@ -305,7 +305,7 @@ impl Panel {
         );
     }
 
-    pub fn view(&self, filters: &Filters, width: f32) -> El {
+    pub fn view(&self, filters: &Filters, width: f32, kept: u32) -> El {
         let c = p();
         let needle = fold(self.search.text.trim());
         let mut list = col().w_full().px(16.).pb(24.);
@@ -314,7 +314,8 @@ impl Panel {
             .filter(|pick| needle.is_empty() || fold(&pick.label).contains(&needle))
             .map(|pick| toggle(filters.state(&pick), pick))
             .collect();
-        if !quick.is_empty() {
+        let mut found = !quick.is_empty();
+        if found {
             list = list.child(
                 row()
                     .w_full()
@@ -325,19 +326,18 @@ impl Panel {
                     .children(quick),
             );
         }
-        let mut found = false;
         for (part, field) in PARTS {
             let section = match part {
                 Part::Rating if needle.is_empty() => Some(self.rating(filters)),
                 Part::Year if needle.is_empty() && self.years.len() > 1 => Some(self.year(filters)),
                 Part::Rating | Part::Year => None,
-                _ => self.choices(part, filters, &needle),
+                _ => self.choices(part, filters, &needle, kept),
             };
             let Some(section) = section else { continue };
             found = true;
             let shut = needle.is_empty() && self.shut.contains(&part);
             let on = filters.picks.iter().filter(|p| p.field == field).count();
-            list = list.child(heading(part, field, shut, on));
+            list = list.child(heading(part, field, shut, on, !needle.is_empty()));
             if !shut {
                 list = list.child(section);
             }
@@ -361,40 +361,65 @@ impl Panel {
                     .py(10.)
                     .gap(6.)
                     .center_y()
-                    .child(field(
+                    .child(field_with_keys(
                         Field {
                             key: "filter-search",
                             glyph: Some(&icons::SEARCH),
                             hint: t("filter-search"),
                             edit: &self.search,
                         },
+                        |ui, e, tx| {
+                            if e.key != rune::Key::Escape {
+                                return false;
+                            }
+                            ui.with::<LibraryScreen, _>(|s, _| {
+                                if s.panel.search.text.is_empty() {
+                                    s.panel.open = false;
+                                    tx.focus("filters-toggle", true);
+                                } else {
+                                    s.panel.search = TextEdit::new("");
+                                    tx.scroll_to_instant("filter-list", 0., 0.);
+                                }
+                            });
+                            true
+                        },
                         |ui: &mut Ui| ui.edit::<LibraryScreen>(|s| &mut s.panel.search),
-                        |_, _| {},
+                        |_, tx| tx.scroll_to_instant("filter-list", 0., 0.),
                         |_, _| {},
                     ))
-                    .child(tool("filters-close", &icons::CLOSE, t("close"), |ui, _| {
-                        ui.with::<LibraryScreen, _>(|s, _| s.panel.open = false);
-                    })),
+                    .child(tool(
+                        "filters-close",
+                        &icons::CLOSE,
+                        t("close"),
+                        |ui, tx| {
+                            ui.with::<LibraryScreen, _>(|s, _| s.panel.open = false);
+                            tx.focus("filters-toggle", true);
+                        },
+                    )),
             )
             .child(scroller("filter-list", list))
     }
 
-    fn choices(&self, part: Part, filters: &Filters, needle: &str) -> Option<El> {
+    fn choices(&self, part: Part, filters: &Filters, needle: &str, kept: u32) -> Option<El> {
         let c = p();
         let all = self.choices.get(&part)?;
         let fits =
             |choice: &&Choice| needle.is_empty() || fold(&choice.pick.label).contains(needle);
-        let total = all.iter().filter(fits).count();
-        // One value for the whole library narrows nothing.
-        if total == 0
-            || (needle.is_empty() && all.len() < 2 && !matches!(part, Part::Category | Part::Tag))
+        // One known genre or author still narrows a shelf when other titles lack it.
+        if let [only] = all.as_slice()
+            && needle.is_empty()
+            && only.count == kept
+            && !matches!(part, Part::Category | Part::Tag)
+            && filters.state(&only.pick).is_none()
         {
             return None;
         }
         let limit = self.shown.get(&part).copied().unwrap_or(FEW);
         let mut list = col().w_full();
         let mut shown = 0;
+        let mut total = 0;
         for choice in all.iter().filter(fits) {
+            total += 1;
             let state = filters.state(&choice.pick);
             // What is in use is never hidden behind "more".
             if shown >= limit && state.is_none() {
@@ -402,6 +427,9 @@ impl Panel {
             }
             shown += 1;
             list = list.child(line_of(part, choice, state));
+        }
+        if total == 0 {
+            return None;
         }
         if matches!(part, Part::Genre | Part::Tag | Part::Category)
             && filters
@@ -520,33 +548,61 @@ impl Panel {
                 (value < high).then_some(move |ui: &mut Ui| set(ui, value + 1)),
             )
         };
+        let first = step(
+            "year-from",
+            "filter-year-from",
+            from,
+            oldest,
+            to,
+            RuleOp::AtLeast,
+        );
+        let last = step(
+            "year-to",
+            "filter-year-to",
+            to,
+            from,
+            newest,
+            RuleOp::AtMost,
+        );
+        if frame().text > 1.3 {
+            let bound = |title: &str, control| {
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(8.)
+                    .child(
+                        label(
+                            t_args(title, &[("year", "")]).trim().to_owned(),
+                            body(12., 500.),
+                            p().ink2,
+                        )
+                        .grow(1.)
+                        .shrink()
+                        .truncate(),
+                    )
+                    .child(control)
+            };
+            return col()
+                .w_full()
+                .px(4.)
+                .pb(10.)
+                .gap(6.)
+                .child(bound("filter-year-from", first))
+                .child(bound("filter-year-to", last));
+        }
         row()
             .w_full()
             .px(4.)
             .pb(10.)
             .gap(8.)
             .center_y()
-            .child(step(
-                "year-from",
-                "filter-year-from",
-                from,
-                oldest,
-                to,
-                RuleOp::AtLeast,
-            ))
+            .child(first)
             .child(label("–", body(13., 500.), p().ink3))
-            .child(step(
-                "year-to",
-                "filter-year-to",
-                to,
-                from,
-                newest,
-                RuleOp::AtMost,
-            ))
+            .child(last)
     }
 }
 
-fn heading(part: Part, field: RuleField, shut: bool, on: usize) -> El {
+fn heading(part: Part, field: RuleField, shut: bool, on: usize, searching: bool) -> El {
     let c = p();
     let title = match part {
         Part::Rating => t("rating"),
@@ -555,17 +611,13 @@ fn heading(part: Part, field: RuleField, shut: bool, on: usize) -> El {
     };
     let mut head = row()
         .key(format!("part-{part:?}"))
-        .role("button")
         .label(title.clone())
-        .expanded(!shut)
-        .focusable(true)
         .w_full()
         .h(36.)
         .mt(4.)
         .gap(8.)
         .center_y()
         .border_sides([1., 0., 0., 0.], c.line)
-        .cursor(Cursor::Pointer)
         .child(
             label(title, display(15., 620.), c.ink)
                 .grow(1.)
@@ -575,22 +627,30 @@ fn heading(part: Part, field: RuleField, shut: bool, on: usize) -> El {
     if on > 0 {
         head = head.child(label(number(on as f64), figures(12.5, 600.), c.accent_ink));
     }
-    head.child(
-        icon(&icons::DOWN, 14.)
-            .color(c.ink3)
-            .icon_rotation(if shut {
-                -std::f32::consts::FRAC_PI_2
-            } else {
-                0.
-            }),
-    )
-    .on_press(move |ui: &mut Ui| {
-        ui.with::<LibraryScreen, _>(|s, _| {
-            if !s.panel.shut.remove(&part) {
-                s.panel.shut.insert(part);
-            }
-        });
-    })
+    if searching {
+        // Matches are always expanded, without changing the saved fold state.
+        return head.role("heading").level(2);
+    }
+    head.role("button")
+        .expanded(!shut)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .child(
+            icon(&icons::DOWN, 14.)
+                .color(c.ink3)
+                .icon_rotation(if shut {
+                    -std::f32::consts::FRAC_PI_2
+                } else {
+                    0.
+                }),
+        )
+        .on_press(move |ui: &mut Ui| {
+            ui.with::<LibraryScreen, _>(|s, _| {
+                if !s.panel.shut.remove(&part) {
+                    s.panel.shut.insert(part);
+                }
+            });
+        })
 }
 fn mark(state: Option<bool>) -> El {
     let c = p();
@@ -625,12 +685,18 @@ fn line_of(part: Part, choice: &Choice, state: Option<bool>) -> El {
     } else {
         pick.label.clone()
     };
-    row()
+    let line = row()
         .key(format!("choice-{part:?}-{name}"))
-        .role("checkbox")
-        .label(format!("{name}, {}", choice.count))
-        .checked(state == Some(true))
-        .focusable(true)
+        .role("checkbox");
+    let line = if state == Some(false) {
+        let excluded = t_args("filter-without", &[("name", &name)]);
+        line.label(format!("{excluded}, {}", choice.count))
+            .checked_mixed()
+    } else {
+        line.label(format!("{name}, {}", choice.count))
+            .checked(state == Some(true))
+    };
+    line.focusable(true)
         .w_full()
         .h((28. * frame().text).round())
         .px(6.)
@@ -797,6 +863,61 @@ mod tests {
         f.bound(RuleField::Year, RuleOp::AtMost, None);
         assert!(f.is_empty());
     }
+    #[test]
+    fn a_single_genre_can_filter_titles_without_genres() {
+        let _turn = crate::speak("en");
+        let mut panel = Panel::default();
+        panel.fill(
+            Facets {
+                genres: vec![Facet {
+                    value: "Drama".into(),
+                    label: "Drama".into(),
+                    count: 2,
+                }],
+                ..Facets::default()
+            },
+            &Shelves::default(),
+        );
+        let mut filters = Filters::default();
+        assert!(panel.choices(Part::Genre, &filters, "", 3).is_some());
+        assert!(panel.choices(Part::Genre, &filters, "", 2).is_none());
+        filters.cycle(genre("Drama"));
+        assert!(panel.choices(Part::Genre, &filters, "", 2).is_some());
+    }
+
+    #[test]
+    fn a_quick_filter_match_is_not_an_empty_search() {
+        let _turn = crate::speak("en");
+        let dir = tempfile::tempdir().unwrap();
+        let app = sumiya_services::App::open(sumiya_core::Paths::single(dir.path())).unwrap();
+        app.change_settings(|s| {
+            s.language = "en".into();
+            s.appearance.motion = sumiya_core::Motion::Reduced;
+        });
+        let mut ui = Ui::new(app.clone(), crate::Route::Library, true);
+        ui.with::<LibraryScreen, _>(|s, _| {
+            s.panel.open = true;
+            s.panel.search = TextEdit::new("unread");
+        });
+        let mut window = rune::Runtime::new(
+            ui,
+            crate::shell::view,
+            (640., 480.),
+            rune::Env::new(true, 1.),
+        );
+        window.frame(1. / 60.);
+        let elements = window.elements();
+        app.shutdown();
+        let says = |key| {
+            let text = t(key);
+            elements
+                .iter()
+                .any(|e| e.text.as_deref() == Some(text.as_ref()))
+        };
+        assert!(says("filter-unread"));
+        assert!(!says("empty-search"));
+    }
+
     #[test]
     fn the_order_of_the_parts_is_their_index() {
         for (i, (part, _)) in PARTS.iter().enumerate() {

@@ -34,6 +34,7 @@ pub use edit::{FieldEdit, MangaField};
 pub use facets::{Facet, Facets};
 pub use folders::{Import, KnownFile, LocalBook, LocalInfo, Opened, Root, SCAN_BATCH};
 pub use history::HistoryDay;
+pub use marks::{MarkKey, RemovedMark};
 pub use progress::Progress;
 pub use releases::{CalendarDay, Prediction, ReleaseDay};
 pub use rules::check_rule;
@@ -52,7 +53,7 @@ pub use works::{DuplicateGroup, DuplicateReason, Migration};
 pub use zone::Zone;
 
 use std::{
-    collections::HashMap,
+    collections::BTreeMap,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicI64},
@@ -72,12 +73,12 @@ struct Inner {
     paths: Paths,
     policy: Mutex<PolicyCache>,
     /// Positions not written yet.
-    pending: Mutex<HashMap<ChapterId, progress::Pending>>,
-    /// Held while positions are being written, so nobody reads just before they land.
+    pending: Mutex<BTreeMap<(u64, ChapterId), progress::Pending>>,
+    /// Orders background writes with fresh reads and erasing statistics.
     settling: Mutex<()>,
     /// A write of the pending positions is on its way.
     scheduled: AtomicBool,
-    tracker: Mutex<SessionTracker>,
+    sessions: Mutex<sessions::Sessions>,
     /// The settings are being read again.
     warming: AtomicBool,
     updating: AtomicBool,
@@ -104,16 +105,24 @@ impl From<&Settings> for Policy {
     }
 }
 struct PolicyCache {
-    events: Subscription,
+    /// Standalone users follow the database. The application supplies live settings
+    /// instead: its settings reach the disk asynchronously.
+    events: Option<Subscription>,
     known: Option<Policy>,
+    revision: u64,
 }
 
 impl PolicyCache {
     fn refresh(&mut self) {
         // A full mailbox folds into `Library`, and may have swallowed `Settings`.
         let stale = |e: &Event| matches!(e, Event::Settings | Event::Library);
-        if self.events.drain().iter().any(stale) {
+        if self
+            .events
+            .as_ref()
+            .is_some_and(|events| events.drain().iter().any(stale))
+        {
             self.known = None;
+            self.revision += 1;
         }
     }
 }
@@ -130,13 +139,14 @@ impl Library {
             exec,
             paths,
             policy: Mutex::new(PolicyCache {
-                events,
+                events: Some(events),
                 known: None,
+                revision: 0,
             }),
             pending: Mutex::default(),
             settling: Mutex::default(),
             scheduled: AtomicBool::new(false),
-            tracker: Mutex::default(),
+            sessions: Mutex::default(),
             warming: AtomicBool::new(false),
             updating: AtomicBool::new(false),
             seed: AtomicI64::new(Timestamp::now().get()),
@@ -152,33 +162,47 @@ impl Library {
         &self.0.paths
     }
 
-    /// Settings are read again after anyone announces that they changed.
     fn policy(&self) -> Policy {
-        let mut cache = lock(&self.0.policy);
-        cache.refresh();
-        if let Some(policy) = cache.known {
-            return policy;
-        }
-        match self.0.db.settings() {
-            Ok(settings) => *cache.known.insert(Policy::from(&settings)),
-            Err(e) => {
-                // Not knowing whether it is allowed, remember nothing.
-                tracing::warn!("reading settings: {e:#}");
-                Policy {
-                    incognito: true,
-                    statistics: false,
-                    search_history: false,
-                    auto_state: false,
+        self.read_policy().0
+    }
+
+    fn read_policy(&self) -> (Policy, u64) {
+        loop {
+            let (known, revision) = self.policy_now();
+            if let Some(policy) = known {
+                return (policy, revision);
+            }
+            // Never make a page turn wait for the disk.
+            let settings = self.0.db.settings();
+            let mut cache = lock(&self.0.policy);
+            cache.refresh();
+            if cache.revision != revision {
+                continue;
+            }
+            match settings {
+                Ok(settings) => return (*cache.known.insert(Policy::from(&settings)), revision),
+                Err(e) => {
+                    // Not knowing whether it is allowed, remember nothing.
+                    tracing::warn!("reading settings: {e:#}");
+                    return (
+                        Policy {
+                            incognito: true,
+                            statistics: false,
+                            search_history: false,
+                            auto_state: false,
+                        },
+                        revision,
+                    );
                 }
             }
         }
     }
 
     /// The same without touching the disk: nothing while the answer is not known.
-    fn policy_now(&self) -> Option<Policy> {
-        let mut cache = self.0.policy.try_lock().ok()?;
+    fn policy_now(&self) -> (Option<Policy>, u64) {
+        let mut cache = lock(&self.0.policy);
         cache.refresh();
-        cache.known
+        (cache.known, cache.revision)
     }
 
     fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {

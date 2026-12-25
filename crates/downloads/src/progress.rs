@@ -86,17 +86,28 @@ pub(crate) struct Live {
     total: Meter,
 }
 impl Live {
-    pub fn start(&mut self, chapter: ChapterId, manga: MangaId) {
+    pub fn start(&mut self, chapter: ChapterId, manga: MangaId, completed: u32, bytes: u64) {
         self.jobs.insert(
             chapter,
             Job {
                 manga,
                 pages: None,
-                completed: 0,
-                bytes: 0,
+                completed,
+                bytes,
                 meter: Meter::default(),
             },
         );
+    }
+    pub fn update(&self, rows: &mut [Download]) {
+        for row in rows {
+            if row.state == DownloadState::Active
+                && let Some(job) = self.jobs.get(&row.chapter)
+            {
+                row.completed = job.completed;
+                row.bytes = job.bytes;
+                row.pages = job.pages.or(row.pages);
+            }
+        }
     }
     pub fn arrived(&mut self, chapter: ChapterId, bytes: u64, now: Instant) {
         if let Some(job) = self.jobs.get_mut(&chapter) {
@@ -185,13 +196,20 @@ pub(crate) fn summarise(rows: &[Download], live: &mut Live, now: Instant) -> Que
     let mut all = Totals::default();
     let mut speeds: HashMap<MangaId, u64> = HashMap::new();
     let mut place: HashMap<MangaId, usize> = HashMap::new();
+    let mut known = 0u64;
+    let mut length = 0u64;
+    let mut page_count = 0u64;
+    let mut size = 0u64;
     for row in rows {
-        let running = live.progress(row.chapter, now);
-        let (completed, pages, bytes) = running
-            .as_ref()
-            .map_or((row.completed, row.pages, row.bytes), |p| {
-                (p.completed, p.pages.or(row.pages), p.bytes)
-            });
+        let (completed, pages, bytes) = (row.completed, row.pages, row.bytes);
+        if completed > 0 {
+            page_count += u64::from(completed);
+            size += bytes;
+        }
+        if let Some(p) = pages {
+            known += 1;
+            length += u64::from(p);
+        }
         let at = *place.entry(row.manga).or_insert_with(|| {
             titles.push((row.manga, Totals::default()));
             titles.len() - 1
@@ -215,21 +233,16 @@ pub(crate) fn summarise(rows: &[Download], live: &mut Live, now: Instant) -> Que
                 }
             }
         }
-        if let Some(p) = running {
+        if row.state == DownloadState::Active
+            && let Some(p) = live.progress(row.chapter, now)
+        {
             *speeds.entry(row.manga).or_default() += p.bytes_per_second;
             chapters.push(p);
         }
     }
     // What an average page and an average chapter look like in this queue.
-    let (pages, bytes) = rows
-        .iter()
-        .filter(|r| r.completed > 0)
-        .fold((0u64, 0u64), |(p, b), r| {
-            (p + u64::from(r.completed), b + r.bytes)
-        });
-    let known: Vec<u32> = rows.iter().filter_map(|r| r.pages).collect();
-    let length = known.iter().map(|p| f64::from(*p)).sum::<f64>() / known.len().max(1) as f64;
-    let page = bytes as f64 / pages.max(1) as f64;
+    let length = length as f64 / known.max(1) as f64;
+    let page = size as f64 / page_count.max(1) as f64;
     let estimate = |t: &mut Totals, speed: u64| {
         t.bytes_per_second = speed;
         let left = f64::from(t.pages - t.pages_done) + f64::from(t.unknown) * length;
@@ -239,7 +252,7 @@ pub(crate) fn summarise(rows: &[Download], live: &mut Live, now: Instant) -> Que
     for (manga, totals) in &mut titles {
         estimate(totals, speeds.get(manga).copied().unwrap_or(0));
     }
-    let speed = live.speed(now);
+    let speed = if all.active == 0 { 0 } else { live.speed(now) };
     estimate(&mut all, speed);
     QueueProgress {
         chapters,
@@ -259,7 +272,7 @@ mod tests {
         let start = Instant::now();
         let at = |s: u64| start + Duration::from_secs(s);
         let mut live = Live::default();
-        live.start(ChapterId(1), MangaId(1));
+        live.start(ChapterId(1), MangaId(1), 0, 0);
         live.jobs.get_mut(&ChapterId(1)).unwrap().pages = Some(10);
         assert_eq!(
             live.progress(ChapterId(1), at(0)).unwrap().seconds_left,
@@ -326,17 +339,18 @@ mod tests {
     fn totals_per_title_and_for_everything() {
         let now = Instant::now();
         let mut live = Live::default();
-        live.start(ChapterId(1), MangaId(1));
+        live.start(ChapterId(1), MangaId(1), 0, 0);
         live.jobs.get_mut(&ChapterId(1)).unwrap().pages = Some(4);
         live.arrived(ChapterId(1), 2000, now);
         live.arrived(ChapterId(1), 2000, now);
         let mut done = row(3, 2, DownloadState::Done, Some(4));
         (done.completed, done.bytes) = (4, 8000);
-        let rows = [
+        let mut rows = [
             row(1, 1, DownloadState::Active, Some(4)),
             row(2, 1, DownloadState::Queued, None),
             done,
         ];
+        live.update(&mut rows);
         let sum = summarise(&rows, &mut live, now + Duration::from_secs(2));
         assert_eq!(sum.chapters.len(), 1);
         let t = sum.titles[0].1;
@@ -348,6 +362,17 @@ mod tests {
         assert_eq!(sum.all.bytes_per_second, 2000);
         // Two pages left, and four of an unknown chapter, at 2000 bytes each.
         assert_eq!(sum.all.seconds_left, Some(6));
+
+        // An old worker may still be unwinding after the pause was committed.
+        rows[0].state = DownloadState::Paused;
+        live.arrived(ChapterId(1), 2000, now + Duration::from_secs(3));
+        live.update(&mut rows);
+        let sum = summarise(&rows, &mut live, now + Duration::from_secs(3));
+        assert_eq!(
+            (sum.all.paused, sum.all.pages_done, sum.all.bytes_per_second),
+            (1, 2, 0)
+        );
+        assert!(sum.chapters.is_empty());
     }
     proptest! {
         #[test]

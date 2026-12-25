@@ -203,20 +203,20 @@ impl App {
                 .key("error-library-unreachable")
                 .arg("path", root.path.display()));
         }
-        let known: KnownFiles = library
-            .known_files(id)?
-            .into_iter()
-            // One that was missing has to be reported again when it comes back.
-            .filter(|f| !f.missing)
-            .filter_map(|f| {
-                let fingerprint: ContentHash = f.fingerprint.parse().ok()?;
+        let mut known = KnownFiles::default();
+        for f in library.known_files(id)? {
+            if !f.missing
+                && let Ok(fingerprint) = f.fingerprint.parse::<ContentHash>()
+            {
                 let stamp = Stamp {
                     size: f.size,
                     modified: f.modified,
                 };
-                Some((f.path, KnownFile { stamp, fingerprint }))
-            })
-            .collect();
+                known.insert(f.path, KnownFile { stamp, fingerprint });
+            } else {
+                known.recheck(f.path);
+            }
+        }
         let told = AtomicI64::new(0);
         let progress = |done: u32, total: u32| {
             // Ten times a second is enough for a bar.
@@ -396,6 +396,41 @@ mod tests {
             zip.write_all(&png).unwrap();
         }
         zip.finish().unwrap();
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn case_twins_stay_separate_across_scans() {
+        let dir = tempfile::tempdir().unwrap();
+        let books = dir.path().join("Libri");
+        let series = books.join("Serie");
+        std::fs::create_dir_all(&series).unwrap();
+        let upper = series.join("Volume.cbz");
+        let lower = series.join("volume.cbz");
+        cbz(&upper, 20);
+        cbz(&lower, 40);
+        let app = App::open(Paths::single(dir.path().join("dati"))).unwrap();
+        let exec = app.exec().clone();
+        exec.block_on(async {
+            let ctl = Ctl::new(Priority::Visible);
+            let scan = app.follow_folder(books).await.unwrap();
+            assert_eq!((scan.added, scan.missing), (2, 0));
+            let first = app.open_path(upper.clone()).await.unwrap();
+            let second = app.open_path(lower.clone()).await.unwrap();
+            assert_eq!(first.manga, second.manga);
+            assert_ne!(first.chapter, second.chapter);
+            std::fs::remove_file(&upper).unwrap();
+            for _ in 0..2 {
+                let scan = app.scan_folders(&ctl).await.unwrap();
+                assert_eq!((scan.added, scan.updated, scan.missing), (0, 0, 1));
+            }
+            cbz(&upper, 20);
+            let scan = app.scan_folders(&ctl).await.unwrap();
+            assert_eq!((scan.added, scan.updated, scan.missing), (0, 1, 0));
+            assert_eq!(app.open_path(upper).await.unwrap(), first);
+            assert_eq!(app.open_path(lower).await.unwrap(), second);
+        });
+        app.shutdown();
     }
 
     #[test]

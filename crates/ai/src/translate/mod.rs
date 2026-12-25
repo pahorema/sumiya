@@ -53,8 +53,8 @@ impl Voice {
     /// Part of the key of saved translations.
     pub const fn name(self) -> &'static str {
         match self {
-            Self::General => "hy-mt3-1.8b-1",
-            Self::Manga => "hy-mt2-1.8b-manga3-2",
+            Self::General => "hy-mt3-1.8b-2",
+            Self::Manga => "hy-mt2-1.8b-manga3-3",
         }
     }
 }
@@ -171,6 +171,7 @@ impl Translator {
         to: Language,
         ctl: &Ctl,
     ) -> Result<Vec<String>> {
+        ctl.check()?;
         let voice = self.voice(from, to)?;
         if voice == Voice::Manga && to != Language::English {
             // Its Japanese was learnt against English. Going through it loses less than
@@ -196,32 +197,51 @@ impl Translator {
         to: Language,
         ctl: &Ctl,
     ) -> Result<Vec<String>> {
+        ctl.check()?;
         let mut out: Vec<Option<String>> = lines.iter().map(|l| marks_only(l, to)).collect();
         if out.iter().all(Option::is_some) {
             return Ok(out.into_iter().flatten().collect());
         }
         let network = self.network(voice, ctl).await?;
         let tokens = network.tokens();
-        let sizes: Vec<usize> = lines.iter().map(|l| tokens.encode(l).len() + 1).collect();
+        let answer = tokens.mark(ANSWER)?;
+        // At CONTEXT tokens even this line and its separator are too long to
+        // share, and we already have more than LONGEST tokens for the prompt.
+        let mut prompts = (0..lines.len())
+            .map(|i| tokens.prefix(&lines[i], CONTEXT))
+            .peekable();
         let mut from_line = 0;
         while from_line < lines.len() {
             ctl.check()?;
             // As many lines as fit the context, at least one.
             let mut end = from_line;
             let mut size = 0;
-            while end < lines.len()
-                && end - from_line < TOGETHER
-                && (end == from_line || size + sizes[end] <= CONTEXT)
+            let mut jobs = Vec::new();
+            while end - from_line < TOGETHER
+                && let Some(mut prompt) =
+                    prompts.next_if(|p| end == from_line || size + p.len() < CONTEXT)
             {
-                size += sizes[end];
+                ctl.check()?;
+                // Count the whole line plus its separator for the shared context,
+                // but cap the individual prompt. Reuse it if we need a second try.
+                size += prompt.len() + 1;
+                if out[end].is_none() {
+                    tokens.truncate(&mut prompt, LONGEST);
+                    let limit = (prompt.len() * 3 + 16).clamp(24, LONGEST);
+                    prompt.push(answer);
+                    jobs.push(Job {
+                        line: end,
+                        prompt,
+                        limit,
+                    });
+                }
                 end += 1;
             }
             let group = &lines[from_line..end];
-            let todo: Vec<usize> = (from_line..end).filter(|i| out[*i].is_none()).collect();
             let context = (group.len() > 1 && size <= CONTEXT).then_some(group);
             let mut halves: HashMap<usize, String> = HashMap::new();
             for (i, text) in self
-                .round(network, voice, context, lines, &todo, from, to, ctl)
+                .round(network, voice, context, &jobs, from, to, ctl)
                 .await?
             {
                 if context.is_some() && is_astray(&lines[i], &text) {
@@ -235,15 +255,15 @@ impl Translator {
             }
             // Now and then the page itself comes back instead of the line, or a word
             // stays as it was. Alone, the line leaves nothing else to translate.
-            let again: Vec<usize> = todo.into_iter().filter(|i| out[*i].is_none()).collect();
+            jobs.retain(|job| out[job.line].is_none());
             for (i, text) in self
-                .round(network, voice, None, lines, &again, from, to, ctl)
+                .round(network, voice, None, &jobs, from, to, ctl)
                 .await?
             {
                 let text = text.lines().next().unwrap_or_default().to_owned();
                 let rest = |t: &str| left_over(&lines[i], t, from, to);
                 out[i] = Some(match halves.remove(&i) {
-                    Some(first) if rest(&first) <= rest(&text) => first,
+                    Some(first) if text.is_empty() || rest(&first) <= rest(&text) => first,
                     _ => text,
                 });
             }
@@ -256,33 +276,21 @@ impl Translator {
         network: &Decoder,
         voice: Voice,
         context: Option<&[String]>,
-        lines: &[String],
-        which: &[usize],
+        jobs: &[Job],
         from: Language,
         to: Language,
         ctl: &Ctl,
     ) -> Result<Vec<(usize, String)>> {
-        if which.is_empty() {
+        if jobs.is_empty() {
             return Ok(Vec::new());
         }
         let tokens = network.tokens();
         let mut shared = vec![tokens.mark(START)?, tokens.mark(ASK)?];
         shared.extend(tokens.encode(&instructions(voice, context, from, to)));
-        let answer = tokens.mark(ANSWER)?;
-        let jobs: Vec<Job> = which
-            .iter()
-            .map(|i| {
-                let mut prompt = tokens.encode(&lines[*i]);
-                prompt.truncate(LONGEST);
-                let limit = (prompt.len() * 3 + 16).clamp(24, LONGEST);
-                prompt.push(answer);
-                Job { prompt, limit }
-            })
-            .collect();
-        let mut out = Vec::with_capacity(which.len());
+        let mut out = Vec::with_capacity(jobs.len());
         network
-            .write(&shared, &jobs, ctl, |job, text| {
-                out.push((which[job], tidy(&text)))
+            .write(&shared, jobs, ctl, |job, text| {
+                out.push((jobs[job].line, tidy(&text)))
             })
             .await?;
         Ok(out)
@@ -335,23 +343,22 @@ fn marks_only(text: &str, to: Language) -> Option<String> {
     if text.chars().any(char::is_alphanumeric) {
         return None;
     }
-    Some(if to.is_dense() {
-        text.to_owned()
-    } else {
-        text.chars()
-            .flat_map(|c| match c {
-                '！' => "!".chars(),
-                '？' => "?".chars(),
-                '…' | '‥' => "...".chars(),
-                '。' | '．' => ".".chars(),
-                '、' | '，' => ",".chars(),
-                '～' | '〜' => "~".chars(),
-                _ => "".chars(),
-            })
-            .collect::<String>()
-    })
-    .filter(|t| !t.is_empty())
-    .or_else(|| Some(text.to_owned()))
+    if to.is_dense() {
+        return Some(text.to_owned());
+    }
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '！' => out.push('!'),
+            '？' => out.push('?'),
+            '…' | '‥' => out.push_str("..."),
+            '。' | '．' => out.push('.'),
+            '、' | '，' => out.push(','),
+            '～' | '〜' => out.push('~'),
+            _ => out.push(c),
+        }
+    }
+    Some(out)
 }
 /// Western comics are lettered in capitals, which the networks take for abbreviations
 /// and names. Write them as ordinary sentences.
@@ -363,24 +370,25 @@ fn calm(text: &str) -> String {
     }
     let mut out = String::with_capacity(text.len());
     let mut begins = true;
-    let letters: Vec<char> = text.chars().collect();
-    for (i, c) in letters.iter().enumerate() {
-        let apart = |j: Option<usize>| {
-            j.and_then(|j| letters.get(j))
-                .is_none_or(|c| !c.is_alphanumeric())
-        };
+    let mut letters = text.chars().peekable();
+    let mut previous = None;
+    while let Some(c) = letters.next() {
+        let next = letters.peek().copied();
+        let apart = |letter: Option<char>| letter.is_none_or(|c| !c.is_alphanumeric());
         // The English "I" stands alone.
-        let alone = *c == 'I' && apart(i.checked_sub(1)) && apart(Some(i + 1));
+        let alone = c == 'I' && apart(previous) && apart(next);
         if begins || alone {
-            out.push(*c)
+            out.push(c)
         } else {
             out.extend(c.to_lowercase())
         }
         if c.is_alphanumeric() {
             begins = false;
-        } else if matches!(c, '.' | '!' | '?') && !text.contains("..") || matches!(c, '!' | '?') {
+        } else if matches!(c, '!' | '?') || (c == '.' && previous != Some('.') && next != Some('.'))
+        {
             begins = true;
         }
+        previous = Some(c);
     }
     out
 }
@@ -443,6 +451,10 @@ mod tests {
             Some("......")
         );
         assert_eq!(marks_only("♡", Language::English).as_deref(), Some("♡"));
+        assert_eq!(
+            marks_only("♡…?! ！", Language::English).as_deref(),
+            Some("♡...?! !")
+        );
         assert_eq!(marks_only("え？", Language::English), None);
         assert_eq!(
             calm("STAY BACK! I'M NOT DONE. WAIT, I SAID"),
@@ -450,6 +462,7 @@ mod tests {
         );
         assert_eq!(calm("OK, let's go"), "OK, let's go");
         assert_eq!(calm("NOW... HERE?"), "Now... here?");
+        assert_eq!(calm("NOW... HERE. RUN!"), "Now... here. Run!");
         assert_eq!(tidy(" \"Hey!\" "), "Hey!");
         assert_eq!(tidy("\"Hey\" and \"you\""), "\"Hey\" and \"you\"");
         assert!(is_astray("はい", "Yes\nNo") && !is_astray("はい", "Yes!"));

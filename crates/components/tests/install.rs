@@ -285,8 +285,28 @@ fn installs_with_dependencies_and_continues_after_a_cut() {
     assert_eq!((space.parts, space.downloads), (3_000_100, 0));
     assert!(space.free > 0);
 
+    // A linked folder is not an intact installation, even with identical bytes.
+    #[cfg(unix)]
+    {
+        let saved = place.folder.path().join("saved");
+        fs::rename(folder.join("lib"), &saved).unwrap();
+        std::os::unix::fs::symlink(&saved, folder.join("lib")).unwrap();
+        let checked = place.exec.block_on(components.verify("a", &ctl())).unwrap();
+        assert_eq!(checked.damaged, ["lib/a.dll"]);
+        fs::remove_file(folder.join("lib")).unwrap();
+        fs::rename(saved, folder.join("lib")).unwrap();
+    }
     // Damage is found, and installing again repairs it.
     fs::write(folder.join("lib/a.dll"), "x").unwrap();
+    #[cfg(windows)]
+    let held = {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(folder.join("lib/a.dll"))
+            .unwrap()
+    };
     let checked = place.exec.block_on(components.verify("a", &ctl())).unwrap();
     assert_eq!(
         (checked.files, checked.damaged),
@@ -296,8 +316,15 @@ fn installs_with_dependencies_and_continues_after_a_cut() {
         .exec
         .block_on(components.install("a", &ctl()))
         .unwrap();
+    #[cfg(windows)]
+    drop(held);
+    let repaired = components.location("a").unwrap();
     let checked = place.exec.block_on(components.verify("a", &ctl())).unwrap();
     assert!(checked.damaged.is_empty());
+    assert_eq!(
+        fs::read(repaired.join("lib/a.dll")).unwrap(),
+        random(3_000_000, 5)
+    );
 
     let e = place
         .exec
@@ -310,7 +337,20 @@ fn installs_with_dependencies_and_continues_after_a_cut() {
     place.exec.block_on(components.remove("a", &ctl())).unwrap();
     place.exec.block_on(components.remove("b", &ctl())).unwrap();
     assert_eq!(state(&components, "a"), PartState::Missing);
-    assert!(!place.root().join("a/1.0").exists());
+    assert!(!repaired.exists());
+    #[cfg(unix)]
+    assert!(!folder.exists());
+
+    // A failed check must also end the busy state in Settings.
+    let events = place.exec.bus().subscribe(None);
+    let error = place
+        .exec
+        .block_on(components.verify("a", &ctl()))
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::NotFound);
+    assert!(
+        matches!(events.drain().last(), Some(Event::Component { id, phase: ComponentPhase::Failed(_) }) if id == "a")
+    );
 }
 
 #[test]
@@ -487,7 +527,8 @@ fn our_own_packages_need_our_signature() {
     fs::create_dir_all(source.join("shim/sumiya")).unwrap();
     fs::write(source.join("shim/Bridge.class"), "class").unwrap();
     fs::write(source.join("shim/sumiya/Deep.class"), "deep").unwrap();
-    let out = place.folder.path().join("packages");
+    // A package folder inside the profile is still not the download cache.
+    let out = place.root().join("packages");
     let key = SecretKey::generate().unwrap();
     let package = pack_folder("bridge", "0.3.0", &source, &out).unwrap();
     write_packages(vec![package], &out, &key).unwrap();
@@ -590,7 +631,9 @@ fn updates_swap_confirm_and_roll_back() {
     {
         use std::os::unix::fs::PermissionsExt;
         let program = fs::Permissions::from_mode(0o755);
-        fs::set_permissions(new.join("sumiya.exe"), program).unwrap();
+        fs::set_permissions(new.join("sumiya.exe"), program.clone()).unwrap();
+        fs::set_permissions(new.join("lib/y.dll"), program.clone()).unwrap();
+        fs::set_permissions(new.join("docs/a.txt"), program).unwrap();
     }
     let version = |v: &str| v.parse().unwrap();
     let first = pack_update(
@@ -644,6 +687,7 @@ fn updates_swap_confirm_and_roll_back() {
 
     let update = check(&here, &feed, Some(&public)).unwrap().unwrap();
     assert_eq!(update.changed.len(), 3);
+    assert_eq!(update.size, (b"new program".len() + b"twice".len()) as u64);
     let download = || {
         place
             .exec
@@ -710,6 +754,8 @@ fn updates_swap_confirm_and_roll_back() {
         let mode = |name: &str| fs::metadata(app.join(name)).unwrap().permissions().mode();
         assert_eq!(mode("sumiya.exe") & 0o777, 0o755, "it has to start again");
         assert_eq!(mode("lib/x.dll") & 0o111, 0);
+        assert_eq!(mode("lib/y.dll") & 0o111, 0o111);
+        assert_eq!(mode("docs/a.txt") & 0o111, 0o111);
     }
     let now = Installation {
         folder: app.clone(),
@@ -720,8 +766,26 @@ fn updates_swap_confirm_and_roll_back() {
     for _ in 0..5 {
         assert!(swap_pending(&now, Some(&public)).unwrap().is_none());
     }
+    // A damaged backup cannot leave half the application at an older version.
+    let backup = app.join(".update/previous/gone.dll");
+    fs::write(&backup, "wrong").unwrap();
+    assert_eq!(rollback(&app).unwrap_err().kind(), ErrorKind::Integrity);
+    assert_eq!(tree(&app), tree(&new));
+    fs::write(backup, "no longer needed").unwrap();
     let back = rollback(&app).unwrap();
     assert_eq!((back.from.as_str(), back.to.as_str()), ("0.4.0", "0.3.0"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(app.join("docs/a.txt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o111,
+            0
+        );
+    }
     assert_eq!(tree(&app), untouched);
     assert!(rollback(&app).is_err());
     // What was given up is not offered again.
@@ -794,15 +858,23 @@ fn an_interrupted_swap_is_undone() {
     install();
     // Rewind the disk to several moments in the middle of the exchange.
     let update = app.join(".update");
+    let receipt = update.join("state.json");
+    let read =
+        || serde_json::from_slice::<serde_json::Value>(&fs::read(&receipt).unwrap()).unwrap();
+    let save = |state: &serde_json::Value| {
+        fs::write(&receipt, serde_json::to_vec(state).unwrap()).unwrap()
+    };
     let interrupted = |rewind: &dyn Fn()| {
-        let state = fs::read_to_string(update.join("state.json")).unwrap();
-        let start = state.find("\"step\"").unwrap();
-        let end = start
-            + state[start..]
-                .find("},")
-                .map_or_else(|| state[start..].find(',').unwrap(), |i| i + 1);
-        let state = format!("{}\"step\": \"Swapping\"{}", &state[..start], &state[end..]);
-        fs::write(update.join("state.json"), state).unwrap();
+        let mut state = read();
+        state["step"] = "Swapping".into();
+        save(&state);
+        // The manifest survives a crash, but some of its files have already
+        // been moved out of the store. Recovery must not attempt a second swap.
+        for entry in fs::read_dir(&out).unwrap().flatten() {
+            if entry.file_name().to_string_lossy().contains(".json") {
+                fs::copy(entry.path(), update.join(entry.file_name())).unwrap();
+            }
+        }
         rewind();
         assert!(swap_pending(&here, Some(&public)).unwrap().is_none());
         assert_eq!(tree(&app), original);
@@ -818,8 +890,107 @@ fn an_interrupted_swap_is_undone() {
         fs::rename(update.join("previous/z.exe"), app.join("z.exe")).unwrap();
         fs::remove_file(app.join("c.dll")).unwrap();
     });
+
+    install();
+    confirm(&app).unwrap();
+    // A second swap stopped after replacing the executable. Restart the
+    // restored version and keep its own rollback available.
+    let next = Installation {
+        folder: app.clone(),
+        version: "1.2.0".parse().unwrap(),
+    };
+    save(&serde_json::json!({
+        "from": "1.1.0", "to": "1.2.0", "step": "Swapping", "alternate": true,
+        "before": read(),
+        "files": [{"path": "z.exe", "old": true, "digest": ContentHash::of(b"3")}]
+    }));
+    fs::create_dir(update.join("alternate")).unwrap();
+    fs::rename(app.join("z.exe"), update.join("alternate/z.exe")).unwrap();
+    fs::write(app.join("z.exe"), "4").unwrap();
+    assert_eq!(
+        swap_pending(&next, Some(&public)).unwrap().unwrap().to,
+        "1.1.0"
+    );
+    assert_eq!(tree(&app), tree(&new));
+
+    // A manual rollback stopped after putting back just the program.
+    let mut state = read();
+    state["step"] = "RollingBack".into();
+    save(&state);
+    fs::remove_file(app.join("z.exe")).unwrap();
+    fs::rename(update.join("previous/z.exe"), app.join("z.exe")).unwrap();
+    assert_eq!(
+        swap_pending(&here, Some(&public)).unwrap().unwrap().to,
+        "1.0.0"
+    );
+    assert_eq!(tree(&app), original);
+    assert!(rollback(&app).is_err());
 }
 
+#[test]
+fn an_additions_only_update_can_be_undone() {
+    let place = Place::new();
+    let base = place.folder.path();
+    let (app, new, out) = (base.join("app"), base.join("new"), base.join("out"));
+    fill(&app, &[("reader", b"same")]);
+    fill(&new, &[("reader", b"same"), ("docs/empty", b"")]);
+    let key = SecretKey::generate().unwrap();
+    pack_update(
+        PLATFORM,
+        &new,
+        "1.1.0".parse().unwrap(),
+        None,
+        None,
+        &out,
+        &key,
+    )
+    .unwrap();
+    place.server.put_folder("", &out);
+    let here = Installation {
+        folder: app.clone(),
+        version: "1.0.0".parse().unwrap(),
+    };
+    let fetcher = Fetcher::with_loopback().unwrap();
+    let public = key.public();
+    let download = || {
+        place.exec.block_on(async {
+            let update = here
+                .check(
+                    &place.server.base,
+                    Some(&public),
+                    &place.exec,
+                    &fetcher,
+                    &ctl(),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            here.download(&update, &place.exec, &fetcher, &ctl(), |_, _| {})
+                .await
+                .unwrap();
+        })
+    };
+    let original = tree(&app);
+    download();
+    #[cfg(unix)]
+    {
+        // The destination may have changed between the download and next launch.
+        let outside = base.join("outside");
+        fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, app.join("docs")).unwrap();
+        assert_eq!(
+            swap_pending(&here, Some(&public)).unwrap_err().kind(),
+            ErrorKind::Integrity
+        );
+        assert!(!outside.join("empty").exists());
+        fs::remove_file(app.join("docs")).unwrap();
+        download();
+    }
+    swap_pending(&here, Some(&public)).unwrap().unwrap();
+    assert_eq!(tree(&app), tree(&new));
+    rollback(&app).unwrap();
+    assert_eq!(tree(&app), original);
+}
 /// The parts of this project, found where a development build looks for them.
 #[test]
 #[ignore = "needs the project's runtime folder"]

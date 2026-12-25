@@ -298,6 +298,11 @@ impl Worker {
         cancel: &CancellationToken,
         limit: Duration,
     ) -> Result<Answer> {
+        // The worker may have finished starting just as the caller left. Do not
+        // send a cancelled change of preferences and try to undo it with Cancel.
+        if cancel.is_cancelled() {
+            return Err(Error::cancelled());
+        }
         let id = self.serial.fetch_add(1, Ordering::Relaxed);
         let (reply, mut answer) = oneshot::channel();
         let (arrivals, mut arrived) = channel::unbounded_channel();
@@ -342,8 +347,8 @@ impl Worker {
             tokio::select! {
                 biased;
                 result = &mut answer => break result.unwrap_or_else(|_| Err(Error::cancelled())),
-                Some(a) = arrived.recv() => tell(a),
                 () = cancel.cancelled() => return Err(Error::cancelled()),
+                Some(a) = arrived.recv() => tell(a),
                 () = tokio::time::sleep(Duration::from_millis(left)) => {
                     if alive.load(Ordering::Relaxed) + limit <= self.shared.now() {
                         return Err(Error::new(ErrorKind::Timeout, "the source did not answer in time"));

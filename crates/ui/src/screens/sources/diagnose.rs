@@ -31,7 +31,9 @@ pub fn diagnose(ui: &mut Ui, source: SourceInfo) {
     ui.act(
         async move { app.installed_extensions().await },
         move |ui, list, _| {
-            if let Some(d) = ui.overlays().dialog_mut::<Diagnosis>() {
+            if let Some(d) = ui.overlays().dialog_mut::<Diagnosis>()
+                && d.source.package == package
+            {
                 d.extension = list.into_iter().find(|e| e.installed.package == package);
             }
         },
@@ -59,18 +61,28 @@ impl Diagnosis {
         let id = d.source.id;
         let (app, desk) = (ui.app.clone(), ui.desk());
         let ctl = Ctl::new(Priority::Visible).cancel_with(cancel.clone());
+        let running = cancel.clone();
         let tell = move |step: Step| {
+            let running = running.clone();
             desk.put(move |ui, _| {
-                if let Some(d) = ui.overlays().dialog_mut::<Self>() {
+                if !running.is_cancelled()
+                    && let Some(d) = ui.overlays().dialog_mut::<Self>()
+                    && d.source.id == id
+                {
                     d.steps.push(step);
                 }
             });
         };
         ui.work(
-            &cancel,
+            &cancel.clone(),
             async move { app.test_source(id, tell, &ctl).await },
-            |ui, (), _| {
-                let Some(source) = ui.overlays().dialog::<Self>().map(|d| d.source.clone()) else {
+            move |ui, (), _| {
+                let Some(source) = ui
+                    .overlays()
+                    .dialog::<Self>()
+                    .filter(|d| d.source.id == id && !cancel.is_cancelled())
+                    .map(|d| d.source.clone())
+                else {
                     return;
                 };
                 let now = process(ui, &source);
@@ -124,14 +136,14 @@ impl Diagnosis {
         }
         if let Some(e) = &self.extension {
             let mut version = e.installed.version_name.clone();
-            if !e.library.is_empty() {
+            if !e.installed.library.is_empty() {
                 version = t_args(
                     "diagnosis-version-value",
-                    &[("version", &version), ("library", &e.library)],
+                    &[("version", &version), ("library", &e.installed.library)],
                 );
             }
             out.push((t("version"), version));
-            let fits = if e.supported {
+            let fits = if e.installed.supported {
                 "diagnosis-fits"
             } else {
                 "extensions-unsupported"
@@ -283,7 +295,7 @@ pub fn facts_table(facts: Vec<(Cow<'static, str>, String)>) -> El {
                     )
                     .grow(1.)
                     .shrink()
-                    .wrap()
+                    .wrap_anywhere()
                     .selectable(true),
                 )
         }))
@@ -325,10 +337,11 @@ impl Dialog for Diagnosis {
             ],
         )
     }
-    fn dismiss(&mut self, _: &mut Ui) -> bool {
+}
+impl Drop for Diagnosis {
+    fn drop(&mut self) {
         if let Some(running) = &self.running {
             running.cancel();
         }
-        true
     }
 }

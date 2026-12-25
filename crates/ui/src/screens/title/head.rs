@@ -51,7 +51,15 @@ impl TitleScreen {
             .shadow(6., 18., c.shadow)
             .shadow(20., 50., c.shadow);
         let art = el().key("head-art").size(cw, ch).child(art);
-        let names = self.names(m, width);
+        let gap = if width >= 1300. {
+            40.
+        } else if wide {
+            30.
+        } else {
+            18.
+        };
+        let words = width - cw - gap;
+        let names = self.names(m, width, words);
         // The parts keep their names while the page fills in: the cover may be in flight.
         if wide {
             head.child(
@@ -61,7 +69,7 @@ impl TitleScreen {
                     .px(g)
                     .pt(30.)
                     .pb(28.)
-                    .gap(if width >= 1300. { 40. } else { 30. })
+                    .gap(gap)
                     .items_start()
                     .child(art)
                     .child(
@@ -73,9 +81,9 @@ impl TitleScreen {
                             .gap(12.)
                             .child(names)
                             .child(self.story(4))
-                            .child(self.genres(m))
+                            .child(self.genres(m, words))
                             .child(el().grow(1.))
-                            .child(self.actions(m, width - cw - 40.)),
+                            .child(self.actions(m, words)),
                     ),
             )
         } else {
@@ -91,19 +99,19 @@ impl TitleScreen {
                         row()
                             .key("head-top")
                             .w_full()
-                            .gap(18.)
+                            .gap(gap)
                             .items_start()
                             .child(art)
                             .child(col().grow(1.).shrink().min_w(0.).child(names)),
                     )
                     .child(self.actions(m, width))
                     .child(self.story(3))
-                    .child(self.genres(m)),
+                    .child(self.genres(m, width)),
             )
         }
     }
 
-    fn names(&self, m: &MangaSummary, width: f32) -> El {
+    fn names(&self, m: &MangaSummary, width: f32, words: f32) -> El {
         let c = p();
         let id = m.id;
         let mut facts: Vec<String> = Vec::new();
@@ -141,6 +149,7 @@ impl TitleScreen {
                 .w_full()
                 .wrap()
                 .max_lines(4)
+                .help_when_truncated(m.title.clone())
                 .selectable(true),
         );
         let others = self.other_names();
@@ -153,7 +162,7 @@ impl TitleScreen {
                     .help_when_truncated(all),
             );
         }
-        names = names.child(people(m));
+        names = names.child(people(m, words));
         let state = m.state;
         let stand = if state == ReadingState::Unset {
             t("title-state")
@@ -195,7 +204,6 @@ impl TitleScreen {
             .manga
             .description
             .as_deref()
-            .map(tidy)
             .unwrap_or_default();
         if text.is_empty() {
             return el();
@@ -203,7 +211,7 @@ impl TitleScreen {
         let long = text.chars().count() > lines * 95 || text.lines().count() > lines;
         let open = self.told;
         let mut story = label(
-            text,
+            text.to_owned(),
             body(13.5, 440.).lh((21. * frame().text).round()),
             c.ink,
         )
@@ -211,7 +219,9 @@ impl TitleScreen {
         .max_w(860.)
         .wrap()
         .selectable(true);
-        if !open {
+        // A short synopsis may wrap onto more lines in a narrow column or with
+        // larger type. Never clip it without a way to see the rest.
+        if long && !open {
             story = story.max_lines(lines);
         }
         let mut block = col().w_full().gap(4.).child(story);
@@ -244,7 +254,7 @@ impl TitleScreen {
         block
     }
 
-    fn genres(&self, m: &MangaSummary) -> El {
+    fn genres(&self, m: &MangaSummary, width: f32) -> El {
         let c = p();
         if m.genres.is_empty() {
             return el();
@@ -267,7 +277,12 @@ impl TitleScreen {
                     .fill(c.ink.alpha(0.07))
                     .hover(c.hover)
                     .cursor(Cursor::Pointer)
-                    .child(label(genre.clone(), body(12., 520.), c.ink2).nowrap())
+                    .child(
+                        label(genre.clone(), body(12., 520.), c.ink2)
+                            .max_w(width - 16.)
+                            .truncate()
+                            .help_when_truncated(genre.clone()),
+                    )
                     .on_press(move |ui: &mut Ui, tx: &mut Tx| {
                         show(ui, tx, pick_of(RuleField::Genre, &name, None))
                     })
@@ -282,9 +297,11 @@ impl TitleScreen {
         let mut line = row().w_full().gaps(8., 8.).center_y().flex_wrap();
         if let Some(page) = &self.page {
             let resume = page.resume;
-            let chapter = resume
-                .and_then(|r| self.chapter(r.chapter))
-                .or_else(|| self.chapters().last());
+            let chapter = resume.and_then(|r| self.chapter(r.chapter)).or_else(|| {
+                self.chapters()
+                    .iter()
+                    .rfind(|chapter| !self.look.hides(chapter))
+            });
             if let Some(chapter) = chapter {
                 let (caption, primary) = match resume {
                     Some(r) if r.started => ("title-resume", true),
@@ -314,14 +331,20 @@ impl TitleScreen {
                     .min_w(0.)
                     .gap(1.)
                     .child(label(t(caption), body(11.5, 640.), ink.alpha(0.72)).nowrap());
-                words = words.child(label(name_of(chapter), display(17., 640.), ink).truncate());
+                let name = name_of(chapter);
+                let description = format!("{}: {name}", t(caption));
+                words = words.child(
+                    label(name.clone(), display(17., 640.), ink)
+                        .truncate()
+                        .help_when_truncated(name),
+                );
                 let mut face = row()
                     .key("title-go")
                     .role("button")
-                    .label(format!("{}: {}", t(caption), name_of(chapter)))
+                    .label(description)
                     .focusable(true)
                     .h((50. * frame().text).round())
-                    .max_w(if width < 560. { 4000. } else { 440. })
+                    .max_w(if width < 560. { width } else { 440. })
                     .px(16.)
                     .gap(13.)
                     .center_y()
@@ -339,8 +362,10 @@ impl TitleScreen {
                     .child(words.grow(1.));
                 if let Some(at) = at {
                     face = face.child(
-                        label(at, figures(13.5, 600.), ink.alpha(0.85))
-                            .nowrap()
+                        label(at.clone(), figures(13.5, 600.), ink.alpha(0.85))
+                            .max_w(width.min(440.) * 0.4)
+                            .truncate()
+                            .help_when_truncated(at)
                             .ml(8.),
                     );
                 }
@@ -352,7 +377,8 @@ impl TitleScreen {
                 }));
             }
         }
-        line = line.child(if m.favorite {
+        // Keep the secondary actions together if the resume button fills the row.
+        let mut actions = row().gap(8.).center_y().child(if m.favorite {
             button("title-kept", t("library-in"))
                 .glyph(&icons::CHECK)
                 .on(move |ui, _| act::remove(ui, vec![id]))
@@ -362,7 +388,7 @@ impl TitleScreen {
                 .on(move |ui, _| act::change(ui, vec![id], Change::Kept(true)))
         });
         if !local {
-            line = line.child(tool(
+            actions = actions.child(tool(
                 "title-download",
                 &icons::DOWNLOAD,
                 t("chapter-download"),
@@ -374,7 +400,7 @@ impl TitleScreen {
                     under(tx, "title-download", items);
                 },
             ));
-            line = line.child(if self.refreshing {
+            actions = actions.child(if self.refreshing {
                 row().size(32., 32.).center().child(spinner(17., c.ink2))
             } else {
                 tool(
@@ -388,7 +414,7 @@ impl TitleScreen {
         // On a narrow page these two are only in the menu.
         let roomy = width >= 690.;
         if roomy {
-            line = line.child(tool(
+            actions = actions.child(tool(
                 "title-edit-open",
                 &icons::EDIT,
                 t("title-edit"),
@@ -402,22 +428,24 @@ impl TitleScreen {
                     .as_ref()
                     .is_some_and(|p| !p.details.editions.is_empty()))
         {
-            line = line.child(tool(
+            actions = actions.child(tool(
                 "title-migrate-open",
                 &icons::MIGRATE,
                 t("title-migrate"),
                 move |ui, _| migrate::open(ui, id),
             ));
         }
-        line.child(tool("title-more", &icons::MORE, t("more"), move |_, tx| {
-            tx.read_layout(
-                "title-more",
-                move |ui: &mut Ui, at: Option<[f32; 4]>, _: &mut Tx| {
-                    let [x, y, _, h] = at.unwrap_or([0.; 4]);
-                    act::menu(ui, vec![id], (x, y + h + 4.), act::From::Page);
-                },
-            );
-        }))
+        line.child(
+            actions.child(tool("title-more", &icons::MORE, t("more"), move |_, tx| {
+                tx.read_layout(
+                    "title-more",
+                    move |ui: &mut Ui, at: Option<[f32; 4]>, _: &mut Tx| {
+                        let [x, y, _, h] = at.unwrap_or([0.; 4]);
+                        act::menu(ui, vec![id], (x, y + h + 4.), act::From::Page);
+                    },
+                );
+            })),
+        )
     }
 
     pub(super) fn download_items(&self) -> Vec<Item> {
@@ -469,7 +497,7 @@ impl TitleScreen {
     }
 }
 
-fn people(m: &MangaSummary) -> El {
+fn people(m: &MangaSummary, width: f32) -> El {
     let c = p();
     let mut line = row().w_full().gaps(4., 6.).center_y().flex_wrap();
     let mut seen: Vec<String> = Vec::new();
@@ -501,7 +529,11 @@ fn people(m: &MangaSummary) -> El {
                     .radius(3.)
                     .hover(c.hover)
                     .cursor(Cursor::Pointer)
-                    .child(label(name.to_owned(), body(14., 600.), c.ink).nowrap())
+                    .child(
+                        label(name.to_owned(), body(14., 600.), c.ink)
+                            .max_w(width - 10.)
+                            .truncate(),
+                    )
                     .on_press(move |ui: &mut Ui, tx: &mut Tx| {
                         show(ui, tx, pick_of(field, &who, None))
                     }),
@@ -510,8 +542,10 @@ fn people(m: &MangaSummary) -> El {
     }
     let from = tiles::source(m);
     line.child(
-        label(from, body(13., 480.), c.ink2)
-            .nowrap()
+        label(from.clone(), body(13., 480.), c.ink2)
+            .max_w(width - 6.)
+            .truncate()
+            .help_when_truncated(from)
             .ml(if seen.is_empty() { 0. } else { 6. }),
     )
     .ml(if seen.is_empty() { 0. } else { -5. })
@@ -562,26 +596,27 @@ fn service_name(service: &str) -> String {
 /// Sources wrap their synopses in tags and leave long runs of blank lines.
 pub(super) fn tidy(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
-    let mut inside = false;
-    let plain = raw
-        .replace("<br>", "\n")
-        .replace("<br/>", "\n")
-        .replace("<br />", "\n");
-    // A `<` that never closes is a sign, not a tag.
-    let mut rest = plain.as_str();
-    while let Some(c) = rest.chars().next() {
-        match c {
-            '<' if rest[1..].starts_with(|c: char| c.is_ascii_alphabetic() || c == '/')
-                && rest.contains('>') =>
-            {
-                inside = true
-            }
-            '>' if inside => inside = false,
-            c if !inside => out.push(c),
-            _ => {}
+    let mut rest = raw;
+    while let Some((before, after)) = rest.split_once('<') {
+        out.push_str(before);
+        if !after.starts_with(|c: char| c.is_ascii_alphabetic() || c == '/') {
+            out.push('<');
+            rest = after;
+            continue;
         }
-        rest = &rest[c.len_utf8()..];
+        // An unmatched `<` is text, not the start of a tag.
+        let Some((tag, tail)) = after.split_once('>') else {
+            out.push('<');
+            rest = after;
+            break;
+        };
+        let tag = tag.trim_end_matches('/').trim_end();
+        if tag.eq_ignore_ascii_case("br") || tag.eq_ignore_ascii_case("/p") {
+            out.push('\n');
+        }
+        rest = tail;
     }
+    out.push_str(rest);
     let mut lines: Vec<&str> = Vec::new();
     for line in out.lines().map(str::trim) {
         if !(line.is_empty() && lines.last().is_none_or(|l| l.is_empty())) {
@@ -603,5 +638,6 @@ mod tests {
         assert_eq!(tidy("a < b and 3 <4"), "a < b and 3 <4");
         assert_eq!(tidy("  \n\n  "), "");
         assert_eq!(tidy("È <b"), "È <b");
+        assert_eq!(tidy("<p>One</p><p>Two<BR />Three</p>"), "One\nTwo\nThree");
     }
 }

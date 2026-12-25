@@ -88,14 +88,14 @@ impl Shelf {
         let mut left = Vec::new();
         let slot = {
             let mut slots = lock(&self.slots);
-            let slot = match slots.iter().position(|(k, _)| *k == key) {
+            let slot = match slots.iter().position(|(k, _)| k.as_str() == key.as_ref()) {
                 Some(at) => slots.remove(at).1,
                 None => Arc::new(Slot {
                     path: path.to_path_buf(),
                     book: Mutex::default(),
                 }),
             };
-            slots.push((key, slot.clone()));
+            slots.push((key.into_owned(), slot.clone()));
             while slots.len() > self.capacity {
                 left.push(slots.remove(0).1);
             }
@@ -132,7 +132,7 @@ impl Shelf {
                             version=excluded.version,data=excluded.data,used=excluded.used",
                     )?
                     .execute(params![
-                        book.path().to_string_lossy(),
+                        path_key(book.path()),
                         i64::try_from(index.stamp.size)?,
                         index.stamp.modified,
                         INDEX_VERSION,
@@ -155,7 +155,7 @@ impl Shelf {
         let found = self.db.as_ref()?.read(|db| {
             Ok(db
                 .prepare_cached("SELECT data,used FROM archive_index WHERE path=? AND version=?")?
-                .query_row(params![path.to_string_lossy(), INDEX_VERSION], |r| {
+                .query_row(params![path_key(path), INDEX_VERSION], |r| {
                     Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
                 })
                 .optional()?)
@@ -177,7 +177,7 @@ impl Shelf {
         let done = db.write(|tx| {
             Ok(tx.execute(
                 "UPDATE archive_index SET used=? WHERE path=?",
-                params![Timestamp::now().get(), path.to_string_lossy()],
+                params![Timestamp::now().get(), path_key(path)],
             )?)
         });
         if let Err(e) = done {
@@ -192,7 +192,7 @@ impl Shelf {
             let mut slots = lock(&self.slots);
             slots
                 .iter()
-                .position(|(k, _)| *k == key)
+                .position(|(k, _)| k.as_str() == key.as_ref())
                 .map(|at| slots.remove(at).1)
         };
         if let Some(slot) = gone {

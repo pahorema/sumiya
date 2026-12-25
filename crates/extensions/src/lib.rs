@@ -57,13 +57,28 @@ struct Inner {
     installing: tokio::sync::Mutex<()>,
     lists: Flights<gateway::Question, Arc<SourcePage>>,
     details: Flights<gateway::Question, Arc<SourceDetails>>,
-    covers: Flights<(SourceId, String), Arc<Vec<u8>>>,
-    fields: Flights<SourceId, Arc<Vec<Field>>>,
+    covers: Flights<(SourceId, u64, String), Arc<Vec<u8>>>,
+    fields: Flights<(SourceId, u64), Arc<Vec<Field>>>,
     answers: RamCache<gateway::Question, gateway::Answer>,
+    revisions: Mutex<Revisions>,
     health: health::Health,
     /// Versions whose sources have been compared with the database since the start.
     compared: Mutex<HashSet<ContentHash>>,
     browser: Mutex<Option<(PathBuf, Vec<OsString>)>>,
+}
+
+/// An answer that was already on its way when the reader refreshed a source must
+/// neither be shared with a new request nor replace the new answer.
+#[derive(Default)]
+struct Revisions {
+    latest: u64,
+    all: u64,
+    sources: HashMap<SourceId, u64>,
+}
+impl Revisions {
+    fn of(&self, source: SourceId) -> u64 {
+        self.sources.get(&source).copied().unwrap_or(self.all)
+    }
 }
 
 /// Cheap to clone.
@@ -100,6 +115,7 @@ impl Extensions {
             covers: exec.flights(),
             fields: exec.flights(),
             answers: RamCache::new(ANSWERS),
+            revisions: Mutex::default(),
             health: health::Health::default(),
             compared: Mutex::default(),
             browser: Mutex::default(),
@@ -196,9 +212,17 @@ impl Extensions {
     }
     /// Forget what sources answered in the last minutes: the reader asks for news.
     pub fn forget_answers(&self, source: Option<SourceId>) {
-        self.0
-            .answers
-            .retain(|q, _| source.is_some_and(|s| s != q.source));
+        let mut revisions = lock(&self.0.revisions);
+        revisions.latest += 1;
+        let revision = revisions.latest;
+        if let Some(source) = source {
+            revisions.sources.insert(source, revision);
+            self.0.answers.retain(|q, _| q.source != source);
+        } else {
+            revisions.all = revision;
+            revisions.sources.clear();
+            self.0.answers.clear();
+        }
     }
 }
 
@@ -218,4 +242,33 @@ where
     T::Error: std::error::Error + Send + Sync + 'static,
 {
     T::try_from(value).or_kind(ErrorKind::Corrupt, "number out of range")
+}
+
+#[cfg(test)]
+fn with_profile(test: impl FnOnce(&Extensions)) {
+    use sumiya_exec::ExecConfig;
+    use sumiya_jvm::PoolConfig;
+
+    let dir = tempfile::tempdir().unwrap();
+    let exec = Exec::new(ExecConfig {
+        async_threads: 1,
+        cpu_threads: 1,
+        disk_threads: 1,
+    })
+    .unwrap();
+    let paths = Paths::single(dir.path());
+    std::fs::create_dir_all(paths.extensions()).unwrap();
+    let db = Database::open(&paths.database()).unwrap();
+    let config = PoolConfig {
+        program: "none".into(),
+        args: Vec::new(),
+        homes: paths.jvm(),
+        cache: paths.cache(),
+        limits: Limits::default(),
+    };
+    let pool = Pool::new(&exec, None, config);
+    let http = Http::new(&exec, &db).unwrap();
+    let x = Extensions::new(&exec, &db, &paths, &pool, &http).unwrap();
+    test(&x);
+    assert!(exec.shutdown(Duration::from_secs(5)));
 }

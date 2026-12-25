@@ -1,15 +1,37 @@
 # Changelog
 
-## Unreleased
+## 0.3.3
+
+### Reading
+- Long strips keep their place as the sizes of a whole chapter arrive together. Hovering over the page slider no longer asks for thumbnails of the entire book.
+- Changing the crop or the enhancement network in quick succession no longer brings back the old picture. Changing language or leaving the reader cancels text work that is no longer needed.
+- Text on split spreads stays on the half being read. Translations respect line breaks and keep punctuation with the words around it.
+- A second window keeps its own reading session. Closing it no longer overwrites a more recent position in another window.
+- The title stays visible on compact reader bars even when it is also the chapter name. File dialogs now list HEIC, HEIF and TIFF too.
+
+### Library and sources
+- Search, unread counts and selections follow changes to titles, alternative names, filters and hidden groups. A slow answer cannot replace a newer search.
+- Older repository addresses can find a newer index. Updating or rolling back an extension keeps the compatibility information of the version actually installed.
+- Download repairs keep the original pages until replacements are ready, and leave the reader's own files alone. The space breakdown can show more than 400 titles.
+
+### Profiles and sync
+- On Linux, books and folders whose names differ only in capital letters are distinct. If a previous version merged two books, progress stays with the last recorded spelling.
+- Sync keeps changes made while it is running. WebDAV credentials are tied to the destination: you may need to enter them again after upgrading.
+- Backups are checked before publication. An interrupted page export no longer truncates an existing file.
+- The database is copied before upgrading. Keep that copy if you need to go back to an older version.
 
 ### Linux
 - Sumiya runs on Linux, on Wayland and X11, for x86-64 and ARM computers. Everything is there: extensions in isolated processes, enhancement, text and
   translation, notifications, the notification area, controllers, comics and covers in the file manager, sync, updates.
-- Extensions are shut in with Landlock and a filter of system calls, and cannot reach the computer they run on.
+- The strongest isolation uses Landlock and a system call filter. If the system cannot provide it, check the isolation level shown for the extension before using it.
 
 ### Graphics card
-- On Linux pages are enhanced, read and translated on any card with Vulkan: AMD, Intel, NVIDIA, Apple, Qualcomm, old ones included. On Windows DirectML
-  already did this for every DirectX 12 card. TensorRT and CUDA are there for NVIDIA cards on both.
+- On Linux enhancement and text recognition use WebGPU on compatible Vulkan cards. Translation also needs 16-bit arithmetic. On Windows DirectML
+  supports DirectX 12 cards. TensorRT and CUDA are there for NVIDIA cards on both.
+- MangaJaNai keeps solid shades of grey on opaque black-and-white pages instead of adding a pattern of dots there.
+- On Linux, diagnostics distinguish shared graphics memory from dedicated memory. The `text` command now loads the installed GPU libraries without opening a window.
+- Enhancement gives priority to the page on screen without waiting for the next timer. Large PNG exports can be written straight from bands on disk.
+  The command line no longer silently reduces an explicit 4× request to 2× to fit the interactive reader's memory budget.
 
 ### Fixed
 - Extensions update. Since 0.3.0 every update of an installed extension failed with an error of the database.

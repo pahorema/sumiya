@@ -1,5 +1,5 @@
 //! The page of the search and its lists.
-use super::{FIELD, Kind, PANEL, SearchScreen, Side, Sort, screen};
+use super::{FIELD, Kind, PANEL, SearchScreen, Side, Sort, on_work, screen};
 use crate::{
     Reading, Route, Ui,
     kit::*,
@@ -68,10 +68,10 @@ impl SearchScreen {
         }
         let mut sheet = Sheet::new(t("nav-search"), content)
             .max(MAX)
-            .busy(self.searching)
+            .busy(self.searching || self.looking)
             .bar(self.bar(ui));
-        if !self.works.is_empty() {
-            sheet = sheet.count(self.shown.len());
+        if self.result_count() > 0 || !self.works.is_empty() {
+            sheet = sheet.count(self.result_count());
         }
         sheet.build()
     }
@@ -83,13 +83,13 @@ impl SearchScreen {
         out.push(
             button("search-go", t("search"))
                 .primary()
-                .disabled(!free || asks == 0 || self.text().is_empty())
+                .disabled(!free || asks == 0 || self.query.is_empty())
                 .on(|ui, _| screen(ui, |s, ui| s.submit(ui))),
         );
         if !self.sources.is_empty() {
             out.extend(self.scope(ui));
         }
-        if !self.works.is_empty() {
+        if self.kind == Kind::Works && !self.works.is_empty() {
             out.push(chip(
                 "search-kept",
                 t("library-in"),
@@ -138,17 +138,22 @@ impl SearchScreen {
                 ui.with::<Self, _>(|s, ui| match e.key {
                     Key::Down if s.hints.step(1) => true,
                     Key::Up if s.hints.step(-1) => true,
-                    Key::Down if !s.shown.is_empty() => {
+                    Key::Down | Key::PageDown => s.enter_list(ui, tx),
+                    Key::Tab => {
                         s.hints.close();
-                        s.go_to(ui, tx, 0);
-                        true
+                        false
                     }
                     Key::Escape if s.hints.is_open() => {
                         s.hints.close();
                         true
                     }
                     Key::Escape => {
-                        tx.blur();
+                        s.hints.close();
+                        if s.side.take().is_some() {
+                            s.open = None;
+                        } else {
+                            tx.blur();
+                        }
                         true
                     }
                     _ => false,
@@ -173,7 +178,7 @@ impl SearchScreen {
         })
         .on_mount(|ui: &mut Ui, tx: &mut Tx| {
             // One comes here to type, unless something is being searched already.
-            if ui.screen::<Self>().is_some_and(|s| s.asked.is_none()) {
+            if ui.screen::<Self>().is_some_and(|s| !s.asked) {
                 tx.focus_when_shown(FIELD, false);
             }
         })
@@ -279,7 +284,7 @@ impl SearchScreen {
 
     fn body(&self, ui: &Ui, width: f32, left: f32, right: f32) -> El {
         let pad = |content: El| col().w_full().pl(left).pr(right).child(content);
-        if self.text().is_empty() {
+        if self.query.is_empty() {
             if self.known && self.sources.is_empty() && self.hints.recent.is_empty() {
                 // The library can be searched all the same, but this is the page for more.
                 let page = pad(start::begin(ui, self.footing())).pt(16.).pb(40.);
@@ -304,14 +309,14 @@ impl SearchScreen {
         }
         head = head.children(self.progress_line());
         if !self.own.chapters.is_empty() || !self.own.pages.is_empty() {
-            head = head.child(self.kinds());
+            head = head.child(self.kinds(width));
         }
         let list = match self.kind {
             Kind::Chapters if !self.own.chapters.is_empty() => {
                 let list = rows(
                     self.own.chapters.len(),
                     line_height(),
-                    (1, self.own_asked),
+                    (1, self.version),
                     |ui, i| {
                         ui.screen::<Self>()
                             .and_then(|s| s.own.chapters.get(i))
@@ -323,13 +328,13 @@ impl SearchScreen {
                             .map_or_else(el, |h| chapter_row(ui, h))
                     },
                 );
-                scroller("search-chapters", pad(list).pb(40.))
+                scroller(format!("search-chapters-{}", self.turn), pad(list).pb(40.))
             }
             Kind::Pages if !self.own.pages.is_empty() => {
                 let list = rows(
                     self.own.pages.len(),
                     96.,
-                    (2, self.own_asked),
+                    (2, self.version),
                     |_, i| format!("page-hit-{i}"),
                     |ui, i| {
                         ui.screen::<Self>()
@@ -337,12 +342,12 @@ impl SearchScreen {
                             .map_or_else(el, |h| page_row(i, h))
                     },
                 );
-                scroller("search-pages", pad(list).pb(40.))
+                scroller(format!("search-pages-{}", self.turn), pad(list).pb(40.))
             }
             _ if self.shown.is_empty() => pad(self.nothing(blocked)).grow(1.),
             _ => {
                 let mut content = col().w_full();
-                if !self.is_asked() && blocked.is_none() {
+                if !self.asked && blocked.is_none() {
                     content = content.children(self.invitation());
                 }
                 let list = rows(
@@ -370,12 +375,12 @@ impl SearchScreen {
                     &self.place,
                     pad(content.child(list)).pb(40.),
                 )
-                .on_key(|ui: &mut Ui, e, tx| {
-                    ui.with::<Self, _>(|s, ui| s.keys(ui, e, tx))
-                        .unwrap_or(false)
-                })
             }
-        };
+        }
+        .on_key(|ui: &mut Ui, e, tx| {
+            ui.with::<Self, _>(|s, ui| s.keys(ui, e, tx))
+                .unwrap_or(false)
+        });
         col().w_full().h_full().min_h(0.).child(head).child(list)
     }
     fn footing(&self) -> Footing {
@@ -387,7 +392,7 @@ impl SearchScreen {
             sources: 0,
         }
     }
-    fn kinds(&self) -> El {
+    fn kinds(&self, width: f32) -> El {
         let all = [
             (Kind::Works, "search-works", self.shown.len()),
             (Kind::Chapters, "chapters", self.own.chapters.len()),
@@ -403,16 +408,35 @@ impl SearchScreen {
             .collect();
         let kinds: Vec<Kind> = offered.iter().map(|o| o.0).collect();
         let now = kinds.iter().position(|k| *k == self.kind).or(Some(0));
-        row().w_full().pt(4.).pb(14.).child(segmented(
-            "search-kind",
-            &names,
-            now,
-            if room() < 560. { 108. } else { 160. },
-            move |ui, i| {
-                let kind = kinds[i];
-                screen(ui, |s, _| s.kind = kind);
-            },
-        ))
+        row()
+            .w_full()
+            .pt(4.)
+            .pb(14.)
+            .child(segmented(
+                "search-kind",
+                &names,
+                now,
+                ((width - 8.) / (names.len() as f32 * frame().text))
+                    .floor()
+                    .min(160.),
+                move |ui, i| {
+                    let kind = kinds[i];
+                    screen(ui, |s, _| {
+                        s.kind = kind;
+                        if kind != Kind::Works && s.side == Some(Side::Preview) {
+                            s.side = None;
+                            s.open = None;
+                        }
+                    });
+                },
+            ))
+            .on_key(|ui: &mut Ui, e, tx| {
+                e.key == Key::Down
+                    && !e.mods.alt
+                    && ui
+                        .with::<Self, _>(|s, ui| s.enter_list(ui, tx))
+                        .unwrap_or(false)
+            })
     }
     /// What is on show comes from the library alone: offer the rest.
     fn invitation(&self) -> Option<El> {
@@ -423,7 +447,7 @@ impl SearchScreen {
         let c = p();
         let words = t_args(
             "search-ask-sources",
-            &[("text", &self.text()), ("count", &count.to_string())],
+            &[("text", &self.query), ("count", &count.to_string())],
         );
         Some(
             row()
@@ -454,10 +478,10 @@ impl SearchScreen {
         )
     }
     fn nothing(&self, blocked: Option<Barrier>) -> El {
-        if self.searching {
+        if self.searching || self.looking {
             return col().w_full().child(skeleton());
         }
-        if !self.is_asked() && blocked.is_none() && self.wanted_sources().next().is_some() {
+        if !self.asked && blocked.is_none() && self.wanted_sources().next().is_some() {
             return col()
                 .w_full()
                 .children(self.invitation())
@@ -588,7 +612,6 @@ impl SearchScreen {
             &[("count", &w.sources().to_string())],
         ));
         spoken.extend(kept.then(|| t("library-in").into_owned()));
-        let (first, second, third) = (w.clone(), w.clone(), w.clone());
         let state = if kept {
             row()
                 .gap(6.)
@@ -605,10 +628,7 @@ impl SearchScreen {
                     format!("work-{key}-add"),
                     &icons::PLUS,
                     t("library-add"),
-                    move |ui, _| {
-                        let w = first.clone();
-                        screen(ui, |s, ui| s.keep(ui, &w));
-                    },
+                    move |ui, _| on_work(ui, key, Self::keep),
                 )],
             )
         };
@@ -639,23 +659,23 @@ impl SearchScreen {
             );
         faces::opened(line, open)
             .on_press(move |ui: &mut Ui, tx: &mut Tx| {
-                let w = second.clone();
                 let (new_tab, twice) = (tx.mods().cmd, tx.press_clicks() >= 2);
                 screen(ui, |s, ui| {
                     s.settled = true;
                     if new_tab || twice {
-                        s.open_page(ui, &w, new_tab);
-                    } else if s.open == Some(w.key) {
+                        if let Some(w) = s.work(key) {
+                            s.open_page(ui, w, new_tab);
+                        }
+                    } else if s.open == Some(key) {
                         s.open = None;
                         s.side = None;
                     } else {
-                        s.show_work(ui, w.key);
+                        s.show_work(ui, key);
                     }
                 });
             })
             .on_secondary_press(move |ui: &mut Ui, at, _| {
-                let w = third.clone();
-                screen(ui, |s, ui| s.menu(ui, &w, (at.x, at.y)));
+                on_work(ui, key, |s, ui, w| s.menu(ui, w, (at.x, at.y)));
             })
     }
     /// The sources that have it, as many as fit, each with its language.
@@ -700,28 +720,23 @@ impl SearchScreen {
         }
         line
     }
-    fn menu(&mut self, ui: &mut Ui, w: &Work, at: (f32, f32)) {
+    fn menu(&self, ui: &mut Ui, w: &Work, at: (f32, f32)) {
         let kept: Vec<MangaId> = w.kept.iter().map(|m| m.id).collect();
         if !kept.is_empty() {
             act::menu(ui, kept, at, act::From::Anywhere);
             return;
         }
-        let (first, second, third) = (w.clone(), w.clone(), w.clone());
+        let key = w.key;
+        let open = move |ui: &mut Ui, tab| on_work(ui, key, |s, ui, w| s.open_page(ui, w, tab));
         let items = vec![
-            Item::new("work-open", t("open"), move |ui, _| {
-                let w = first.clone();
-                screen(ui, |s, ui| s.open_page(ui, &w, false));
-            })
-            .glyph(&icons::OPEN),
+            Item::new("work-open", t("open"), move |ui, _| open(ui, false)).glyph(&icons::OPEN),
             Item::new("work-tab", t("open-in-new-tab"), move |ui, _| {
-                let w = second.clone();
-                screen(ui, |s, ui| s.open_page(ui, &w, true));
+                open(ui, true)
             })
             .glyph(&icons::TAB_NEW),
             Item::rule(),
             Item::new("work-add", t("library-add"), move |ui, _| {
-                let w = third.clone();
-                screen(ui, |s, ui| s.keep(ui, &w));
+                on_work(ui, key, Self::keep)
             })
             .glyph(&icons::PLUS),
         ];
@@ -782,6 +797,14 @@ impl SearchScreen {
     }
 }
 
+pub(super) fn read_hit(ui: &mut Ui, chapter: sumiya_core::ChapterId, at: At, new_tab: bool) {
+    let to = Route::Read(Reading { chapter, at });
+    if new_tab {
+        ui.open_tab(to, false)
+    } else {
+        ui.go(to)
+    }
+}
 fn chapter_row(ui: &Ui, h: &ChapterHit) -> El {
     let c = p();
     let chapter = h.chapter;
@@ -809,15 +832,7 @@ fn chapter_row(ui: &Ui, h: &ChapterHit) -> El {
         }))
         .child(chevron())
         .on_press(move |ui: &mut Ui, tx: &mut Tx| {
-            let to = Route::Read(Reading {
-                chapter,
-                at: At::Resume,
-            });
-            if tx.mods().cmd {
-                ui.open_tab(to, false)
-            } else {
-                ui.go(to)
-            }
+            read_hit(ui, chapter, At::Resume, tx.mods().cmd);
         })
 }
 /// Words found on a page, with those that match marked.
@@ -870,21 +885,13 @@ fn page_row(i: usize, h: &PageHit) -> El {
                 .child(label(place, body(12., 480.), c.ink3).w_full().truncate()),
         )
         .on_press(move |ui: &mut Ui, tx: &mut Tx| {
-            let to = Route::Read(Reading {
-                chapter,
-                at: At::Page(page),
-            });
-            if tx.mods().cmd {
-                ui.open_tab(to, false)
-            } else {
-                ui.go(to)
-            }
+            read_hit(ui, chapter, At::Page(page), tx.mods().cmd);
         })
 }
 
 impl SearchScreen {
     /// Put a work into the library, from the source chosen for it or the best one.
-    pub(super) fn keep(&mut self, ui: &mut Ui, w: &Work) {
+    pub(super) fn keep(&self, ui: &mut Ui, w: &Work) {
         let Some(offer) = self.chosen_offer(w).cloned() else {
             return;
         };
@@ -908,13 +915,7 @@ impl SearchScreen {
                     Some(id) => (id, offer.manga.title),
                     None => {
                         let met = app.identify(vec![(offer.source, offer.manga)]).await?.pop();
-                        let (_, _, m) = met.ok_or_else(|| {
-                            sumiya_core::Error::new(
-                                sumiya_core::ErrorKind::NotFound,
-                                "the source is gone",
-                            )
-                            .key("error-source-missing")
-                        })?;
+                        let (_, _, m) = met.ok_or_else(super::missing_source)?;
                         (m.id, m.title)
                     }
                 };
@@ -936,7 +937,7 @@ impl SearchScreen {
             },
         );
     }
-    pub(super) fn open_page(&mut self, ui: &mut Ui, w: &Work, new_tab: bool) {
+    pub(super) fn open_page(&self, ui: &mut Ui, w: &Work, new_tab: bool) {
         let go = move |ui: &mut Ui, id: MangaId| {
             if new_tab {
                 ui.open_tab(Route::Manga(id), false)
@@ -944,8 +945,8 @@ impl SearchScreen {
                 ui.go(Route::Manga(id))
             }
         };
-        let chosen = self.chosen_offer(w).cloned();
-        let known = match (&chosen, w.kept.first()) {
+        let chosen = self.chosen_offer(w);
+        let known = match (chosen, w.kept.first()) {
             // The one of the library, unless another source was chosen on purpose.
             (_, Some(m)) if !self.chosen.contains_key(&w.key) => Some(m.id),
             (Some(offer), _) => self.identity(offer),
@@ -956,13 +957,28 @@ impl SearchScreen {
             return;
         }
         let Some(offer) = chosen else { return };
-        let app = ui.app.clone();
-        ui.act(
-            async move { app.identify(vec![(offer.source, offer.manga)]).await },
-            move |ui, found, _| {
-                if let Some((_, _, m)) = found.into_iter().next() {
-                    go(ui, m.id);
+        let title = (offer.source, offer.manga.clone());
+        let (app, page, window) = (ui.app.clone(), self.ctx.page, ui.window_key());
+        let request = self.details.clone();
+        ui.work(
+            &self.details,
+            async move { app.identify(vec![title]).await },
+            move |ui, result, _| {
+                // A late identity must not navigate a different tab or a newer query.
+                if request.is_cancelled()
+                    || !ui.windows.get(&window).is_some_and(|w| {
+                        w.tabs.get(w.active).is_some_and(|tab| tab.page.key == page)
+                    })
+                {
+                    return;
                 }
+                let current = ui.window_key();
+                ui.enter(Some(&window));
+                match result.and_then(|mut found| found.pop().ok_or_else(super::missing_source)) {
+                    Ok((_, _, m)) => go(ui, m.id),
+                    Err(e) => ui.report(&e),
+                }
+                ui.enter(Some(&current));
             },
         );
     }

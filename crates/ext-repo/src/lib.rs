@@ -5,7 +5,8 @@
 pub mod http;
 
 use prost::Message;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
+use std::borrow::Cow;
 
 #[derive(Clone, PartialEq, Message, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -13,6 +14,7 @@ pub struct Store {
     #[prost(string, tag = "1")]
     pub name: String,
     #[prost(string, tag = "2")]
+    #[serde(default, deserialize_with = "or_default")]
     pub badge_label: String,
     #[prost(string, tag = "3")]
     pub signing_key: String,
@@ -29,6 +31,7 @@ pub struct Store {
 #[derive(Clone, PartialEq, Message, Deserialize, Serialize)]
 pub struct Contact {
     #[prost(string, tag = "1")]
+    #[serde(default, deserialize_with = "or_default")]
     pub website: String,
     #[prost(string, optional, tag = "2")]
     pub discord: Option<String>,
@@ -52,12 +55,15 @@ pub struct Extension {
     #[prost(string, tag = "4")]
     pub extension_lib: String,
     #[prost(int64, tag = "5")]
+    #[serde(deserialize_with = "int64")]
     pub version_code: i64,
     #[prost(string, tag = "6")]
     pub version_name: String,
     #[prost(int32, tag = "7")]
+    #[serde(default, deserialize_with = "warning")]
     pub content_warning: i32,
     #[prost(message, repeated, tag = "8")]
+    #[serde(default, deserialize_with = "or_default")]
     pub sources: Vec<Source>,
 }
 
@@ -67,6 +73,7 @@ pub struct Resources {
     #[prost(string, tag = "1")]
     pub apk_url: String,
     #[prost(string, tag = "2")]
+    #[serde(default, deserialize_with = "or_default")]
     pub icon_url: String,
     #[prost(string, optional, tag = "501")]
     pub jar_url: Option<String>,
@@ -76,16 +83,17 @@ pub struct Resources {
 #[serde(rename_all = "camelCase")]
 pub struct Source {
     #[prost(int64, tag = "1")]
+    #[serde(deserialize_with = "int64")]
     pub id: i64,
     #[prost(string, tag = "2")]
     pub name: String,
     #[prost(string, tag = "3")]
     pub language: String,
     #[prost(string, tag = "4")]
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub home_url: String,
     #[prost(string, repeated, tag = "5")]
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub mirror_urls: Vec<String>,
     #[prost(string, optional, tag = "7")]
     pub message: Option<String>,
@@ -147,6 +155,7 @@ struct Entry {
     name: String,
     pkg: String,
     version: String,
+    #[serde(deserialize_with = "int64")]
     code: i64,
     apk: String,
     nsfw: i32,
@@ -156,76 +165,80 @@ struct Entry {
 }
 #[derive(Deserialize)]
 struct OldSource {
-    id: serde_json::Value,
+    #[serde(deserialize_with = "int64")]
+    id: i64,
     name: String,
     lang: String,
     #[serde(rename = "baseUrl", default)]
     base_url: String,
 }
 
-fn unpack(bytes: &[u8]) -> Result<Vec<u8>> {
+fn unpack(bytes: &[u8]) -> Result<Cow<'_, [u8]>> {
     if bytes.len() > LIMIT {
         return Err(Error::Invalid("file too large"));
     }
     if !bytes.starts_with(&[31, 139]) {
-        return Ok(bytes.to_vec());
+        return Ok(Cow::Borrowed(bytes));
     }
     let mut plain = Vec::new();
-    flate2::read::GzDecoder::new(bytes)
+    flate2::read::MultiGzDecoder::new(bytes)
         .take(LIMIT as u64 + 1)
         .read_to_end(&mut plain)?;
     if plain.len() > LIMIT {
         return Err(Error::Invalid("unpacked file too large"));
     }
-    Ok(plain)
+    Ok(Cow::Owned(plain))
 }
 
-fn list_json(mut json: serde_json::Value) -> Result<List> {
-    // ProtoJSON represents int64 as decimal strings.
-    if let Some(exts) = json["extensions"].as_array_mut() {
-        for e in exts {
-            normalize(&mut e["versionCode"])?;
-            if let Some(sources) = e["sources"].as_array_mut() {
-                for s in sources {
-                    normalize(&mut s["id"])?
-                }
-            }
-            if let Some(s) = e["contentWarning"].as_str() {
-                e["contentWarning"] = match s {
-                    "CONTENT_WARNING_UNSPECIFIED" => 0,
-                    "CONTENT_WARNING_SAFE" => 1,
-                    "CONTENT_WARNING_MIXED" => 2,
-                    "CONTENT_WARNING_NSFW" => 3,
-                    _ => return Err(Error::Invalid("contentWarning")),
-                }
-                .into()
-            }
-        }
-    }
-    Ok(serde_json::from_value(json)?)
+// ProtoJSON permits unset fields to be omitted or null, int64s as decimal
+// strings, and enums by name or number. Decode fields in place: in particular,
+// an ill-typed extension or source must be a parse error, not an indexing panic.
+fn or_default<'de, D, T>(d: D) -> std::result::Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
 }
-fn normalize(v: &mut serde_json::Value) -> Result<()> {
-    if let Some(s) = v.as_str() {
-        *v = s
-            .parse::<i64>()
-            .map_err(|_| Error::Invalid("int64"))?
-            .into()
-    }
-    Ok(())
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Scalar<'a, N> {
+    Number(N),
+    Text(#[serde(borrow)] Cow<'a, str>),
 }
-pub fn decode(bytes: &[u8]) -> Result<Store> {
-    let data = unpack(bytes)?;
-    let store = if data.trim_ascii_start().starts_with(b"{") {
-        let mut v: serde_json::Value = serde_json::from_slice(&data)?;
-        let list = v.get_mut("extensionList").map(serde_json::Value::take);
-        let mut store: Store = serde_json::from_value(v)?;
-        if let Some(list) = list.filter(|v| !v.is_null()) {
-            store.extension_list = Some(list_json(list)?)
-        }
-        store
+
+fn int64<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<i64, D::Error> {
+    match Scalar::deserialize(d)? {
+        Scalar::Number(n) => Ok(n),
+        Scalar::Text(s) => s.parse().map_err(serde::de::Error::custom),
+    }
+}
+
+fn warning<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<i32, D::Error> {
+    match Option::<Scalar<'_, i32>>::deserialize(d)? {
+        None => Ok(0),
+        Some(Scalar::Number(n)) => Ok(n),
+        Some(Scalar::Text(s)) => match &*s {
+            "CONTENT_WARNING_UNSPECIFIED" => Ok(0),
+            "CONTENT_WARNING_SAFE" => Ok(1),
+            "CONTENT_WARNING_MIXED" => Ok(2),
+            "CONTENT_WARNING_NSFW" => Ok(3),
+            _ => Err(serde::de::Error::custom("contentWarning")),
+        },
+    }
+}
+
+fn message<T: Message + Default + DeserializeOwned>(data: &[u8]) -> Result<T> {
+    if data.trim_ascii_start().starts_with(b"{") {
+        Ok(serde_json::from_slice(data)?)
     } else {
-        Store::decode(&*data)?
-    };
+        Ok(T::decode(data)?)
+    }
+}
+
+pub fn decode(bytes: &[u8]) -> Result<Store> {
+    let store = message(&unpack(bytes)?)?;
     validate(&store)?;
     Ok(store)
 }
@@ -239,10 +252,15 @@ fn validate(store: &Store) -> Result<()> {
     }
     Ok(())
 }
+fn allowed(url: &Url, insecure: bool) -> bool {
+    (url.scheme() == "https" || insecure && url.scheme() == "http")
+        && url.username().is_empty()
+        && url.password().is_none()
+}
 pub fn https(raw: &str) -> Result<Url> {
     Url::parse(raw)
         .ok()
-        .filter(|u| u.scheme() == "https" && u.username().is_empty() && u.password().is_none())
+        .filter(|u| allowed(u, false))
         .ok_or(Error::Invalid("an HTTPS address is needed"))
 }
 pub async fn get(
@@ -251,7 +269,17 @@ pub async fn get(
     max: usize,
     headers: &Validators,
 ) -> Result<Option<(Vec<u8>, Validators)>> {
-    let mut req = client.get(https(url)?);
+    request(client, https(url)?, max, headers).await
+}
+
+async fn request(
+    client: &Client,
+    url: Url,
+    max: usize,
+    headers: &Validators,
+) -> Result<Option<(Vec<u8>, Validators)>> {
+    let insecure = url.scheme() == "http";
+    let mut req = client.get(url);
     if let Some(v) = &headers.etag {
         req = req.header(header::IF_NONE_MATCH, v)
     }
@@ -259,10 +287,15 @@ pub async fn get(
         req = req.header(header::IF_MODIFIED_SINCE, v)
     }
     let mut res = req.send().await?.error_for_status()?;
-    if res.status() == StatusCode::NOT_MODIFIED {
+    if !allowed(res.url(), insecure) {
+        return Err(Error::Invalid("unsafe redirect"));
+    }
+    if res.status() == StatusCode::NOT_MODIFIED
+        && (headers.etag.is_some() || headers.modified.is_some())
+    {
         return Ok(None);
     }
-    if !res.status().is_success() || res.url().scheme() != "https" {
+    if res.status() != StatusCode::OK {
         return Err(Error::Invalid("unexpected HTTP answer"));
     }
     let field = |k| {
@@ -296,33 +329,49 @@ fn sibling(url: &str, file: &str) -> Result<String> {
         .map_err(|_| Error::Invalid("relative address"))?
         .into())
 }
+// Some stores retired both legacy files when they moved to v2. Prefer
+// repo.json when it still exists: its fingerprint must match the v2 index.
+// Never fall through a bad index or send its validators to another URL.
+async fn first_index(
+    client: &Client,
+    path: &Url,
+    headers: &Validators,
+) -> Result<Option<(Vec<u8>, Validators)>> {
+    let alternatives: &[&str] = match path.path().rsplit('/').next() {
+        Some("index.min.json") => &["repo.json", "index.pb", "index.json"],
+        Some("index.pb") => &["repo.json", "index.json"],
+        Some("index.json") => &["repo.json", "index.pb"],
+        Some("repo.json") => &["index.pb", "index.json"],
+        _ => &[],
+    };
+    let mut result = request(client, path.clone(), LIMIT, headers).await;
+    for name in alternatives {
+        if !matches!(&result, Err(Error::Http(e)) if e.status() == Some(StatusCode::NOT_FOUND)) {
+            break;
+        }
+        let other = path
+            .join(name)
+            .map_err(|_| Error::Invalid("relative address"))?;
+        result = request(client, other, LIMIT, &Validators::default()).await;
+        if let Ok(Some((_, validators))) = &mut result {
+            *validators = Validators::default();
+        }
+    }
+    result
+}
+
 pub async fn fetch(
     client: &Client,
     url: &str,
     headers: &Validators,
 ) -> Result<Option<(Store, Validators)>> {
-    let path = https(url)?;
-    let fallback = path.path().ends_with("/index.pb");
-    let requested = match get(client, url, LIMIT, headers).await {
-        Err(Error::Http(e)) if fallback && e.status() == Some(StatusCode::NOT_FOUND) => {
-            get(
-                client,
-                &sibling(url, "repo.json")?,
-                LIMIT,
-                &Validators::default(),
-            )
-            .await?
-        }
-        res => res?,
-    };
-    let Some((bytes, mut validators)) = requested else {
+    let Some((bytes, mut validators)) = first_index(client, &https(url)?, headers).await? else {
         return Ok(None);
     };
     let plain = unpack(&bytes)?;
     let legacy = if plain.trim_ascii_start().starts_with(b"[") {
-        Some(serde_json::from_slice::<Legacy>(
-            &download(client, &sibling(url, "repo.json")?, LIMIT).await?,
-        )?)
+        let metadata = download(client, &sibling(url, "repo.json")?, LIMIT).await?;
+        Some(serde_json::from_slice::<Legacy>(&unpack(&metadata)?)?)
     } else if plain.trim_ascii_start().starts_with(b"{") {
         serde_json::from_slice::<Legacy>(&plain).ok()
     } else {
@@ -340,18 +389,19 @@ pub async fn fetch(
             }
             s
         } else {
+            let downloaded;
             let data = if plain.trim_ascii_start().starts_with(b"[") {
                 plain
             } else {
-                unpack(&download(client, &sibling(url, "index.min.json")?, LIMIT).await?)?
+                downloaded = download(client, &sibling(url, "index.min.json")?, LIMIT).await?;
+                unpack(&downloaded)?
             };
             let mut list = List::default();
             for entry in serde_json::from_slice::<Vec<Entry>>(&data)? {
                 let mut sources = vec![];
-                for mut s in entry.sources.unwrap_or_default() {
-                    normalize(&mut s.id)?;
+                for s in entry.sources.unwrap_or_default() {
                     sources.push(Source {
-                        id: s.id.as_i64().ok_or(Error::Invalid("id"))?,
+                        id: s.id,
                         name: s.name,
                         language: s.lang,
                         home_url: s.base_url,
@@ -397,17 +447,13 @@ pub async fn fetch(
             }
         }
     } else {
-        decode(&plain)?
+        message(&plain)?
     };
     validate(&store)?;
     if let Some(link) = store.extension_list_url.take() {
         validators = Validators::default();
-        let data = unpack(&download(client, &link, LIMIT).await?)?;
-        store.extension_list = Some(if data.trim_ascii_start().starts_with(b"{") {
-            list_json(serde_json::from_slice(&data)?)?
-        } else {
-            List::decode(&*data)?
-        });
+        let data = download(client, &link, LIMIT).await?;
+        store.extension_list = Some(message(&unpack(&data)?)?);
     }
     Ok(Some((store, validators)))
 }
@@ -445,6 +491,72 @@ mod tests {
                 .ends_with(".jar")
         );
     }
+    fn catalogue(extension: serde_json::Value) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "name": "Store",
+            "signingKey": "a".repeat(64),
+            "extensionList": {"extensions": [extension]}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn protojson_preserves_ids_and_omitted_defaults() {
+        let mut extension = serde_json::json!({
+            "name": "Comics", "packageName": "org.example.comics",
+            "resources": {"apkUrl": "https://example.org/comics.apk"},
+            "extensionLib": "1.6", "versionCode": "42", "versionName": "1.6.42",
+            "sources": [
+                {"id": "9124545289113350724", "name": "Comics", "language": "en", "mirrorUrls": null},
+                {"id": -9124545289113350724i64, "name": "Comics", "language": "it"}
+            ]
+        });
+        let store = decode(&catalogue(extension.clone())).unwrap();
+        let list = store.extension_list.unwrap();
+        let e = &list.extensions[0];
+        assert_eq!((e.version_code, e.content_warning), (42, 0));
+        assert_eq!(e.sources[0].id, 9124545289113350724);
+        assert_eq!(e.sources[1].id, -9124545289113350724);
+        extension["contentWarning"] = "CONTENT_WARNING_NSFW".into();
+        let store = decode(&catalogue(extension.clone())).unwrap();
+        assert_eq!(
+            store.extension_list.unwrap().extensions[0].content_warning,
+            3
+        );
+        extension["sources"][0]["id"] = "9223372036854775808".into();
+        assert!(decode(&catalogue(extension)).is_err());
+    }
+
+    #[test]
+    fn malformed_catalogue_rows_are_rejected() {
+        for bad in [serde_json::json!(17), serde_json::json!("not a source")] {
+            assert!(decode(&catalogue(bad.clone())).is_err());
+            assert!(decode(&catalogue(serde_json::json!({"sources": [bad]}))).is_err());
+        }
+    }
+
+    #[test]
+    fn gzip_members_are_one_catalogue() {
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::Write;
+        let store = Store {
+            name: "Test store".into(),
+            signing_key: "a".repeat(64),
+            extension_list: Some(List::default()),
+            ..Store::default()
+        };
+        let plain = store.encode_to_vec();
+        let mut both = Vec::new();
+        for part in plain.chunks(plain.len().div_ceil(2)) {
+            let mut writer = GzEncoder::new(&mut both, Compression::fast());
+            writer.write_all(part).unwrap();
+            writer.finish().unwrap();
+        }
+        assert_eq!(decode(&both).unwrap(), store);
+        both.pop();
+        assert!(decode(&both).is_err());
+    }
+
     #[test]
     fn truncated_or_invalid() {
         for data in [&PB[..40], b"", b"{}"] {

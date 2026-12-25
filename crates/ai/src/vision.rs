@@ -1,6 +1,9 @@
 //! Opening the networks that look at pages.
 use crate::onnx::best_only;
-use std::path::{Path, PathBuf};
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+};
 use sumiya_core::{ContentHash, Ctl, Provider, Result};
 use sumiya_inference::{Engine, Network, NetworkOptions};
 
@@ -54,9 +57,10 @@ pub async fn shortened(engine: &Engine, file: &Path, folder: &Path, ctl: &Ctl) -
                 .is_ok_and(|m| m.len() == short.len() as u64)
             {
                 std::fs::create_dir_all(&folder)?;
-                let part = target.with_extension("part");
-                std::fs::write(&part, &short)?;
-                std::fs::rename(part, &target)?;
+                // A refresh can start another reader while the first is still writing.
+                let mut part = tempfile::NamedTempFile::new_in(&folder)?;
+                part.write_all(&short)?;
+                part.persist(&target).map_err(|e| e.error)?;
             }
             Ok(target)
         })

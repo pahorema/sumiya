@@ -40,17 +40,17 @@ use nav::{Jumps, Leaf, Sides, Spot};
 use rune::{Cx, El, KeyEvent, Live, TextEdit, Tx};
 use stage::{Keep, Room, Stage};
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     collections::{BTreeSet, HashMap, HashSet},
     sync::Arc,
     time::{Duration, Instant},
 };
 use sumiya_core::{
     AutoMode, Chapter, ChapterId, Ctl, Error, ErrorKind, Event, MangaId, Mode, Noise, PageId,
-    PreferenceScope, Preferences, Priority, Profile, Separator,
+    PreferenceScope, Preferences, Priority, Profile, Provider, Separator, UpscaleSettings,
 };
 use sumiya_library::{Activity, Progress};
-use sumiya_reader::layout::{PageShape, Plan, Size, Unit};
+use sumiya_reader::layout::{Plan, Size, Unit};
 use sumiya_renderer::{Kernel, PageTexture, Textures, resample_rows};
 use sumiya_services::{
     App, OpenChapter,
@@ -73,46 +73,56 @@ const END_CARD: f32 = 460.;
 /// An open chapter.
 struct Book {
     open: OpenChapter,
-    /// As the chapter came, with every size learned since.
-    shapes: Vec<PageShape>,
+    /// The median is shared by layout, prefetch and previews until another size arrives.
+    usual: OnceCell<Option<Size>>,
     /// Pages the reader asked to stand alone, to put facing pages back in step.
     alone: BTreeSet<u32>,
     plan: Plan,
 }
 impl Book {
+    fn new(open: OpenChapter, prefs: &Preferences) -> Self {
+        Self {
+            plan: Plan::new(&open.shapes, prefs),
+            open,
+            usual: OnceCell::new(),
+            alone: BTreeSet::new(),
+        }
+    }
     fn replan(&mut self, prefs: &Preferences) -> bool {
-        let shapes: Vec<PageShape> = (0..)
-            .zip(&self.shapes)
-            .map(|(i, s)| PageShape {
-                double: s.double || self.alone.contains(&i),
-                ..*s
-            })
-            .collect();
-        let plan = Plan::new(&shapes, prefs);
+        let plan = if self.alone.is_empty() {
+            Plan::new(&self.open.shapes, prefs)
+        } else {
+            let mut shapes = self.open.shapes.clone();
+            for &page in &self.alone {
+                if let Some(shape) = shapes.get_mut(page as usize) {
+                    shape.double = true;
+                }
+            }
+            Plan::new(&shapes, prefs)
+        };
         let changed = plan != self.plan;
         self.plan = plan;
         changed
     }
     fn size(&self, page: u32) -> Option<Size> {
-        self.shapes.get(page as usize).and_then(|s| s.size)
+        self.open.shapes.get(page as usize).and_then(|s| s.size)
     }
     fn pages(&self) -> u32 {
-        self.shapes.len() as u32
+        self.open.pages
     }
     /// Pages already seen say how large the others probably are.
     fn usual(&self) -> Option<Size> {
-        let mut sizes: Vec<Size> = self.shapes.iter().filter_map(|s| s.size).collect();
-        if sizes.is_empty() {
-            return None;
-        }
-        let middle = sizes.len() / 2;
-        Some(
-            *sizes
-                .select_nth_unstable_by_key(middle, |s| {
-                    u64::from(s.1) * 1000 / u64::from(s.0.max(1))
-                })
-                .1,
-        )
+        *self.usual.get_or_init(|| {
+            let mut sizes: Vec<_> = self.open.shapes.iter().filter_map(|s| s.size).collect();
+            let middle = sizes.len() / 2;
+            (!sizes.is_empty()).then(|| {
+                *sizes
+                    .select_nth_unstable_by_key(middle, |s| {
+                        u64::from(s.1) * 1000 / u64::from(s.0.max(1))
+                    })
+                    .1
+            })
+        })
     }
 }
 
@@ -164,6 +174,7 @@ struct Chrome {
     tab: options::Tab,
     /// The clock on the bar, as last drawn.
     minute: String,
+    clock_due: f64,
     battery: Option<(u8, bool)>,
     power_asked: f64,
 }
@@ -172,6 +183,29 @@ enum Panel {
     Options,
     Chapters,
     Pages,
+}
+
+/// The settings that affect the pixels of a cached enhancement, not when it runs.
+#[derive(PartialEq)]
+struct Recipe {
+    profile: Profile,
+    noise: Noise,
+    provider: Provider,
+    tile: u32,
+    gray: Option<String>,
+    color: Option<String>,
+}
+impl From<&UpscaleSettings> for Recipe {
+    fn from(s: &UpscaleSettings) -> Self {
+        Self {
+            profile: s.profile,
+            noise: s.noise,
+            provider: s.provider,
+            tile: s.tile,
+            gray: s.gray_model.clone(),
+            color: s.color_model.clone(),
+        }
+    }
 }
 
 pub struct Reader {
@@ -207,7 +241,7 @@ pub struct Reader {
     /// Tests bring an engine that needs no graphics card.
     own_engine: bool,
     /// What enhanced pages were made with.
-    recipe: Option<(Profile, Noise, Option<String>, Option<String>)>,
+    recipe: Recipe,
     pad: pad::Pad,
     /// Pages the reader asked to enhance, or not to.
     asked: HashMap<PageId, bool>,
@@ -312,7 +346,7 @@ pub fn open(ui: &mut Ui, reading: Reading, ctx: Ctx) -> Reader {
         compare: None,
         text: text::Layer::default(),
         own_engine: false,
-        recipe: None,
+        recipe: Recipe::from(&ui.settings().upscaling),
         pad: pad::Pad::default(),
         asked: HashMap::new(),
         original: false,
@@ -419,15 +453,9 @@ impl Reader {
                 .unwrap_or(PreferenceScope::Manga(open.manga.id));
         }
         let pages = open.pages;
-        let mut book = Book {
-            shapes: open.shapes.clone(),
-            alone: BTreeSet::new(),
-            plan: Plan::default(),
-            open,
-        };
-        book.replan(&self.prefs);
+        let book = Book::new(open, &self.prefs);
         // Sizes that nobody has looked at yet: the layout is better with all of them.
-        if book.shapes.iter().any(|s| s.size.is_none()) && pages > 0 {
+        if book.open.shapes.iter().any(|s| s.size.is_none()) {
             self.measure(ui, id, pages);
         }
         self.books.insert(id, book);
@@ -458,29 +486,36 @@ impl Reader {
         );
     }
     /// Sizes of pages became known. What is on screen stays in place.
-    fn learn(&mut self, sizes: Vec<(PageId, Size)>, sure: bool) {
+    fn learn(&mut self, mut sizes: Vec<(PageId, Size)>, sure: bool) {
         let mut touched = HashSet::new();
-        for (page, size) in sizes {
+        sizes.retain(|&(page, size)| {
             let Some(book) = self.books.get_mut(&page.chapter) else {
-                continue;
+                return false;
             };
-            let Some(shape) = book.shapes.get_mut(page.index as usize) else {
-                continue;
+            let Some(shape) = book.open.shapes.get_mut(page.index as usize) else {
+                return false;
             };
             if shape.size == Some(size) || (!sure && shape.size.is_some()) {
-                continue;
+                return false;
             }
             shape.size = Some(size);
+            book.usual.take();
             touched.insert(page.chapter);
-            if self.prefs.layout == Mode::Strip {
-                self.stage.get_mut().learn(page, size);
-            }
-        }
-        if touched.is_empty() {
+            true
+        });
+        if sizes.is_empty() {
             return;
         }
         self.stale = true;
-        let prefs = self.prefs.clone();
+        if self.is_strip() {
+            // Strip units are always single pages: sizes only affect their heights.
+            let stage = self.stage.get_mut();
+            if stage.learn(&sizes) {
+                stage.look();
+                stage.publish();
+            }
+            return;
+        }
         for chapter in touched {
             let mine = chapter == self.chapter;
             let Some(book) = self.books.get_mut(&chapter) else {
@@ -490,17 +525,15 @@ impl Reader {
                 Leaf::Unit(u) if mine => book.plan.get(u),
                 _ => None,
             };
-            if book.replan(&prefs)
+            if (self.prefs.layout == Mode::Double || self.prefs.split)
+                && book.replan(&self.prefs)
                 && let Some(unit) = unit
             {
                 self.leaf = Leaf::Unit(book.plan.find(unit));
             }
-            if mine && !self.is_strip() && self.goal.is_none_or(|g| g.chapter != chapter) {
+            if mine && self.goal.is_none_or(|g| g.chapter != chapter) {
                 self.lay(Some(Keep::Place));
             }
-        }
-        if self.is_strip() {
-            self.stage.get_mut().look();
         }
     }
     fn sides(&self) -> Sides {
@@ -660,7 +693,7 @@ impl Reader {
                 let book = self.books.get(&id)?;
                 (book.pages() > 0).then(|| Section {
                     chapter: id,
-                    sizes: book.shapes.iter().map(|s| s.size).collect(),
+                    sizes: book.open.shapes.iter().map(|s| s.size).collect(),
                 })
             })
             .collect()
@@ -867,9 +900,9 @@ impl Reader {
             if near(old.page)
                 && old.trim == trim
                 && old.target.is_some()
+                && !out.iter().any(|w| w.page == old.page)
                 && old.target == self.target_of(&stage, old.page)
                 && self.is_ready(old.page)
-                && !out.iter().any(|w| w.page == old.page)
             {
                 out.push(Want {
                     priority: Priority::Prefetch,
@@ -953,18 +986,13 @@ impl Reader {
         if !self.own_engine {
             self.engine.set_enhancer(ui.app.enhancer());
         }
-        let s = &ui.settings().upscaling;
-        let recipe = (
-            s.profile,
-            s.noise,
-            s.gray_model.clone(),
-            s.color_model.clone(),
-        );
-        if self.recipe.as_ref().is_some_and(|r| *r != recipe) {
+        let recipe = Recipe::from(&ui.settings().upscaling);
+        if self.recipe != recipe {
             self.engine.forget_better();
             self.wanted.clear();
+            self.recipe = recipe;
         }
-        self.recipe = Some(recipe);
+        self.chrome.clock_due = 0.;
     }
 }
 
@@ -987,11 +1015,12 @@ impl Reader {
             v.size.hash(&mut h);
             v.failed.is_some().hash(&mut h);
             for layers in [&v.plain, &v.better] {
-                layers.full.is_some().hash(&mut h);
+                layers.full.hash(&mut h);
                 if let Some(f) = &layers.fitted {
                     f.size.hash(&mut h);
                     for band in &f.bands {
                         band.from.hash(&mut h);
+                        band.image.hash(&mut h);
                     }
                 }
             }
@@ -1037,19 +1066,22 @@ impl Reader {
             && self.told != Some((self.chapter, first, last))
         {
             self.told = Some((self.chapter, first, last));
-            self.app.library().track(Activity::View {
-                manga,
-                chapter: self.chapter,
-                pages: first..=last,
-                count: pages,
-            });
+            self.app.library().track(
+                self.ctx.page,
+                Activity::View {
+                    manga,
+                    chapter: self.chapter,
+                    pages: first..=last,
+                    count: pages,
+                },
+            );
         }
     }
     /// The reader did something: they are still there.
     fn touch(&mut self) {
         if self.clock - self.touched > 2. {
             self.touched = self.clock;
-            self.app.library().track(Activity::Input);
+            self.app.library().track(self.ctx.page, Activity::Input);
         }
     }
     /// The strip moved: the chapter on screen may be another one, and chapters further on
@@ -1183,7 +1215,13 @@ impl Screen for Reader {
 
     fn event(&mut self, ui: &mut Ui, event: &Event) {
         match event {
-            Event::Settings => self.follow_settings(ui),
+            Event::Settings | Event::Memory => {
+                self.engine.set_memory(self.app.budgets().ram);
+                self.stale = true;
+                if matches!(event, Event::Settings) {
+                    self.follow_settings(ui);
+                }
+            }
             Event::Chapters(manga, _) if self.book().is_some_and(|b| b.open.manga.id == *manga) => {
                 self.load_marks(ui);
                 if self.list.is_some() {
@@ -1222,21 +1260,28 @@ impl Screen for Reader {
         let focused = ui.window().focused && tx.window_visible();
         if focused != self.focused {
             self.focused = focused;
-            self.app.library().track(if focused {
-                Activity::Visible
-            } else {
-                Activity::Hidden
-            });
+            self.app.library().track(
+                self.ctx.page,
+                if focused {
+                    Activity::Visible
+                } else {
+                    Activity::Hidden
+                },
+            );
             self.pad.set_active(focused);
         }
         self.pad.start(ui);
         self.away = ui.settings().reader.immersive;
 
-        if self.engine.version() != self.version {
-            self.version = self.engine.version();
+        let version = self.engine.version();
+        if version != self.version {
+            self.version = version;
             dirty |= self.news(ui);
         }
-        dirty |= self.thumbs.poll();
+        let previews = self.chrome.panel == Some(Panel::Pages) || self.chrome.slider.is_some();
+        dirty |= self
+            .thumbs
+            .poll(self.books.get(&self.chapter).filter(|_| previews));
         dirty |= self.arrive(ui, tx);
         dirty |= self.timers(ui, tx, dt, passed);
         dirty |= self.guided_tick(ui);
@@ -1249,12 +1294,11 @@ impl Screen for Reader {
             stage.hold = None;
         }
         if moved || self.moving {
-            stage.publish();
             if stage.is_strip() {
                 dirty |= stage.look();
-                stage.publish();
                 dirty |= self.follow_strip(ui);
             }
+            self.stage.get_mut().publish();
             let stage = self.stage.get_mut();
             if stage.camera.is_stretched() && (stage.camera.is_zooming() || !was_zooming) {
                 self.settle = Some(now + SETTLE);
@@ -1281,7 +1325,8 @@ impl Screen for Reader {
             }
         }
         if self.stale && self.laid_for.get() != Room::default() {
-            self.bands = self.stage.get_mut().bands().collect();
+            self.bands.clear();
+            self.bands.extend(self.stage.get_mut().bands());
             self.ask(ui);
             self.make_renditions(ui);
         }
@@ -1299,10 +1344,17 @@ impl Screen for Reader {
         self.closed = false;
         self.stale = true;
         self.wanted.clear();
-        self.noted = None;
         self.told = None;
         self.pad.set_active(true);
-        self.entered(ui);
+        // Returning to a tab starts a new stretch, not a new page turn.
+        // Metadata alone does not mean the requested page has landed.
+        if self.noted.is_some() || self.goal.is_none() {
+            if !self.focused {
+                self.app.library().track(self.ctx.page, Activity::Hidden);
+            }
+            self.entered(ui);
+            self.note();
+        }
         if !ui.headless {
             let app = ui.app.clone();
             ui.act(
@@ -1330,13 +1382,18 @@ impl Reader {
         if std::mem::replace(&mut self.closed, true) {
             return;
         }
-        self.noted = None;
-        self.write_place();
-        self.app.library().track(Activity::Closed);
+        // Capture a moving strip, but never save a provisional first page
+        // while resume is loading, or replay a stationary window's position.
+        if self.noted.is_some() {
+            self.write_place();
+        }
+        self.app.library().track(self.ctx.page, Activity::Closed);
         self.announced = None;
         self.app.reading_now(None);
         self.pad.set_active(false);
         self.advance = None;
+        self.text.forget(|_| false);
+        self.thumbs.poll(None);
         self.engine.clear();
         self.wanted.clear();
     }
@@ -1346,7 +1403,7 @@ impl Reader {
         let mut sizes = Vec::new();
         for want in &self.wanted {
             if want.trim == trimmed
-                && let Some(size) = self.engine.view(want.page).and_then(|v| v.size)
+                && let Some(size) = self.engine.size(want.page)
             {
                 sizes.push((want.page, size));
             }

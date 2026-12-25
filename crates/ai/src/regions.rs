@@ -63,32 +63,31 @@ pub fn blocks(lines: &[Found], shapes: &[Shape], columns: bool) -> Vec<Block> {
     for (members, shape) in taken.into_iter().zip(&texts) {
         out.extend(block(
             members,
+            lines,
             &bounds,
             &balloons,
             shape.what == What::Free,
             columns,
         ));
     }
-    for members in clusters(&loose, &bounds, columns) {
-        out.extend(block(members, &bounds, &balloons, true, columns));
+    for members in clusters(&loose, lines, &bounds, columns) {
+        out.extend(block(members, lines, &bounds, &balloons, true, columns));
     }
     out
 }
 
 /// Lines nobody framed: neighbours of the same size and direction go together.
-fn clusters(loose: &[usize], bounds: &[Rect], columns: bool) -> Vec<Vec<usize>> {
-    let tall = |r: &Rect| {
-        if columns {
-            r.h > r.w * 0.9
-        } else {
-            r.h > r.w * 1.6
-        }
+fn clusters(loose: &[usize], lines: &[Found], bounds: &[Rect], columns: bool) -> Vec<Vec<usize>> {
+    let tall = |i: usize| {
+        let (w, h) = lines[i].place.half;
+        h > w * if columns { 0.9 } else { 1.6 }
     };
-    let near = |a: &Rect, b: &Rect| {
-        let vertical = tall(a);
-        if vertical != tall(b) {
+    let near = |i: usize, j: usize| {
+        let vertical = tall(i);
+        if vertical != tall(j) {
             return false;
         }
+        let (a, b) = (&bounds[i], &bounds[j]);
         let (x, y) = (across(a, vertical), across(b, vertical));
         let (thick, thin) = (length(x).max(length(y)), length(x).min(length(y)));
         let (s, t) = (along(a, vertical), along(b, vertical));
@@ -103,7 +102,7 @@ fn clusters(loose: &[usize], bounds: &[Rect], columns: bool) -> Vec<Vec<usize>> 
     for i in loose {
         let (mut mine, rest): (Vec<_>, Vec<_>) = groups
             .into_iter()
-            .partition(|g| g.iter().any(|j| near(&bounds[*i], &bounds[*j])));
+            .partition(|g| g.iter().any(|j| near(*i, *j)));
         let mut joined = vec![*i];
         joined.extend(mine.drain(..).flatten());
         groups = rest;
@@ -114,6 +113,7 @@ fn clusters(loose: &[usize], bounds: &[Rect], columns: bool) -> Vec<Vec<usize>> 
 
 fn block(
     members: Vec<usize>,
+    lines: &[Found],
     bounds: &[Rect],
     balloons: &[Rect],
     free: bool,
@@ -121,11 +121,12 @@ fn block(
 ) -> Option<Block> {
     let mut votes = (0., 0.);
     for i in &members {
-        let r = &bounds[*i];
-        if r.h > r.w * 1.25 {
-            votes.0 += r.h;
-        } else if r.w > r.h * 1.25 {
-            votes.1 += r.w;
+        // At a slant even a very long line can have nearly square page bounds.
+        let (w, h) = lines[*i].place.half;
+        if h > w * 1.25 {
+            votes.0 += h;
+        } else if w > h * 1.25 {
+            votes.1 += w;
         }
     }
     let vertical = if votes == (0., 0.) {
@@ -353,6 +354,22 @@ mod tests {
             (1, 2, true)
         );
     }
+    #[test]
+    fn slanted_text_keeps_its_direction_when_straightened() {
+        for (half, columns) in [((60., 8.), true), ((8., 60.), false)] {
+            let found = Found {
+                place: Leaning {
+                    center: (80., 80.),
+                    half,
+                    along: (0.75, 0.6614378),
+                },
+                sure: 1.,
+            };
+            let blocks = blocks(&[found], &[], columns);
+            assert_eq!(blocks[0].vertical, !columns);
+        }
+    }
+
     #[test]
     fn rows_and_pieces() {
         let lines = [

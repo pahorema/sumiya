@@ -69,7 +69,6 @@ fn supersedes(new: &Event, old: &Event) -> bool {
     match (new, old) {
         (Event::Download(a), Event::Download(b)) => a.chapter == b.chapter,
         (Event::Component { id: a, .. }, Event::Component { id: b, .. }) => a == b,
-        (Event::Upscale(a), Event::Upscale(b)) => a.page == b.page,
         (Event::LibraryUpdate { .. }, Event::LibraryUpdate { .. })
         | (Event::Scan { .. }, Event::Scan { .. })
         | (Event::Library, Event::Library)

@@ -79,7 +79,10 @@ pub(crate) fn agree(
     let waits = |field| pending.iter().any(|c| c.field == field);
     let mut out = Agreement::default();
     let remote = there.cloned().unwrap_or_default();
-    if settings.progress {
+    // A completed copy here describes the first read, not the new one on the
+    // service. Do not fast-forward a reread to the end of the book.
+    let rereading = remote.rereading && here.state == ReadingState::Completed;
+    if settings.progress && !rereading {
         let moved_there = base.is_none_or(|b| b.progress != remote.progress);
         if here.progress > remote.progress
             || here.progress < remote.progress && !moved_there && here.progress > 0
@@ -96,10 +99,7 @@ pub(crate) fn agree(
         let asked = waits(ConflictField::State);
         let here_changed = asked || base.is_none_or(|b| b.state != here.state);
         let there_changed = asked || base.is_none_or(|b| b.state != remote.state);
-        // Reading something already completed again is not a disagreement.
-        let same =
-            here.state == remote.state || remote.rereading && here.state == ReadingState::Completed;
-        if same || here.state == ReadingState::Unset && remote.state == ReadingState::Unset {
+        if here.state == remote.state || rereading {
         } else if here.state == ReadingState::Unset {
             if there_changed {
                 out.state = Some(remote.state);
@@ -122,10 +122,11 @@ pub(crate) fn agree(
     }
     // An entry has to say something about where the reader stands.
     if there.is_none() && out.send.state.is_none() {
-        out.send.state = Some(match here.state {
-            ReadingState::Unset if here.progress == 0 => ReadingState::Planned,
-            ReadingState::Unset => ReadingState::Reading,
-            state => state,
+        // Infer it only from progress we are already allowed to send.
+        out.send.state = Some(if out.send.progress.is_some() {
+            ReadingState::Reading
+        } else {
+            ReadingState::Planned
         });
     }
     if settings.scores && !scale.same(here.score, remote.score) {
@@ -149,7 +150,7 @@ pub(crate) fn agree(
             _ => out.send.score = Some(here.score.unwrap_or(0)),
         }
     }
-    if settings.dates {
+    if settings.dates && !rereading {
         // Dates on the service may have been set by hand: only gaps are filled.
         if remote.started.is_none() && here.progress > 0 {
             out.send.started = here.started;
@@ -381,6 +382,46 @@ mod tests {
         );
         assert_eq!(a, Agreement::default());
     }
+    #[test]
+    fn creating_an_entry_does_not_disclose_a_hidden_state() {
+        let mut settings = TrackingSettings {
+            states: false,
+            progress: false,
+            ..TrackingSettings::default()
+        };
+        let here = at(R::Dropped, 5, None);
+        let send = |settings: &TrackingSettings| {
+            agree(&here, None, None, &[], ScoreScale::Ten, settings).send
+        };
+        let hidden = send(&settings);
+        assert_eq!((hidden.state, hidden.progress), (Some(R::Planned), None));
+        settings.progress = true;
+        let visible = send(&settings);
+        assert_eq!(
+            (visible.state, visible.progress),
+            (Some(R::Reading), Some(5))
+        );
+    }
+
+    #[test]
+    fn a_completed_book_does_not_finish_a_reread() {
+        let mut here = at(R::Completed, 70, Some(90));
+        here.volumes = 9;
+        here.finished = Some(Day(20_000));
+        let base = entry(R::Completed, 70, Some(70));
+        let mut there = entry(R::Reading, 3, Some(70));
+        there.rereading = true;
+        let a = run(&here, Some(&there), Some(&base));
+        assert_eq!(
+            a.send,
+            Change {
+                score: Some(90),
+                ..Change::default()
+            }
+        );
+        assert!(a.state.is_none() && a.conflicts.is_empty());
+    }
+
     proptest! {
         /// After one exchange both sides agree, except where the reader must choose.
         #[test]

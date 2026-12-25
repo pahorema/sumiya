@@ -59,6 +59,13 @@ fn tell(e: &Error) {
 
 fn window(args: &[String]) -> Result<()> {
     let headless = args.iter().any(|a| HEADLESS.contains(&a.as_str()));
+    // Do not open an unattended window when a build without Rune's tools is
+    // accidentally used for a screenshot or a scripted benchmark.
+    sumiya_core::ensure!(
+        !headless || cfg!(feature = "headless"),
+        Unsupported,
+        "Rune tooling is not enabled; build sumiya with --features headless"
+    );
     // Tests, measures and `cargo run` read what the window says.
     let watched =
         headless || cfg!(debug_assertions) || std::env::var_os("MANGA_MEASURE_UI").is_some();

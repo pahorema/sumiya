@@ -32,11 +32,12 @@ pub fn press(ui: &mut Ui, tx: &Tx, m: &MangaSummary) {
 
 /// How tall the words under a cover are.
 pub fn caption_height(view: LibraryView) -> f32 {
-    let lines = match view {
-        LibraryView::Compact => 7. + 17.,
-        _ => 8. + 2. * 17. + 2. + 16.,
-    };
-    (lines * frame().text).ceil()
+    // Gaps are fixed; only the individual line heights scale and round.
+    let title = (17. * frame().text).round();
+    match view {
+        LibraryView::Compact => 7. + title,
+        _ => 8. + 2. * title + 2. + (16. * frame().text).round(),
+    }
 }
 pub fn cover_height(width: f32) -> f32 {
     (width * 1.5).round()

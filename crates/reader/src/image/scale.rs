@@ -155,13 +155,17 @@ impl Reducer {
         self.sums.fill(0.);
     }
     pub fn finish(self, opaque: bool, gray: bool) -> Result<Picture> {
+        let opaque = opaque || Picture::all_opaque(&self.out);
         Picture::new(self.size.0, self.size.1, self.out, opaque, gray)
     }
 }
 
 /// A copy that fits in a square of `side`; the picture itself when it already does.
 pub fn shrink(picture: &Picture, side: u32) -> Result<Picture> {
-    let to = thumbnail_size(picture.size(), side.max(1));
+    shrink_to(picture, thumbnail_size(picture.size(), side.max(1)))
+}
+
+pub(super) fn shrink_to(picture: &Picture, to: (u32, u32)) -> Result<Picture> {
     if to == picture.size() {
         return Ok(picture.clone());
     }

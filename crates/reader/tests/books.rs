@@ -310,6 +310,56 @@ fn rar_in_volumes() {
 }
 
 #[test]
+fn solid_volumes_publish_verified_pages_before_a_damaged_tail() {
+    let library = Library::new();
+    let pages: Files = (1..=6)
+        .map(|n| (format!("p{n}.png"), png(90, 90, n)))
+        .collect();
+    let mut builder = rars::Builder::new(ArchiveVersion::Rar50)
+        .solid(true)
+        .store(false)
+        .volume_size(Some(9000));
+    builder
+        .add_directory(b"extra".to_vec(), None, None)
+        .unwrap();
+    for (name, data) in &pages {
+        builder
+            .add_bytes(name.as_bytes().to_vec(), data.clone(), None, None)
+            .unwrap();
+    }
+    let mut volumes = builder.build_volumes(None).unwrap();
+    assert!(volumes.len() > 2);
+
+    // Flip a packed byte, not a header: listing still succeeds, verification
+    // of the last file must fail without hiding the five good pages.
+    let (volume, range) = volumes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, data)| {
+            let archive =
+                rars::ArchiveReader::read_reader(std::io::Cursor::new(data.clone())).unwrap();
+            archive
+                .member_refs()
+                .find(|m| m.name_bytes() == b"p6.png")
+                .map(|m| (i, m.packed_range()))
+        })
+        .max_by_key(|(_, r)| r.end - r.start)
+        .unwrap();
+    volumes[volume][range.start.midpoint(range.end) as usize] ^= 0x80;
+    for (i, data) in volumes.iter().enumerate() {
+        library.put(&format!("libro.part{}.rar", i + 1), data);
+    }
+    let book = Book::open(&library.dir.path().join("libro.part1.rar")).unwrap();
+    assert!(book.is_solid());
+    for (i, (_, data)) in pages[..5].iter().enumerate() {
+        assert_eq!(book.pages()[i].size, data.len() as u64);
+        assert_eq!(book.page(i as u32, &ctl()).unwrap().as_ref(), data);
+    }
+    assert!(book.page(5, &ctl()).is_err());
+    assert_eq!(book.page(0, &ctl()).unwrap(), pages[0].1);
+}
+
+#[test]
 fn encrypted_archives_say_so() {
     let library = Library::new();
     let pages = ten_pages();
@@ -416,6 +466,58 @@ fn hostile_archives() {
     let book = Book::open(&library.put("doppio.cbt", &tar(&twice))).unwrap();
     assert_eq!(book.len(), 2);
     assert_ne!(book.page(0, &ctl()).unwrap(), book.page(1, &ctl()).unwrap());
+}
+
+#[test]
+fn zip_stored_and_secondary_codecs_require_exact_sizes() {
+    let page = png(12, 16, 1);
+    let files = vec![("p.png".into(), page)];
+    let size = files[0].1.len() as u32;
+    for method in [CompressionMethod::Stored, CompressionMethod::Xz] {
+        let mut data = zip(&files, method);
+        let at = data.windows(4).rposition(|w| w == b"PK\x01\x02").unwrap();
+        for lie in [size - 1, size + 1] {
+            data[at + 24..at + 28].copy_from_slice(&lie.to_le_bytes());
+            let book =
+                Book::from_stream("p.cbz", data.len() as u64, Slow(data.clone()), &ctl()).unwrap();
+            let e = book.page(0, &ctl()).unwrap_err();
+            assert_eq!(
+                e.message_key(),
+                "error-archive-damaged",
+                "{method:?}: {e:#}"
+            );
+        }
+    }
+}
+
+#[test]
+fn zip_duplicates_keep_the_last_contents_after_reopening() {
+    let library = Library::new();
+    let files = vec![
+        ("a.png".into(), png(1, 1, 1)),
+        ("b.png".into(), png(2, 2, 2)),
+        ("c.png".into(), png(3, 3, 3)),
+    ];
+    let mut data = zip(&files, CompressionMethod::Xz);
+    // Give b the name of a in both headers.
+    for magic in [b"PK\x03\x04", b"PK\x01\x02"] {
+        let at = data
+            .windows(4)
+            .enumerate()
+            .filter(|(_, w)| *w == magic)
+            .nth(1)
+            .unwrap()
+            .0;
+        let name = at + if magic == b"PK\x03\x04" { 30 } else { 46 };
+        data[name] = b'a';
+    }
+    let path = library.put("doppio.cbz", &data);
+    let book = Book::open(&path).unwrap();
+    assert_eq!(book.len(), 2);
+    for book in [Book::with_index(&path, book.index(), &ctl()).unwrap(), book] {
+        assert_eq!(book.page(0, &ctl()).unwrap(), files[1].1);
+        assert_eq!(book.page(1, &ctl()).unwrap(), files[2].1);
+    }
 }
 
 #[test]
@@ -612,6 +714,23 @@ fn epub_of_pictures() {
 }
 
 #[test]
+fn epub_direct_picture_spine_obeys_the_page_limit() {
+    let package = format!(
+        r#"<package><manifest><item id="p" href="p.png"/></manifest><spine>{}</spine></package>"#,
+        r#"<itemref idref="p"/>"#.repeat(MAX_PAGES + 1)
+    );
+    let data = epub(
+        &[("OEBPS/book.opf", &package)],
+        &[("OEBPS/p.png", png(8, 8, 1))],
+    );
+    let e = Book::from_stream("many.epub", data.len() as u64, Slow(data), &ctl()).unwrap_err();
+    assert_eq!(
+        (e.kind(), e.message_key()),
+        (ErrorKind::Invalid, "error-book-too-many")
+    );
+}
+
+#[test]
 fn epub_with_ncx_and_epub_of_text() {
     let library = Library::new();
     let opf = r#"<package><metadata><title>T</title><meta name="cover" content="c"/></metadata><manifest>
@@ -663,6 +782,102 @@ impl ReadAt for Slow {
         buf[..n].copy_from_slice(&rest[..n]);
         Ok(n)
     }
+}
+
+/// The local header is beyond 4 GiB; the gap is never allocated or written.
+struct Zip64(Vec<u8>);
+impl Zip64 {
+    const OFFSET: u64 = (1 << 32) + 1234;
+
+    fn open(page: &[u8], copies: usize) -> Result<Book> {
+        let data = zip(
+            &vec![("p.png".into(), page.to_vec())],
+            CompressionMethod::Stored,
+        );
+        let start = data.windows(4).rposition(|w| w == b"PK\x01\x02").unwrap();
+        let mut directory = data[start..data.len() - 22].to_vec();
+        // ZIP64 extra field carrying just the offset of the local header.
+        directory[42..46].fill(0xff);
+        let extra = u16::from_le_bytes([directory[30], directory[31]]);
+        directory[30..32].copy_from_slice(&(extra + 12).to_le_bytes());
+        directory.extend([1, 0, 8, 0]);
+        directory.extend(Self::OFFSET.to_le_bytes());
+
+        let mut raw = data[..start].to_vec();
+        for _ in 0..copies {
+            raw.extend(&directory);
+        }
+        let end = Self::OFFSET + raw.len() as u64;
+        let at = Self::OFFSET + start as u64;
+        raw.extend(b"PK\x06\x06");
+        raw.extend(44u64.to_le_bytes());
+        raw.extend([45, 0, 45, 0]);
+        raw.extend([0; 8]);
+        for field in [copies as u64, copies as u64, end - at, at] {
+            raw.extend(field.to_le_bytes());
+        }
+        raw.extend(b"PK\x06\x07");
+        raw.extend([0; 4]);
+        raw.extend(end.to_le_bytes());
+        raw.extend(1u32.to_le_bytes());
+        raw.extend(b"PK\x05\x06");
+        raw.extend([0; 4]);
+        raw.extend([0xff; 12]);
+        raw.extend([0; 2]);
+        Book::from_stream(
+            "large.cbz",
+            Self::OFFSET + raw.len() as u64,
+            Self(raw),
+            &ctl(),
+        )
+    }
+}
+impl ReadAt for Zip64 {
+    fn read_at(&self, at: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        let gap = buf.len().min(Self::OFFSET.saturating_sub(at) as usize);
+        buf[..gap].fill(0);
+        let tail = self
+            .0
+            .get(at.saturating_sub(Self::OFFSET) as usize..)
+            .unwrap_or_default();
+        let n = tail.len().min(buf.len() - gap);
+        buf[gap..gap + n].copy_from_slice(&tail[..n]);
+        Ok(gap + n)
+    }
+}
+
+#[test]
+fn zip64_offsets_and_raw_entry_count() {
+    let page = png(8, 8, 1);
+    let book = Zip64::open(&page, 1).unwrap();
+    assert_eq!(book.page(0, &ctl()).unwrap(), page);
+    // Repeated records still cost work and count against the archive limit.
+    let e = Zip64::open(&page, MAX_ENTRIES + 1).unwrap_err();
+    assert_eq!(
+        (e.kind(), e.message_key()),
+        (ErrorKind::Invalid, "error-book-too-many")
+    );
+}
+
+#[test]
+fn streamed_cbz_names_stay_in_order_past_four_digits() {
+    let library = Library::new();
+    let path = library.dir.path().join("stream.cbz");
+    let page = Bytes::from(png(1, 1, 0));
+    let mut left = 10_000u32;
+    let feed = std::iter::from_fn(|| {
+        left = left.checked_sub(1)?;
+        Some(Ok(page.clone()))
+    });
+    let written = write_cbz(&path, feed, None, false, &ctl()).unwrap();
+    assert_eq!(written.pages, 10_000);
+    let book = Book::open(&path).unwrap();
+    assert!(
+        book.pages()
+            .windows(2)
+            .all(|pair| pair[0].name < pair[1].name)
+    );
+    assert_eq!(book.page(9_999, &ctl()).unwrap(), page);
 }
 
 #[test]

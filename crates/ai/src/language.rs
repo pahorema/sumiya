@@ -44,11 +44,17 @@ impl Language {
     /// What the letters say, when they say anything. `hint` decides between languages
     /// that share their letters.
     pub fn of(text: &str, hint: Option<Self>) -> Option<Self> {
-        let count = |is: fn(char) -> bool| text.chars().filter(|c| is(*c)).count();
-        let kana = count(|c| matches!(c, 'ぁ'..='ゖ' | 'ァ'..='ヺ'));
-        let hangul = count(|c| matches!(c, '가'..='힣' | 'ㄱ'..='ㅣ'));
-        let han = count(sumiya_core::text::is_cjk);
-        let latin = count(|c| c.is_alphabetic() && (c as u32) < 0x250);
+        let (mut kana, mut hangul, mut han, mut latin) = (0usize, 0usize, 0usize, 0usize);
+        // The networks also have classes for jamo, half-width kana and full-width Latin.
+        for c in text.chars().map(narrow_latin) {
+            match c {
+                'ぁ'..='ゖ' | 'ァ'..='ヺ' | 'ｦ'..='ｯ' | 'ｱ'..='ﾝ' => kana += 1,
+                '가'..='힣' | 'ㄱ'..='ㆎ' | '\u{1100}'..='\u{11ff}' => hangul += 1,
+                c if sumiya_core::text::is_cjk(c) => han += 1,
+                c if (c as u32) < 0x250 && c.is_alphabetic() => latin += 1,
+                _ => {}
+            }
+        }
         let most = (kana + han).max(hangul).max(latin);
         if most == 0 {
             return hint;
@@ -65,6 +71,7 @@ impl Language {
         if kana * 12 >= kana + han {
             return Some(Self::Japanese);
         }
+        let count = |is: fn(char) -> bool| text.chars().filter(|c| is(*c)).count();
         Some(match hint {
             // A short line of characters alone is common in Japanese.
             Some(h) if h.is_dense() => h,
@@ -82,9 +89,19 @@ fn is_traditional(c: char) -> bool {
     "們這來說時國會對沒過還從學發裡個為樣開關見問聽話頭點實現電讓給進動長門邊種車東書馬鳥魚風飛錢鐵錯氣紅綠歲島戰鬥殺龍師"
         .contains(c)
 }
+fn narrow_latin(c: char) -> char {
+    match c {
+        'Ａ'..='Ｚ' | 'ａ'..='ｚ' => char::from((c as u32 - 0xfee0) as u8),
+        _ => c,
+    }
+}
 /// English unless the small words are Italian.
 fn latin_language(text: &str) -> Language {
-    let folded = text.to_lowercase();
+    let folded: String = text
+        .chars()
+        .map(narrow_latin)
+        .flat_map(char::to_lowercase)
+        .collect();
     let words = || {
         folded
             .split(|c: char| !c.is_alphabetic())
@@ -144,6 +161,9 @@ mod tests {
             ("你怎么现在才来", Language::Chinese),
             ("別擔心，我會保護你的", Language::Traditional),
             ("빨리 도망쳐!", Language::Korean),
+            ("\u{1112}\u{1161}\u{11ab}", Language::Korean),
+            ("ﾊﾛｰ", Language::Japanese),
+            ("ＣＨＥ ＣＯＳＡ？", Language::Italian),
             ("What are you doing?", Language::English),
             ("Ma che ci fai qui?", Language::Italian),
         ] {

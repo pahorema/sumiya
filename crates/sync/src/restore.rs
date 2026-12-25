@@ -1,7 +1,7 @@
 //! Putting records from a backup into a profile that may already hold something.
 use crate::{
     record::{Kind, Record, Section},
-    tables::{Reading, Tables, Values, reads, title_of, within},
+    tables::{Reading, Tables, Values, manga_key, reads, title_of, within},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -65,16 +65,36 @@ pub(crate) fn restore(
     if !reads(record.kind, &choice.sections) {
         return Ok(());
     }
-    if let (Some(chosen), Some(title)) = (&choice.titles, title_of(record.kind, &record.key))
-        && !chosen.contains(&title)
-    {
-        return Ok(());
-    }
     let info = record.fields.get(crate::record::INFO).map(|f| &f.value);
+    if let Some(chosen) = &choice.titles {
+        // A session's key identifies the visit, not the book. Unattributed
+        // visits cannot be matched to any of the chosen titles.
+        let title = if record.kind == Kind::Session {
+            let Some([source, url, _]) = info.and_then(Value::as_array).map(Vec::as_slice) else {
+                return Ok(());
+            };
+            let (Some(source), Some(url)) = (source.as_i64(), url.as_str()) else {
+                return Ok(());
+            };
+            Some(manga_key(source, url))
+        } else {
+            title_of(record.kind, &record.key)
+        };
+        if title.is_some_and(|key| !chosen.contains(&key)) {
+            return Ok(());
+        }
+    }
     let theirs: Values = record
         .fields
         .iter()
         .filter(|(name, field)| {
+            if record.kind == Kind::Collection
+                && let Some(chosen) = &choice.titles
+                && let Some(item) = name.strip_prefix("item:")
+                && !chosen.contains(item)
+            {
+                return false;
+            }
             name.as_str() != crate::record::INFO
                 && !field.value.is_null()
                 && within(record.kind, name, &choice.sections)

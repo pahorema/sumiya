@@ -5,7 +5,7 @@ use crate::{
     catalogue::Archive,
     fetch::Fetcher,
     signed::{PublicKey, SecretKey},
-    unpack::plain_name,
+    unpack::{document, plain_name},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -80,8 +80,8 @@ impl PackageSource {
                 let folder = folder.clone();
                 exec.disk(ctl, move || {
                     Ok((
-                        fs::read(folder.join(LIST))?,
-                        fs::read(folder.join(format!("{LIST}.sig")))?,
+                        document(&folder.join(LIST), MAX_LIST)?,
+                        document(&folder.join(format!("{LIST}.sig")), 1024)?,
                     ))
                 })
                 .await?

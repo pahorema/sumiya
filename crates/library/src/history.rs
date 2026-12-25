@@ -1,7 +1,7 @@
 //! What was read, and when.
 use crate::{Library, Zone, row};
 use sumiya_core::{ChapterId, Day, Event, HistoryEntry, MangaId, Result, Timestamp};
-use sumiya_database::params;
+use sumiya_database::{params, rusqlite::ToSql};
 
 // CROSS JOIN keeps the order written here: from the newest visit on, not title by title.
 pub(crate) const PAGE: &str =
@@ -75,10 +75,7 @@ impl Library {
     }
     /// Forget the visits from this moment on, or all of them.
     pub fn clear_history(&self, since: Option<Timestamp>) -> Result<usize> {
-        self.clear(
-            "visited>=CAST(? AS INTEGER)",
-            &since.map_or(0, |t| t.0).to_string(),
-        )
+        self.clear("visited>=?", &since.map_or(i64::MIN, |t| t.0))
     }
     /// Forget visits older than the reader wants to keep. Meant for regular upkeep.
     pub fn prune_history(&self) -> Result<usize> {
@@ -86,19 +83,18 @@ impl Library {
             return Ok(0);
         };
         let limit = Timestamp::now().0 - i64::from(days) * 86_400;
-        self.clear("visited<CAST(? AS INTEGER)", &limit.to_string())
+        self.clear("visited<?", &limit)
     }
-    fn clear(&self, filter: &str, value: &str) -> Result<usize> {
-        self.flush_progress()?;
-        let titles = self.write(|tx| {
-            row::collect(
+    fn clear(&self, filter: &str, value: &dyn ToSql) -> Result<usize> {
+        let settled = self.settle_progress()?;
+        let count = self.write(|tx| {
+            row::execute(
                 tx,
-                &format!("UPDATE chapter SET visited=NULL WHERE visited IS NOT NULL AND {filter} RETURNING manga"),
-                [value],
-                |r| r.get(0).map(MangaId),
+                &format!("UPDATE chapter SET visited=NULL WHERE visited IS NOT NULL AND {filter}"),
+                &[value],
             )
         })?;
-        let count = titles.len();
+        drop(settled);
         if count > 0 {
             self.emit(Event::Library);
         }
@@ -110,6 +106,36 @@ impl Library {
 mod tests {
     use super::*;
     use crate::testing::*;
+
+    #[test]
+    fn clear_includes_pending_turns_and_imported_visits_before_the_epoch() {
+        let t = Fixture::new();
+        let id = t.title(&["2", "1"]);
+        let chapters = t.lib.chapters(id).unwrap();
+        t.lib
+            .database()
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE chapter SET visited=-1 WHERE id=?",
+                    [chapters[0].id.0],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        t.lib.progress(crate::Progress {
+            chapter: chapters[1].id,
+            page: 4,
+            offset: 0.5,
+            pages: 5,
+        });
+        assert_eq!(t.lib.clear_history(None).unwrap(), 2);
+        assert!(t.lib.history(None, 10, &Zone::fixed(0)).unwrap().is_empty());
+        let saved = t.lib.chapter(chapters[1].id).unwrap();
+        assert_eq!(
+            (saved.progress, saved.finished, saved.visited),
+            (5, true, None)
+        );
+    }
 
     #[test]
     fn days_pages_and_forgetting() {

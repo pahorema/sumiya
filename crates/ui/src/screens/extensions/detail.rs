@@ -1,7 +1,7 @@
 //! Everything about one extension, beside the list.
 use super::{
-    ExtensionsScreen, install, progress, remove, repos::fingerprint, screen, speech, waits,
-    warning_tag,
+    ExtensionsScreen, Install, Open, install, progress, remove, repos::fingerprint, screen, speech,
+    waits, warning_tag,
 };
 use crate::{
     Route, Ui,
@@ -21,22 +21,26 @@ use sumiya_services::online::{Extension, Isolation};
 const FEW: usize = 12;
 
 impl ExtensionsScreen {
-    pub(super) fn detail(&self, ui: &Ui, package: &PackageName, width: f32) -> Option<El> {
+    pub(super) fn detail(&self, ui: &Ui, target: &Open, width: f32) -> Option<El> {
         let c = p();
+        let package = match target {
+            Open::Installed(package) | Open::Offer(_, package) => package,
+        };
         let own = self
             .installed
             .iter()
             .find(|e| e.installed.package == *package);
-        let offer = self.offers.iter().find(|a| a.package == *package);
-        let content = match (own, offer) {
-            (Some(e), _) => self.of_installed(ui, e),
-            (None, Some(a)) => self.of_offer(ui, a),
-            _ => return None,
+        let (repo, name, content) = match own {
+            Some(e) if !matches!(target, Open::Offer(repo, _) if *repo != e.installed.repo) => (
+                e.installed.repo,
+                e.installed.name.clone(),
+                self.of_installed(ui, e),
+            ),
+            _ => {
+                let a = target.offer(&self.offers)?;
+                (a.repo, a.name.clone(), self.of_offer(ui, a, own.is_some()))
+            }
         };
-        let name = own
-            .map(|e| e.installed.name.clone())
-            .or_else(|| offer.map(|a| a.name.clone()))
-            .unwrap_or_default();
         Some(
             col()
                 .key("extension-detail")
@@ -46,7 +50,7 @@ impl ExtensionsScreen {
                 .h_full()
                 .fill(c.bg)
                 .border_sides([0., 0., 0., 1.], c.line)
-                .child(scroller(format!("detail-{package}"), content)),
+                .child(scroller(format!("detail-{repo}-{package}"), content)),
         )
     }
     fn head(
@@ -92,17 +96,23 @@ impl ExtensionsScreen {
             }))
     }
 
-    fn of_offer(&self, ui: &Ui, a: &Available) -> El {
+    fn of_offer(&self, ui: &Ui, a: &Available, other_owner: bool) -> El {
         let c = p();
         let (repo, package) = (a.repo, a.package.clone());
         let action = match ui.app.installing(&a.package) {
             Some(now) => row().w_full().child(progress(now, &a.package, 600.)),
+            None if other_owner => note(
+                "detail-owner",
+                &icons::INFO,
+                t("error-extension-owner"),
+                None,
+            ),
             None if a.supported => button("detail-install", t("install"))
                 .primary()
                 .glyph(&icons::DOWNLOAD)
                 .wide()
                 .disabled(barrier(ui).is_some())
-                .on(move |ui, _| install(ui, repo, package.clone())),
+                .on(move |ui, _| install(ui, repo, package.clone(), Install::New)),
             None => note(
                 "detail-unsupported",
                 &icons::WARNING,
@@ -223,7 +233,7 @@ impl ExtensionsScreen {
                 .glyph(&icons::REFRESH)
                 .wide()
                 .disabled(barrier(ui).is_some())
-                .on(move |ui, _| install(ui, repo, package.clone())),
+                .on(move |ui, _| install(ui, repo, package.clone(), Install::Update)),
             );
         }
         if !e.offered {
@@ -370,8 +380,8 @@ impl ExtensionsScreen {
             facts.push((t("extension-installed-on"), date(at)));
         }
         facts.push((t("extension-package"), i.package.to_string()));
-        if !e.library.is_empty() {
-            facts.push((t("extension-interface"), e.library.clone()));
+        if !i.library.is_empty() {
+            facts.push((t("extension-interface"), i.library.clone()));
         }
         let own = i.clone();
         content

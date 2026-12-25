@@ -2,17 +2,21 @@
 //! close and find it again later.
 use super::lock;
 use crate::App;
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 use sumiya_core::{
     CancellationToken, Ctl, Error, ErrorKind, Event, PackageName, Priority, RepoId, Result,
 };
 use sumiya_extensions::{Installed, Phase, Removal, RepoPreview};
 
 /// Hears of every step of an installation.
+#[cfg(feature = "fake-sources")]
 pub(super) type Step = dyn Fn(Phase) + Send + Sync;
+
+#[derive(Clone, Copy)]
+pub(super) enum Intent {
+    Install,
+    Update,
+}
 
 /// How far an installation is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,14 +96,24 @@ impl App {
         package: &PackageName,
     ) -> Result<Installed> {
         let (ticket, cancel) = self.reserve(package)?;
-        self.install_booked(repo, &ticket, cancel).await
+        self.install_booked(repo, &ticket, cancel, Intent::Install)
+            .await
+    }
+    /// Unlike a new install, an update must not bring back a removed extension.
+    pub async fn update_extension(&self, repo: RepoId, package: &PackageName) -> Result<Installed> {
+        let (ticket, cancel) = self.reserve(package)?;
+        self.install_booked(repo, &ticket, cancel, Intent::Update)
+            .await
     }
     async fn install_booked(
         &self,
         repo: RepoId,
         ticket: &Ticket,
         cancel: CancellationToken,
+        intent: Intent,
     ) -> Result<Installed> {
+        let ctl = Ctl::new(Priority::Visible).cancel_with(cancel);
+        ctl.check()?;
         let (app, package) = (self.clone(), ticket.1.clone());
         let tell = move |phase: Phase| {
             let mut due = false;
@@ -117,28 +131,28 @@ impl App {
                 app.exec().emit(Event::Task);
             }
         };
-        let ctl = Ctl::new(Priority::Visible).cancel_with(cancel);
-        self.run_install(repo, &ticket.1, &tell, &ctl).await
-    }
-    async fn run_install(
-        &self,
-        repo: RepoId,
-        package: &PackageName,
-        tell: &Step,
-        ctl: &Ctl,
-    ) -> Result<Installed> {
+        let package = &ticket.1;
         #[cfg(feature = "fake-sources")]
         if let Some(fake) = self.fake() {
-            fake.install(self.database(), repo, package, tell, ctl)
+            fake.install(self.database(), repo, package, intent, &tell, &ctl)
                 .await?;
             self.exec().emit(Event::Extensions);
-            let all = self.extensions().installed()?;
-            return all
-                .into_iter()
-                .find(|i| i.package == *package)
-                .ok_or_else(|| Error::new(ErrorKind::NotFound, "made up"));
+            let extensions = self.extensions().clone();
+            let package = package.clone();
+            return self
+                .query(move |_| {
+                    extensions
+                        .installed()?
+                        .into_iter()
+                        .find(|i| i.package == package)
+                        .ok_or_else(|| Error::new(ErrorKind::NotFound, "made up"))
+                })
+                .await;
         }
-        self.extensions().install(repo, package, tell, ctl).await
+        match intent {
+            Intent::Install => self.extensions().install(repo, package, &tell, &ctl).await,
+            Intent::Update => self.extensions().update(repo, package, &tell, &ctl).await,
+        }
     }
 
     /// Read a repository without trusting it yet.
@@ -199,14 +213,66 @@ impl App {
             .filter_map(|(repo, package)| {
                 self.reserve(&package)
                     .ok()
-                    .map(|(ticket, cancel)| (repo, Arc::new(ticket), cancel))
+                    .map(|(ticket, cancel)| (repo, ticket, cancel))
             })
             .collect();
         let mut out = Vec::new();
         for (repo, ticket, cancel) in booked {
-            let result = self.install_booked(repo, &ticket, cancel).await;
+            let result = self
+                .install_booked(repo, &ticket, cancel, Intent::Update)
+                .await;
             out.push((ticket.1.clone(), result));
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::Bench;
+
+    #[test]
+    fn updates_skip_removed_packages_and_distinguish_the_installed_interface() {
+        let b = Bench::new(0);
+        b.app.database().write(|tx| {
+            tx.execute(
+                "INSERT INTO catalog_entry(repo,package,name,version,version_name,lib,apk_url,sources)
+                 VALUES(1,'removed','Removed',2,'2','1.6','','[]'),
+                       (1,'pkg','Source',2,'2','1.7','','[]')",
+                [],
+            )?;
+            Ok(())
+        }).unwrap();
+        b.run(async {
+            let removed = PackageName("removed".into());
+            let installed = PackageName("pkg".into());
+            let result = b
+                .app
+                .update_extensions(vec![
+                    (RepoId(1), removed.clone()),
+                    (RepoId(1), installed.clone()),
+                ])
+                .await;
+            let kinds: Vec<_> = result
+                .into_iter()
+                .map(|(p, r)| (p, r.unwrap_err().kind()))
+                .collect();
+            assert_eq!(
+                kinds,
+                [
+                    (removed, ErrorKind::NotFound),
+                    (installed, ErrorKind::Unsupported)
+                ]
+            );
+            let list = b.app.installed_extensions().await?;
+            assert_eq!(list.len(), 1);
+            let one = &list[0];
+            assert!(one.offered && one.icon.is_none());
+            assert!(one.installed.supported && one.installed.update.is_none());
+            assert_eq!(one.installed.library, "1.6");
+            Ok(())
+        })
+        .unwrap();
     }
 }

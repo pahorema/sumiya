@@ -16,13 +16,13 @@ use lines::{Line, Part, RunKey};
 use rune::{DragPayload, GrowthSpec, Key, KeyEvent, PayloadHoverPhase};
 use space::Space;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     rc::Rc,
     time::{Duration, Instant},
 };
 use sumiya_core::{ChapterId, Download, DownloadState, Error, Event, Timestamp};
 use sumiya_downloads::{Control, Hold, QueueProgress, Target};
-use sumiya_i18n::{bytes, duration, number, rate, relative, t, t_args};
+use sumiya_i18n::{bytes, duration, number, rate, t, t_args};
 
 const MAX: f32 = 1180.;
 const SCROLL: &str = "downloads-scroll";
@@ -49,6 +49,8 @@ pub struct DownloadsScreen {
     /// The last look at the sums, and whether one is on its way.
     looked: Instant,
     looking: bool,
+    /// Keep retry countdowns moving even when no job is running.
+    retry_until: Option<Timestamp>,
     open: HashMap<RunKey, bool>,
     done_open: bool,
     lines: Rc<Vec<Line>>,
@@ -106,21 +108,129 @@ pub fn reveal_chapter(ui: &mut Ui, chapter: ChapterId) {
         },
     );
 }
-/// Why a chapter failed. The first line saved with it is the name of a message.
-fn why(job: &Download) -> String {
-    let raw = job.error.as_deref().unwrap_or_default();
-    let mut lines = raw.lines();
-    let first = lines.next().unwrap_or_default().trim();
-    let known = !first.is_empty()
-        && first
+/// The queue saves a message key on the first line and technical details below.
+/// Older rows may name a message whose arguments were never saved.
+fn why(error: Option<&str>) -> String {
+    let key = error
+        .and_then(|s| s.lines().next())
+        .unwrap_or_default()
+        .trim();
+    if key.starts_with("error-")
+        && key
             .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-    if known {
-        t(first).into_owned()
-    } else if first.is_empty() {
-        t("error-internal").into_owned()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        let text = t(key);
+        if text != key && !text.contains('{') {
+            return text.into_owned();
+        }
+    }
+    t(match key {
+        "error-rate-limited-for" => "error-rate-limited",
+        _ if key.starts_with("error-source-") => "error-network",
+        _ => "error-internal",
+    })
+    .into_owned()
+}
+
+fn narrow() -> bool {
+    room() - 2. * gutter(MAX) < 680. * frame().text
+}
+
+fn job_height() -> f32 {
+    let height = if narrow() {
+        dense(62., 56., 50.)
     } else {
-        first.to_owned()
+        dense(48., 42., 34.)
+    };
+    (height * frame().text).round().max(34.)
+}
+
+fn retry_notice(job: &Download, now: Timestamp) -> Option<String> {
+    let ready = job.ready.filter(|at| *at > now)?;
+    Some(t_args(
+        "downloads-retry-in",
+        &[("time", &duration(ready.0.abs_diff(now.0)))],
+    ))
+}
+
+/// Resume, retry and skip the wait all use the same service command. Keep their
+/// targets distinct in a mixed selection, including in the confirmation count.
+struct JobAction {
+    key: &'static str,
+    label: &'static str,
+    glyph: &'static Icon,
+    control: Control,
+    applies: fn(&Download) -> bool,
+}
+
+const ACTIONS: &[JobAction] = &[
+    JobAction {
+        key: "resume",
+        label: "resume",
+        glyph: &icons::PLAY,
+        control: Control::Resume,
+        applies: |j| j.state == DownloadState::Paused,
+    },
+    JobAction {
+        key: "retry",
+        label: "retry",
+        glyph: &icons::REFRESH,
+        control: Control::Resume,
+        applies: |j| {
+            j.state == DownloadState::Failed
+                || (j.state == DownloadState::Queued && j.ready.is_some())
+        },
+    },
+    JobAction {
+        key: "pause",
+        label: "pause",
+        glyph: &icons::PAUSE,
+        control: Control::Pause,
+        applies: |j| matches!(j.state, DownloadState::Queued | DownloadState::Active),
+    },
+    JobAction {
+        key: "top",
+        label: "downloads-first",
+        glyph: &icons::PRIORITY,
+        control: Control::Top,
+        applies: |j| matches!(j.state, DownloadState::Queued | DownloadState::Paused),
+    },
+    JobAction {
+        key: "bottom",
+        label: "downloads-last",
+        glyph: &icons::DOWN,
+        control: Control::Bottom,
+        applies: |j| matches!(j.state, DownloadState::Queued | DownloadState::Paused),
+    },
+    JobAction {
+        key: "clear",
+        label: "downloads-clear-one",
+        glyph: &icons::CLOSE,
+        control: Control::ClearDone,
+        applies: |j| j.state == DownloadState::Done,
+    },
+    JobAction {
+        key: "cancel",
+        label: "downloads-cancel",
+        glyph: &icons::TRASH,
+        control: Control::Cancel,
+        applies: |j| j.state != DownloadState::Done,
+    },
+];
+
+impl JobAction {
+    fn targets<'a>(&self, jobs: impl Iterator<Item = &'a Download>) -> Vec<ChapterId> {
+        jobs.filter(|j| (self.applies)(j))
+            .map(|j| j.chapter)
+            .collect()
+    }
+    fn run(&self, ui: &mut Ui, ids: Vec<ChapterId>) {
+        if self.control == Control::Cancel {
+            cancel(ui, ids);
+        } else {
+            control(ui, Target::Chapters(ids), self.control);
+        }
     }
 }
 
@@ -137,6 +247,7 @@ impl DownloadsScreen {
             failed: None,
             looked: Instant::now(),
             looking: false,
+            retry_until: None,
             open: HashMap::new(),
             done_open: false,
             lines: Rc::default(),
@@ -153,12 +264,7 @@ impl DownloadsScreen {
         self.stale = false;
         self.busy = true;
         let (app, page) = (ui.app.clone(), self.ctx.page);
-        let work = async move {
-            Ok((
-                app.downloads().list().await?,
-                app.downloads().progress().await?,
-            ))
-        };
+        let work = async move { app.downloads().snapshot().await };
         ui.work(
             &self.ctx.scope,
             work,
@@ -172,9 +278,16 @@ impl DownloadsScreen {
                             s.jobs = jobs;
                             s.sums = sums;
                             s.looked = Instant::now();
-                            let known: std::collections::HashSet<ChapterId> =
-                                s.jobs.iter().map(|j| j.chapter).collect();
-                            s.selection.retain(|id| known.contains(&id));
+                            s.retry_until = s
+                                .jobs
+                                .iter()
+                                .filter(|j| j.state == DownloadState::Queued)
+                                .filter_map(|j| j.ready)
+                                .max();
+                            if s.selection.is_active() {
+                                let known: HashSet<_> = s.jobs.iter().map(|j| j.chapter).collect();
+                                s.selection.retain(|id| known.contains(&id));
+                            }
                             s.arrange();
                         }
                         Err(e) => s.failed = Some(e),
@@ -185,6 +298,9 @@ impl DownloadsScreen {
     }
     /// The sums alone: speed, time left, why nothing moves.
     fn sum(&mut self, ui: &Ui) {
+        if self.looking || self.busy || self.stale || self.failed.is_some() {
+            return;
+        }
         self.looking = true;
         self.looked = Instant::now();
         let (app, page) = (ui.app.clone(), self.ctx.page);
@@ -216,12 +332,8 @@ impl DownloadsScreen {
     fn chosen(&self) -> Vec<ChapterId> {
         self.selection.list(self.jobs.iter().map(|j| j.chapter))
     }
-    fn of(&self, line: &Line) -> Vec<&Download> {
-        match line {
-            Line::Head(..) => Vec::new(),
-            Line::Title { jobs, .. } => jobs.iter().filter_map(|i| self.jobs.get(*i)).collect(),
-            Line::Job(i) => self.jobs.get(*i).into_iter().collect(),
-        }
+    fn of<'a>(&'a self, line: &'a Line) -> impl Iterator<Item = &'a Download> {
+        line.indices().iter().filter_map(move |i| self.jobs.get(*i))
     }
     fn key_of(&self, line: &Line) -> Option<String> {
         match line {
@@ -238,9 +350,10 @@ impl DownloadsScreen {
     }
     fn choose(&mut self, chapters: &[ChapterId], range: bool, add: bool) {
         if range && let Some(last) = chapters.last() {
-            let order: Vec<ChapterId> = self.jobs.iter().map(|j| j.chapter).collect();
+            let order = lines::chapter_order(&self.lines, &self.jobs);
             if let Some(to) = order.iter().position(|c| c == last) {
                 self.selection.extend(&order, to, add);
+                self.selection.all(chapters.iter().copied());
             }
             return;
         }
@@ -288,32 +401,43 @@ impl DownloadsScreen {
             )
             .child(label(number(count as f64), figures(14., 500.), c.ink3).nowrap())
             .child(el().grow(1.));
+        let retry = |ui: &mut Ui, _: &mut Tx| {
+            let failed = ui
+                .screen::<Self>()
+                .map(|s| s.with_state(DownloadState::Failed))
+                .unwrap_or_default();
+            control(ui, Target::Chapters(failed), Control::Resume);
+        };
+        let clear = |ui: &mut Ui, _: &mut Tx| control(ui, Target::All, Control::ClearDone);
         head.children(match part {
             Part::Waiting => None,
-            Part::Failed => Some(
+            Part::Failed => Some(if narrow() {
+                tool(
+                    "failed-retry",
+                    &icons::REFRESH,
+                    t("downloads-retry-all"),
+                    retry,
+                )
+            } else {
                 button("failed-retry", t("downloads-retry-all"))
                     .quiet()
                     .glyph(&icons::REFRESH)
-                    .on(|ui, _| {
-                        let failed = ui
-                            .screen::<Self>()
-                            .map(|s| s.with_state(DownloadState::Failed))
-                            .unwrap_or_default();
-                        control(ui, Target::Chapters(failed), Control::Resume);
-                    }),
-            ),
+                    .on(retry)
+            }),
             Part::Done => Some(
                 row()
                     .gap(2.)
                     .center_y()
-                    .child(
+                    .child(if narrow() {
+                        tool("done-clear", &icons::CLOSE, t("downloads-clear"), clear).help(
+                            format!("{}. {}", t("downloads-clear"), t("downloads-clear-hint")),
+                        )
+                    } else {
                         button("done-clear", t("downloads-clear"))
                             .quiet()
-                            .on(|ui, _| {
-                                control(ui, Target::All, Control::ClearDone);
-                            })
-                            .help(t("downloads-clear-hint")),
-                    )
+                            .on(clear)
+                            .help(t("downloads-clear-hint"))
+                    })
                     .child(feed::fold(
                         "done-fold".to_owned(),
                         self.done_open,
@@ -336,31 +460,33 @@ impl DownloadsScreen {
     }
 
     fn title(&self, ui: &Ui, line: &Line, key: &RunKey, open: bool) -> El {
-        let list = self.of(line);
-        let Some(first) = list.first() else {
+        let Some(first) = self.of(line).next() else {
             return el();
         };
-        let ids: Vec<ChapterId> = list.iter().map(|j| j.chapter).collect();
         let part = key.0;
         let name = self.key_of(line).unwrap_or_default();
-        let (done, pages) = list.iter().fold((0u32, 0u32), |(d, n), j| {
-            (
-                d + j.completed.min(j.pages.unwrap_or(0)),
-                n + j.pages.unwrap_or(0),
-            )
-        });
-        let size: u64 = list.iter().map(|j| j.bytes).sum();
-        let active = list
-            .iter()
-            .filter(|j| j.state == DownloadState::Active)
-            .count();
-        let paused = list
-            .iter()
-            .filter(|j| j.state == DownloadState::Paused)
-            .count();
+        let mut ids = Vec::with_capacity(line.indices().len());
+        let (mut active, mut paused, mut size) = (0usize, 0usize, 0u64);
+        let (mut done, mut pages) = (0u64, 0u64);
+        let mut known = part == Part::Waiting && !narrow();
+        for job in self.of(line) {
+            ids.push(job.chapter);
+            size += job.bytes;
+            active += usize::from(job.state == DownloadState::Active);
+            paused += usize::from(job.state == DownloadState::Paused);
+            if known {
+                if let Some(total) = job.pages.filter(|n| *n > 0) {
+                    done += u64::from(job.completed.min(total));
+                    pages += u64::from(total);
+                } else {
+                    known = false;
+                }
+            }
+        }
+        let ids = Rc::new(ids);
         let mut facts = vec![t_args(
             "chapters-count",
-            &[("count", &list.len().to_string())],
+            &[("count", &ids.len().to_string())],
         )];
         if part == Part::Waiting {
             if active > 0 {
@@ -394,44 +520,44 @@ impl DownloadsScreen {
                 chosen: ids.iter().all(|id| self.selection.has(*id)),
             },
         );
-        if part == Part::Waiting && room() >= 760. && pages > 0 {
+        if known {
             face = face.child(col().w(150.).child(meter(done as f32 / pages as f32)));
         }
         let mut actions = Vec::new();
-        let on = |ids: &Vec<ChapterId>, action: Control| {
+        let on = |action: Control| {
             let ids = ids.clone();
-            move |ui: &mut Ui, _: &mut Tx| control(ui, Target::Chapters(ids.clone()), action)
+            move |ui: &mut Ui, _: &mut Tx| control(ui, Target::Chapters(ids.to_vec()), action)
         };
         match part {
             Part::Waiting => {
-                let resume = paused == list.len();
+                let resume = paused == ids.len();
                 actions.push(if resume {
                     tool(
                         format!("{name}-resume"),
                         &icons::PLAY,
                         t("resume"),
-                        on(&ids, Control::Resume),
+                        on(Control::Resume),
                     )
                 } else {
                     tool(
                         format!("{name}-pause"),
                         &icons::PAUSE,
                         t("pause"),
-                        on(&ids, Control::Pause),
+                        on(Control::Pause),
                     )
                 });
                 actions.push(tool(
                     format!("{name}-top"),
                     &icons::PRIORITY,
                     t("downloads-first"),
-                    on(&ids, Control::Top),
+                    on(Control::Top),
                 ));
             }
             Part::Failed => actions.push(tool(
                 format!("{name}-retry"),
                 &icons::REFRESH,
                 t("retry"),
-                on(&ids, Control::Resume),
+                on(Control::Resume),
             )),
             Part::Done => {}
         }
@@ -441,14 +567,14 @@ impl DownloadsScreen {
                 format!("{name}-clear"),
                 &icons::CLOSE,
                 t("downloads-clear-one"),
-                on(&ids, Control::ClearDone),
+                on(Control::ClearDone),
             )
         } else {
             tool(
                 format!("{name}-cancel"),
                 &icons::CLOSE,
                 t("downloads-cancel"),
-                move |ui, _| cancel(ui, gone.clone()),
+                move |ui, _| cancel(ui, gone.to_vec()),
             )
         });
         let flip = *key;
@@ -479,13 +605,13 @@ impl DownloadsScreen {
 
     fn job(&self, line: &Line) -> El {
         let c = p();
-        let Some(&job) = self.of(line).first() else {
+        let Some(job) = self.of(line).next() else {
             return el();
         };
         let key = self.key_of(line).unwrap_or_default();
         let id = job.chapter;
         let (state, detail) = self.told(job);
-        let tall = (dense(48., 42., 34.) * frame().text).round();
+        let compact = narrow();
         let inset = 10. + ((feed::title_height() - 12.) * 0.7).round() - 16.;
         let glyph = match job.state {
             DownloadState::Active => spinner(16., c.accent_ink),
@@ -502,10 +628,10 @@ impl DownloadsScreen {
             .focusable(true)
             .cursor(Cursor::Pointer)
             .w_full()
-            .h(tall)
+            .h(job_height())
             .pl(inset)
             .pr(6.)
-            .gap(14.)
+            .gap(if compact { 8. } else { 14. })
             .center_y()
             .border_sides([0., 0., 1., 0.], c.line)
             .fill(if chosen {
@@ -515,39 +641,73 @@ impl DownloadsScreen {
             })
             .hover(c.hover)
             .hover_group()
-            .child(row().size(26., 26.).center().child(glyph))
-            .child(
-                label(job.chapter_title.clone(), body(13., 520.), c.ink)
-                    .shrink()
-                    .truncate()
-                    .help_when_truncated(job.chapter_title.clone()),
-            );
-        if job.upscale {
-            face = face.child(
-                el().help(t("downloads-enhance"))
-                    .child(icon(&icons::SPARK, 13.).color(c.ink3)),
-            );
-        }
-        face = face.child(el().grow(1.).min_w(0.));
+            .child(row().size(26., 26.).center().child(glyph));
+        let title = label(job.chapter_title.clone(), body(13., 520.), c.ink)
+            .shrink()
+            .min_w(0.)
+            .truncate()
+            .help_when_truncated(job.chapter_title.clone());
         let ink = if job.state == DownloadState::Failed {
             c.danger
         } else {
             c.ink3
         };
         let failed = job.state == DownloadState::Failed;
-        let mut told = label(
-            detail.clone(),
-            if failed {
-                body(12.5, 480.)
-            } else {
-                figures(13.5, 480.)
-            },
-            ink,
-        )
-        .truncate()
-        .help_when_truncated(detail);
-        if failed {
-            told = told.shrink();
+        let mut told = (!detail.is_empty()).then(|| {
+            label(
+                detail.clone(),
+                if failed {
+                    body(12.5, 480.)
+                } else {
+                    figures(13.5, 480.)
+                },
+                ink,
+            )
+            .truncate()
+            .help_when_truncated(detail)
+        });
+        let mut progress = job
+            .pages
+            .filter(|pages| {
+                *pages > 0 && matches!(job.state, DownloadState::Active | DownloadState::Paused)
+            })
+            .map(|pages| {
+                let done = job.completed.min(pages);
+                meter_with(
+                    done as f32 / pages as f32,
+                    3.,
+                    if job.state == DownloadState::Paused {
+                        c.ink3
+                    } else {
+                        c.accent
+                    },
+                )
+                .role("progressbar")
+                .label(job.chapter_title.clone())
+                .range_value(f64::from(done), 0., f64::from(pages))
+            });
+        if compact {
+            face = face.child(
+                col()
+                    .grow(1.)
+                    .shrink()
+                    .min_w(0.)
+                    .gap(2.)
+                    .child(title)
+                    .children(told.take())
+                    .children(progress.take()),
+            );
+        } else {
+            face = face.child(title);
+        }
+        if job.upscale {
+            face = face.child(
+                el().help(t("downloads-enhance"))
+                    .child(icon(&icons::SPARK, 13.).color(c.ink3)),
+            );
+        }
+        if !compact {
+            face = face.child(el().grow(1.).min_w(0.));
         }
         let mut actions = Vec::new();
         let act_on = |action: Control| {
@@ -556,12 +716,21 @@ impl DownloadsScreen {
         match job.state {
             DownloadState::Queued | DownloadState::Active => {
                 if job.state == DownloadState::Queued {
-                    actions.push(tool(
-                        format!("{key}-top"),
-                        &icons::PRIORITY,
-                        t("downloads-first"),
-                        act_on(Control::Top),
-                    ));
+                    actions.push(if job.ready.is_some() {
+                        tool(
+                            format!("{key}-retry"),
+                            &icons::REFRESH,
+                            t("retry"),
+                            act_on(Control::Resume),
+                        )
+                    } else {
+                        tool(
+                            format!("{key}-top"),
+                            &icons::PRIORITY,
+                            t("downloads-first"),
+                            act_on(Control::Top),
+                        )
+                    });
                 }
                 actions.push(tool(
                     format!("{key}-pause"),
@@ -606,25 +775,15 @@ impl DownloadsScreen {
                 act_on(Control::Cancel),
             )
         });
-        face = face.child(reveal(key.clone(), actions)).child(told);
-        if matches!(job.state, DownloadState::Active | DownloadState::Paused) && room() >= 620. {
-            let part = job
-                .pages
-                .filter(|p| *p > 0)
-                .map_or(0., |p| job.completed as f32 / p as f32);
-            let paused = job.state == DownloadState::Paused;
-            face = face.child(el().w(120.).child(meter_with(
-                part,
-                3.,
-                if paused { c.ink3 } else { c.accent },
-            )));
-        }
-        face = face.child(el().w(6.));
+        face = face
+            .child(reveal(key.clone(), actions))
+            .children(told.map(|text| text.shrink().max_w((room() - 2. * gutter(MAX)) * 0.46)))
+            .children(progress.map(|bar| el().w(120.).child(bar)));
         self.finish(
             face,
             key,
             id,
-            vec![id],
+            Rc::new(vec![id]),
             !matches!(job.state, DownloadState::Done | DownloadState::Failed),
             move |ui, tx| {
                 feed::open(
@@ -640,20 +799,28 @@ impl DownloadsScreen {
     }
     /// The state of a job in words, and the figures that go with it.
     fn told(&self, job: &Download) -> (&'static str, String) {
-        let live = self.sums.chapters.iter().find(|p| p.chapter == job.chapter);
+        let pages = job.pages.filter(|p| *p > 0);
+        let count = |total: u32| {
+            t_args(
+                "of-total",
+                &[
+                    ("done", &number(job.completed.min(total).into())),
+                    ("total", &number(total.into())),
+                ],
+            )
+        };
         match job.state {
             DownloadState::Active => {
                 let mut parts = Vec::new();
-                if let Some(pages) = job.pages {
-                    parts.push(t_args(
-                        "of-total",
-                        &[
-                            ("done", &number(job.completed.into())),
-                            ("total", &number(pages.into())),
-                        ],
-                    ));
+                if let Some(total) = pages {
+                    parts.push(count(total));
                 }
-                if let Some(p) = live.filter(|p| p.bytes_per_second > 0) {
+                if let Some(p) = self
+                    .sums
+                    .chapters
+                    .iter()
+                    .find(|p| p.chapter == job.chapter && p.bytes_per_second > 0)
+                {
                     parts.push(rate(p.bytes_per_second));
                 }
                 if parts.is_empty() {
@@ -662,31 +829,24 @@ impl DownloadsScreen {
                 ("download-active", parts.join(" · "))
             }
             DownloadState::Queued => {
-                // A retry waits for its moment.
-                let later = job.ready.filter(|at| *at > Timestamp::now());
-                let text = match later {
-                    Some(at) => t_args("downloads-retry-at", &[("date", &relative(at))]),
-                    None => job
-                        .pages
-                        .map(|n| t_args("pages-count", &[("count", &n.to_string())]))
-                        .unwrap_or_default(),
+                let text = match retry_notice(job, Timestamp::now()) {
+                    Some(notice) => notice,
+                    None => match pages {
+                        Some(n) if job.completed > 0 => count(n),
+                        Some(n) => t_args("pages-count", &[("count", &n.to_string())]),
+                        None => t("download-queued").into_owned(),
+                    },
                 };
                 ("download-queued", text)
             }
             DownloadState::Paused => {
-                let text = match job.pages.filter(|_| job.completed > 0) {
-                    Some(pages) => t_args(
-                        "of-total",
-                        &[
-                            ("done", &number(job.completed.into())),
-                            ("total", &number(pages.into())),
-                        ],
-                    ),
+                let text = match pages.filter(|_| job.completed > 0) {
+                    Some(total) => count(total),
                     None => t("download-paused").into_owned(),
                 };
                 ("download-paused", text)
             }
-            DownloadState::Failed => ("download-failed", why(job)),
+            DownloadState::Failed => ("download-failed", why(job.error.as_deref())),
             DownloadState::Done => (
                 "download-done",
                 if job.bytes > 0 {
@@ -703,7 +863,7 @@ impl DownloadsScreen {
         mut face: El,
         key: String,
         first: ChapterId,
-        ids: Vec<ChapterId>,
+        ids: Rc<Vec<ChapterId>>,
         movable: bool,
         press: impl Fn(&mut Ui, &mut Tx) + 'static,
     ) -> El {
@@ -766,10 +926,9 @@ impl DownloadsScreen {
                     });
                 })
                 .on_payload_drop_as(move |ui: &mut Ui, carried: &Carried, _, _| {
-                    let moved = carried.0.clone();
                     screen(ui, |s, ui| {
                         s.landing = None;
-                        if let Some(order) = lines::reorder(&s.order(), &moved, first) {
+                        if let Some(order) = lines::reorder(&s.order(), &carried.0, first) {
                             arrange(ui, order);
                         }
                     });
@@ -798,17 +957,23 @@ impl DownloadsScreen {
             ui.overlays().context_menu(at.x, at.y, items);
         })
     }
-    fn menu(&self, ids: &[ChapterId]) -> Vec<Item> {
-        let jobs: Vec<&Download> = self
-            .jobs
+    fn jobs_for(&self, ids: &[ChapterId]) -> Vec<&Download> {
+        if let [id] = ids {
+            return self
+                .jobs
+                .iter()
+                .find(|j| j.chapter == *id)
+                .into_iter()
+                .collect();
+        }
+        let ids: HashSet<_> = ids.iter().copied().collect();
+        self.jobs
             .iter()
             .filter(|j| ids.contains(&j.chapter))
-            .collect();
-        let any = |test: fn(DownloadState) -> bool| jobs.iter().any(|j| test(j.state));
-        let on = |action: Control| {
-            let ids = ids.to_vec();
-            move |ui: &mut Ui, _: &mut Tx| control(ui, Target::Chapters(ids.clone()), action)
-        };
+            .collect()
+    }
+    fn menu(&self, ids: &[ChapterId]) -> Vec<Item> {
+        let jobs = self.jobs_for(ids);
         let mut items = Vec::new();
         if let [one] = jobs.as_slice() {
             let (chapter, manga) = (one.chapter, one.manga);
@@ -837,54 +1002,31 @@ impl DownloadsScreen {
             }
             items.push(Item::rule());
         }
-        if any(|s| matches!(s, DownloadState::Paused)) {
-            items.push(
-                Item::new("jobs-resume", t("resume"), on(Control::Resume)).glyph(&icons::PLAY),
-            );
-        }
-        if any(|s| s == DownloadState::Failed) {
-            items.push(
-                Item::new("jobs-retry", t("retry"), on(Control::Resume)).glyph(&icons::REFRESH),
-            );
-        }
-        if any(|s| matches!(s, DownloadState::Queued | DownloadState::Active)) {
-            items
-                .push(Item::new("jobs-pause", t("pause"), on(Control::Pause)).glyph(&icons::PAUSE));
-        }
-        if any(|s| matches!(s, DownloadState::Queued | DownloadState::Paused)) {
-            items.push(
-                Item::new("jobs-top", t("downloads-first"), on(Control::Top))
-                    .glyph(&icons::PRIORITY),
-            );
-            items.push(
-                Item::new("jobs-bottom", t("downloads-last"), on(Control::Bottom))
-                    .glyph(&icons::DOWN),
-            );
-        }
-        items.push(Item::rule());
-        if any(|s| s == DownloadState::Done) {
-            items.push(
-                Item::new(
-                    "jobs-clear",
-                    t("downloads-clear-one"),
-                    on(Control::ClearDone),
-                )
-                .glyph(&icons::CLOSE),
-            );
-        }
-        if any(|s| s != DownloadState::Done) {
-            let ids: Vec<ChapterId> = jobs
-                .iter()
-                .filter(|j| j.state != DownloadState::Done)
-                .map(|j| j.chapter)
-                .collect();
-            items.push(
-                Item::new("jobs-cancel", t("downloads-cancel"), move |ui, _| {
-                    cancel(ui, ids.clone())
-                })
-                .glyph(&icons::CLOSE)
-                .danger(),
-            );
+        let mut separate = false;
+        for action in ACTIONS {
+            let ids = action.targets(jobs.iter().copied());
+            if ids.is_empty() {
+                continue;
+            }
+            let item = Item::new(
+                format!("jobs-{}", action.key),
+                t(action.label),
+                move |ui, _| action.run(ui, ids.clone()),
+            )
+            .glyph(action.glyph);
+            if matches!(action.control, Control::Cancel | Control::ClearDone) {
+                if separate {
+                    items.push(Item::rule());
+                    separate = false;
+                }
+            } else {
+                separate = true;
+            }
+            items.push(if action.control == Control::Cancel {
+                item.danger()
+            } else {
+                item
+            });
         }
         items
     }
@@ -901,13 +1043,15 @@ impl DownloadsScreen {
                 .child(label(t(name), body(12., 450.), c.ink3).nowrap())
         };
         let mut facts = row().w_full().gaps(14., 40.).flex_wrap().items_end();
-        facts = facts
-            .child(big(number(all.active.into()), "downloads-active"))
-            .child(big(
-                number((all.queued + all.paused).into()),
-                "downloads-waiting",
-            ));
-        if all.pages > 0 {
+        facts = facts.child(big(number(all.active.into()), "downloads-active"));
+        if all.queued > 0 || all.paused == 0 {
+            facts = facts.child(big(number(all.queued.into()), "downloads-waiting"));
+        }
+        if all.paused > 0 {
+            facts = facts.child(big(number(all.paused.into()), "download-paused"));
+        }
+        let known = all.pages > 0 && all.unknown == 0;
+        if known {
             let pages = t_args(
                 "of-total",
                 &[
@@ -916,25 +1060,27 @@ impl DownloadsScreen {
                 ],
             );
             facts = facts.child(big(pages, "pages"));
+        } else if all.pages_done > 0 {
+            facts = facts.child(big(number(all.pages_done.into()), "pages"));
         }
-        if all.bytes_per_second > 0 {
+        if all.active > 0 && all.bytes_per_second > 0 {
             facts = facts.child(big(rate(all.bytes_per_second), "downloads-rate"));
         }
         if let Some(left) = all.seconds_left.filter(|_| all.active > 0) {
             facts = facts.child(big(duration(u64::from(left.max(1))), "downloads-left"));
         }
-        let part = if all.pages > 0 {
-            all.pages_done as f32 / all.pages as f32
-        } else {
-            0.
-        };
         col()
             .key("downloads-band")
             .w_full()
             .pb(18.)
             .gap(14.)
             .child(facts)
-            .child(meter_with(part, 4., c.accent))
+            .children(known.then(|| {
+                meter_with(all.pages_done as f32 / all.pages as f32, 4., c.accent)
+                    .role("progressbar")
+                    .label(t("pages"))
+                    .range_value(f64::from(all.pages_done), 0., f64::from(all.pages))
+            }))
     }
     /// Why nothing starts, with the way to start anyway.
     fn hold(&self, ui: &Ui) -> Option<El> {
@@ -963,20 +1109,23 @@ impl DownloadsScreen {
         Some(note("downloads-hold", glyph, text, action))
     }
     fn show(&mut self, ui: &mut Ui, view: View) {
+        if self.view == view {
+            return;
+        }
         self.view = view;
         self.selection.clear();
-        if view == View::Space {
-            let ctx = self.ctx.clone();
-            self.space.load(ui, &ctx);
+        match view {
+            View::Space => self.space.load(ui, &self.ctx),
+            View::Queue => self.stale = true,
         }
     }
 
     fn queue(&self, ui: &Ui, g: f32) -> El {
+        if !self.loaded || self.failed.is_some() && self.busy {
+            return col().w_full().px(g).child(skeleton());
+        }
         if let Some(e) = &self.failed {
             return trouble(e, g, |ui, _| screen(ui, |s, ui| s.load(ui)));
-        }
-        if !self.loaded {
-            return col().w_full().px(g).child(skeleton());
         }
         if self.jobs.is_empty() {
             let library = button("go-library", t("command-library"))
@@ -1005,7 +1154,7 @@ impl DownloadsScreen {
         let heights = (
             (50. * frame().text).round(),
             feed::title_height(),
-            (dense(48., 42., 34.) * frame().text).round(),
+            job_height(),
         );
         let (keys, rows, sizes) = (self.lines.clone(), self.lines.clone(), self.lines.clone());
         let list = col()
@@ -1046,11 +1195,13 @@ impl DownloadsScreen {
             })
             .virtual_row_heights_version((self.version, heights.1.to_bits(), heights.2.to_bits()));
         page = page.on_key(|ui: &mut Ui, e: &KeyEvent, tx: &mut Tx| {
-            let space = matches!(&e.key, Key::Text(k) if k == " ");
+            if !matches!(&e.key, Key::Text(k) if k == " ") {
+                return false;
+            }
             let mut used = false;
             screen(ui, |s, _| {
-                if let Some(i) = feed::focused(&s.keys(), tx).filter(|_| space) {
-                    let ids: Vec<ChapterId> = s.of(&s.lines[i]).iter().map(|j| j.chapter).collect();
+                if let Some(i) = feed::focused(&s.keys(), tx) {
+                    let ids: Vec<ChapterId> = s.of(&s.lines[i]).map(|j| j.chapter).collect();
                     s.choose(&ids, e.mods.shift, true);
                     used = true;
                 }
@@ -1061,37 +1212,47 @@ impl DownloadsScreen {
     }
     fn bulk(&self) -> El {
         let c = p();
-        let ids = self.chosen();
-        let n = ids.len();
-        let states: Vec<DownloadState> = self
-            .jobs
-            .iter()
-            .filter(|j| ids.contains(&j.chapter))
-            .map(|j| j.state)
-            .collect();
-        let slim = room() < 860.;
-        let entry = |key: &'static str, glyph: &'static Icon, name: &str, action: Control| {
-            let ids = ids.clone();
-            let press = move |ui: &mut Ui, _: &mut Tx| {
-                screen(ui, |s, _| s.selection.clear());
-                if action == Control::Cancel {
-                    cancel(ui, ids.clone())
-                } else {
-                    control(ui, Target::Chapters(ids.clone()), action)
-                }
-            };
-            if slim {
-                tool(key, glyph, t(name), press)
-            } else {
-                button(key, t(name)).quiet().glyph(glyph).on(press)
+        let n = self.selection.len();
+        let slim = room() < 1080. * frame().text;
+        let selected = t_args("selected-count", &[("count", &n.to_string())]);
+        let mut offered = [false; ACTIONS.len()];
+        for job in self.jobs.iter().filter(|j| self.selection.has(j.chapter)) {
+            for (show, action) in offered.iter_mut().zip(ACTIONS) {
+                *show = *show || (action.applies)(job);
             }
-        };
-        let any = |test: fn(&DownloadState) -> bool| states.iter().any(test);
-        let mut slab = row()
+        }
+        let mut buttons = row().gap(2.).center_y();
+        for (show, action) in offered.into_iter().zip(ACTIONS) {
+            if !show {
+                continue;
+            }
+            let key = format!("bulk-{}", action.key);
+            let press = move |ui: &mut Ui, _: &mut Tx| {
+                screen(ui, |s, ui| {
+                    let ids = action.targets(s.jobs.iter().filter(|j| s.selection.has(j.chapter)));
+                    // Removed jobs leave the selection on reload. Dismissing a
+                    // confirmation must not lose the selection instead.
+                    if !matches!(action.control, Control::Cancel | Control::ClearDone) {
+                        s.selection.clear();
+                    }
+                    action.run(ui, ids);
+                });
+            };
+            buttons = buttons.child(if slim {
+                tool(key, action.glyph, t(action.label), press)
+            } else {
+                button(key, t(action.label))
+                    .quiet()
+                    .glyph(action.glyph)
+                    .on(press)
+            });
+        }
+        let slab = row()
             .key("bulk")
             .role("toolbar")
-            .label(t_args("selected-count", &[("count", &n.to_string())]))
-            .h(48.)
+            .label(selected.clone())
+            .max_w(room() - 24.)
+            .min_h(48.)
             .px(8.)
             .gap(2.)
             .center_y()
@@ -1107,56 +1268,19 @@ impl DownloadsScreen {
                 |ui, _| screen(ui, |s, _| s.selection.clear()),
             ))
             .child(
-                label(
-                    t_args("selected-count", &[("count", &n.to_string())]),
-                    body(13., 620.),
-                    c.ink,
-                )
-                .nowrap()
-                .px(6.)
-                .live_region(rune::LiveRegion::Polite),
+                label(selected, body(13., 620.), c.ink)
+                    .nowrap()
+                    .px(6.)
+                    .live_region(rune::LiveRegion::Polite),
+            )
+            .child(
+                row()
+                    .shrink()
+                    .min_w(0.)
+                    .scroll_x()
+                    .scroll_x_wheel(true)
+                    .child(buttons),
             );
-        if any(|s| matches!(s, DownloadState::Paused | DownloadState::Failed)) {
-            slab = slab.child(entry(
-                "bulk-resume",
-                &icons::PLAY,
-                "resume",
-                Control::Resume,
-            ));
-        }
-        if any(|s| matches!(s, DownloadState::Queued | DownloadState::Active)) {
-            slab = slab.child(entry("bulk-pause", &icons::PAUSE, "pause", Control::Pause));
-        }
-        if any(|s| matches!(s, DownloadState::Queued | DownloadState::Paused)) {
-            slab = slab
-                .child(entry(
-                    "bulk-top",
-                    &icons::PRIORITY,
-                    "downloads-first",
-                    Control::Top,
-                ))
-                .child(entry(
-                    "bulk-bottom",
-                    &icons::DOWN,
-                    "downloads-last",
-                    Control::Bottom,
-                ));
-        }
-        slab = slab.child(if any(|s| *s != DownloadState::Done) {
-            entry(
-                "bulk-cancel",
-                &icons::TRASH,
-                "downloads-cancel",
-                Control::Cancel,
-            )
-        } else {
-            entry(
-                "bulk-clear",
-                &icons::CLOSE,
-                "downloads-clear-one",
-                Control::ClearDone,
-            )
-        });
         row()
             .key("bulk-place")
             .pin(Some(0.), None, Some(0.), Some(20.))
@@ -1175,10 +1299,12 @@ impl Screen for DownloadsScreen {
         let mut sheet = Sheet::new(Screen::title(self, ui), el()).max(MAX);
         let all = &self.sums.all;
         let left = all.active + all.queued + all.paused;
-        if self.view == View::Queue && left > 0 {
+        let queue = self.view == View::Queue && self.failed.is_none();
+        if queue && left > 0 {
             sheet = sheet.count(left as usize);
         }
-        sheet = sheet.tool(segmented(
+        let mut toolbar = Vec::with_capacity(2);
+        toolbar.push(segmented(
             "downloads-view",
             &[t("downloads-queue"), t("downloads-space-view")],
             Some(usize::from(self.view == View::Space)),
@@ -1189,9 +1315,9 @@ impl Screen for DownloadsScreen {
                 })
             },
         ));
-        if self.view == View::Queue && left > 0 {
+        if queue && left > 0 {
             let paused = all.active + all.queued == 0;
-            sheet = sheet.tool(if paused {
+            toolbar.push(if paused {
                 button("downloads-resume-all", t("downloads-resume-all"))
                     .primary()
                     .glyph(&icons::PLAY)
@@ -1208,6 +1334,11 @@ impl Screen for DownloadsScreen {
                     .on(|ui, _| control(ui, Target::All, Control::Pause))
             });
         }
+        sheet = if narrow() {
+            sheet.bar(toolbar)
+        } else {
+            sheet.tools(toolbar)
+        };
         sheet = sheet.tool(tool(
             "downloads-settings",
             &icons::SETTINGS,
@@ -1224,7 +1355,7 @@ impl Screen for DownloadsScreen {
                 View::Queue => self.queue(ui, g),
                 View::Space => self.space.view(ui, room() - 2. * g, g),
             });
-        if self.view == View::Queue && self.selection.is_active() {
+        if queue && self.selection.is_active() {
             body = body.child(self.bulk());
         }
         sheet.body = body;
@@ -1232,8 +1363,11 @@ impl Screen for DownloadsScreen {
     }
     fn event(&mut self, ui: &mut Ui, event: &Event) {
         match event {
-            Event::Queue => self.stale = true,
-            Event::Download(d) => {
+            Event::Queue => {
+                self.stale = true;
+                self.space.stale = true;
+            }
+            Event::Download(d) if self.view == View::Queue && !self.stale => {
                 if let Some(job) = self.jobs.iter_mut().find(|j| j.chapter == d.chapter) {
                     if job.state == d.state {
                         job.completed = d.completed;
@@ -1248,65 +1382,85 @@ impl Screen for DownloadsScreen {
             Event::Library | Event::Chapters(..) | Event::Settings if self.view == View::Space => {
                 self.space.stale = true
             }
-            Event::Status | Event::Settings if !self.looking => self.sum(ui),
+            Event::Task if self.view == View::Space => self.space.task_changed(ui),
+            Event::Status | Event::Settings
+                if self.view == View::Queue && ui.page().key == self.ctx.page =>
+            {
+                self.sum(ui)
+            }
             _ => {}
-        }
-        if matches!(event, Event::Queue | Event::Task) && self.view == View::Space {
-            self.space.stale = true;
         }
     }
     fn tick(&mut self, ui: &mut Ui, tx: &mut Tx) -> bool {
-        let mut drawn = false;
-        if self.stale && !self.busy {
-            self.load(ui);
-            drawn = true;
-        }
         if self.view == View::Space {
-            let ctx = self.ctx.clone();
-            self.space.tick(ui, &ctx);
+            self.space.tick(ui, &self.ctx);
+            return false;
+        }
+        if self.stale && !self.busy && !self.looking {
+            self.load(ui);
+            return true;
+        }
+        if self.failed.is_some() {
+            return false;
         }
         if self.sums.all.active > 0 {
-            if !self.looking && self.looked.elapsed() >= EVERY {
+            if self.looked.elapsed() >= EVERY {
                 self.sum(ui);
             }
             tx.wake_after(EVERY);
+        } else if let Some(until) = self.retry_until {
+            tx.wake_after(EVERY);
+            if self.looked.elapsed() >= EVERY {
+                self.looked = Instant::now();
+                if until <= Timestamp::now() {
+                    self.retry_until = None;
+                }
+                return true;
+            }
         }
-        drawn
+        false
     }
-    fn shown(&mut self, ui: &mut Ui) {
-        self.load(ui);
+    fn shown(&mut self, _: &mut Ui) {
+        self.stale = true;
+        self.space.stale = true;
     }
     fn key(&mut self, ui: &mut Ui, e: &KeyEvent, tx: &mut Tx) -> bool {
-        if self.view == View::Space || tx.text_focused() {
+        if self.view == View::Space
+            || tx.text_focused()
+            || self.failed.is_some()
+            || self.jobs.is_empty()
+        {
             return false;
         }
-        let keys = self.keys();
-        let here: Vec<ChapterId> = feed::focused(&keys, tx)
-            .map(|i| self.of(&self.lines[i]).iter().map(|j| j.chapter).collect())
-            .unwrap_or_default();
-        let meant = self.meant(&here);
         match &e.key {
             Key::Escape if self.selection.is_active() => self.selection.clear(),
             Key::Command('a') => self.selection.all(self.jobs.iter().map(|j| j.chapter)),
-            Key::Up | Key::Down if e.mods.alt && !meant.is_empty() => {
-                if let Some(order) = lines::nudge(&self.order(), &meant, e.key == Key::Down) {
+            Key::Delete | Key::Up | Key::Down if e.key == Key::Delete || e.mods.alt => {
+                let ids = if self.selection.is_active() {
+                    self.chosen()
+                } else if let Some(i) = feed::focused(&self.keys(), tx) {
+                    self.of(&self.lines[i]).map(|j| j.chapter).collect()
+                } else {
+                    return false;
+                };
+                if e.key == Key::Delete {
+                    let pending: Vec<_> = self
+                        .jobs_for(&ids)
+                        .into_iter()
+                        .filter(|j| j.state != DownloadState::Done)
+                        .map(|j| j.chapter)
+                        .collect();
+                    if pending.is_empty() {
+                        control(ui, Target::Chapters(ids), Control::ClearDone)
+                    } else {
+                        cancel(ui, pending)
+                    }
+                } else if let Some(order) = lines::nudge(&self.order(), &ids, e.key == Key::Down) {
                     arrange(ui, order);
                 }
             }
-            Key::Delete if !meant.is_empty() => {
-                let done = self
-                    .jobs
-                    .iter()
-                    .filter(|j| meant.contains(&j.chapter))
-                    .all(|j| j.state == DownloadState::Done);
-                if done {
-                    control(ui, Target::Chapters(meant), Control::ClearDone)
-                } else {
-                    cancel(ui, meant)
-                }
-            }
             _ if e.mods.cmd || e.mods.alt => return false,
-            _ => return feed::step(&keys, e, tx),
+            _ => return feed::step(&self.keys(), e, tx),
         }
         true
     }

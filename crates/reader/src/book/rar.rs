@@ -1,8 +1,8 @@
 //! RAR archives of every age, solid or not, in one file or in volumes.
 use super::{
-    FoundEntry, encrypted,
+    FoundEntry, MAX_HEADER_BYTES, charge_headers, encrypted,
     index::Place,
-    solid::{Solid, Walk},
+    solid::{Solid, Walk, threaded},
     span::ensure_count,
 };
 use crate::{
@@ -11,7 +11,11 @@ use crate::{
 };
 use bytes::Bytes;
 use rars::{Archive, ArchiveReadOptions, ArchiveReader, ErrorKind as RarKind};
-use std::{io::Read, path::Path, sync::Arc};
+use std::{
+    io::{self, Read, Write},
+    path::Path,
+    sync::{Arc, mpsc::SyncSender},
+};
 use sumiya_core::{Ctl, Error, ErrorKind, Result};
 
 /// Volumes of one set.
@@ -20,8 +24,8 @@ const MAX_VOLUMES: usize = 500;
 #[derive(Debug)]
 pub(super) struct Rar {
     volumes: Arc<Vec<Archive>>,
-    /// Numbers of the entries that hold data, in archive order.
-    files: Arc<Vec<usize>>,
+    /// Payloads selected for a single-volume solid walk.
+    files: Vec<usize>,
     solid: bool,
     walked: Solid,
 }
@@ -43,11 +47,6 @@ fn rar_error(e: rars::Error) -> Error {
     }
 }
 
-fn parsing() -> ArchiveReadOptions<'static> {
-    ArchiveReadOptions::new()
-        .with_max_header_count(2 * MAX_ENTRIES as u64)
-        .with_max_header_bytes(256 << 20)
-}
 fn reading() -> ArchiveReadOptions<'static> {
     ArchiveReadOptions::new()
         .with_max_member_output_bytes(MAX_PAGE_BYTES)
@@ -57,13 +56,34 @@ fn reading() -> ArchiveReadOptions<'static> {
 
 impl Rar {
     pub fn open(path: &Path, source: &Arc<Source>, ctl: &Ctl) -> Result<Self> {
-        let parse = |source: &Arc<Source>| {
-            ArchiveReader::read_reader_with_options(Cursor::new(source), parsing())
-                .map_err(rar_error)
+        let mut count = 0;
+        let mut names_left = MAX_HEADER_BYTES;
+        let mut parse = |source: &Arc<Source>| {
+            let options = ArchiveReadOptions::new()
+                .with_max_header_count(2 * MAX_ENTRIES as u64)
+                .with_max_header_bytes(names_left);
+            let archive = ArchiveReader::read_reader_with_options(Cursor::new(source), options)
+                .map_err(rar_error)?;
+            if archive.has_encrypted_headers() {
+                return Err(encrypted());
+            }
+            // rars resets its parser limits for every physical volume. Bound
+            // the member names and logical entry count across the whole set.
+            for member in archive.member_refs() {
+                count += usize::from(!member.is_split_before());
+                charge_headers(&mut names_left, member.name_bytes().len())?;
+            }
+            ensure_count(count)?;
+            Ok(archive)
         };
         let first = parse(source)?;
-        if first.has_encrypted_headers() {
-            return Err(encrypted());
+        if first.is_first_volume() == Some(false) {
+            return Err(Error::new(
+                ErrorKind::Invalid,
+                "this is not the first volume of the set",
+            )
+            .key("error-archive-volume")
+            .arg("number", 1));
         }
         let mut volumes = vec![first];
         while volumes.last().is_some_and(more_follows) {
@@ -87,23 +107,19 @@ impl Rar {
             };
             volumes.push(parse(&Source::open(&next)?)?);
         }
-        if volumes[0].is_first_volume() == Some(false) {
-            return Err(Error::new(
-                ErrorKind::Invalid,
-                "this is not the first volume of the set",
-            )
-            .key("error-archive-volume")
-            .arg("number", 1));
-        }
-        let solid = volumes[0].is_solid();
-        let files = members(&volumes)
-            .enumerate()
-            .filter(|(_, m)| m.has_payload())
-            .map(|(i, _)| i)
-            .collect();
+        let solid = volumes.iter().any(Archive::is_solid);
+        let files = if solid && volumes.len() == 1 {
+            members(&volumes)
+                .enumerate()
+                .filter(|(_, m)| m.has_payload())
+                .map(|(i, _)| i)
+                .collect()
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             volumes: Arc::new(volumes),
-            files: Arc::new(files),
+            files,
             solid,
             walked: Solid::default(),
         })
@@ -113,7 +129,6 @@ impl Rar {
     }
 
     pub fn list(&self) -> Result<Vec<FoundEntry>> {
-        ensure_count(self.files.len())?;
         let mut out = Vec::with_capacity(self.files.len());
         let mut locked = false;
         for (i, member) in members(&self.volumes).enumerate() {
@@ -121,6 +136,11 @@ impl Rar {
                 continue;
             }
             let member = member.to_owned();
+            if member.meta.is_redirection
+                || rars::output_links::is_legacy_symlink_member(&member.meta)
+            {
+                continue;
+            }
             if member.meta.is_encrypted {
                 locked = true;
                 continue;
@@ -187,32 +207,54 @@ impl Rar {
                 item.map(|(i, data)| (i as u32, data)).map_err(rar_error)
             })));
         }
-        // A solid set of volumes has no way to stop half way: everything is read at once,
-        // and only what fits is kept.
         let volumes = self.volumes.clone();
-        let files = self.files.clone();
-        let all = rars::read_volume_members_at_with_options(
-            &volumes,
-            &files,
-            reading().with_max_total_output_bytes(1 << 30),
-        )
-        .map_err(rar_error)?;
-        let numbers: Vec<u32> = files.iter().map(|n| *n as u32).collect();
-        Ok(Box::new(
-            numbers
-                .into_iter()
-                .zip(all)
-                .filter_map(|(n, data)| data.map(|data| Ok((n, data)))),
-        ))
+        threaded("RAR volumes", move |send| {
+            // The walk counts directories and links, but split members only once,
+            // just like the index. Never collect the entire set in memory.
+            rars::extract_engine::walk_volumes(
+                volumes.as_slice(),
+                reading(),
+                &mut |index, meta| {
+                    if meta.is_directory {
+                        return Ok(Box::new(io::sink()));
+                    }
+                    Ok(Box::new(VolumeFile {
+                        index: index as u32,
+                        send: send.clone(),
+                        data: Vec::new(),
+                    }))
+                },
+                &mut |_, _| Ok(()),
+            )
+            .map_err(rar_error)
+        })
     }
 }
 
-/// The files of a set, each counted once even when it is split between volumes.
+struct VolumeFile {
+    index: u32,
+    send: SyncSender<Result<(u32, Vec<u8>)>>,
+    data: Vec<u8>,
+}
+impl Write for VolumeFile {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.data.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        // rars flushes once the whole member has passed its integrity checks.
+        self.send
+            .send(Ok((self.index, std::mem::take(&mut self.data))))
+            .map_err(|_| io::ErrorKind::BrokenPipe.into())
+    }
+}
+
+/// The last fragment records the unpacked size of the whole file.
 fn members(volumes: &[Archive]) -> impl Iterator<Item = rars::ArchiveMemberRef<'_>> {
     volumes
         .iter()
         .flat_map(Archive::member_refs)
-        .filter(|m| !m.is_split_before())
+        .filter(|m| !m.is_split_after())
 }
 fn cut(volume: &Archive) -> bool {
     volume

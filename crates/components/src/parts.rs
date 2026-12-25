@@ -4,7 +4,7 @@ use crate::{
     fetch::Fetcher,
     packages::{FORMAT, Package, PackageSource},
     signed::PublicKey,
-    unpack::{Written, digest_file, unpack},
+    unpack::{Written, digest_file, directory, document, plain_name, regular, unpack},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -24,6 +24,7 @@ use sumiya_exec::Exec;
 /// Written last. A part without it does not exist, whatever else is in its folder.
 const ACTIVE: &str = "active.json";
 const STAGING: &str = ".staging-";
+const MAX_ACTIVE: usize = 64 << 20;
 /// Free space to leave on the disk after an installation.
 const SPARE: u64 = 512 << 20;
 /// Age after which an unfinished folder belongs to nobody.
@@ -34,8 +35,16 @@ const STEP: u64 = 2 << 20;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Active {
     version: String,
+    /// A repair must not unpack over the live copy of the same version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    generation: Option<String>,
     installed: Timestamp,
     files: Vec<Written>,
+}
+impl Active {
+    fn directory(&self) -> &str {
+        self.generation.as_deref().unwrap_or(&self.version)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -167,6 +176,8 @@ impl Components {
         catalogue: Catalogue,
         fetcher: Fetcher,
     ) -> Result<Self> {
+        // A caller can supply a catalogue directly, without parsing it first.
+        catalogue.check()?;
         Ok(Self(Arc::new(Shared {
             exec,
             catalogue,
@@ -308,6 +319,8 @@ impl Components {
             }
         };
         let downloads = shared.root.join("downloads");
+        let local =
+            package.is_some() && matches!(shared.trust.packages, Some(PackageSource::Folder(_)));
         let mut archives: Vec<(PathBuf, crate::Archive, Vec<Take>)> = Vec::new();
         if let Some(package) = &package {
             let source = shared
@@ -350,11 +363,9 @@ impl Components {
             .exec
             .disk(ctl, move || {
                 worker.activate(&part, &archives, installed, &inner)?;
-                for (path, _, _) in &archives {
-                    // Only what we downloaded; a package folder belongs to someone else.
-                    if path.starts_with(&worker.root) {
-                        let _ = fs::remove_file(path);
-                    }
+                // A local package always belongs to its publisher, wherever it lives.
+                for (path, _, _) in archives.iter().skip(usize::from(local)) {
+                    let _ = fs::remove_file(path);
                 }
                 Ok(())
             })
@@ -397,12 +408,17 @@ impl Components {
                 let active = shared
                     .active(&id)
                     .or_kind(ErrorKind::NotFound, format!("{id} is not installed"))?;
-                let folder = shared.folder(&id, &active.version);
+                let folder = shared.folder(&id, active.directory());
                 let mut result = Checked::default();
                 for file in &active.files {
+                    inner.check()?;
                     result.files += 1;
-                    let path = folder.join(crate::unpack::safe(&file.path)?);
-                    match digest_file(&path, &inner) {
+                    let path = crate::unpack::safe(&file.path)?;
+                    if !matches!(regular(&folder, &path), Ok(Some(m)) if m.len() == file.size) {
+                        result.damaged.push(file.path.clone());
+                        continue;
+                    }
+                    match digest_file(&folder.join(path), &inner) {
                         Ok(found) if found == (file.sha256, file.size) => {}
                         Err(e) if e.is_cancelled() => return Err(e),
                         _ => result.damaged.push(file.path.clone()),
@@ -410,9 +426,13 @@ impl Components {
                 }
                 Ok(result)
             })
-            .await?;
-        self.0.announce(&name, ComponentPhase::Ready);
-        Ok(checked)
+            .await;
+        let phase = match &checked {
+            Ok(_) => ComponentPhase::Ready,
+            Err(e) => ComponentPhase::Failed(e.clone()),
+        };
+        self.0.announce(&name, phase);
+        checked
     }
 
     /// Remove an installed part. Libraries in use stay on disk until the next start.
@@ -456,7 +476,7 @@ impl Components {
                     .arg("parts", needing.join(", ")));
                 }
                 fs::remove_file(shared.root.join(&name).join(ACTIVE))?;
-                discard(&shared.folder(&name, &active.version));
+                discard(&shared.folder(&name, active.directory()));
                 Ok(())
             })
             .await?;
@@ -590,10 +610,24 @@ impl Shared {
         self.root.join(id).join(version)
     }
     fn active(&self, id: &str) -> Option<Active> {
-        let raw = fs::read(self.root.join(id).join(ACTIVE)).ok()?;
+        if !plain_name(id) {
+            return None;
+        }
+        let home = self.root.join(id);
+        if !directory(&home).ok()? {
+            return None;
+        }
+        let raw = document(&home.join(ACTIVE), MAX_ACTIVE).ok()?;
         let active: Active = serde_json::from_slice(&raw).ok()?;
-        let sound =
-            crate::unpack::plain_name(&active.version) && self.folder(id, &active.version).is_dir();
+        let sound = plain_name(&active.version)
+            && active
+                .generation
+                .as_deref()
+                .is_none_or(|name| name.starts_with(STAGING) && plain_name(name))
+            && self
+                .folder(id, active.directory())
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_dir());
         sound.then_some(active)
     }
     fn complete(part: &Part, folder: &Path) -> bool {
@@ -626,7 +660,7 @@ impl Shared {
             return Some(forced.clone());
         }
         if let Some(active) = self.active(id) {
-            let folder = self.folder(id, &active.version);
+            let folder = self.folder(id, active.directory());
             // An older version still serves if it has the files this one looks for.
             if Self::complete(part, &folder) {
                 return std::path::absolute(folder).ok();
@@ -695,8 +729,7 @@ impl Shared {
         Ok(())
     }
 
-    /// Unpack next to the final place, then switch over with two renames. Stopping at
-    /// any point leaves either the old version or the new one.
+    /// Publish the new directory by replacing the receipt, never the active directory.
     fn activate(
         &self,
         part: &Part,
@@ -705,7 +738,9 @@ impl Shared {
         ctl: &Ctl,
     ) -> Result<()> {
         let home = self.root.join(&part.id);
-        fs::create_dir_all(&home)?;
+        if !directory(&home)? {
+            fs::create_dir_all(&home)?;
+        }
         let staging = tempfile::Builder::new().prefix(STAGING).tempdir_in(&home)?;
         let mut files = Vec::new();
         // Catalogue sizes are exact today; leave room for rounding, not for surprises.
@@ -726,33 +761,48 @@ impl Shared {
             bail!(Corrupt, "the package of {} is incomplete", part.id);
         }
         ctl.check()?;
-        let target = self.folder(&part.id, &part.version);
-        if target.exists() {
-            // A damaged copy of the same version. If a library in it is loaded, Windows
-            // refuses, and nothing has changed yet.
-            fs::remove_dir_all(&target).map_err(|e| {
-                Error::from(e)
-                    .key("error-component-in-use")
-                    .arg("part", &part.id)
-            })?;
-        }
-        let staged = staging.keep();
-        if let Err(e) = fs::rename(&staged, &target) {
-            let _ = fs::remove_dir_all(&staged);
-            return Err(e.into());
-        }
+        let replaced = self.active(&part.id);
+        let target = home.join(&part.version);
+        // Keep the new directory under its unique name if the usual one is live
+        // or still contains old files. Only an empty abandoned directory may go.
+        let repair = directory(&target)?
+            && (replaced
+                .as_ref()
+                .is_some_and(|a| a.directory() == part.version)
+                || fs::remove_dir(&target).is_err());
         let active = Active {
             version: part.version.clone(),
+            generation: repair.then(|| {
+                staging
+                    .path()
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            }),
             installed: Timestamp::now(),
             files,
         };
         let mut temp = tempfile::NamedTempFile::new_in(&home)?;
         serde_json::to_writer(&mut temp, &active)?;
+        ensure!(
+            temp.as_file().metadata()?.len() <= MAX_ACTIVE as u64,
+            Corrupt,
+            "too many installed files"
+        );
         temp.as_file().sync_all()?;
-        let replaced = self.active(&part.id).map(|a| a.version);
-        temp.persist(home.join(ACTIVE)).map_err(|e| e.error)?;
-        if let Some(old) = replaced.filter(|v| *v != part.version) {
-            discard(&self.folder(&part.id, &old));
+        if !repair {
+            fs::rename(staging.path(), &target)?;
+        }
+        if let Err(e) = temp.persist(home.join(ACTIVE)) {
+            if !repair {
+                discard(&target);
+            }
+            return Err(e.error.into());
+        }
+        let _ = staging.keep();
+        if let Some(old) = replaced {
+            discard(&home.join(old.directory()));
         }
         Ok(())
     }
@@ -762,14 +812,20 @@ impl Shared {
     fn tidy(&self) {
         for part in &self.catalogue.parts {
             let home = self.root.join(&part.id);
-            let current = self.active(&part.id).map(|a| a.version);
+            if !matches!(directory(&home), Ok(true)) {
+                continue;
+            }
+            let current = self.active(&part.id);
             for entry in fs::read_dir(&home).into_iter().flatten().flatten() {
                 let name = entry.file_name();
                 let settled = entry
                     .metadata()
                     .and_then(|m| m.modified())
                     .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > SETTLED));
-                if settled && entry.path().is_dir() && name.to_str() != current.as_deref() {
+                if settled
+                    && entry.path().is_dir()
+                    && name.to_str() != current.as_ref().map(Active::directory)
+                {
                     discard(&entry.path());
                 }
             }

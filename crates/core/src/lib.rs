@@ -21,7 +21,7 @@ mod time;
 mod upscaling;
 
 pub use error::{Context, Error, ErrorKind, Result};
-pub use event::{ComponentPhase, DownloadProgress, Event, Notice, NoticeLevel, UpscaleProgress};
+pub use event::{ComponentPhase, DownloadProgress, Event, Notice, NoticeLevel};
 pub use hash::{ContentHash, digest, hex};
 pub use ids::*;
 pub use model::*;

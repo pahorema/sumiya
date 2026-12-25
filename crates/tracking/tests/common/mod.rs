@@ -7,6 +7,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
+    sync::oneshot,
 };
 
 #[derive(Clone, Debug)]
@@ -61,6 +62,8 @@ pub struct Site {
     pub valid: Vec<String>,
     pub issued: u32,
     pub challenge: Option<String>,
+    /// Hold a MyAnimeList acknowledgement after applying the PATCH.
+    pub hold_patch: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
 }
 pub type Shared = Arc<Mutex<Site>>;
 
@@ -114,15 +117,25 @@ pub async fn serve(site: Shared, answer: fn(&mut Site, &Request) -> Response) ->
                     headers,
                     body: String::from_utf8(body).unwrap(),
                 };
-                let reply = {
+                let (reply, hold) = {
                     let mut site = site.lock().unwrap();
                     site.requests.push(request.clone());
-                    if site.next.is_empty() {
+                    let reply = if site.next.is_empty() {
                         answer(&mut site, &request)
                     } else {
                         site.next.remove(0)
-                    }
+                    };
+                    let hold = if request.method == "PATCH" {
+                        site.hold_patch.take()
+                    } else {
+                        None
+                    };
+                    (reply, hold)
                 };
+                if let Some((arrived, resume)) = hold {
+                    let _ = arrived.send(());
+                    let _ = resume.await;
+                }
                 let mut out = format!(
                     "HTTP/1.1 {} X\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n",
                     reply.status,

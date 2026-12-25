@@ -172,7 +172,7 @@ pub fn run(app: App, start: Start) {
             ui.opened();
             ui.app.confirm_version();
             for launch in request.launches {
-                ui.launch(launch, tx);
+                ui.launch(launch, tx, false);
             }
         });
     }

@@ -19,7 +19,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use sumiya_core::{Ctl, Error, ErrorKind, Paths, Provider, Result, ensure};
+use sumiya_core::{Context, Ctl, Error, ErrorKind, Paths, Provider, Result, ensure};
 use sumiya_database::Database;
 use sumiya_diagnostics::{Counter, Gauge, Metric};
 use sumiya_exec::{Exec, Flights, Pool};
@@ -28,6 +28,8 @@ use sumiya_exec::{Exec, Flights, Pool};
 pub(crate) struct Resident {
     session: Mutex<Session>,
     pub spec: SessionSpec,
+    /// First input and output, after any promotion to full precision by WebGPU.
+    pub io_half: [bool; 2],
     vram: u64,
     used: AtomicU64,
     /// How long opening took, compilation included.
@@ -37,6 +39,16 @@ impl Resident {
     pub fn lock(&self) -> MutexGuard<'_, Session> {
         self.session.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+pub(crate) fn io_half(session: &Session) -> [bool; 2] {
+    [session.inputs(), session.outputs()].map(|ports| {
+        ports
+            .first()
+            .and_then(|port| port.dtype().tensor_type())
+            .map(Element::from)
+            == Some(Element::F16)
+    })
 }
 
 /// Sessions kept however much memory is free.
@@ -158,7 +170,7 @@ impl Engine {
         let shared = self.0.clone();
         self.0
             .exec
-            .disk(ctl, move || shared.profiles.reset(true))
+            .disk(ctl, move || shared.profiles.forget_failures())
             .await
     }
 
@@ -194,15 +206,8 @@ impl Engine {
             _ => Ok(usable),
         }
     }
-    /// Remember that a provider cannot run a network. Lack of memory and cancelled work
-    /// say nothing about the next time.
+    /// Remember that a provider cannot run a network.
     pub(crate) fn remember_failure(&self, provider: Provider, model: &str, error: &Error) {
-        if error.is_cancelled()
-            || is_memory(error)
-            || matches!(error.kind(), ErrorKind::Component | ErrorKind::NotFound)
-        {
-            return;
-        }
         if let Some(row) = self.0.profiles.fail(provider, model, error) {
             self.save_profiles(vec![row]);
         }
@@ -424,22 +429,35 @@ impl Shared {
             }
             Provider::Auto | Provider::Cuda | Provider::Webgpu => {}
         }
-        let expected = lock(&self.sizes).get(&spec).copied();
-        self.make_room(expected.unwrap_or(UNKNOWN_VRAM));
         let attempt = || -> Result<(Session, u64, Duration)> {
+            ctl.check()?;
             let before = self.loader.gpu.used();
             let timer = Metric::SessionOpen.timer();
             let start = Instant::now();
             let mut session = self.loader.open(&spec)?;
             // The first run compiles kernels and reserves memory. Better here than
             // while a page waits for its first tile.
+            ctl.check()?;
             warm(&mut session, &spec)?;
             drop(timer);
             let vram = self.loader.gpu.used().saturating_sub(before);
             Ok((session, vram, start.elapsed()))
         };
-        let mut outcome = attempt();
-        while outcome.as_ref().is_err_and(is_memory) && self.evict() {
+        // Opening includes the first run. Closing the gate must wait for that call
+        // into the driver too, but prevent another attempt after an allocation fails.
+        ctl.check()?;
+        let mut outcome = {
+            let _inside = self.loader.gate.enter()?;
+            let expected = lock(&self.sizes).get(&spec).copied();
+            self.make_room(expected.unwrap_or(UNKNOWN_VRAM));
+            attempt()
+        };
+        while outcome.as_ref().is_err_and(is_memory) {
+            ctl.check()?;
+            let _inside = self.loader.gate.enter()?;
+            if !self.evict() {
+                break;
+            }
             outcome = attempt();
         }
         let (session, vram, opening) = outcome.map_err(|e| {
@@ -457,15 +475,22 @@ impl Shared {
             vram_mib = vram >> 20,
             "session opened"
         );
-        lock(&self.sizes).insert(spec.clone(), vram);
         let resident = Arc::new(Resident {
+            io_half: io_half(&session),
             session: Mutex::new(session),
             vram,
             used: AtomicU64::new(self.tick()),
             opening,
             spec: spec.clone(),
         });
-        lock(&self.residents).insert(spec, resident.clone());
+        {
+            // A cancelled flight can still be in the driver when a new one starts
+            // for the same network. Never replace its session with the abandoned one.
+            let mut residents = lock(&self.residents);
+            ctl.check()?;
+            residents.insert(spec.clone(), resident.clone());
+        }
+        lock(&self.sizes).insert(spec, vram);
         Gauge::SessionsOpen.add(1);
         Ok(resident)
     }
@@ -473,19 +498,38 @@ impl Shared {
 
 /// The card refused an allocation.
 pub(crate) fn is_memory(e: &Error) -> bool {
+    if e.kind() != ErrorKind::Gpu {
+        return false;
+    }
     let text = e.detail().to_ascii_lowercase();
-    e.kind() == ErrorKind::Gpu
-        && [
-            "out of memory",
-            "out_of_memory",
-            "outofmemory",
-            "failed to allocate",
-            "not enough memory",
-            "8007000e",
-            "memory allocation",
-        ]
+    [
+        "out of memory",
+        "out_of_memory",
+        "outofmemory",
+        "out_of_device_memory",
+        "out_of_host_memory",
+        "failed to allocate",
+        "not enough memory",
+        "8007000e",
+        "memory allocation",
+    ]
+    .iter()
+    .any(|m| text.contains(m))
+}
+
+/// Dimensions come from the file. Check both the number of elements and the
+/// allocation in bytes before filling the buffer.
+fn warm_input<T: Copy>(shape: &[i64], zero: T) -> Result<(Vec<i64>, Vec<T>)> {
+    let count = shape
         .iter()
-        .any(|m| text.contains(m))
+        .try_fold(1usize, |n, &d| n.checked_mul(usize::try_from(d).ok()?))
+        .or_kind(ErrorKind::Unsupported, "invalid input size for warm-up")?;
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(count)
+        .or_kind(ErrorKind::Gpu, "allocating warm-up input")?;
+    values.resize(count, zero);
+    Ok((shape.to_vec(), values))
 }
 
 /// Run once on zeros when every shape is known.
@@ -498,18 +542,16 @@ fn warm(session: &mut Session, spec: &SessionSpec) -> Result<()> {
         let Some(port) = session.inputs().iter().find(|i| i.name() == name) else {
             return Ok(());
         };
-        let count = shape.iter().product::<i64>().max(0) as usize;
-        let shape = shape.clone();
         let element = port.dtype().tensor_type().map(Element::from);
         let value = match element {
             Some(Element::F16) => {
-                OrtTensor::from_array((shape, vec![f16::ZERO; count])).map(|t| t.into_dyn())
+                OrtTensor::from_array(warm_input(shape, f16::ZERO)?).map(|t| t.into_dyn())
             }
             Some(Element::F32) => {
-                OrtTensor::from_array((shape, vec![0f32; count])).map(|t| t.into_dyn())
+                OrtTensor::from_array(warm_input(shape, 0f32)?).map(|t| t.into_dyn())
             }
             Some(Element::I64) => {
-                OrtTensor::from_array((shape, vec![0i64; count])).map(|t| t.into_dyn())
+                OrtTensor::from_array(warm_input(shape, 0i64)?).map(|t| t.into_dyn())
             }
             _ => return Ok(()),
         }
@@ -518,4 +560,32 @@ fn warm(session: &mut Session, spec: &SessionSpec) -> Result<()> {
     }
     session.run(inputs).map_err(gpu_error)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vulkan_allocation_failures_can_be_retried() {
+        for detail in [
+            "vkAllocateMemory: VK_ERROR_OUT_OF_DEVICE_MEMORY",
+            "VK_ERROR_OUT_OF_HOST_MEMORY",
+        ] {
+            assert!(is_memory(&Error::new(ErrorKind::Gpu, detail)));
+        }
+        assert!(!is_memory(&Error::new(
+            ErrorKind::Gpu,
+            "VK_ERROR_DEVICE_LOST"
+        )));
+    }
+
+    #[test]
+    fn warm_up_checks_dimensions_and_byte_size() {
+        let (_, values) = warm_input(&[1, 3, 2, 2], f16::ZERO).unwrap();
+        assert_eq!(values, [f16::ZERO; 12]);
+        assert!(warm_input(&[-1, -1], 0f32).is_err());
+        assert!(warm_input(&[i64::MAX, 3], 0f32).is_err());
+        assert!(warm_input(&[i64::MAX / 2], 0i64).is_err());
+    }
 }

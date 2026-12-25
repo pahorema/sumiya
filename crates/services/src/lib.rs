@@ -80,6 +80,8 @@ struct Inner {
     db: Database,
     paths: Paths,
     settings: SharedSettings,
+    /// The reader plans on the window thread. Never enumerate adapters or displays there.
+    memory: Mutex<MachineMemory>,
     /// Settings reach the disk in the order they were changed.
     saving: Mutex<()>,
     library: Library,
@@ -102,7 +104,7 @@ struct Inner {
     /// The list of followed folders changed.
     folders: tokio::sync::Notify,
     scanning: local::Turn,
-    conditions: Mutex<Conditions>,
+    conditions: Mutex<conditions::Machine>,
     /// Settings or conditions changed: jobs that wait look again.
     changed: tokio::sync::Notify,
     /// Stops the library update that is running.
@@ -202,10 +204,12 @@ impl App {
         let db = Database::open(&paths.database())?;
         let settings = Arc::new(db.settings()?);
         sumiya_i18n::set_language(&settings.language);
-        let budgets = Budgets::new(&settings.cache, machine_memory());
+        let memory = machine_memory();
+        let budgets = Budgets::new(&settings.cache, memory);
         let settings: SharedSettings = Arc::new(RwLock::new(settings));
         let exec = Exec::new(ExecConfig::default())?;
         let library = Library::new(db.clone(), exec.clone(), paths.clone());
+        library.apply_settings(&read(&settings));
         let online = online::Online::open(&exec, &db, &paths, &library)?;
         let gateway = online.gateway();
         let source = settings.clone();
@@ -282,6 +286,7 @@ impl App {
             db,
             paths,
             settings,
+            memory: Mutex::new(memory),
             saving: Mutex::new(()),
         })))
     }
@@ -344,9 +349,15 @@ impl App {
             if next.language != guard.language {
                 sumiya_i18n::set_language(&next.language);
             }
+            self.library().apply_settings(&next);
             let before = std::mem::replace(&mut *guard, Arc::new(next));
             (before, guard.clone())
         };
+        if before.cache != after.cache {
+            let limits = self.budgets();
+            self.0.covers.set_limit(limits.covers);
+            self.0.results.set_limit(limits.results);
+        }
         self.extensions().configure(&after);
         self.folders_follow(&before, &after);
         self.conditions_changed();
@@ -373,7 +384,9 @@ impl App {
             .unwrap_or_else(PoisonError::into_inner);
         let mut next = Settings::clone(&guard);
         edit(&mut next);
-        *guard = Arc::new(next.checked());
+        let next = next.checked();
+        self.library().apply_settings(&next);
+        *guard = Arc::new(next);
     }
 
     /// The settings in the database changed under us: a backup, or another computer.
@@ -390,7 +403,19 @@ impl App {
 
     /// Room for each cache, from the settings and from this machine.
     pub fn budgets(&self) -> Budgets {
-        Budgets::new(&self.settings().cache, machine_memory())
+        let memory = *self.0.memory.lock().unwrap_or_else(PoisonError::into_inner);
+        Budgets::new(&self.settings().cache, memory)
+    }
+    fn update_ram(&self, total: u64, free: u64) {
+        let settings = self.settings();
+        let mut memory = self.0.memory.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = Budgets::new(&settings.cache, *memory);
+        (memory.ram_total, memory.ram_free) = (total, free);
+        let after = Budgets::new(&settings.cache, *memory);
+        drop(memory);
+        if after.ram != before.ram {
+            self.exec().emit(Event::Memory);
+        }
     }
     pub(crate) async fn extension_updates(&self) -> Result<u32> {
         let extensions = self.extensions().clone();

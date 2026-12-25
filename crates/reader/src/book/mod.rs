@@ -20,7 +20,7 @@ use crate::{
     layout::PageShape,
     limits::{MAX_PAGE_BYTES, MAX_PAGES, MAX_XML},
     naming::order_key,
-    source::{Source, Stamp, unreachable},
+    source::{Source, Stamp, lock, unreachable},
 };
 use bytes::Bytes;
 use folder::is_info_name;
@@ -30,12 +30,28 @@ use span::Spans;
 use std::{
     path::{Component, Path, PathBuf},
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 use sumiya_core::{Ctl, Error, ErrorKind, Priority, Result, ensure, text};
 use sumiya_diagnostics::Metric;
+
+/// Header budget for archive parsers. Payloads are read separately.
+const MAX_HEADER_BYTES: u64 = 256 << 20;
+
+fn headers_too_large() -> Error {
+    Error::new(ErrorKind::Invalid, "archive metadata exceeds the limit")
+        .key("error-archive-damaged")
+}
+
+/// Expanded names and ordering keys can be far larger than their source records.
+fn charge_headers(left: &mut u64, bytes: usize) -> Result<()> {
+    *left = left
+        .checked_sub(bytes as u64)
+        .ok_or_else(headers_too_large)?;
+    Ok(())
+}
 
 fn encrypted() -> Error {
     Error::new(ErrorKind::Unsupported, "the archive asks for a password")
@@ -85,6 +101,7 @@ pub struct Book {
     source: Option<Arc<Source>>,
     /// Opened with the first page, so a book known already costs nothing until then.
     store: OnceLock<Store>,
+    opening: Mutex<()>,
 }
 
 /// The kind of a file, from its first bytes: names of archives are often wrong.
@@ -158,7 +175,7 @@ impl Book {
         } else {
             index.format != BookFormat::Folder && Stamp::of(&meta) == index.stamp
         };
-        if !same || index.pages.is_empty() {
+        if !same || index.pages.is_empty() || index.pages.len() > MAX_PAGES {
             return Self::open_with(path, ctl);
         }
         let source = (!meta.is_dir()).then(|| Source::known(path, index.stamp));
@@ -183,6 +200,7 @@ impl Book {
             learned: AtomicBool::new(false),
             source,
             store,
+            opening: Mutex::new(()),
         }
     }
 
@@ -209,6 +227,7 @@ impl Book {
         Self::analyse_file(path, Source::open(path)?, ctl)
     }
     fn analyse_file(path: &Path, source: Arc<Source>, ctl: &Ctl) -> Result<Self> {
+        ctl.check()?;
         let stamp = source.stamp();
         let format = sniff(&source, path)?;
         let (index, store) = match format {
@@ -231,13 +250,12 @@ impl Book {
                 (index, Store::Image(source.clone()))
             }
             BookFormat::Zip | BookFormat::Epub | BookFormat::Tar => {
-                let entries = if format == BookFormat::Tar {
-                    span::list_tar(&source, ctl)?
+                let (entries, spans) = if format == BookFormat::Tar {
+                    (span::list_tar(&source, ctl)?, Spans::new(source.clone()))
                 } else {
-                    span::list_zip(&source, ctl)?
+                    Spans::open_zip(&source, ctl)?
                 };
-                let spans = Spans::new(source.clone());
-                let read = |e: &FoundEntry| spans.read(&e.page(), None);
+                let read = |e: &FoundEntry| spans.read(&e.page(), None, ctl);
                 let epub = format != BookFormat::Tar
                     && entries.iter().any(|e| e.name == "META-INF/container.xml");
                 let index = if epub {
@@ -275,6 +293,7 @@ impl Book {
                 (index, Store::Seven(Box::new(seven)))
             }
         };
+        ctl.check()?;
         ensure!(!index.pages.is_empty(), Internal, "a book without pages");
         Ok(Self::new(path, index, Some(source), OnceLock::from(store)))
     }
@@ -360,6 +379,13 @@ impl Book {
         if let Some(store) = self.store.get() {
             return Ok(store);
         }
+        // Cold, concurrent reads of a saved index must not each parse a copy
+        // of a large archive. A failed open can still be tried again.
+        let _opening = lock(&self.opening);
+        ctl.check()?;
+        if let Some(store) = self.store.get() {
+            return Ok(store);
+        }
         let store = match self.index.format {
             BookFormat::Folder => Store::Folder,
             BookFormat::Image => Store::Image(self.source()?.clone()),
@@ -369,7 +395,6 @@ impl Book {
             BookFormat::Rar => Store::Rar(Box::new(Rar::open(&self.path, self.source()?, ctl)?)),
             BookFormat::SevenZip => Store::Seven(Box::new(Seven::open(self.source()?)?)),
         };
-        // Two threads may get here together; the second one's work is dropped.
         Ok(self.store.get_or_init(|| store))
     }
 
@@ -416,7 +441,7 @@ impl Book {
                 source.bytes(0, want(source.size())).map(Bytes::from)
             }
             Store::Image(source) => source.exactly(0, want(entry.size)).map(Bytes::from),
-            Store::Spans(spans) => spans.read(entry, head),
+            Store::Spans(spans) => spans.read(entry, head, ctl),
             Store::Rar(rar) => rar.read(place_number(entry.place)?, entry.size, ctl),
             Store::Seven(seven) => seven.read(place_number(entry.place)?, ctl),
         }
@@ -550,6 +575,15 @@ fn comic_info(
         .ok()
 }
 
+fn ensure_pages(n: usize) -> Result<()> {
+    if n > MAX_PAGES {
+        return Err(Error::new(ErrorKind::Invalid, format!("{n} pages"))
+            .key("error-book-too-many")
+            .arg("count", n));
+    }
+    Ok(())
+}
+
 /// The index of anything that is a set of pictures sorted by name.
 fn plain_index(
     format: BookFormat,
@@ -558,25 +592,31 @@ fn plain_index(
     solid: bool,
     read: impl Fn(&FoundEntry) -> Result<Bytes>,
 ) -> Result<BookIndex> {
-    let mut pages: Vec<PageEntry> = entries
-        .iter()
-        .filter(|e| is_page_name(&e.name) && !is_junk_path(&e.name))
-        .map(|e| PageEntry {
-            name: e.name.replace('\\', "/"),
-            ..e.page()
-        })
-        .collect();
-    if pages.is_empty() {
+    let mut order = Vec::new();
+    let mut left = MAX_HEADER_BYTES;
+    for entry in entries {
+        if !is_page_name(&entry.name) || is_junk_path(&entry.name) {
+            continue;
+        }
+        ensure_pages(order.len() + 1)?;
+        let name = entry.name.replace('\\', "/");
+        let key = order_key(&name);
+        charge_headers(&mut left, name.capacity() + key.capacity())?;
+        order.push((key, name, entry));
+    }
+    if order.is_empty() {
         return Err(no_pages());
     }
-    if pages.len() > MAX_PAGES {
-        return Err(
-            Error::new(ErrorKind::Invalid, format!("{} pages", pages.len()))
-                .key("error-book-too-many")
-                .arg("count", pages.len()),
-        );
-    }
-    pages.sort_by_cached_key(|p| (order_key(&p.name), p.name.clone()));
+    order.sort_by(|(ka, a, _), (kb, b, _)| (ka, a).cmp(&(kb, b)));
+    let mut pages: Vec<_> = order
+        .into_iter()
+        .map(|(_, name, entry)| PageEntry {
+            name,
+            size: entry.size,
+            dims: None,
+            place: entry.place,
+        })
+        .collect();
 
     let info = comic_info(entries, read);
     let named = |p: &PageEntry| {

@@ -77,6 +77,7 @@ impl Bench {
             s.language = "en".into();
             s.appearance.motion = Motion::Reduced;
             s.upscaling.mode = AutoMode::Always;
+            s.upscaling.on_battery = true;
         });
         let opened = app.exec().block_on(app.open_path(book)).unwrap();
         let first = Route::Read(Reading {
@@ -205,6 +206,28 @@ fn enhanced_pages_can_be_compared_every_way() {
     b.until("the fourth tab", |_, keys| has(keys, "options-tab-3"));
 }
 
+#[test]
+fn a_new_window_does_not_replace_the_book_already_open() {
+    let mut b = Bench::new(false);
+    b.until("a page", |r, _| r.is_ready(PageId::new(r.chapter, 0)));
+    b.window.update(|ui, tx| {
+        let book = ui.route().clone();
+        ui.requested(
+            sumiya_platform::Request {
+                new_window: true,
+                launches: vec![sumiya_platform::Launch::Library],
+            },
+            tx,
+        );
+        ui.enter(Some(MAIN));
+        assert_eq!(ui.route(), &book);
+        assert!(
+            ui.windows.iter().any(|(key, window)| key != MAIN
+                && window.tabs[window.active].page.route == Route::Library)
+        );
+    });
+}
+
 /// The sheet has its measures before the pages are here. That made the first chapter look
 /// like one that had been on screen for long: no marks, no colour, nothing on Discord.
 #[test]
@@ -230,6 +253,41 @@ fn the_first_chapter_is_announced_like_any_other() {
             assert_eq!(r.announced, None);
         });
     });
+}
+
+#[test]
+fn closing_a_stationary_reader_does_not_overwrite_a_newer_position() {
+    let mut b = Bench::new(false);
+    b.until("first page", |r, _| r.noted.is_some_and(|s| s.page == 0));
+    let chapter = b.window.state.screen::<Reader>().unwrap().chapter;
+    // A second window has continued in the same chapter.
+    b.app.library().progress(sumiya_library::Progress {
+        chapter,
+        page: 2,
+        offset: 0.25,
+        pages: 4,
+    });
+    b.window.update(|ui, _| {
+        ui.with::<Reader, _>(|r, _| r.close());
+    });
+    let saved = b.app.library().chapter(chapter).unwrap();
+    assert_eq!((saved.progress, saved.offset), (3, 0.25));
+}
+
+#[test]
+fn closing_after_incognito_does_not_replay_the_private_page() {
+    let mut b = Bench::new(false);
+    b.until("first page", |r, _| r.noted.is_some_and(|s| s.page == 0));
+    let chapter = b.window.state.screen::<Reader>().unwrap().chapter;
+    // The disk still contains the public settings throughout.
+    b.app.change_settings_here(|s| s.privacy.incognito = true);
+    b.run("reader-next");
+    b.until("private page", |r, _| r.noted.is_some_and(|s| s.page == 1));
+    b.app.change_settings_here(|s| s.privacy.incognito = false);
+    b.window.update(|ui, _| {
+        ui.with::<Reader, _>(|r, _| r.close());
+    });
+    assert_eq!(b.app.library().chapter(chapter).unwrap().progress, 1);
 }
 
 #[test]
@@ -271,12 +329,11 @@ fn words_lie_over_the_page_they_belong_to() {
                 ..PageWords::default()
             };
             r.text.set(super::text::Mode::Words);
-            r.text.put(
-                ui,
-                PageId::new(r.chapter, 0),
-                super::text::Mode::Words,
-                words,
-            );
+            let settings = ui.settings();
+            r.text
+                .follow(&settings.ai, &settings.language, r.prefs.style.crop);
+            r.text.put(ui, PageId::new(r.chapter, 0), words);
+            r.read_text(ui);
         });
     });
     b.until("the words", |r, keys| {

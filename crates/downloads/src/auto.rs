@@ -48,13 +48,29 @@ impl Downloads {
         Ok(added + self.keep_ahead(manga).await?)
     }
 
-    /// Called when a chapter has been read to its end.
-    pub async fn after_finish(&self, manga: MangaId) -> Result<usize> {
-        let added = self.keep_ahead(manga).await?;
+    /// Titles whose chapters were marked read together. Expiry scans the whole
+    /// library, so do it once for the batch, not once for every title.
+    pub async fn after_finish(&self, titles: &[MangaId]) -> Result<usize> {
+        if titles.is_empty() {
+            return Ok(0);
+        }
+        let mut added = 0;
+        let mut failure = None;
+        if (self.0.settings)().downloads.keep_ahead > 0 {
+            for &manga in titles {
+                match self.keep_ahead(manga).await {
+                    Ok(n) => added += n,
+                    // A problem on one title must not strand the others.
+                    Err(e) => {
+                        failure.get_or_insert(e);
+                    }
+                }
+            }
+        }
         if let Some(days) = (self.0.settings)().downloads.remove_read_days {
             self.expire(days).await?;
         }
-        Ok(added)
+        failure.map_or(Ok(added), Err)
     }
 
     /// Make sure the next few unread chapters of a title are saved or on their way.

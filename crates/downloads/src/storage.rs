@@ -16,7 +16,7 @@ use std::{
 };
 use sumiya_core::{
     ChapterId, ContentKind, Context, Ctl, Error, ErrorKind, Event, MangaId, Paths, PreferenceScope,
-    Preferences, Priority, Result, SourceId, Timestamp, ensure, text,
+    Preferences, Priority, Result, SourceId, Timestamp, ensure,
 };
 use sumiya_database::{Connection, OptionalExtension, Transaction, params, rusqlite};
 use sumiya_reader::{Book, Bytes, ComicInfo, MangaFlag, is_page_name, write_cbz};
@@ -32,6 +32,13 @@ pub(crate) enum Spot {
     Archive(PathBuf),
 }
 impl Spot {
+    fn location(&self) -> Option<&Path> {
+        match self {
+            Self::Profile(_) => None,
+            Self::Folder(path) | Self::Archive(path) => Some(path),
+        }
+    }
+
     fn outside(path: &str) -> Self {
         let path = PathBuf::from(path);
         if path
@@ -80,7 +87,13 @@ pub(crate) fn saved_pages(dir: &Path) -> Vec<(u32, u64)> {
         .flatten()
         .filter_map(|e| {
             let name = e.file_name();
-            let index = name.to_str()?.strip_suffix(".img")?.parse().ok()?;
+            let digits = name.to_str()?.strip_suffix(".img")?;
+            if !digits.as_bytes().first()?.is_ascii_digit()
+                || (digits.len() > 1 && digits.starts_with('0'))
+            {
+                return None;
+            }
+            let index = digits.parse().ok()?;
             let meta = e.metadata().ok()?;
             (meta.is_file() && index < MAX_PAGES).then_some((index, meta.len()))
         })
@@ -120,28 +133,96 @@ pub(crate) fn read_page(path: &Path) -> Result<Bytes> {
     Ok(raw.into())
 }
 
-/// The pictures of a chapter kept outside the profile, in reading order.
-fn listed(folder: &Path) -> Result<Vec<PathBuf>> {
-    let mut files: Vec<(String, PathBuf)> = Vec::new();
-    for item in fs::read_dir(folder)? {
-        let path = item?.path();
-        if is_page_name(&path.to_string_lossy()) && path.is_file() {
-            let name = path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
-            files.push((text::natural_key(&name), path));
-            ensure!(
-                files.len() <= MAX_PAGES as usize,
-                Corrupt,
-                "too many pages in {}",
-                folder.display()
-            );
-        }
+/// The four-digit names written by both the folder and CBZ writers.
+fn page_number(name: &str) -> Option<u32> {
+    let (digits, extension) = name.split_once('.')?;
+    if digits.len() != 4
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || extension.contains('.')
+        || !is_page_name(name)
+    {
+        return None;
     }
-    files.sort_unstable();
-    Ok(files.into_iter().map(|f| f.1).collect())
+    digits.parse::<u32>().ok()?.checked_sub(1)
+}
+
+/// Index only our files. A hole must not shift later pages, even if the
+/// reader has put other pictures in the same folder.
+fn listed(folder: &Path, pages: u32) -> Result<Vec<Option<PathBuf>>> {
+    let mut files = vec![None; pages as usize];
+    let entries = match fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(files),
+        Err(e) => return Err(e.into()),
+    };
+    for (count, entry) in entries.enumerate() {
+        ensure!(
+            count < sumiya_reader::MAX_ENTRIES,
+            Corrupt,
+            "too many files in {}",
+            folder.display()
+        );
+        let entry = entry?;
+        let Some(n) = entry.file_name().to_str().and_then(page_number) else {
+            continue;
+        };
+        let Some(slot) = files.get_mut(n as usize) else {
+            continue;
+        };
+        ensure!(
+            slot.is_none() && entry.file_type()?.is_file(),
+            Conflict,
+            "ambiguous page {n}"
+        );
+        *slot = Some(entry.path());
+    }
+    Ok(files)
+}
+
+/// Relocation removes the old CBZ and repair replaces it. Do neither with
+/// another book or with extra pictures the reader may have put there.
+fn archive(path: &Path, pages: u32, ctl: &Ctl) -> Result<Option<Book>> {
+    let book = match Book::open_with(path, ctl) {
+        Ok(book) => book,
+        Err(e) if e.is_cancelled() => return Err(e),
+        Err(e) if e.kind() == ErrorKind::Corrupt || !path.try_exists()? => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    ensure!(
+        book.format() == sumiya_reader::BookFormat::Zip,
+        Conflict,
+        "not a saved CBZ"
+    );
+    let mut next = 0;
+    for entry in book.pages() {
+        let n =
+            page_number(&entry.name).or_kind(ErrorKind::Conflict, "unexpected picture in CBZ")?;
+        ensure!(
+            (next..pages).contains(&n),
+            Conflict,
+            "unexpected page in CBZ"
+        );
+        next = n + 1;
+    }
+    Ok(Some(book))
+}
+
+fn book_page(book: &Book, index: u32, ctl: &Ctl) -> Result<Bytes> {
+    let matches = |entry: &sumiya_reader::PageEntry| page_number(&entry.name) == Some(index);
+    let at = if book.pages().get(index as usize).is_some_and(matches) {
+        index
+    } else {
+        let at = if book.format() == sumiya_reader::BookFormat::Zip {
+            book.pages()
+                .binary_search_by_key(&Some(index), |e| page_number(&e.name))
+                .ok()
+        } else {
+            // Other files may be mixed into a folder.
+            book.pages().iter().position(matches)
+        };
+        at.or_kind(ErrorKind::NotFound, "missing numbered page")? as u32
+    };
+    book.page(at, ctl)
 }
 fn unreachable_place(path: &Path, e: &Error) -> Error {
     Error::new(ErrorKind::Storage, format!("{}: {e}", path.display()))
@@ -156,8 +237,7 @@ pub(crate) fn page_at(i: &Inner, spot: &Spot, index: u32, ctl: &Ctl) -> Result<P
                 .shelf
                 .open(path, ctl)
                 .map_err(|e| unreachable_place(path, &e))?;
-            ensure!(index < book.len(), NotFound, "page {index}");
-            Ok(PageData::Bytes(book.page(index, ctl)?))
+            Ok(PageData::Bytes(book_page(&book, index, ctl)?))
         }
     }
 }
@@ -177,36 +257,24 @@ fn each_page(
             }
         }
         Spot::Folder(dir) => {
-            // Our own names carry the page number, so a page taken away leaves a hole
-            // instead of moving the ones after it.
-            let files = listed(dir).unwrap_or_default();
-            let numbered: Vec<Option<u32>> = files
-                .iter()
-                .map(|f| f.file_stem()?.to_str()?.parse::<u32>().ok()?.checked_sub(1))
-                .collect();
-            let ours = numbered.iter().all(Option::is_some);
-            for n in 0..pages {
+            for (n, file) in listed(dir, pages)?.into_iter().enumerate() {
                 ctl.check()?;
-                let at = if ours {
-                    numbered.iter().position(|k| *k == Some(n))
-                } else {
-                    Some(n as usize).filter(|n| *n < files.len())
-                };
+                let n = n as u32;
                 visit(
                     n,
-                    at.map_or_else(|| Err(absent(n)), |at| read_page(&files[at])),
+                    file.map_or_else(|| Err(absent(n)), |path| read_page(&path)),
                 )?;
             }
         }
         Spot::Archive(path) => {
-            let book = Book::open_with(path, ctl).ok();
+            let book = archive(path, pages, ctl)?;
             for n in 0..pages {
                 ctl.check()?;
                 visit(
                     n,
                     match &book {
-                        Some(book) if n < book.len() => book.page(n, ctl),
-                        _ => Err(absent(n)),
+                        Some(book) => book_page(book, n, ctl),
+                        None => Err(absent(n)),
                     },
                 )?;
             }
@@ -316,24 +384,17 @@ fn write_outside(
     from: &Spot,
     pages: u32,
     folder: &Path,
-    exact: Option<&Path>,
+    verify: bool,
     ctl: &Ctl,
 ) -> Result<(PathBuf, u64)> {
     let settings = (i.settings)();
     let facts = i.db.read(|db| facts(db, chapter))?;
     let info = describe(&facts, &reading_preferences(i, &facts)?, pages);
-    let as_cbz = exact.map_or(settings.downloads.as_cbz, |p| {
-        matches!(Spot::outside(&p.to_string_lossy()), Spot::Archive(_))
-    });
-    let wanted = match exact {
-        Some(path) => path.to_owned(),
-        None => {
-            let parts = names::expand(&settings.downloads.name_pattern, &facts.names);
-            names::fit(folder, &parts)
-                .iter()
-                .fold(folder.to_owned(), |p, part| p.join(part))
-        }
-    };
+    let as_cbz = settings.downloads.as_cbz;
+    let parts = names::expand(&settings.downloads.name_pattern, &facts.names);
+    let wanted = names::fit(folder, &parts)
+        .iter()
+        .fold(folder.to_owned(), |p, part| p.join(part));
     let parent = wanted
         .parent()
         .or_kind(ErrorKind::Invalid, "a chapter needs a folder")?;
@@ -345,9 +406,6 @@ fn write_outside(
         .to_string_lossy()
         .into_owned();
     let place = |n: u32| {
-        if exact.is_some() {
-            return parent.join(&name);
-        }
         let counter = if n == 1 {
             String::new()
         } else {
@@ -359,27 +417,47 @@ fn write_outside(
         ))
     };
     if as_cbz {
+        let checked = |raw: Bytes, n| -> Result<Bytes> {
+            if verify {
+                check::complete(&raw, n)?;
+            }
+            Ok(raw)
+        };
         for n in 1..1000 {
             let path = place(n);
-            if exact.is_none() && path.exists() {
+            if path.try_exists()? {
                 continue;
             }
             let written = match from {
                 Spot::Profile(dir) => write_cbz(
                     &path,
-                    (0..pages).map(|n| read_page(&page_file(dir, n))),
+                    (0..pages).map(|n| checked(read_page(&page_file(dir, n))?, n)),
                     Some(&info),
-                    exact.is_some(),
+                    false,
                     ctl,
                 ),
-                Spot::Folder(old) | Spot::Archive(old) => {
-                    let book = Book::open_with(old, ctl)?;
-                    whole(&book, pages)?;
+                Spot::Folder(old) => write_cbz(
+                    &path,
+                    listed(old, pages)?
+                        .into_iter()
+                        .enumerate()
+                        .map(|(n, path)| {
+                            let path =
+                                path.or_kind(ErrorKind::NotFound, "missing numbered page")?;
+                            checked(read_page(&path)?, n as u32)
+                        }),
+                    Some(&info),
+                    false,
+                    ctl,
+                ),
+                Spot::Archive(old) => {
+                    let book =
+                        archive(old, pages, ctl)?.or_kind(ErrorKind::Corrupt, "missing CBZ")?;
                     write_cbz(
                         &path,
-                        (0..pages).map(|n| book.page(n, ctl)),
+                        (0..pages).map(|n| checked(book_page(&book, n, ctl)?, n)),
                         Some(&info),
-                        exact.is_some(),
+                        false,
                         ctl,
                     )
                 }
@@ -387,7 +465,7 @@ fn write_outside(
             match written {
                 Ok(book) => return Ok((book.path, book.bytes)),
                 // Someone took the name while we were writing.
-                Err(e) if e.kind() == ErrorKind::Conflict && exact.is_none() => {}
+                Err(e) if e.kind() == ErrorKind::Conflict => {}
                 Err(e) => return Err(e),
             }
         }
@@ -399,24 +477,25 @@ fn write_outside(
         let mut bytes = 0;
         each_page(from, pages, ctl, |n, raw| {
             let raw = raw?;
-            let kind = check::check(&raw)?.format.extension();
+            let kind = if verify {
+                check::complete(&raw, n)?
+            } else {
+                check::check(&raw)?.format
+            }
+            .extension();
             bytes += raw.len() as u64;
             fs::write(temp.path().join(format!("{:04}.{kind}", n + 1)), &raw)?;
             Ok(())
         })?;
         fs::write(temp.path().join("ComicInfo.xml"), info.to_xml())?;
-        if let Some(path) = exact {
-            remove_outside(&Spot::Folder(path.to_owned()), None)?;
-        }
         for n in 1..1000 {
             let path = place(n);
-            if path.exists() {
-                ensure!(
-                    exact.is_none(),
-                    Conflict,
-                    "{} holds other files",
-                    path.display()
-                );
+            // The extension also tells the database whether to reopen a folder or a CBZ.
+            if path.try_exists()?
+                || path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("cbz"))
+            {
                 continue;
             }
             fs::rename(temp.path(), &path)?;
@@ -431,19 +510,9 @@ fn write_outside(
     ))
 }
 
-fn whole(book: &Book, pages: u32) -> Result<()> {
-    ensure!(
-        book.len() == pages,
-        Corrupt,
-        "{} pages where {pages} were saved",
-        book.len()
-    );
-    Ok(())
-}
-
 /// Delete a chapter kept outside the profile, and the folders it leaves empty below
 /// `root`. Only files with names we give are touched.
-fn remove_outside(spot: &Spot, root: Option<&Path>) -> Result<()> {
+fn remove_outside(spot: &Spot, root: Option<&Path>, pages: u32) -> Result<()> {
     let path = match spot {
         Spot::Profile(dir) => return remove_pages(dir),
         Spot::Archive(path) => {
@@ -456,12 +525,7 @@ fn remove_outside(spot: &Spot, root: Option<&Path>) -> Result<()> {
             }
             for item in fs::read_dir(dir).into_iter().flatten().flatten() {
                 let name = item.file_name().to_string_lossy().into_owned();
-                let ours = name == "ComicInfo.xml"
-                    || is_page_name(&name)
-                        && name
-                            .split('.')
-                            .next()
-                            .is_some_and(|s| s.len() >= 4 && s.bytes().all(|b| b.is_ascii_digit()));
+                let ours = name == "ComicInfo.xml" || page_number(&name).is_some_and(|n| n < pages);
                 if ours && item.file_type().is_ok_and(|t| t.is_file()) {
                     gone(fs::remove_file(item.path()))?;
                 }
@@ -493,15 +557,23 @@ fn shown(path: &Path) -> String {
     text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned()
 }
 
-/// Turn the pages a finished job collected into a saved chapter.
-pub(crate) fn publish(i: &Inner, chapter: ChapterId, owner: &str, ctl: &Ctl) -> Result<(u32, u64)> {
-    let row = i.db.read(|db| placed(db, &i.paths, chapter))?;
-    let pages = row
-        .pages
-        .or_kind(ErrorKind::Internal, "a finished chapter has a length")?;
+/// Publish the chapter and finish its job in one transaction. Neither the queue nor
+/// the library may advertise success if the claim was revoked while copying files.
+pub(crate) fn publish(
+    i: &Inner,
+    claim: &crate::queue::Claim,
+    owner: &str,
+    pages: u32,
+    ctl: &Ctl,
+) -> Result<(u32, u64)> {
+    use crate::queue::{Outcome, settle};
+
+    let chapter = claim.chapter;
+    ctl.check()?;
     let dir = i.paths.chapter(chapter);
     let mut bytes = 0;
     for n in 0..pages {
+        ctl.check()?;
         bytes += page_file(&dir, n).metadata()?.len();
     }
     let folder = (i.settings)().downloads.folder.clone();
@@ -512,7 +584,7 @@ pub(crate) fn publish(i: &Inner, chapter: ChapterId, owner: &str, ctl: &Ctl) -> 
             &Spot::Profile(dir.clone()),
             pages,
             folder,
-            None,
+            false,
             ctl,
         )?),
         None => None,
@@ -522,22 +594,33 @@ pub(crate) fn publish(i: &Inner, chapter: ChapterId, owner: &str, ctl: &Ctl) -> 
         None => (None, bytes),
     };
     let kept = i.db.write(|tx| {
+        ctl.check()?;
+        let done = settle(tx, claim, owner, Outcome::Done, (pages, bytes), Timestamp::now())?;
+        ensure!(done.is_some(), Cancelled, "the download was taken away");
         let changed = tx.execute(
-            "UPDATE chapter SET offline=1,bytes=?2,location=?3 WHERE id=?1
-             AND EXISTS(SELECT 1 FROM download WHERE chapter=?1 AND owner=?4 AND state='active')",
-            params![chapter.0, bytes as i64, location, owner],
+            "UPDATE chapter SET offline=1,bytes=?2,location=?3 WHERE id=?1 AND pages=?4 AND NOT offline",
+            params![chapter.0, bytes as i64, location, pages],
         )?;
-        ensure!(changed == 1, Cancelled, "the download was taken away");
+        ensure!(changed == 1, Conflict, "chapter {chapter} changed while saving");
         forget_cache(tx, chapter)
     });
     if let Err(e) = kept {
-        if let Some((path, _)) = &outside {
-            remove_outside(&Spot::outside(&shown(path)), folder.as_deref())?;
+        if let Some((path, _)) = &outside
+            && let Err(cleanup) =
+                remove_outside(&Spot::outside(&shown(path)), folder.as_deref(), pages)
+        {
+            tracing::warn!(
+                chapter = chapter.0,
+                "discarding the unfinished copy: {cleanup:#}"
+            );
         }
         return Err(e);
     }
-    if outside.is_some() {
-        remove_pages(&dir)?;
+    if outside.is_some()
+        && let Err(e) = remove_pages(&dir)
+    {
+        // The committed book belongs to the reader now. Retrying would duplicate it.
+        tracing::warn!(chapter = chapter.0, "removing the working copy: {e:#}");
     }
     Ok((pages, bytes))
 }
@@ -573,6 +656,7 @@ fn examine(i: &Inner, chapter: ChapterId, ctl: &Ctl) -> Result<(ChapterHealth, P
         pages: row.pages.unwrap_or(0),
         ..ChapterHealth::default()
     };
+    ensure!(health.pages <= MAX_PAGES, Corrupt, "too many saved pages");
     each_page(&row.spot, health.pages, ctl, |n, raw| {
         match raw {
             Err(e) if e.kind() == ErrorKind::NotFound => health.missing.push(n),
@@ -586,6 +670,138 @@ fn examine(i: &Inner, chapter: ChapterId, ctl: &Ctl) -> Result<(ChapterHealth, P
         Ok(())
     })?;
     Ok((health, row))
+}
+
+/// Prepare replacements on the destination disk. Only numbered files that need
+/// repair change: never remove the old directory or the reader's additions.
+fn mend_folder(
+    folder: &Path,
+    pages: u32,
+    wanted: &[u32],
+    stage: &Path,
+    info: &ComicInfo,
+    ctl: &Ctl,
+) -> Result<u64> {
+    ensure!(!folder.is_symlink(), Conflict, "chapter folder is a link");
+    fs::create_dir_all(folder)?;
+    let temp = tempfile::Builder::new()
+        .prefix(".sumiya-")
+        .suffix(".part")
+        .tempdir_in(folder)?;
+    let mut changes = Vec::with_capacity(wanted.len());
+    let mut bytes = 0;
+    for (n, old) in listed(folder, pages)?.into_iter().enumerate() {
+        ctl.check()?;
+        let n = n as u32;
+        if wanted.binary_search(&n).is_err() {
+            bytes += old
+                .or_kind(ErrorKind::Conflict, "a page disappeared")?
+                .metadata()?
+                .len();
+            continue;
+        }
+        let raw = read_page(&page_file(stage, n))?;
+        let ext = check::complete(&raw, n)?.extension();
+        let file = page_file(temp.path(), n);
+        fs::write(&file, &raw)?;
+        bytes += raw.len() as u64;
+        let target = match &old {
+            Some(path)
+                if path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case(ext)) =>
+            {
+                path.clone()
+            }
+            _ => folder.join(format!("{:04}.{ext}", n + 1)),
+        };
+        changes.push((file, target, old));
+    }
+    let xml = folder.join("ComicInfo.xml");
+    if !xml.try_exists()? {
+        let file = temp.path().join("ComicInfo.xml");
+        fs::write(&file, info.to_xml())?;
+        changes.push((file, xml, None));
+    }
+    ctl.check()?;
+    for (file, target, old) in changes {
+        fs::rename(file, &target)?;
+        // A source can change the encoding as well as fix the picture.
+        if let Some(old) = old
+            && old != target
+        {
+            gone(fs::remove_file(old))?;
+        }
+    }
+    Ok(bytes)
+}
+
+fn mend(
+    i: &Inner,
+    chapter: ChapterId,
+    spot: &Spot,
+    pages: u32,
+    wanted: &[u32],
+    stage: &Path,
+    ctl: &Ctl,
+) -> Result<u64> {
+    let current = i.db.read(|db| placed(db, &i.paths, chapter))?;
+    ensure!(
+        current.offline && current.pages == Some(pages) && current.spot == *spot,
+        Conflict,
+        "chapter {chapter} changed during repair"
+    );
+    let Some(path) = spot.location() else {
+        let dir = i.paths.chapter(chapter);
+        ensure!(
+            !dir.is_symlink() && !i.paths.chapters().is_symlink(),
+            Conflict,
+            "chapter folder is a link"
+        );
+        fs::create_dir_all(&dir)?;
+        let mut bytes = 0;
+        for n in 0..pages {
+            let from = if wanted.binary_search(&n).is_ok() {
+                stage
+            } else {
+                &dir
+            };
+            bytes += page_file(from, n).metadata()?.len();
+        }
+        ctl.check()?;
+        for &n in wanted {
+            fs::rename(page_file(stage, n), page_file(&dir, n))?;
+        }
+        return Ok(bytes);
+    };
+
+    let facts = i.db.read(|db| facts(db, chapter))?;
+    let info = describe(&facts, &reading_preferences(i, &facts)?, pages);
+    i.shelf.close(path);
+    if matches!(spot, Spot::Folder(_)) {
+        return mend_folder(path, pages, wanted, stage, &info, ctl);
+    }
+    // A replacement CBZ can be streamed straight from the healthy pages and
+    // the staged ones. No second working copy of the chapter is needed.
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let old = archive(path, pages, ctl)?;
+    ensure!(
+        old.is_some() || wanted.len() == pages as usize,
+        Conflict,
+        "archive disappeared during repair"
+    );
+    let copies = (0..pages).map(|n| {
+        let raw = match &old {
+            Some(book) if wanted.binary_search(&n).is_err() => book_page(book, n, ctl)?,
+            _ => read_page(&page_file(stage, n))?,
+        };
+        check::complete(&raw, n)?;
+        Ok(raw)
+    });
+    let info = old.as_ref().and_then(Book::info).unwrap_or(&info);
+    Ok(write_cbz(path, copies, Some(info), true, ctl)?.bytes)
 }
 
 /// Space taken by saved chapters.
@@ -649,7 +865,8 @@ impl Downloads {
 
     /// Fetch again only what is missing or damaged. Returns the state found before.
     pub async fn repair(&self, chapter: ChapterId, ctl: &Ctl) -> Result<ChapterHealth> {
-        let (inner, bad) = (ctl.clone(), ctl.clone());
+        let _guard = self.guard(chapter);
+        let inner = ctl.clone();
         let (health, row) = self.disk(ctl, move |i| examine(i, chapter, &inner)).await?;
         if health.is_sound() {
             return Ok(health);
@@ -659,60 +876,51 @@ impl Downloads {
             Corrupt,
             "the length of the chapter is unknown"
         );
-        let _guard = self.guard(chapter);
         let pages = health.pages;
-        let found = health.clone();
-        let spot = row.spot.clone();
-        self.disk(ctl, move |i| {
-            // Gather what is good inside the profile, where new pages arrive.
-            let dir = i.paths.chapter(chapter);
-            fs::create_dir_all(&dir)?;
-            if let Spot::Profile(dir) = &spot {
-                for n in &found.damaged {
-                    gone(fs::remove_file(page_file(dir, *n)))?;
-                }
-                return Ok(());
-            }
-            each_page(&spot, pages, &bad, |n, raw| {
-                if !found.missing.contains(&n) && !found.damaged.contains(&n) {
-                    fs::write(page_file(&dir, n), &*raw?)?;
-                }
-                Ok(())
-            })
-        })
-        .await?;
-        let mut wanted: Vec<u32> = [health.missing.as_slice(), &health.damaged].concat();
+        let mut wanted = [health.missing.as_slice(), &health.damaged].concat();
         wanted.sort_unstable();
-        for run in wanted.chunk_by(|a, b| b - a == 1) {
-            for part in run.chunks(8) {
-                self.obtain(chapter, part[0], part.len() as u32, ctl)
-                    .await?;
-            }
-        }
-        let inner = ctl.clone();
-        self.disk(ctl, move |i| {
-            let dir = i.paths.chapter(chapter);
-            let bytes = match &row.spot {
-                Spot::Profile(dir) => saved_pages(dir).iter().map(|p| p.1).sum(),
-                Spot::Folder(path) | Spot::Archive(path) => {
-                    let (_, bytes) = write_outside(
-                        i,
+        // Keep even damaged originals until all replacements are here. A failed
+        // request or an old working copy must never change what will be read.
+        let stage = self
+            .disk(ctl, |i| {
+                fs::create_dir_all(i.paths.temp())?;
+                Ok(tempfile::Builder::new()
+                    .prefix("pages-")
+                    .tempdir_in(i.paths.temp().canonicalize()?)?)
+            })
+            .await?;
+        let fetched: Result<()> = async {
+            for run in wanted.chunk_by(|a, b| b - a == 1) {
+                for part in run.chunks(8) {
+                    self.obtain_repair(
                         chapter,
-                        &Spot::Profile(dir.clone()),
+                        part[0],
+                        part.len() as u32,
                         pages,
-                        path.parent().unwrap_or(path),
-                        Some(path),
-                        &inner,
-                    )?;
-                    remove_pages(&dir)?;
-                    bytes
+                        stage.path(),
+                        ctl,
+                    )
+                    .await?;
                 }
-            };
+            }
+            Ok(())
+        }
+        .await;
+        let inner = ctl.clone();
+        // Clean up the temporary files on a disk worker even on failure.
+        self.disk(&settled(), move |i| {
+            fetched?;
+            inner.check()?;
+            let bytes = mend(i, chapter, &row.spot, pages, &wanted, stage.path(), &inner)?;
+            if let Some(path) = row.spot.location() {
+                i.shelf.close(path);
+            }
             i.db.write(|tx| {
-                tx.execute(
-                    "UPDATE chapter SET bytes=? WHERE id=?",
-                    params![bytes as i64, chapter.0],
+                let changed = tx.execute(
+                    "UPDATE chapter SET bytes=?2 WHERE id=?1 AND offline AND pages=?3 AND location IS ?4",
+                    params![chapter.0, bytes as i64, pages, row.spot.location().and_then(Path::to_str)],
                 )?;
+                ensure!(changed == 1, Conflict, "chapter {chapter} changed during repair");
                 Ok(())
             })
         })
@@ -751,7 +959,7 @@ impl Downloads {
                         forget_cache(tx, chapter)?;
                         Ok(bytes as u64)
                     })?;
-                    remove_outside(&row.spot, root.as_deref())?;
+                    remove_outside(&row.spot, root.as_deref(), row.pages.unwrap_or(0))?;
                     remove_pages(&i.paths.chapter(chapter))?;
                     touched.push((row.manga, chapter));
                 }
@@ -937,7 +1145,7 @@ impl Downloads {
                         Ok(n == 1)
                     })?;
                     if taken {
-                        remove_outside(&row.spot, root.as_deref())?;
+                        remove_outside(&row.spot, root.as_deref(), row.pages.unwrap_or(0))?;
                         touched.push((row.manga, chapter));
                     }
                 }
@@ -982,21 +1190,39 @@ fn move_one(i: &Inner, chapter: ChapterId, ctl: &Ctl) -> Result<bool> {
     let pages = row
         .pages
         .or_kind(ErrorKind::Corrupt, "the length of the chapter is unknown")?;
+    ensure!(row.offline, NotFound, "chapter {chapter} is not saved");
+    ensure!(
+        (1..=MAX_PAGES).contains(&pages),
+        Corrupt,
+        "a chapter of {pages} pages"
+    );
     let dir = i.paths.chapter(chapter);
     let (location, bytes, copy) = match &settings.downloads.folder {
         None => {
             if matches!(row.spot, Spot::Profile(_)) {
                 return Ok(false);
             }
+            ensure!(
+                !dir.is_symlink() && !i.paths.chapters().is_symlink(),
+                Conflict,
+                "chapter folder is a link"
+            );
             fs::create_dir_all(&dir)?;
+            let stage = tempfile::Builder::new()
+                .prefix(".sumiya-")
+                .tempdir_in(&dir)?;
             let mut bytes = 0;
             each_page(&row.spot, pages, ctl, |n, raw| {
                 let raw = raw?;
-                ensure!(check::check(&raw)?.whole, Corrupt, "page {n} is damaged");
+                check::complete(&raw, n)?;
                 bytes += raw.len() as u64;
-                fs::write(page_file(&dir, n), &*raw)?;
+                fs::write(page_file(stage.path(), n), &raw)?;
                 Ok(())
             })?;
+            ctl.check()?;
+            for n in 0..pages {
+                fs::rename(page_file(stage.path(), n), page_file(&dir, n))?;
+            }
             (None, bytes, Spot::Profile(dir))
         }
         Some(folder) => {
@@ -1015,7 +1241,7 @@ fn move_one(i: &Inner, chapter: ChapterId, ctl: &Ctl) -> Result<bool> {
                 }
                 _ => {}
             }
-            let (path, bytes) = write_outside(i, chapter, &row.spot, pages, folder, None, ctl)?;
+            let (path, bytes) = write_outside(i, chapter, &row.spot, pages, folder, true, ctl)?;
             let location = shown(&path);
             (Some(location.clone()), bytes, Spot::outside(&location))
         }
@@ -1023,15 +1249,23 @@ fn move_one(i: &Inner, chapter: ChapterId, ctl: &Ctl) -> Result<bool> {
     let old = row.spot;
     let changed = i.db.write(|tx| {
         Ok(tx.execute(
-            "UPDATE chapter SET location=?2,bytes=?3 WHERE id=?1 AND offline",
-            params![chapter.0, location, bytes as i64],
+            "UPDATE chapter SET location=?2,bytes=?3 WHERE id=?1 AND offline AND location IS ?4 AND pages=?5",
+            params![chapter.0, location, bytes as i64, old.location().and_then(Path::to_str), pages],
         )?)
     });
     match changed {
-        Ok(1) => remove_outside(&old, None)?,
+        Ok(1) => {
+            if let Some(path) = old.location() {
+                i.shelf.close(path);
+            }
+            remove_outside(&old, None, pages)?;
+        }
         other => {
-            remove_outside(&copy, None)?;
-            ensure!(other? == 1, Conflict, "the chapter was deleted meanwhile");
+            // Another move may have made the shared profile folder current.
+            if copy.location().is_some() {
+                remove_outside(&copy, None, pages)?;
+            }
+            ensure!(other? == 1, Conflict, "the chapter changed meanwhile");
         }
     }
     Ok(true)

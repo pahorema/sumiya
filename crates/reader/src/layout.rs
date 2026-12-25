@@ -140,16 +140,17 @@ impl Plan {
     pub fn new(pages: &[PageShape], prefs: &Preferences) -> Self {
         let units = match prefs.layout {
             Mode::Double => pairs(pages, prefs.cover, prefs.smart_pairs),
-            Mode::Single | Mode::Vertical if prefs.split => (0..)
-                .zip(pages)
-                .flat_map(|(n, shape)| {
+            Mode::Single | Mode::Vertical if prefs.split => {
+                let mut units = Vec::with_capacity(pages.len());
+                for (n, shape) in (0..).zip(pages) {
                     if shape.is_spread() {
-                        vec![Unit::Half(n, Half::First), Unit::Half(n, Half::Second)]
+                        units.extend([Unit::Half(n, Half::First), Unit::Half(n, Half::Second)]);
                     } else {
-                        vec![Unit::Page(n)]
+                        units.push(Unit::Page(n));
                     }
-                })
-                .collect(),
+                }
+                units
+            }
             _ => (0..pages.len() as u32).map(Unit::Page).collect(),
         };
         let mut at = vec![0; pages.len()];
@@ -380,15 +381,22 @@ impl StripLayout {
     }
     /// Keep the place with [`StripLayout::anchor_at`] first, and go back to it with
     /// [`StripLayout::offset_of`] after. Returns whether anything moved.
-    pub fn set_size(&mut self, cell: u32, size: Size) -> bool {
-        match self.cells.get_mut(cell as usize) {
-            Some(Cell::Page(known)) if *known != Some(size) => {
+    /// All the headers of a book can arrive together. Recompute the median and offsets
+    /// once, not once per header on the window thread.
+    pub fn set_sizes(&mut self, sizes: impl IntoIterator<Item = (u32, Size)>) -> bool {
+        let mut changed = false;
+        for (cell, size) in sizes {
+            if let Some(Cell::Page(known)) = self.cells.get_mut(cell as usize)
+                && *known != Some(size)
+            {
                 *known = Some(size);
-                self.arrange();
-                true
+                changed = true;
             }
-            _ => false,
         }
+        if changed {
+            self.arrange();
+        }
+        changed
     }
     pub fn resize(&mut self, width: f32, gap: f32) {
         self.width = width.max(1.);
@@ -621,7 +629,7 @@ mod tests {
                 fraction: 1.
             }
         );
-        assert!(!strip.set_size(1, (1, 1)) && strip.set_size(2, (800, 800)));
+        assert!(!strip.set_sizes([(1, (1, 1))]) && strip.set_sizes([(2, (800, 800))]));
         assert_eq!(strip.total(), 1320.);
         assert_eq!(StripLayout::new(vec![], 10., 0.).visible(0., 100.), 0..0);
     }
@@ -715,7 +723,7 @@ mod tests {
             let same = strip.anchor_at(strip.offset_of(anchor));
             prop_assert!(same.cell == anchor.cell || (anchor.fraction == 1. && same.cell == anchor.cell + 1));
             for (page, w, h) in learned {
-                strip.set_size(page as u32, (w, h));
+                strip.set_sizes([(page as u32, (w, h))]);
                 let offset = strip.offset_of(anchor);
                 let top = strip.top(anchor.cell);
                 let height = f64::from(strip.height(anchor.cell));

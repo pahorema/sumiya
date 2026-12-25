@@ -187,7 +187,7 @@ impl Catalogue {
             choice.retain(|id| here.contains(id) || !EVERYWHERE.contains(id));
         }
     }
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         ensure!(
             self.format == 1,
             Unsupported,

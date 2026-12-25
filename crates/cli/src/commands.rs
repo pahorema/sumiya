@@ -2,7 +2,7 @@
 use crate::{Command, bench};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::{path::Path, sync::Arc, time::Duration};
+use std::time::Duration;
 use sumiya_core::{
     ChapterId, Context, Ctl, Error, ErrorKind, Feed, LibraryQuery, MangaId, PackageName, PageId,
     Priority, Profile, Provider, RepoId, Result, SourceId, bail,
@@ -409,7 +409,8 @@ pub async fn run(app: &App, command: Command) -> Result<Answer> {
             })))
         }
         Command::Text { input, from, to } => {
-            let picture = decode(app, &input).await?;
+            let picture = app.decode_file(input, &ctl).await?;
+            app.find_parts().await;
             app.change_settings_here(|s| {
                 s.ai.from = from.clone().unwrap_or_default();
                 if let Some(to) = &to {
@@ -506,12 +507,4 @@ async fn drain(app: &App) -> Result<()> {
             return Ok(());
         }
     }
-}
-pub async fn decode(app: &App, file: &Path) -> Result<sumiya_core::Picture> {
-    let file: Arc<Path> = file.into();
-    app.exec()
-        .cpu(&Ctl::new(Priority::Visible), move || {
-            sumiya_services::decode_picture(&std::fs::read(&*file)?)
-        })
-        .await
 }

@@ -23,7 +23,7 @@ flowchart TB
 | `core` | identifiers, models, settings, errors, events, shared traits, tolerant text and search |
 | `exec` | one Tokio runtime, two pools for disk and processor ordered by urgency, shared requests, event bus, orderly shutdown |
 | `diagnostics` | rotating JSON logs with personal data masked, metrics with percentiles |
-| `database` | SQLite in WAL mode, schema 8, migrations with a copy made first, sealed secrets |
+| `database` | SQLite in WAL mode, schema 9, migrations with a copy made first, sealed secrets |
 | `cache` | bounded memory and disk caches, budgets worked out from the machine |
 | `reader` | archives, pictures, page layout, scanning and watching folders, writing CBZ |
 | `renderer` | resampling, textures, the shader for colour adjustments |

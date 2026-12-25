@@ -431,6 +431,11 @@ impl Tracker for MyAnimeList {
         let node: Node = self
             .ask(self.http.request(Method::GET, url).bearer_auth(token), ctl)
             .await?;
+        ensure!(
+            remote.parse::<i64>() == Ok(node.id),
+            Corrupt,
+            "wrong title in the service reply"
+        );
         Ok(Tracked {
             title: node.read(),
             entry: node.my_list_status.as_ref().map(ListStatus::read),

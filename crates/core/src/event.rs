@@ -1,5 +1,5 @@
 //! What services announce while they work. Screens listen and refresh only what changed.
-use crate::{ChapterId, DownloadState, MangaId, PageId, SourceId};
+use crate::{ChapterId, DownloadState, MangaId, SourceId};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
@@ -17,7 +17,6 @@ pub enum Event {
     /// Repositories, extensions or sources changed.
     Extensions,
     SourceHealth(SourceId),
-    Upscale(UpscaleProgress),
     Component {
         id: String,
         phase: ComponentPhase,
@@ -40,6 +39,8 @@ pub enum Event {
     /// Long work started by the reader moved forward, began or ended.
     Task,
     Settings,
+    /// Available RAM changed the automatic page budget.
+    Memory,
     /// The counters of the sidebar changed.
     Status,
     Notice(Notice),
@@ -56,13 +57,6 @@ pub struct DownloadProgress {
     /// Averaged over the last few seconds.
     pub bytes_per_second: u64,
     pub seconds_left: Option<u32>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct UpscaleProgress {
-    pub page: Option<PageId>,
-    pub done: u32,
-    pub tiles: u32,
 }
 
 #[derive(Clone, Debug, PartialEq)]

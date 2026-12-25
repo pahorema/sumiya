@@ -1,6 +1,5 @@
 //! AVIF and HEIC through the codecs Windows has, or gets from its store.
 use super::super::{ImageFormat, probe::admit, thumbnail_size};
-use crate::limits::MAX_PIXELS;
 use sumiya_core::{Error, ErrorKind, Picture, Result};
 use windows::{
     Graphics::Imaging::{
@@ -30,7 +29,12 @@ fn failed(format: ImageFormat, e: windows::core::Error) -> Error {
 }
 
 /// Decode, directly at a smaller size when `side` asks for one.
-pub(crate) fn decode(bytes: &[u8], format: ImageFormat, side: Option<u32>) -> Result<Picture> {
+pub(crate) fn decode(
+    bytes: &[u8],
+    format: ImageFormat,
+    side: Option<u32>,
+    max_pixels: u64,
+) -> Result<Picture> {
     let run = || -> windows::core::Result<_> {
         let stream = InMemoryRandomAccessStream::new()?;
         let writer = DataWriter::CreateDataWriter(&stream)?;
@@ -45,7 +49,7 @@ pub(crate) fn decode(bytes: &[u8], format: ImageFormat, side: Option<u32>) -> Re
         .PixelWidth()
         .and_then(|w| Ok((w, decoder.PixelHeight()?)))
         .map_err(|e| failed(format, e))?;
-    admit(w, h, MAX_PIXELS)?;
+    admit(w, h, max_pixels)?;
     let to = side.map_or((w, h), |side| thumbnail_size((w, h), side));
     let pixels = || -> windows::core::Result<_> {
         let transform = BitmapTransform::new()?;

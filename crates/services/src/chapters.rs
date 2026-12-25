@@ -142,9 +142,11 @@ impl App {
                 )
             }
         };
-        let sizes: Vec<_> = shapes.iter().filter_map(|s| s.size).collect();
         let kind = match manga.kind {
-            ContentKind::Unknown => sumiya_reader::layout::guess_kind_with(&sizes, info.as_ref()),
+            ContentKind::Unknown => {
+                let sizes: Vec<_> = shapes.iter().filter_map(|s| s.size).collect();
+                sumiya_reader::layout::guess_kind_with(&sizes, info.as_ref())
+            }
             known => known,
         };
         let scopes = scopes(&manga, id);
@@ -204,23 +206,28 @@ impl App {
                     .disk(ctl, move || {
                         use std::io::Read;
                         let mut shapes = vec![PageShape::default(); pages as usize];
+                        let mut head = Vec::with_capacity(16 << 10);
                         for (i, shape) in shapes.iter_mut().enumerate() {
                             inner.check()?;
-                            let Ok(file) = std::fs::File::open(folder.join(format!("{i}.img")))
+                            let Ok(mut file) = std::fs::File::open(folder.join(format!("{i}.img")))
                             else {
                                 continue;
                             };
-                            // Heads are short, but a JPEG may carry a large thumbnail first.
-                            for take in [16 << 10, 512 << 10] {
-                                let mut head = Vec::new();
-                                if file.try_clone()?.take(take).read_to_end(&mut head).is_err() {
+                            // Extend the same prefix for a JPEG with a large embedded thumbnail.
+                            head.clear();
+                            for end in [16 << 10, 512 << 10] {
+                                let take = end - head.len();
+                                let Ok(n) = file.by_ref().take(take as u64).read_to_end(&mut head)
+                                else {
                                     break;
-                                }
+                                };
                                 if let Ok(found) = sumiya_reader::probe(&head) {
                                     shape.size = Some(found.size());
                                     break;
                                 }
-                                std::io::Seek::rewind(&mut &file)?;
+                                if n < take {
+                                    break;
+                                }
                             }
                         }
                         Ok(shapes)

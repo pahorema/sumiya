@@ -129,7 +129,7 @@ impl Letters {
     }
 
     /// Read upright lines whose text runs from left to right. The answers keep their order.
-    pub async fn read(&self, lines: Vec<Rgb>, ctl: &Ctl) -> Result<Vec<Reading>> {
+    pub async fn read(&self, lines: &Arc<Vec<Rgb>>, ctl: &Ctl) -> Result<Vec<Reading>> {
         let width = |line: &Rgb| {
             (line.width as f32 * HEIGHT as f32 / line.height.max(1) as f32).round() as u32
         };
@@ -140,61 +140,52 @@ impl Letters {
             .collect();
         order.sort_by_key(|(_, w)| *w);
         let mut out = vec![Reading::default(); lines.len()];
-        let mut lines: Vec<Option<Rgb>> = lines.into_iter().map(Some).collect();
         let short = order.partition_point(|(_, w)| *w <= SIZES[0].0);
         for (size, group) in [(0, &order[..short]), (1, &order[short..])] {
             let (full, batch) = SIZES[size];
             for part in group.chunks(batch) {
                 ctl.check()?;
                 let network = self.network(size, ctl).await?;
-                let taken: Vec<(Rgb, u32)> = part
-                    .iter()
-                    .filter_map(|(i, w)| Some((lines[*i].take()?, *w)))
-                    .collect();
-                let exact = network.inputs()[0].element == Element::F16;
+                let [port] = network.inputs() else {
+                    sumiya_core::bail!(Gpu, "the reader needs a single input")
+                };
+                let exact = port.element == Element::F16;
+                let (lines, taken) = (lines.clone(), part.to_vec());
                 let input = self
                     .engine
                     .exec()
-                    .cpu(ctl, move || pack(&taken, full as usize, batch, exact))
+                    .cpu(ctl, move || {
+                        pack(&lines, &taken, full as usize, batch, exact)
+                    })
                     .await?;
                 let answer = network.run(vec![("x".to_owned(), input)], ctl).await?;
-                let [best, sure] = answer.as_slice() else {
-                    sumiya_core::bail!(Gpu, "the reader gave something else")
-                };
-                let (TensorData::I64(best), sure) = (&best.data, sure.to_f32()?) else {
-                    sumiya_core::bail!(Gpu, "the reader gave other types")
-                };
-                let steps = best.len() / batch;
-                ensure!(
-                    steps > 0 && sure.len() == best.len(),
-                    Gpu,
-                    "the reader gave {} answers",
-                    best.len()
-                );
-                for (n, (i, w)) in part.iter().enumerate() {
-                    let used = (w.div_ceil(full / steps as u32) as usize).min(steps);
-                    let row = n * steps..n * steps + used;
-                    out[*i] = decode(&best[row.clone()], &sure[row], &self.alphabet);
-                }
+                unpack(&answer, full, batch, part, &self.alphabet, &mut out)?;
             }
         }
         Ok(out)
     }
 }
 
-fn pack(lines: &[(Rgb, u32)], width: usize, batch: usize, exact: bool) -> Result<Tensor> {
+fn pack(
+    lines: &[Rgb],
+    taken: &[(usize, u32)],
+    width: usize,
+    batch: usize,
+    exact: bool,
+) -> Result<Tensor> {
     let size = 3 * HEIGHT as usize * width;
     let shape = [batch as i64, 3, i64::from(HEIGHT), width as i64];
     fn fill<T: Copy>(
-        lines: &[(Rgb, u32)],
+        lines: &[Rgb],
+        taken: &[(usize, u32)],
         out: &mut [T],
         size: usize,
         width: usize,
         to: fn(f32) -> T,
     ) -> Result<()> {
-        for ((line, w), planes) in lines.iter().zip(out.chunks_exact_mut(size)) {
+        for ((i, w), planes) in taken.iter().zip(out.chunks_exact_mut(size)) {
             Colours::CENTRED.fill(
-                &line.resized(*w, HEIGHT)?,
+                &lines[*i].resized(*w, HEIGHT)?,
                 planes,
                 width,
                 HEIGHT as usize,
@@ -205,19 +196,50 @@ fn pack(lines: &[(Rgb, u32)], width: usize, batch: usize, exact: bool) -> Result
     }
     Ok(if exact {
         let mut out = vec![f16::ZERO; size * batch];
-        fill(lines, &mut out, size, width, half)?;
+        fill(lines, taken, &mut out, size, width, half)?;
         Tensor::f16(shape, out)
     } else {
         let mut out = vec![0f32; size * batch];
-        fill(lines, &mut out, size, width, |v| v)?;
+        fill(lines, taken, &mut out, size, width, |v| v)?;
         Tensor::f32(shape, out)
     })
+}
+
+fn unpack(
+    answer: &[Tensor],
+    full: u32,
+    batch: usize,
+    part: &[(usize, u32)],
+    alphabet: &[Box<str>],
+    out: &mut [Reading],
+) -> Result<()> {
+    let [best, sure] = answer else {
+        sumiya_core::bail!(Gpu, "the reader gave something else")
+    };
+    let steps = best.len() / batch;
+    ensure!(
+        steps > 0 && best.shape == [batch as i64, steps as i64] && sure.shape == best.shape,
+        Gpu,
+        "the reader gave shapes {:?} and {:?} for {batch} lines",
+        best.shape,
+        sure.shape
+    );
+    let (TensorData::I64(best), sure) = (&best.data, sure.to_f32()?) else {
+        sumiya_core::bail!(Gpu, "the reader gave other types")
+    };
+    for (n, (i, w)) in part.iter().enumerate() {
+        // Only the fraction of this row occupied by the line, not its padding.
+        let used = (*w as usize * steps).div_ceil(full as usize);
+        let row = n * steps..n * steps + used;
+        out[*i] = decode(&best[row.clone()], &sure[row], alphabet);
+    }
+    Ok(())
 }
 
 /// Class 0 stands for "nothing new"; a class repeated without it is one letter.
 fn decode(best: &[i64], sure: &[f32], alphabet: &[Box<str>]) -> Reading {
     let mut out = Reading::default();
-    let mut sum = 0.;
+    let (mut sum, mut pending) = (0., 0.);
     let mut at = 0;
     while at < best.len() {
         let class = best[at];
@@ -236,23 +258,25 @@ fn decode(best: &[i64], sure: &[f32], alphabet: &[Box<str>]) -> Reading {
         let middle = (from + at) as f32 / 2. / best.len() as f32;
         // Some classes stand for several characters.
         for c in letter.chars() {
+            if c.is_whitespace() {
+                if out.text.is_empty() {
+                    continue;
+                }
+                // Internal spaces count. Trailing spaces give no confidence in the text.
+                pending += most;
+            } else {
+                sum += pending + most;
+                pending = 0.;
+            }
             out.text.push(c);
             out.marks.push(middle);
-            sum += most;
         }
     }
-    let blanks = out.text.chars().take_while(|c| *c == ' ').count();
-    out.text.drain(..blanks);
-    out.marks.drain(..blanks);
-    while out.text.ends_with(' ') {
+    while out.text.ends_with(char::is_whitespace) {
         out.text.pop();
         out.marks.pop();
     }
-    out.sure = if out.marks.is_empty() {
-        0.
-    } else {
-        (sum / (out.marks.len() + blanks) as f32).min(1.)
-    };
+    out.sure = (sum / out.marks.len().max(1) as f32).min(1.);
     out
 }
 
@@ -265,9 +289,42 @@ mod tests {
         let r = decode(&[3, 1, 1, 0, 1, 2, 2, 0, 3, 0], &[0.9; 10], &alphabet);
         assert_eq!(r.text, "aab");
         assert_eq!(r.marks, [0.2, 0.45, 0.6]);
-        assert!((r.sure - 0.9).abs() < 0.2);
+        assert!((r.sure - 0.9).abs() < 1e-6);
         assert_eq!(decode(&[0, 0, 77], &[1.; 3], &alphabet), Reading::default());
     }
+    #[test]
+    fn edge_spaces_cannot_promote_a_doubtful_line() {
+        let alphabet = ["", "너", "나", " ", "　"].map(Box::<str>::from);
+        let r = decode(&[4, 1, 3, 2, 4, 3], &[1., 0.2, 0.3, 0.4, 1., 1.], &alphabet);
+        assert_eq!(r.text, "너 나");
+        assert_eq!(r.marks, [1.5 / 6., 2.5 / 6., 3.5 / 6.]);
+        assert!((r.sure - 0.3).abs() < 1e-6);
+        assert_eq!(decode(&[3, 4], &[1.; 2], &alphabet), Reading::default());
+    }
+
+    #[test]
+    fn the_reader_keeps_batches_and_padding_separate() {
+        let alphabet = ["", "가", "나"].map(Box::<str>::from);
+        let best = Tensor::i64([2, 3], vec![1, 0, 2, 2, 0, 1]);
+        let sure = Tensor::f32([2, 3], vec![1.; 6]);
+        let mut out = [Reading::default(), Reading::default()];
+        let part = [(1, 13), (0, 20)];
+        unpack(
+            &[best.clone(), sure.clone()],
+            20,
+            2,
+            &part,
+            &alphabet,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!((&*out[0].text, &*out[1].text), ("나가", "가"));
+        let wrong = Tensor::i64([3, 2], vec![1; 6]);
+        assert!(unpack(&[wrong, sure], 20, 2, &part, &alphabet, &mut out).is_err());
+        let wrong = Tensor::f32([3, 2], vec![1.; 6]);
+        assert!(unpack(&[best, wrong], 20, 2, &part, &alphabet, &mut out).is_err());
+    }
+
     #[test]
     fn lists_of_letters() {
         assert_eq!(plain("''''"), "'");

@@ -6,11 +6,11 @@ use std::{
 };
 use sumiya_core::{CancellationToken, Ctl, Error, ErrorKind, Priority, Result, Urgency};
 use sumiya_diagnostics::{Counter, Gauge, Metric};
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, oneshot};
 
 type Work = Box<dyn FnOnce() + Send>;
 
-struct Job {
+pub(super) struct Job {
     urgency: Urgency,
     serial: u64,
     cancel: CancellationToken,
@@ -59,6 +59,26 @@ pub struct Pool {
     size: usize,
 }
 
+/// Dropping a future (for example, losing a select) also withdraws its job. Do not
+/// cancel the caller's token: other work may still need it.
+struct Pending<'a> {
+    pool: &'a Pool,
+    serial: Option<u64>,
+}
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        let Some(serial) = self.serial else { return };
+        let mut state = self.pool.shared.state();
+        if let Some(index) = state.jobs.iter().position(|job| job.serial == serial) {
+            let job = state.jobs.swap_remove(index);
+            drop(state);
+            Gauge::JobsQueued.add(-1);
+            Counter::JobsCancelled.add(1);
+            drop(job);
+        }
+    }
+}
+
 fn relaxed(priority: Priority) -> bool {
     priority > Priority::Adjacent
 }
@@ -77,20 +97,40 @@ impl Pool {
             },
             room: [1024, 256, 128, 256, 512].map(|n| Arc::new(Semaphore::new(n))),
         });
-        let mut threads = Vec::with_capacity(size);
+        // If a later spawn fails the pool will still close the threads already started.
+        let mut pool = Self {
+            shared,
+            threads: Mutex::new(Vec::with_capacity(size)),
+            size,
+        };
+        let threads = pool
+            .threads
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
         for n in 0..size {
-            let shared = shared.clone();
+            let shared = pool.shared.clone();
             threads.push(
                 std::thread::Builder::new()
                     .name(format!("{name}-{n}"))
                     .spawn(move || work(&shared))?,
             );
         }
-        Ok(Self {
-            shared,
-            threads: Mutex::new(threads),
-            size,
-        })
+        Ok(pool)
+    }
+
+    fn try_room(
+        &self,
+        priority: Priority,
+    ) -> std::result::Result<OwnedSemaphorePermit, TryAcquireError> {
+        let room = &self.shared.room[priority as usize];
+        match room.clone().try_acquire_owned() {
+            Err(TryAcquireError::NoPermits) => {
+                // Posted jobs have no waiter to withdraw them on cancellation.
+                self.sweep();
+                room.clone().try_acquire_owned()
+            }
+            result => result,
+        }
     }
 
     /// Run `f` on this pool. Returns early when the request is cancelled: a job still
@@ -101,25 +141,47 @@ impl Pool {
         f: impl FnOnce() -> T + Send + 'static,
     ) -> Result<T> {
         ctl.check()?;
-        let room = self.shared.room[ctl.priority() as usize].clone();
-        let permit = tokio::select! {
-            permit = room.acquire_owned() => permit.map_err(|_| closed())?,
-            () = ctl.cancel.cancelled() => return Err(Error::cancelled()),
+        let mut priority = ctl.priority();
+        let permit = loop {
+            match self.try_room(priority) {
+                Ok(permit) => break permit,
+                Err(TryAcquireError::Closed) => return Err(closed()),
+                Err(TryAcquireError::NoPermits) => {}
+            }
+            let room = self.shared.room[priority as usize].clone();
+            tokio::select! {
+                () = ctl.cancel.cancelled() => return Err(Error::cancelled()),
+                permit = room.acquire_owned() => break permit.map_err(|_| closed())?,
+                next = ctl.urgency.raised(priority), if priority != Priority::Visible => priority = next,
+            }
         };
-        let (tx, rx) = oneshot::channel();
-        self.push(
+        let (tx, mut rx) = oneshot::channel();
+        let serial = self.push(
             ctl,
             Box::new(move || {
                 let _permit = permit;
                 let _ = tx.send(f());
             }),
         )?;
-        tokio::select! {
-            biased;
-            value = rx => value.map_err(|_| Error::cancelled()),
-            () = ctl.cancel.cancelled() => {
-                self.sweep();
-                Err(Error::cancelled())
+        let mut pending = Pending {
+            pool: self,
+            serial: Some(serial),
+        };
+        loop {
+            tokio::select! {
+                biased;
+                value = &mut rx => {
+                    pending.serial = None;
+                    return value.map_err(|_| Error::cancelled());
+                }
+                () = ctl.cancel.cancelled() => return Err(Error::cancelled()),
+                next = ctl.urgency.raised(priority), if relaxed(priority) => {
+                    priority = next;
+                    // A thread reserved for page turns can now take the job.
+                    if !relaxed(priority) {
+                        self.nudge();
+                    }
+                }
             }
         }
     }
@@ -128,10 +190,12 @@ impl Pool {
     /// priority is full.
     pub fn post(&self, ctl: &Ctl, f: impl FnOnce() + Send + 'static) -> Result<()> {
         ctl.check()?;
-        let permit = self.shared.room[ctl.priority() as usize]
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Error::new(ErrorKind::Busy, format!("{} queue full", self.shared.name)))?;
+        let permit = self.try_room(ctl.priority()).map_err(|error| match error {
+            TryAcquireError::Closed => closed(),
+            TryAcquireError::NoPermits => {
+                Error::new(ErrorKind::Busy, format!("{} queue full", self.shared.name))
+            }
+        })?;
         self.push(
             ctl,
             Box::new(move || {
@@ -139,9 +203,10 @@ impl Pool {
                 f();
             }),
         )
+        .map(|_| ())
     }
 
-    fn push(&self, ctl: &Ctl, work: Work) -> Result<()> {
+    fn push(&self, ctl: &Ctl, work: Work) -> Result<u64> {
         let mut state = self.shared.state();
         if state.closed {
             return Err(closed());
@@ -155,11 +220,11 @@ impl Pool {
             queued: Instant::now(),
             work,
         });
-        drop(state);
         Gauge::JobsQueued.add(1);
+        drop(state);
         // A thread that may not take this job must not swallow the only wake-up.
         self.shared.wake.notify_all();
-        Ok(())
+        Ok(serial)
     }
 
     /// Drop waiting jobs nobody wants any more.
@@ -179,7 +244,11 @@ impl Pool {
 
     /// Let the workers look again, after the urgency of a waiting job changed.
     pub fn nudge(&self) {
-        self.shared.wake.notify_all();
+        // Synchronise with the scan and wait below. Otherwise the only wake-up can
+        // fall between a thread seeing no eligible job and going to sleep.
+        if !self.shared.state().jobs.is_empty() {
+            self.shared.wake.notify_all();
+        }
     }
 
     pub fn stats(&self) -> PoolStats {
@@ -197,16 +266,24 @@ impl Pool {
 
     /// Forget waiting jobs, let running ones finish, end the threads.
     pub fn close(&self) {
+        drop(self.stop());
+        self.join();
+    }
+
+    pub(super) fn stop(&self) -> Vec<Job> {
         let mut state = self.shared.state();
         state.closed = true;
         let waiting = std::mem::take(&mut state.jobs);
         drop(state);
         Gauge::JobsQueued.add(-(waiting.len() as i64));
-        drop(waiting);
         for room in &self.shared.room {
             room.close();
         }
         self.shared.wake.notify_all();
+        waiting
+    }
+
+    pub(super) fn join(&self) {
         let threads =
             std::mem::take(&mut *self.threads.lock().unwrap_or_else(PoisonError::into_inner));
         for thread in threads {
@@ -334,6 +411,52 @@ mod tests {
         let quick = pool.run(&ctl, || 7);
         let value = tokio::time::timeout(Duration::from_secs(5), quick).await;
         assert_eq!(value.unwrap().unwrap(), 7);
+        drop(hold);
+    }
+
+    #[tokio::test]
+    async fn dropping_a_waiter_withdraws_its_queued_job() {
+        let pool = Pool::new("test", 1).unwrap();
+        let ctl = Ctl::new(Priority::Visible);
+        let (hold, gate) = mpsc::channel::<()>();
+        pool.post(&ctl, move || {
+            let _ = gate.recv();
+        })
+        .unwrap();
+        let (send, ran) = mpsc::channel();
+        tokio::select! {
+            biased;
+            _ = pool.run(&ctl, move || send.send(())) => panic!("worker was busy"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(ran.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        drop(hold);
+        assert_eq!(pool.run(&ctl, || 7).await.unwrap(), 7);
+    }
+
+    #[tokio::test]
+    async fn a_page_turn_escapes_a_full_prefetch_queue() {
+        let pool = Pool::new("test", 2).unwrap();
+        let (hold, gate) = mpsc::channel::<()>();
+        let ahead = Ctl::new(Priority::Prefetch);
+        pool.post(&ahead, move || {
+            let _ = gate.recv();
+        })
+        .unwrap();
+        while pool.post(&ahead, || ()).is_ok() {}
+        let page = Ctl::new(Priority::Prefetch);
+        let request = pool.run(&page, || 7);
+        tokio::pin!(request);
+        tokio::select! {
+            biased;
+            _ = &mut request => panic!("prefetch queue was full"),
+            () = std::future::ready(()) => {}
+        }
+        page.urgency.raise(Priority::Visible);
+        let value = tokio::time::timeout(Duration::from_secs(2), request).await;
+        assert_eq!(value.unwrap().unwrap(), 7);
+        ahead.cancel.cancel();
+        pool.post(&Ctl::new(Priority::Prefetch), || ()).unwrap();
         drop(hold);
     }
 

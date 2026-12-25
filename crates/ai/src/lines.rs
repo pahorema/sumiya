@@ -80,7 +80,7 @@ impl Lines {
         for window in windows(width, height, LOOK) {
             ctl.check()?;
             let source = page.clone();
-            let (planes, scale) = engine
+            let (planes, scale, valid) = engine
                 .exec()
                 .cpu(ctl, move || {
                     let part = source.crop(window);
@@ -95,20 +95,24 @@ impl Lines {
                     Colours::PHOTO
                         .blue_first()
                         .fill(&small, &mut planes, w, h, |v| v);
-                    Ok((planes, scale))
+                    Ok((planes, scale, (small.width as usize, small.height as usize)))
                 })
                 .await?;
             let input = Tensor::f32([1, 3, i64::from(LOOK.1), i64::from(LOOK.0)], planes);
             let out = self.network.run(vec![("x".to_owned(), input)], ctl).await?;
-            let map = out[0].to_f32()?;
+            let [map] = out.as_slice() else {
+                sumiya_core::bail!(Gpu, "the line detector gave {} answers", out.len())
+            };
             ensure!(
-                map.len() == (LOOK.0 * LOOK.1) as usize,
+                map.shape == [1, 1, i64::from(LOOK.1), i64::from(LOOK.0)],
                 Gpu,
-                "the map of lines has another size"
+                "the map of lines has shape {:?}",
+                map.shape
             );
+            let map = map.to_f32()?;
             let found = engine
                 .exec()
-                .cpu(ctl, move || Ok(shapes(&map, LOOK.0 as usize)))
+                .cpu(ctl, move || Ok(shapes(&map, LOOK.0 as usize, valid)))
                 .await?;
             // A line that touches the border of a look inside the page goes on beyond it.
             let inner = |edge: f32, side: f32| edge > 1. && edge < side - 1.;
@@ -150,23 +154,26 @@ fn once(mut all: Vec<(Found, bool)>) -> Vec<Found> {
         let bounds = line.place.bounds();
         let seen = kept.iter().any(|k| {
             let other = k.place.bounds();
-            bounds.inside(&other) > 0.6
-                || other.inside(&bounds) > 0.6 && bounds.likeness(&other) > 0.4
+            (bounds.inside(&other) > 0.6
+                || other.inside(&bounds) > 0.6 && bounds.likeness(&other) > 0.4)
+                && line.place.intersects(&k.place)
         });
-        if !seen && kept.len() < MOST {
+        if !seen {
             kept.push(line);
+            if kept.len() == MOST {
+                break;
+            }
         }
     }
     kept
 }
 
-/// Lines in a map of likelihoods.
-fn shapes(map: &[f32], width: usize) -> Vec<Found> {
-    let height = map.len() / width;
-    let mut seen = vec![false; map.len()];
+/// Lines in the part of the map that contains the picture, not the padding.
+fn shapes(map: &[f32], stride: usize, (width, height): (usize, usize)) -> Vec<Found> {
+    let mut seen = vec![false; stride * height];
     let mut stack = Vec::new();
     let mut out = Vec::new();
-    for start in 0..map.len() {
+    for start in (0..height).flat_map(|y| y * stride..y * stride + width) {
         if seen[start] || map[start] <= PIXEL {
             continue;
         }
@@ -177,14 +184,14 @@ fn shapes(map: &[f32], width: usize) -> Vec<Found> {
         seen[start] = true;
         stack.push(start);
         while let Some(at) = stack.pop() {
-            let (x, y) = (at % width, at / width);
+            let (x, y) = (at % stride, at / stride);
             count += 1;
             sum += map[at];
             let row = rows.entry(y).or_insert((x, x));
             *row = (row.0.min(x), row.1.max(x));
             for ny in y.saturating_sub(1)..(y + 2).min(height) {
                 for nx in x.saturating_sub(1)..(x + 2).min(width) {
-                    let next = ny * width + nx;
+                    let next = ny * stride + nx;
                     if !seen[next] && map[next] > PIXEL {
                         seen[next] = true;
                         stack.push(next);
@@ -236,11 +243,42 @@ mod tests {
             }
         }
         map[79 * 100] = 0.9;
-        let found = shapes(&map, 100);
+        let found = shapes(&map, 100, (100, 80));
         assert_eq!(found.len(), 2);
         let r = found[0].place.bounds();
         assert!(r.contains(10., 5.) && r.contains(19., 64.) && r.w < 30.);
-        assert!(shapes(&[0.; 50], 10).is_empty());
+        assert!(shapes(&[0.; 50], 10, (10, 5)).is_empty());
+    }
+    #[test]
+    fn a_line_stops_at_the_padding() {
+        let mut map = vec![0.; 20 * 20];
+        for y in 0..20 {
+            for x in 0..20 {
+                if x >= 12 || y >= 12 || x >= 8 && (2..10).contains(&y) {
+                    map[y * 20 + x] = 0.9;
+                }
+            }
+        }
+        let found = shapes(&map, 20, (12, 12));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].place.center, (10., 6.));
+    }
+    #[test]
+    fn parallel_lines_are_not_duplicates_when_their_bounds_overlap() {
+        let line = |y| Found {
+            place: Leaning {
+                center: (80., y),
+                half: (60., 5.),
+                along: (0.8, 0.6),
+            },
+            sure: 0.9,
+        };
+        let kept = once(vec![
+            (line(80.), false),
+            (line(98.), false),
+            (line(81.), true),
+        ]);
+        assert_eq!(kept, [line(80.), line(98.)]);
     }
     #[test]
     fn one_of_two_looks() {

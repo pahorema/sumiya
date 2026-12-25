@@ -7,7 +7,7 @@ use super::{
     online::{
         barrier, barrier_page, faces,
         form::{At, Form},
-        health,
+        health, remember,
         web::{Check, Preferences, trouble, ways_out},
     },
 };
@@ -31,6 +31,7 @@ use sumiya_i18n::{language_name, number, relative, t, t_args};
 use sumiya_services::{Change, online::FilterSet};
 
 const PANEL: f32 = 300.;
+const DOCK: f32 = 900.;
 /// Pages in a row without a title not seen yet, after which the source is at its end.
 const REPEATS: u8 = 3;
 
@@ -46,6 +47,9 @@ pub struct SourceScreen {
     ctx: Ctx,
     id: SourceId,
     about: Option<SourceInfo>,
+    meeting: u64,
+    /// Turned off, not uninstalled. No requests until it is turned back on.
+    inactive: Option<SourceInfo>,
     /// The other sources of the same extension: other languages, as a rule.
     siblings: Vec<SourceInfo>,
     kind: Kind,
@@ -66,6 +70,8 @@ pub struct SourceScreen {
     more: bool,
     repeats: u8,
     busy: bool,
+    /// The next page was requested while the network or runtime was unavailable.
+    waiting: bool,
     failed: Option<Error>,
     /// The request under way; a new question ends it.
     request: CancellationToken,
@@ -113,6 +119,8 @@ impl SourceScreen {
             ctx,
             id,
             about: None,
+            meeting: 0,
+            inactive: None,
             siblings: Vec::new(),
             kind: if query.is_empty() {
                 Kind::Popular
@@ -134,6 +142,7 @@ impl SourceScreen {
             more: true,
             repeats: 0,
             busy: true,
+            waiting: false,
             failed: None,
             request: CancellationToken::new(),
             asked: 0,
@@ -145,63 +154,76 @@ impl SourceScreen {
             place: Place::default(),
             stale: false,
         };
-        s.meet(ui, true);
+        s.meet(ui);
         s
     }
     /// Learn who this source is; ask it for titles the first time.
-    fn meet(&mut self, ui: &mut Ui, first: bool) {
+    fn meet(&mut self, ui: &mut Ui) {
+        self.meeting += 1;
+        let (meeting, opening) = (self.meeting, self.about.is_none());
         let app = ui.app.clone();
         let (page, id) = (self.ctx.page, self.id);
-        let work = async move { Ok((app.sources().await?, app.filter_sets(id).await?)) };
+        let work = async move {
+            let all = app.sources().await?;
+            let about = all.iter().find(|a| a.id == id).cloned();
+            // The gateway lists only enabled sources. A disabled one still has a
+            // page in the list of sources, and the reader can turn it back on.
+            let Some(source) = &about else {
+                let extensions = app.extensions().clone();
+                let inactive = app.query(move |_| extensions.source(id)).await?;
+                return Ok((None, Vec::new(), None, Some(inactive)));
+            };
+            let siblings = all
+                .into_iter()
+                .filter(|a| a.package == source.package)
+                .collect();
+            // Health updates are independent of edits to the saved filters.
+            let sets = if opening {
+                Some(app.filter_sets(id).await?)
+            } else {
+                None
+            };
+            Ok((about, siblings, sets, None))
+        };
         ui.work(
             &self.ctx.scope,
             work,
             move |ui, result: sumiya_core::Result<_>, _| {
-                ui.with_page::<Self, _>(page, |s, ui| match result {
-                    Ok((all, sets)) => {
-                        s.about = all.iter().find(|a| a.id == id).cloned();
-                        s.sets = sets;
-                        let Some(about) = &s.about else {
-                            s.busy = false;
-                            s.failed = Some(
-                                Error::new(ErrorKind::NotFound, "not installed")
-                                    .key("error-source-missing"),
-                            );
-                            return;
-                        };
-                        s.siblings = all
-                            .iter()
-                            .filter(|a| a.package == about.package)
-                            .cloned()
-                            .collect();
-                        if first {
-                            s.remember(ui);
-                            s.start(ui);
-                        }
+                ui.with_page::<Self, _>(page, |s, ui| {
+                    if meeting != s.meeting {
+                        return;
                     }
-                    Err(e) => {
-                        s.busy = false;
-                        s.failed = Some(e);
+                    let (about, siblings, sets, inactive) = match result {
+                        Ok(data) => data,
+                        Err(e) if !opening && e.kind() != ErrorKind::NotFound => {
+                            return ui.report(&e);
+                        }
+                        Err(e) => {
+                            s.clear_list();
+                            s.about = None;
+                            s.inactive = None;
+                            s.panel = false;
+                            s.failed = Some(e);
+                            return;
+                        }
+                    };
+                    s.about = about;
+                    s.inactive = inactive;
+                    s.siblings = siblings;
+                    let Some(about) = &s.about else {
+                        s.clear_list();
+                        s.panel = false;
+                        return;
+                    };
+                    if let Some(sets) = sets {
+                        s.sets = sets;
+                        if s.siblings.len() > 1 {
+                            remember(ui, about.package.clone(), id);
+                        }
+                        s.start(ui);
                     }
                 });
             },
-        );
-    }
-    /// The list of sources opens this one next time, rather than its siblings.
-    fn remember(&self, ui: &mut Ui) {
-        let Some(about) = self.about.clone().filter(|_| self.siblings.len() > 1) else {
-            return;
-        };
-        let app = ui.app.clone();
-        ui.act(
-            async move {
-                let mut view = app.sources_view().await?;
-                if view.picked.insert(about.package, about.id) != Some(about.id) {
-                    app.save_sources_view(view).await?;
-                }
-                Ok(())
-            },
-            |_, (), _| {},
         );
     }
 
@@ -215,8 +237,7 @@ impl SourceScreen {
             },
         }
     }
-    /// Begin a list from its first page.
-    fn start(&mut self, ui: &mut Ui) {
+    fn clear_list(&mut self) {
         self.request.cancel();
         self.titles.clear();
         self.seen.clear();
@@ -225,20 +246,28 @@ impl SourceScreen {
         self.more = true;
         self.repeats = 0;
         self.busy = false;
+        self.waiting = false;
+        self.visible.set((0, 0));
         self.failed = None;
         self.cursor = None;
         self.selection.clear();
         self.run += 1;
         self.place = Place::default();
+    }
+    /// Begin a list from its first page.
+    fn start(&mut self, ui: &mut Ui) {
+        self.clear_list();
         self.next(ui);
     }
     fn next(&mut self, ui: &mut Ui) {
-        let Some(about) = self.about.clone().filter(|_| !self.busy && self.more) else {
+        let Some(about) = self.about.as_ref().filter(|_| !self.busy && self.more) else {
             return;
         };
-        if barrier(ui).is_some() {
+        self.waiting = barrier(ui).is_some();
+        if self.waiting {
             return;
         }
+        let about = about.clone();
         self.busy = true;
         self.failed = None;
         self.asked += 1;
@@ -251,7 +280,7 @@ impl SourceScreen {
             async move { app.browse(about, &feed, number, &ctl).await },
             move |ui, result, tx| {
                 ui.with_page::<Self, _>(page, |s, ui| {
-                    if s.asked != asked {
+                    if s.asked != asked || s.request.is_cancelled() {
                         return;
                     }
                     s.busy = false;
@@ -311,6 +340,14 @@ impl SourceScreen {
         }
     }
 
+    fn apply_filters(&mut self, ui: &mut Ui) {
+        self.search(ui);
+        // A floating panel would cover the results just requested.
+        if room() < DOCK {
+            self.panel = false;
+        }
+    }
+
     fn open_panel(&mut self, ui: &mut Ui, on: bool) {
         self.panel = on;
         if !on || self.form.is_some() || self.form_busy {
@@ -345,7 +382,7 @@ impl SourceScreen {
             let text = t_args("filter-set-lost", &[("count", &lost.to_string())]);
             ui.overlays().toast(sumiya_core::NoticeLevel::Warning, text);
         }
-        self.search(ui);
+        self.apply_filters(ui);
     }
     fn save_sets(&mut self, ui: &mut Ui, sets: Vec<FilterSet>) {
         self.sets = sets.clone();
@@ -369,12 +406,15 @@ impl SourceScreen {
         if ids.is_empty() {
             return;
         }
-        let (app, page) = (ui.app.clone(), self.ctx.page);
+        let (app, page, run) = (ui.app.clone(), self.ctx.page, self.run);
         ui.work(
             &self.ctx.scope,
             async move { app.query(move |l| l.summaries_of(&ids)).await },
             move |ui, found, _| {
                 ui.with_page::<Self, _>(page, |s, _| {
+                    if s.run != run {
+                        return;
+                    }
                     let Ok(found) = found else { return };
                     let mut new: std::collections::HashMap<MangaId, MangaSummary> =
                         found.into_iter().map(|m| (m.id, m)).collect();
@@ -496,8 +536,8 @@ impl SourceScreen {
                 let mods = tx.mods();
                 screen(ui, |s, ui| {
                     s.cursor = Some(i);
-                    let order: Vec<MangaId> = s.titles.iter().map(|m| m.id).collect();
                     if mods.shift {
+                        let order: Vec<MangaId> = s.titles.iter().map(|m| m.id).collect();
                         s.selection.extend(&order, i, mods.cmd);
                     } else if mods.cmd || s.selection.is_active() {
                         s.selection.toggle(id);
@@ -559,6 +599,39 @@ impl SourceScreen {
     }
     fn body(&self, ui: &Ui, width: f32, g: f32) -> El {
         let place = |content: El| el().w_full().grow(1.).h_full().px(g).pb(24.).child(content);
+        if let Some(source) = &self.inactive {
+            let (id, package) = (self.id, source.package.clone());
+            let mut ways = Vec::new();
+            if !source.enabled {
+                ways.push(
+                    button("source-enable", t("sources-enable"))
+                        .primary()
+                        .glyph(&icons::PLAY)
+                        .on(move |ui, _| {
+                            let app = ui.app.clone();
+                            let extensions = app.extensions().clone();
+                            ui.act(
+                                async move {
+                                    app.query(move |_| extensions.set_source_enabled(id, true))
+                                        .await
+                                },
+                                |_, (), _| {},
+                            );
+                        }),
+                );
+            }
+            ways.push(
+                button("to-extension", t("sources-to-extension"))
+                    .glyph(&icons::EXTENSIONS)
+                    .on(move |ui, _| super::extensions::show(ui, package.clone())),
+            );
+            let hint = if source.enabled {
+                t("error-extension-disabled")
+            } else {
+                Cow::Borrowed("")
+            };
+            return place(empty(t("sources-off"), hint, ways, false));
+        }
         if let Some(b) = barrier(ui).filter(|_| self.titles.is_empty()) {
             return place(barrier_page(ui, b));
         }
@@ -583,6 +656,7 @@ impl SourceScreen {
         let (cols, cell) = columns(width, faces::wanted_width(ui, width), gap);
         self.cols.set(cols);
         let height = tiles::cover_height(cell) + faces::caption_height();
+        let run = self.run;
         let grid = wall(
             self.titles.len(),
             (cols, cell),
@@ -590,10 +664,12 @@ impl SourceScreen {
             gap,
             self.asked,
             |ui, i, w| ui.screen::<Self>().map_or_else(el, |s| s.cell(ui, i, w)),
-            |ui, range| {
+            move |ui, range| {
                 screen(ui, |s, ui| {
-                    s.visible.set((range.start, range.end));
-                    s.reach(ui);
+                    if s.run == run {
+                        s.visible.set((range.start, range.end));
+                        s.reach(ui);
+                    }
                 });
                 false
             },
@@ -764,6 +840,9 @@ impl SourceScreen {
         out
     }
     fn bar(&self) -> Vec<El> {
+        if self.inactive.is_some() {
+            return Vec::new();
+        }
         let latest = self.about.as_ref().is_some_and(|a| a.latest);
         let narrow = room() < 640.;
         let mut out = Vec::new();
@@ -916,62 +995,55 @@ impl SourceScreen {
         } else {
             label(t("filters"), display(17., 620.), c.ink).grow(1.)
         }));
-        if !self.sets.is_empty() {
-            panel = panel.child(self.kept_sets());
-        }
         let pending = form.changes() != self.applied;
-        panel
-            .child(scroller(
-                "source-filter-list",
-                form.panel(ui, "filter", FORM, |ui, _| screen(ui, |s, ui| s.search(ui))),
-            ))
-            .child(
-                row()
-                    .w_full()
-                    .padding(12.)
-                    .gap(8.)
-                    .center_y()
-                    .border_sides([1., 0., 0., 0.], c.line)
-                    .child(
-                        button("filters-apply", t("apply"))
-                            .tone(if pending { Tone::Primary } else { Tone::Plain })
-                            .wide()
-                            .on(|ui, _| {
-                                screen(ui, |s, ui| s.search(ui));
-                            })
-                            .shrink(),
+        let can_reset = form.count() > 0 || !self.applied.is_empty();
+        let controls = col()
+            .w_full()
+            .children((!self.sets.is_empty()).then(|| self.kept_sets(form)))
+            .child(form.panel(ui, "filter", FORM, |ui, _| screen(ui, Self::apply_filters)));
+        panel.child(scroller("source-filter-list", controls)).child(
+            row()
+                .w_full()
+                .padding(12.)
+                .gap(8.)
+                .center_y()
+                .border_sides([1., 0., 0., 0.], c.line)
+                .child(
+                    button("filters-apply", t("apply"))
+                        .tone(if pending { Tone::Primary } else { Tone::Plain })
+                        .wide()
+                        .on(|ui, _| screen(ui, Self::apply_filters))
+                        .shrink(),
+                )
+                .child(
+                    tool(
+                        "filters-save",
+                        &icons::BOOKMARK,
+                        t("filter-set-save"),
+                        sets::Name::open,
                     )
-                    .child(
-                        tool(
-                            "filters-save",
-                            &icons::BOOKMARK,
-                            t("filter-set-save"),
-                            sets::Name::open,
-                        )
-                        .disabled(form.count() == 0)
-                        .opacity(if form.count() == 0 { 0.4 } else { 1. }),
-                    )
-                    .child(
-                        tool("filters-reset", &icons::RESTORE, t("reset"), |ui, _| {
-                            screen(ui, |s, ui| {
-                                if let Some(form) = &mut s.form {
-                                    form.reset();
-                                }
-                                if !s.applied.is_empty() {
-                                    s.search(ui);
-                                }
-                            });
-                        })
-                        .disabled(form.count() == 0)
-                        .opacity(if form.count() == 0 { 0.4 } else { 1. }),
-                    ),
-            )
+                    .disabled(form.count() == 0)
+                    .opacity(if form.count() == 0 { 0.4 } else { 1. }),
+                )
+                .child(
+                    tool("filters-reset", &icons::RESTORE, t("reset"), |ui, _| {
+                        screen(ui, |s, ui| {
+                            if let Some(form) = &mut s.form {
+                                form.reset();
+                            }
+                            if !s.applied.is_empty() {
+                                s.search(ui);
+                            }
+                        });
+                    })
+                    .disabled(!can_reset)
+                    .opacity(if can_reset { 1. } else { 0.4 }),
+                ),
+        )
     }
-    fn kept_sets(&self) -> El {
+    fn kept_sets(&self, form: &Form) -> El {
         let list = self.sets.iter().enumerate().map(|(i, set)| {
-            let on = self.form.as_ref().is_some_and(|f| {
-                !self.applied.is_empty() && set.apply(f.fields()).0 == self.applied
-            });
+            let on = matches_set(set, form, &self.asked_for, &self.applied);
             chip(format!("set-{i}"), set.name.clone(), on, move |ui, _| {
                 screen(ui, |s, ui| s.use_set(ui, i))
             })
@@ -1004,8 +1076,7 @@ impl SourceScreen {
 
     fn bulk(&self, width: f32) -> El {
         let c = p();
-        let ids = self.chosen();
-        let n = ids.len();
+        let n = self.selection.len();
         let fresh = self
             .titles
             .iter()
@@ -1013,10 +1084,12 @@ impl SourceScreen {
         let add = |then: Option<fn(&mut Ui, &mut Tx, Vec<MangaId>)>| {
             move |ui: &mut Ui, tx: &mut Tx| {
                 let ids = ui.screen::<Self>().map(Self::chosen).unwrap_or_default();
-                act::change(ui, ids.clone(), Change::Kept(true));
                 screen(ui, |s, _| s.selection.clear());
                 if let Some(then) = then {
+                    act::change(ui, ids.clone(), Change::Kept(true));
                     then(ui, tx, ids);
+                } else {
+                    act::change(ui, ids, Change::Kept(true));
                 }
             }
         };
@@ -1046,7 +1119,8 @@ impl SourceScreen {
                     body(13., 620.),
                     c.ink,
                 )
-                .nowrap()
+                .shrink()
+                .truncate()
                 .pr(10.)
                 .live_region(rune::LiveRegion::Polite),
             )
@@ -1057,17 +1131,21 @@ impl SourceScreen {
                     .disabled(!fresh)
                     .on(add(None)),
             );
-        if width > 620. {
-            bar = bar.child(
-                button("bulk-add-to", t("source-add-to-category"))
-                    .quiet()
-                    .glyph(&icons::LIBRARY)
-                    .disabled(n == 0)
-                    .on(add(Some(|ui, tx, ids| {
-                        assign::Assign::open(ui, tx, ids, assign::Kind::Category)
-                    }))),
-            );
-        }
+        let assign = add(Some(|ui, tx, ids| {
+            assign::Assign::open(ui, tx, ids, assign::Kind::Category)
+        }));
+        let title = t("source-add-to-category");
+        bar = bar.child(if width > 620. * frame().text {
+            button("bulk-add-to", title)
+                .quiet()
+                .glyph(&icons::LIBRARY)
+                .disabled(n == 0)
+                .on(assign)
+        } else {
+            tool("bulk-add-to", &icons::LIBRARY, title, assign)
+                .disabled(n == 0)
+                .opacity(if n == 0 { 0.45 } else { 1. })
+        });
         row()
             .key("bulk-place")
             .pin(Some(0.), None, Some(0.), Some(20.))
@@ -1075,6 +1153,20 @@ impl SourceScreen {
             .transition(rise())
             .child(bar)
     }
+}
+fn matches_set(
+    set: &FilterSet,
+    form: &Form,
+    query: &str,
+    applied: &[(String, FieldValue)],
+) -> bool {
+    if applied.is_empty() || set.query != query || set.values.len() != applied.len() {
+        return false;
+    }
+    let (mut values, lost) = set.apply(form.fields());
+    // An extension update can reorder the same controls under different keys.
+    values.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    lost == 0 && values == applied
 }
 /// Where a key leads in a wall of `n` cells. Nothing for keys that do not move.
 fn step(
@@ -1126,10 +1218,11 @@ impl Screen for SourceScreen {
     fn title(&self, _: &Ui) -> String {
         self.about
             .as_ref()
+            .or(self.inactive.as_ref())
             .map_or_else(|| t("source").into_owned(), |a| a.name.clone())
     }
     fn view(&self, ui: &Ui, _: &mut Cx<Ui>) -> El {
-        let docked = self.panel && room() >= 900.;
+        let docked = self.panel && room() >= DOCK;
         let g = gutter(4000.);
         let wide = room() - if docked { PANEL } else { 0. };
         let width = (wide - 2. * g).floor();
@@ -1180,16 +1273,15 @@ impl Screen for SourceScreen {
         match event {
             Event::Library => self.stale = true,
             Event::Manga(ids) => self.refresh_marks(ui, Some(ids)),
-            Event::Extensions => self.meet(ui, false),
-            Event::SourceHealth(id) if *id == self.id => self.meet(ui, false),
-            // The way may be free now.
-            Event::Settings if self.titles.is_empty() && !self.busy && self.failed.is_none() => {
-                self.next(ui)
-            }
+            Event::Extensions => self.meet(ui),
+            Event::SourceHealth(id) if *id == self.id => self.meet(ui),
             _ => {}
         }
     }
     fn key(&mut self, ui: &mut Ui, e: &KeyEvent, tx: &mut Tx) -> bool {
+        if self.inactive.is_some() {
+            return false;
+        }
         let find = matches!(e.key, Key::Command('f')) && !e.mods.shift;
         if find || (!tx.text_focused() && matches!(&e.key, Key::Text(s) if s == "/")) {
             tx.focus("source-search", true);
@@ -1227,6 +1319,10 @@ impl Screen for SourceScreen {
         if std::mem::take(&mut self.stale) {
             self.refresh_marks(ui, None);
         }
+        if self.waiting && barrier(ui).is_none() {
+            self.next(ui);
+            return true;
+        }
         false
     }
     fn shown(&mut self, ui: &mut Ui) {
@@ -1241,6 +1337,25 @@ impl Screen for SourceScreen {
 mod tests {
     use super::*;
 
+    #[test]
+    fn saved_filter_highlight_tracks_words_and_remapped_fields() {
+        let field = |key: &str, title: &str| sumiya_core::Field {
+            key: key.into(),
+            title: title.into(),
+            summary: None,
+            control: sumiya_core::FieldControl::Toggle { value: false },
+        };
+        let old = [field("a", "One"), field("b", "Two")];
+        let applied = [
+            ("a".into(), FieldValue::Toggle(true)),
+            ("b".into(), FieldValue::Toggle(true)),
+        ];
+        let set = FilterSet::new("Named".into(), "Night".into(), &old, &applied);
+        let form = Form::new(vec![field("a", "Two"), field("b", "One")]);
+        assert!(matches_set(&set, &form, "Night", &applied));
+        assert!(!matches_set(&set, &form, "Day", &applied));
+        assert!(!matches_set(&set, &form, "Night", &applied[..1]));
+    }
     #[test]
     fn keys_walk_a_wall() {
         let go = |key: Key, at| step(&key, at, 8, 23, 5, 2);

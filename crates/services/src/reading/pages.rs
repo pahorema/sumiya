@@ -1,9 +1,34 @@
 //! What the reader does with single pages besides drawing them.
 use super::{FindPanels, PageBytes, ReadText};
 use crate::App;
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    fs::File,
+    io::{BufWriter, Read, Write},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use sumiya_core::{ChapterId, Context, Ctl, ErrorKind, MangaId, PageId, Picture, Priority, Result};
-use sumiya_reader::ImageFormat;
+use sumiya_reader::{Bytes, ImageFormat, MAX_PAGE_BYTES};
+
+/// A failed encoder or full disk must not truncate the file being replaced.
+pub(crate) fn write_picture(
+    path: &Path,
+    write: impl FnOnce(&mut BufWriter<&File>) -> Result<()>,
+) -> Result<()> {
+    let folder = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let file = tempfile::NamedTempFile::new_in(folder)?;
+    {
+        let mut out = BufWriter::new(file.as_file());
+        write(&mut out)?;
+        out.flush()?;
+    }
+    file.as_file().sync_all()?;
+    file.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
 
 impl App {
     /// Whether pages can be enhanced on this computer.
@@ -19,6 +44,27 @@ impl App {
         self.text().text_reader()
     }
 
+    /// The same input limit for pictures opened directly and inside an archive.
+    pub async fn decode_file(&self, path: PathBuf, ctl: &Ctl) -> Result<Picture> {
+        let bytes = self
+            .exec()
+            .disk(ctl, move || {
+                let file = File::open(path)?;
+                let len = file.metadata()?.len();
+                sumiya_core::ensure!(
+                    len <= MAX_PAGE_BYTES,
+                    Invalid,
+                    "picture too large: {len} bytes"
+                );
+                let mut bytes = Vec::with_capacity(len as usize);
+                file.take(MAX_PAGE_BYTES + 1).read_to_end(&mut bytes)?;
+                Ok(bytes)
+            })
+            .await?;
+        self.exec()
+            .cpu(ctl, move || crate::decode_picture(&bytes))
+            .await
+    }
     /// The usual ending of a page's file name.
     pub async fn page_extension(&self, page: PageId) -> Result<&'static str> {
         let bytes = self.bytes(page, &Ctl::new(Priority::Visible)).await?;
@@ -33,35 +79,34 @@ impl App {
         to: PathBuf,
     ) -> Result<()> {
         let ctl = Ctl::new(Priority::Visible);
-        let bytes = self.bytes(page, &ctl).await?;
         let wanted = to
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or_default()
             .to_ascii_lowercase();
-        let bytes = self
-            .exec()
-            .cpu(&ctl, move || {
-                let own = ImageFormat::sniff(&bytes).map_or("", ImageFormat::extension);
-                let same = wanted == own || (own == "jpg" && wanted == "jpeg");
-                if picture.is_none() && same {
-                    return Ok(bytes.to_vec());
-                }
-                let picture = match picture {
-                    Some(picture) => picture,
-                    None => {
-                        sumiya_reader::decode(&bytes, &sumiya_reader::DecodeOptions::default())?
-                    }
-                };
-                if matches!(wanted.as_str(), "jpg" | "jpeg") {
-                    jpeg(&picture)
-                } else {
-                    png(&picture)
-                }
-            })
-            .await?;
+        let jpeg_out = matches!(wanted.as_str(), "jpg" | "jpeg");
+        let encode = move |p: &Picture| if jpeg_out { jpeg(p) } else { png(p) };
+        let bytes: Bytes = if let Some(picture) = picture {
+            self.exec()
+                .cpu(&ctl, move || encode(&picture))
+                .await?
+                .into()
+        } else {
+            let raw = self.bytes(page, &ctl).await?;
+            let own = ImageFormat::sniff(&raw).map_or("", ImageFormat::extension);
+            if wanted == own || (own == "jpg" && jpeg_out) {
+                raw
+            } else {
+                self.exec()
+                    .cpu(&ctl, move || encode(&crate::decode_picture(&raw)?))
+                    .await?
+                    .into()
+            }
+        };
         self.exec()
-            .disk(&ctl, move || Ok(std::fs::write(to, bytes)?))
+            .disk(&ctl, move || {
+                write_picture(&to, |out| Ok(out.write_all(&bytes)?))
+            })
             .await
     }
     pub async fn use_page_as_cover(&self, manga: MangaId, page: PageId) -> Result<()> {
@@ -113,6 +158,47 @@ pub(crate) fn jpeg(picture: &Picture) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn interrupted_export_preserves_the_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("page.png");
+        std::fs::write(&path, b"original").unwrap();
+        let failed = write_picture(&path, |out| {
+            out.write_all(b"partial")?;
+            Err(sumiya_core::Error::cancelled())
+        });
+        assert!(failed.unwrap_err().is_cancelled());
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+    #[test]
+    fn a_picture_can_be_saved_after_the_source_disappears() {
+        let bench = crate::testing::Bench::new(0);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("page.png");
+        let page = PageId::new(ChapterId(99), 0);
+        let p = Picture::solid(4, 8, [40, 100, 200, 80]).unwrap();
+        bench
+            .run(bench.app.export_page(page, Some(p.clone()), path.clone()))
+            .unwrap();
+        let ctl = Ctl::new(Priority::Visible);
+        let saved = bench
+            .run(bench.app.decode_file(path.clone(), &ctl))
+            .unwrap();
+        assert_eq!(saved.pixels(), p.pixels());
+        File::create(&path)
+            .unwrap()
+            .set_len(MAX_PAGE_BYTES + 1)
+            .unwrap();
+        assert_eq!(
+            bench
+                .run(bench.app.decode_file(path, &ctl))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Invalid
+        );
+    }
+
     #[test]
     fn pages_are_written_in_the_format_of_their_name() {
         let clear = Picture::solid(4, 4, [200, 10, 10, 0]).unwrap();
