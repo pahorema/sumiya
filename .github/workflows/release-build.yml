@@ -44,12 +44,20 @@ jobs:
         run: |
           gh release download v0.3.2 --repo "$GITHUB_REPOSITORY" --pattern "$BUNDLE"
           echo "$DIGEST  $BUNDLE" | sha256sum -c -
-          if [[ $RUNNER_OS == Windows ]]; then
-            unzip -q "$BUNDLE" 'Sumiya/runtime/*'
-            mv Sumiya/runtime runtime
-          else
-            tar xzf "$BUNDLE" --strip-components=1 --wildcards 'Sumiya/runtime/*'
-          fi
+      - if: matrix.bundle && runner.os == 'Windows'
+        name: Extract the Windows runtime
+        shell: pwsh
+        env:
+          BUNDLE: ${{ matrix.bundle }}
+        run: |
+          $dest = Join-Path $env:RUNNER_TEMP 'previous'
+          Expand-Archive -LiteralPath $env:BUNDLE -DestinationPath $dest
+          Move-Item -LiteralPath (Join-Path $dest 'Sumiya/runtime') -Destination 'runtime'
+      - if: matrix.bundle && runner.os == 'Linux'
+        name: Extract the Linux runtime
+        env:
+          BUNDLE: ${{ matrix.bundle }}
+        run: tar xzf "$BUNDLE" --strip-components=1 --wildcards 'Sumiya/runtime/*'
       - name: Build and verify
         shell: bash
         env:
