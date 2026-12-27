@@ -63,6 +63,7 @@ const SHARED: &str = "shared";
 #[derive(Debug)]
 pub(crate) struct Prepared {
     runtime: JvmRuntime,
+    pub archiving: crate::pool::Archiving,
     classpath: OsString,
     folder: PathBuf,
 }
@@ -134,6 +135,7 @@ impl Prepared {
             classpath: std::env::join_paths(entries).or_kind(ErrorKind::Component, "class path")?,
             runtime: runtime.clone(),
             folder,
+            archiving: Default::default(),
         })
     }
 

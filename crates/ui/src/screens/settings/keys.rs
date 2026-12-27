@@ -8,6 +8,7 @@ use crate::{
     reader,
 };
 use rune::{Key, KeyEvent, TextEdit};
+use std::collections::HashMap;
 use sumiya_core::NoticeLevel;
 use sumiya_i18n::{t, t_args};
 
@@ -65,8 +66,25 @@ fn changed(mut keys: Vec<String>, at: usize, chord: String) -> Vec<String> {
     }
     keys
 }
-fn in_reader(id: &str) -> bool {
-    reader::COMMANDS.iter().any(|c| c.id == id)
+fn chords<'a>(ui: &'a Ui, one: &Command) -> impl Iterator<Item = &'a str> {
+    let own = ui.settings().shortcuts.0.get(one.id);
+    own.into_iter().flatten().map(String::as_str).chain(
+        own.is_none()
+            .then_some(one.keys)
+            .into_iter()
+            .flatten()
+            .copied(),
+    )
+}
+/// In the reader, the first reader command using a chord takes precedence.
+fn reader_keys(ui: &Ui) -> HashMap<&str, &'static str> {
+    let mut keys = HashMap::new();
+    for one in reader::COMMANDS {
+        for chord in chords(ui, one) {
+            keys.entry(chord).or_insert(one.id);
+        }
+    }
+    keys
 }
 fn title(id: &str) -> Cow<'static, str> {
     t(&format!("command-{id}"))
@@ -127,10 +145,14 @@ impl Keys {
         };
         self.wait = None;
         // The reader has keys of its own, which may be the same as those of other pages.
-        let side = in_reader(place.id);
-        let other = commands::users(ui, &chord)
-            .into_iter()
-            .find(|c| c.id != place.id && in_reader(c.id) == side);
+        let side = if reader::COMMANDS.iter().any(|c| c.id == place.id) {
+            reader::COMMANDS
+        } else {
+            GENERAL
+        };
+        let other = side
+            .iter()
+            .find(|c| c.id != place.id && chords(ui, c).any(|k| k == chord));
         match other {
             Some(other) => {
                 self.clash = Some(Clash {
@@ -188,11 +210,16 @@ fn chord_view(chord: &str) -> El {
         .children(caps(chord).into_iter().map(|k| cap(k, false)))
 }
 
-fn command(s: &SettingsScreen, ui: &Ui, one: &'static Command, words: &[String]) -> El {
+fn command(
+    s: &SettingsScreen,
+    ui: &Ui,
+    one: &'static Command,
+    words: &[String],
+    reader: Option<&HashMap<&str, &'static str>>,
+) -> El {
     let c = p();
     let id = one.id;
-    let keys = commands::keys(ui, id);
-    let own = ui.settings().shortcuts.0.contains_key(id);
+    let own = ui.settings().shortcuts.0.get(id);
     let name = title(id);
     let mut sets = row()
         .key(format!("{id}-sets"))
@@ -201,7 +228,11 @@ fn command(s: &SettingsScreen, ui: &Ui, one: &'static Command, words: &[String])
         .flex_wrap()
         .justify_end()
         .shrink();
-    let slots = keys.len() + usize::from(s.keys.wait == Some(Place { id, at: keys.len() }));
+    let last = Place {
+        id,
+        at: own.map_or(one.keys.len(), Vec::len),
+    };
+    let slots = last.at + usize::from(s.keys.wait == Some(last));
     for at in 0..slots {
         let place = Place { id, at };
         if s.keys.wait == Some(place) {
@@ -227,7 +258,7 @@ fn command(s: &SettingsScreen, ui: &Ui, one: &'static Command, words: &[String])
             );
             continue;
         }
-        let chord = &keys[at];
+        let chord = own.map_or_else(|| one.keys[at], |keys| keys[at].as_str());
         let spoken = format!("{name}: {}", caps(chord).join(" + "));
         sets = sets.child(
             row()
@@ -267,10 +298,9 @@ fn command(s: &SettingsScreen, ui: &Ui, one: &'static Command, words: &[String])
                 .on_press(move |ui: &mut Ui, tx: &mut Tx| listen(ui, tx, place)),
         );
     }
-    if keys.is_empty() && slots == 0 {
+    if slots == 0 {
         sets = sets.child(label(t("shortcuts-none"), body(12.5, 450.), c.ink3).nowrap());
     }
-    let last = Place { id, at: keys.len() };
     let mut head = row()
         .w_full()
         .min_h(dense(48., 44., 38.))
@@ -294,7 +324,7 @@ fn command(s: &SettingsScreen, ui: &Ui, one: &'static Command, words: &[String])
     // The place stays, so that the keys above and below keep in line.
     let room = !ui.settings().shortcuts.0.is_empty();
     head = head.children(room.then(|| {
-        if own {
+        if own.is_some() {
             tool(
                 format!("{id}-reset"),
                 &icons::RESTORE,
@@ -343,17 +373,14 @@ fn command(s: &SettingsScreen, ui: &Ui, one: &'static Command, words: &[String])
         );
     }
     // While reading, a general command gives way to one of the reader with the same keys.
-    if !in_reader(id) {
-        for chord in &keys {
-            if let Some(first) = commands::users(ui, chord)
-                .into_iter()
-                .find(|x| in_reader(x.id))
-            {
+    if let Some(reader) = reader {
+        for chord in chords(ui, one) {
+            if let Some(first) = reader.get(chord) {
                 let text = t_args(
                     "shortcuts-shared",
                     &[
                         ("keys", &caps(chord).join(" + ")),
-                        ("command", &title(first.id)),
+                        ("command", &title(first)),
                     ],
                 );
                 block = block.child(
@@ -418,20 +445,27 @@ pub fn view(s: &SettingsScreen, ui: &Ui) -> El {
             .wrap(),
     );
     let mut any = false;
-    for (head, table) in [
-        ("shortcuts-general", GENERAL),
-        ("shortcuts-reader", reader::COMMANDS),
+    let reader = reader_keys(ui);
+    for (head, table, shared) in [
+        ("shortcuts-general", GENERAL, Some(&reader)),
+        ("shortcuts-reader", reader::COMMANDS, None),
     ] {
         let list: Vec<El> = table
             .iter()
             .filter(|x| {
-                let keys: Vec<String> = commands::keys(ui, x.id)
-                    .iter()
-                    .flat_map(|k| [k.clone(), caps(k).join(" ")])
-                    .collect();
-                found(&words, &[&title(x.id), &keys.join("\n")])
+                if words.is_empty() {
+                    return true;
+                }
+                let mut keys = String::new();
+                for chord in chords(ui, x) {
+                    keys.push_str(chord);
+                    keys.push('\n');
+                    keys.push_str(&caps(chord).join(" "));
+                    keys.push('\n');
+                }
+                found(&words, &[&title(x.id), &keys])
             })
-            .map(|x| command(s, ui, x, &words))
+            .map(|x| command(s, ui, x, &words, shared))
             .collect();
         if !list.is_empty() {
             any = true;
@@ -524,6 +558,21 @@ mod tests {
 
     fn press(key: Key, mods: Mods) -> Heard {
         hear(&KeyEvent { key, mods })
+    }
+    #[test]
+    fn the_shared_shortcut_warning_follows_reassignment_and_removal() {
+        crate::test_window(crate::Route::Settings(None), |window| {
+            let ui = &mut window.state;
+            let (a, b) = (&reader::COMMANDS[0], &reader::COMMANDS[1]);
+            let chord = "Ctrl+Alt+Shift+F8";
+            save(ui, a.id, vec![chord.into()]);
+            save(ui, b.id, vec![chord.into()]);
+            assert_eq!(reader_keys(ui)[chord], a.id);
+            save(ui, a.id, Vec::new());
+            assert_eq!(reader_keys(ui)[chord], b.id);
+            save(ui, b.id, Vec::new());
+            assert!(!reader_keys(ui).contains_key(chord));
+        });
     }
     #[test]
     fn chords_are_heard() {

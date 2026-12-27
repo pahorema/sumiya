@@ -44,6 +44,8 @@ pub struct CollectionsScreen {
     busy: bool,
     /// The name of a new category or tag.
     fresh: TextEdit,
+    creating: bool,
+    last_load: std::time::Instant,
     /// The entry whose name is being changed.
     naming: Option<Naming>,
     /// What a dragged entry would land before.
@@ -82,6 +84,8 @@ impl CollectionsScreen {
             stale: false,
             busy: false,
             fresh: TextEdit::new(""),
+            creating: false,
+            last_load: std::time::Instant::now(),
             naming: None,
             landing: None,
             place: Place::default(),
@@ -91,6 +95,7 @@ impl CollectionsScreen {
         s
     }
     fn load(&mut self, ui: &mut Ui) {
+        self.last_load = std::time::Instant::now();
         self.stale = false;
         self.busy = true;
         let app = ui.app.clone();
@@ -417,13 +422,17 @@ impl Screen for CollectionsScreen {
                         .glyph(&icons::SPARK),
                 ],
             );
-            sheet = sheet.tool(
+            sheet = sheet.tool(if frame().mobile {
+                tool("collection-create", &icons::PLUS, t("create"), |ui, _| {
+                    ui.overlays().toggle("collection-create")
+                })
+            } else {
                 button("collection-create", t("create"))
                     .primary()
                     .glyph(&icons::PLUS)
                     .menu()
-                    .on(|ui, _| ui.overlays().toggle("collection-create")),
-            );
+                    .on(|ui, _| ui.overlays().toggle("collection-create"))
+            });
         }
         sheet
             .bar([segmented(
@@ -459,9 +468,13 @@ impl Screen for CollectionsScreen {
         }
         self.manage_keys(ui, e, tx)
     }
-    fn tick(&mut self, ui: &mut Ui, _: &mut Tx) -> bool {
+    fn tick(&mut self, ui: &mut Ui, tx: &mut Tx) -> bool {
         if self.stale && !self.busy {
-            self.load(ui);
+            const REST: std::time::Duration = std::time::Duration::from_millis(700);
+            match REST.checked_sub(self.last_load.elapsed()) {
+                Some(wait) if !wait.is_zero() => tx.wake_after(wait),
+                _ => self.load(ui),
+            }
         }
         false
     }

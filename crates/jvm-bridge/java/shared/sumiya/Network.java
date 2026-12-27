@@ -8,6 +8,8 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.TrustManagerFactory;
 import okhttp3.Interceptor;
@@ -16,7 +18,18 @@ import okhttp3.Response;
 /** What every connection of an extension goes through. */
 public final class Network {
     private static final long BODY = 1 << 16;
-    private static volatile Instant again = Instant.EPOCH;
+    // OkHttp can receive a response on a different thread from the waiting coroutine.
+    private record Pause(int code, long received, long until, String domain) {
+        boolean applies(int status, long started) {
+            return code == status && received - started >= 0;
+        }
+    }
+    private static final Map<String, Pause> pauses = new LinkedHashMap<>() {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, Pause> eldest) {
+            return size() > 64;
+        }
+    };
 
     private Network() {}
 
@@ -37,8 +50,42 @@ public final class Network {
     }
 
     /** Seconds until a site that asked for a pause may be asked again, or zero. */
-    static long retryAfter() {
-        return Math.max(0, Duration.between(Instant.now(), again).getSeconds());
+    static long retryAfter(int code, String address, long started, boolean site) {
+        var url = address == null ? null : okhttp3.HttpUrl.parse(address);
+        if (url == null) {
+            return 0;
+        }
+        // Only a source's base address is known for a list. Its API can be on a
+        // sibling host. For an image we know the actual address and need no guess.
+        String domain = site ? url.topPrivateDomain() : null;
+        synchronized (pauses) {
+            var hint = pauses.get(url.host());
+            if (hint == null || !hint.applies(code, started)) {
+                if (domain == null) {
+                    return 0;
+                }
+                hint = null;
+                for (var candidate : pauses.values()) {
+                    if (candidate.applies(code, started) && domain.equals(candidate.domain)
+                        && (hint == null || candidate.received - hint.received > 0)) {
+                        hint = candidate;
+                    }
+                }
+            }
+            return hint == null ? 0 : Math.max(0, (hint.until - System.nanoTime()) / 1_000_000_000L);
+        }
+    }
+
+    private static void remember(okhttp3.HttpUrl url, int code, long received, long seconds) {
+        var hint = seconds > 0 ? new Pause(code, received, received + seconds * 1_000_000_000L,
+            url.topPrivateDomain()) : null;
+        synchronized (pauses) {
+            if (hint == null) {
+                pauses.remove(url.host());
+            } else {
+                pauses.put(url.host(), hint);
+            }
+        }
     }
 
     /** Pass a response on, unless it is a challenge. */
@@ -53,8 +100,13 @@ public final class Network {
             throw e;
         }
         int code = response.code();
-        if (code == 429 || code == 503) {
-            remember(response.header("Retry-After"));
+        var asked = chain.request().url();
+        var answered = response.request().url();
+        long received = System.nanoTime();
+        long wait = code == 429 || code == 503 ? retryAfter(response) : 0;
+        remember(answered, code, received, wait);
+        if (!asked.host().equals(answered.host())) {
+            remember(asked, code, received, wait);
         }
         if ((code == 403 || code == 503) && challenge(response)) {
             String url = response.request().url().toString();
@@ -64,16 +116,19 @@ public final class Network {
         return response;
     }
 
-    private static void remember(String wait) {
+    static long retryAfter(Response response) {
+        String wait = response.header("Retry-After");
         if (wait == null) {
-            return;
+            return 0;
         }
         try {
-            again = wait.chars().allMatch(Character::isDigit)
-                ? Instant.now().plusSeconds(Math.min(86_400, Long.parseLong(wait)))
-                : ZonedDateTime.parse(wait, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant();
+            long seconds = wait.chars().allMatch(Character::isDigit)
+                ? Long.parseLong(wait)
+                : Duration.between(Instant.now(),
+                    ZonedDateTime.parse(wait, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant()).getSeconds();
+            return Math.min(86_400, Math.max(0, seconds));
         } catch (RuntimeException e) {
-            // Not a date either: the site said nothing useful.
+            return 0;
         }
     }
 

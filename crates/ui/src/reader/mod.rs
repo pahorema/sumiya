@@ -62,12 +62,23 @@ use sumiya_services::{
 pub const TOP: f32 = 46.;
 /// The same, with what the system covers of it.
 pub fn top() -> f32 {
-    touch(TOP, 52.) + frame().safe[0]
+    let f = frame();
+    if f.landscape() {
+        46. + f.safe[0]
+    } else {
+        touch(TOP, 52.) + f.safe[0]
+    }
 }
 /// And of the one at the bottom. A phone has the slider on a line of its own.
 pub fn dock() -> f32 {
     let f = frame();
-    let height = if f.phone() { 104. } else { touch(52., 60.) };
+    let height = if f.landscape() {
+        0.
+    } else if f.phone() {
+        104.
+    } else {
+        touch(52., 60.)
+    };
     height + f.safe[2]
 }
 /// How long a zoom or a new window size has to rest before pages are made for it.
@@ -87,6 +98,9 @@ struct Book {
     /// Pages the reader asked to stand alone, to put facing pages back in step.
     alone: BTreeSet<u32>,
     plan: Plan,
+    marks_stale: bool,
+    sides_stale: bool,
+    refreshing: bool,
 }
 impl Book {
     fn new(open: OpenChapter, prefs: &Preferences) -> Self {
@@ -95,10 +109,13 @@ impl Book {
             open,
             usual: OnceCell::new(),
             alone: BTreeSet::new(),
+            marks_stale: false,
+            sides_stale: false,
+            refreshing: false,
         }
     }
     fn replan(&mut self, prefs: &Preferences) -> bool {
-        let plan = if self.alone.is_empty() {
+        let plan = if self.alone.is_empty() || prefs.layout != Mode::Double {
             Plan::new(&self.open.shapes, prefs)
         } else {
             let mut shapes = self.open.shapes.clone();
@@ -156,10 +173,12 @@ enum Aim {
         page: u32,
         offset: f32,
     },
-    Leaf {
-        leaf: Leaf,
+    /// The page (or half) being turned to, independent of the current pairings.
+    Unit {
+        unit: Unit,
         end: bool,
     },
+    End,
 }
 
 /// What the bars and the panels are doing.
@@ -217,14 +236,30 @@ impl From<&UpscaleSettings> for Recipe {
     }
 }
 
+/// Scratch space for a change of bands or pages. A scroll reuses it.
+#[derive(Default)]
+struct Requests {
+    wants: Vec<Want>,
+    visible: Vec<PageId>,
+    shown: Vec<u32>,
+    planned: Vec<(PageId, Priority)>,
+}
+
+/// A failed background request can be tried again while scrolling.
+struct Backoff {
+    after: f64,
+    delay: f64,
+}
+
 pub struct Reader {
     ctx: Ctx,
     app: App,
     desk: Desk,
     engine: Engine<PageTexture>,
     books: HashMap<ChapterId, Book>,
-    loading: HashSet<ChapterId>,
+    loading: HashMap<ChapterId, Ctl>,
     broken: HashMap<ChapterId, Error>,
+    deferred: HashMap<ChapterId, Backoff>,
     /// The chapter on screen.
     chapter: ChapterId,
     leaf: Leaf,
@@ -241,6 +276,8 @@ pub struct Reader {
     chrome: Chrome,
     /// The whole list of chapters, once somebody wants to see it.
     list: Option<Vec<Chapter>>,
+    list_stale: bool,
+    listing: bool,
     thumbs: thumbs::Thumbs,
     advance: Option<Advance>,
     guided: guided::Guided,
@@ -286,6 +323,7 @@ pub struct Reader {
     version: u64,
     drawn: Vec<u64>,
     wanted: Vec<Want>,
+    requests: Requests,
     bands: Vec<(PageId, u32, u32)>,
     stale: bool,
     told: Option<(ChapterId, u32, u32)>,
@@ -327,8 +365,9 @@ pub fn open(ui: &mut Ui, reading: Reading, ctx: Ctx) -> Reader {
         thumbs: thumbs::Thumbs::new(&ui.app, &desk, &ctx.scope),
         desk,
         books: HashMap::new(),
-        loading: HashSet::new(),
+        loading: HashMap::new(),
         broken: HashMap::new(),
+        deferred: HashMap::new(),
         chapter: reading.chapter,
         leaf: Leaf::Unit(0),
         goal: Some(Goal {
@@ -349,6 +388,8 @@ pub fn open(ui: &mut Ui, reading: Reading, ctx: Ctx) -> Reader {
         wheel: Wheel::default(),
         chrome: Chrome::default(),
         list: None,
+        list_stale: false,
+        listing: false,
         advance: None,
         guided: guided::Guided::default(),
         lens: input::Lens::default(),
@@ -376,6 +417,7 @@ pub fn open(ui: &mut Ui, reading: Reading, ctx: Ctx) -> Reader {
         version: 0,
         drawn: Vec::new(),
         wanted: Vec::new(),
+        requests: Requests::default(),
         bands: Vec::new(),
         stale: true,
         told: None,
@@ -424,20 +466,43 @@ impl Reader {
             );
         }
     }
-    /// Get a chapter ready. Does nothing when it is here or on its way.
+    fn can_prefetch(&self, id: ChapterId) -> bool {
+        if let Some(retry) = self.deferred.get(&id) {
+            return self.clock >= retry.after && !self.app.is_offline();
+        }
+        let Some(book) = self.book() else { return true };
+        book.open.manga.source.is_local()
+            || [&book.open.next, &book.open.previous]
+                .into_iter()
+                .flatten()
+                .any(|c| c.id == id && c.offline)
+            || !self.app.is_offline()
+    }
+    /// Get a chapter ready, or hurry a request already on its way.
     fn fetch(&mut self, ui: &Ui, id: ChapterId, priority: Priority) {
-        if self.books.contains_key(&id) || self.broken.contains_key(&id) || !self.loading.insert(id)
-        {
+        if self.books.contains_key(&id) || self.broken.contains_key(&id) {
+            return;
+        }
+        if let Some(ctl) = self.loading.get(&id) {
+            ctl.urgency.raise(priority);
+            return;
+        }
+        if priority != Priority::Visible && !self.can_prefetch(id) {
             return;
         }
         let app = self.app.clone();
         let ctl = Ctl::new(priority).cancel_with(self.ctx.scope.child_token());
+        self.loading.insert(id, ctl.clone());
+        let cancel = ctl.cancel.clone();
         let page = self.ctx.page;
         ui.work(
             &self.ctx.scope,
             async move { app.open_chapter(id, &ctl).await },
             move |ui, result, tx| {
-                ui.with_page::<Self, _>(page, |r, ui| r.opened(ui, tx, id, result));
+                // A reply already in the window queue must not replace a later request.
+                if !cancel.is_cancelled() {
+                    ui.with_page::<Self, _>(page, |r, ui| r.opened(ui, tx, id, result));
+                }
             },
         );
     }
@@ -454,20 +519,37 @@ impl Reader {
             Err(e) => {
                 if !e.is_cancelled() {
                     tracing::warn!(chapter = id.get(), "opening: {e:#}");
-                    if e.kind() == ErrorKind::Challenge {
+                    if e.kind() == ErrorKind::Challenge
+                        && self.goal.is_some_and(|g| g.chapter == id)
+                    {
                         ui.report(&e);
                     }
-                    self.broken.insert(id, e);
+                    if id != self.chapter
+                        && self.goal.is_none_or(|g| g.chapter != id)
+                        && e.kind().is_transient()
+                    {
+                        let delay = self
+                            .deferred
+                            .get(&id)
+                            .map_or(5., |r| (r.delay * 2.).min(300.));
+                        self.deferred.insert(
+                            id,
+                            Backoff {
+                                after: self.clock.max(tx.clock()) + delay,
+                                delay,
+                            },
+                        );
+                    } else {
+                        self.deferred.remove(&id);
+                        self.broken.insert(id, e);
+                    }
                 }
                 self.stale = true;
                 return;
             }
         };
-        let mine = self.goal.is_some_and(|g| g.chapter == id) || self.chapter == id;
-        if mine
-            && (self.books.is_empty()
-                || matches!(open.preferences_from, Some(PreferenceScope::Chapter(_))))
-        {
+        self.deferred.remove(&id);
+        if self.chapter == id {
             self.swap_preferences(open.preferences.clone());
             self.prefs_from = open.preferences_from;
             self.scope = self
@@ -750,6 +832,7 @@ impl Reader {
         self.laid_for.set(room);
         let keep = if first { Keep::Start } else { Keep::Place };
         self.lay_on(&mut stage, keep);
+        self.reframe(&mut stage);
         // What was asked of the engine depends on the window; the next tick sees to it.
         self.desk.wake();
     }
@@ -773,7 +856,7 @@ impl Reader {
         let zoom = if self.prefs.guided {
             1.
         } else {
-            stage.camera.zoom()
+            self.hand.peek.unwrap_or_else(|| stage.camera.zoom())
         };
         let spread = spread::compose(
             page.chapter,
@@ -811,8 +894,15 @@ impl Reader {
         })
     }
     /// Everything worth having now, the most urgent first.
-    fn wants(&self, ui: &Ui) -> Vec<Want> {
-        let mut out: Vec<Want> = Vec::new();
+    fn wants(&self, ui: &Ui, requests: &mut Requests) {
+        let Requests {
+            wants: out,
+            visible,
+            shown,
+            planned,
+        } = requests;
+        out.clear();
+        visible.clear();
         let mut add = |want: Want| {
             if !out.iter().any(|w| w.page == want.page) {
                 out.push(want);
@@ -834,7 +924,19 @@ impl Reader {
                 add(Want { factor, ..want });
             }
         }
-        let mut visible: Vec<PageId> = Vec::new();
+        let goal = self.goal_pages();
+        for &page in &goal {
+            let target = self.target_of(&stage, page);
+            add(Want {
+                page,
+                priority: Priority::Visible,
+                trim,
+                target,
+                rows: self.goal_rows(&stage, page, target),
+                full: false,
+                factor: self.factor(ui, page, target),
+            });
+        }
         for p in &stage.sheet.pages {
             let seen = stage.is_seen(p);
             if seen {
@@ -869,28 +971,29 @@ impl Reader {
                 factor: self.factor(ui, p.page, target),
             });
         }
-        for page in self.goal_pages() {
-            let target = self.target_of(&stage, page);
-            add(Want {
-                page,
-                priority: Priority::Visible,
-                trim,
-                target,
-                rows: self.goal_rows(&stage, page, target),
-                full: false,
-                factor: self.factor(ui, page, target),
-            });
-        }
         let ahead = usize::from(ui.settings().upscaling.ahead);
-        for (n, (page, priority)) in self.plan(ui, &stage, &visible).into_iter().enumerate() {
+        let around = if goal.is_empty() {
+            visible.as_slice()
+        } else {
+            &goal
+        };
+        self.plan(ui, &stage, around, shown, planned);
+        let chapter = around.first().map_or(self.chapter, |p| p.chapter);
+        let previous = self
+            .books
+            .get(&chapter)
+            .and_then(|b| b.open.previous.as_ref())
+            .map(|c| c.id);
+        for (n, &(page, priority)) in planned.iter().enumerate() {
+            if priority == Priority::Visible && !around.is_empty() {
+                continue;
+            }
             let target = self.target_of(&stage, page);
             // A tall page is entered from the side the reader comes from.
             let rows = target.map(|(_, h)| {
                 let span = (stage.room.area[1] * 1.5) as u32;
-                let behind = (page.chapter, page.index)
-                    < visible
-                        .first()
-                        .map_or((page.chapter, 0), |v| (v.chapter, v.index));
+                let behind = Some(page.chapter) == previous
+                    || (page.chapter == chapter && shown.first().is_some_and(|&i| page.index < i));
                 if behind {
                     (h.saturating_sub(span), h)
                 } else {
@@ -934,29 +1037,40 @@ impl Reader {
             }
         }
         out.sort_by_key(|w| w.priority);
-        out
     }
-    fn plan(&self, ui: &Ui, stage: &Stage, visible: &[PageId]) -> Vec<(PageId, Priority)> {
-        let goal = self.goal_pages();
-        let around = goal.first().or(visible.first()).copied();
-        let chapter = around.map_or(self.chapter, |p| p.chapter);
+    fn plan(
+        &self,
+        ui: &Ui,
+        stage: &Stage,
+        around: &[PageId],
+        shown: &mut Vec<u32>,
+        planned: &mut Vec<(PageId, Priority)>,
+    ) {
+        planned.clear();
+        shown.clear();
+        let chapter = around.first().map_or(self.chapter, |p| p.chapter);
         let Some(book) = self.books.get(&chapter) else {
-            return Vec::new();
+            return;
         };
-        let mut shown: Vec<u32> = if goal.is_empty() { visible } else { &goal }
-            .iter()
-            .filter(|p| p.chapter == chapter)
-            .map(|p| p.index)
-            .collect();
+        shown.extend(
+            around
+                .iter()
+                .filter(|p| p.chapter == chapter)
+                .map(|p| p.index),
+        );
         if shown.is_empty() {
             let Some(last) = book.pages().checked_sub(1) else {
-                return Vec::new();
+                return;
             };
             shown.push(last);
         }
         shown.sort_unstable();
         let neighbour = |chapter: &Option<Chapter>| -> Neighbour {
             let chapter = chapter.as_ref()?;
+            // A speculative page must not bypass the chapter's backoff.
+            if self.deferred.contains_key(&chapter.id) || !self.can_prefetch(chapter.id) {
+                return None;
+            }
             let pages = self
                 .books
                 .get(&chapter.id)
@@ -974,22 +1088,25 @@ impl Reader {
         let capacity = (budgets.ram / picture.max(1))
             .min(budgets.textures / texture)
             .clamp(2, 400);
-        plan(&Situation {
-            chapter,
-            pages: book.pages(),
-            visible: shown,
-            next: neighbour(&book.open.next),
-            previous: neighbour(&book.open.previous),
-            pace: if ui.settings().power.always_save {
-                Pace::Searching
-            } else {
-                self.movement.pace(self.clock)
+        plan(
+            &Situation {
+                chapter,
+                pages: book.pages(),
+                visible: shown,
+                next: neighbour(&book.open.next),
+                previous: neighbour(&book.open.previous),
+                pace: if ui.settings().power.always_save {
+                    Pace::Searching
+                } else {
+                    self.movement.pace(self.clock)
+                },
+                forward: self.movement.forward(),
+                preload: u32::from(self.prefs.preload),
+                cost: self.engine.cost(),
+                capacity: capacity as u32,
             },
-            forward: self.movement.forward(),
-            preload: u32::from(self.prefs.preload),
-            cost: self.engine.cost(),
-            capacity: capacity as u32,
-        })
+            planned,
+        );
     }
     #[cfg(target_os = "android")]
     pub(crate) fn resume_pages(&self) {
@@ -999,12 +1116,14 @@ impl Reader {
     /// Tell the engine what is wanted, when that has changed.
     fn ask(&mut self, ui: &Ui) {
         self.stale = false;
-        let wants = self.wants(ui);
-        if wants != self.wanted {
-            self.engine.want(&wants);
-            self.wanted = wants;
+        let mut requests = std::mem::take(&mut self.requests);
+        self.wants(ui, &mut requests);
+        if requests.wants != self.wanted {
+            self.engine.want(&requests.wants);
+            std::mem::swap(&mut self.wanted, &mut requests.wants);
             self.version = self.version.wrapping_sub(1);
         }
+        self.requests = requests;
         self.read_text(ui);
     }
     /// Settings changed, or a part was installed: pages may look different now.
@@ -1016,6 +1135,10 @@ impl Reader {
         let recipe = Recipe::from(&ui.settings().upscaling);
         if self.recipe != recipe {
             self.engine.forget_better();
+            self.lens.made.clear();
+            if let Some(compare) = &mut self.compare {
+                compare.made.clear();
+            }
             self.wanted.clear();
             self.recipe = recipe;
         }
@@ -1030,8 +1153,7 @@ impl Reader {
     }
     /// Whether a page has something to show in its place, or a reason not to.
     fn is_ready(&self, page: PageId) -> bool {
-        self.view_of(page)
-            .is_some_and(|v| v.failed.is_some() || (v.size.is_some() && !v.plain.is_empty()))
+        self.engine.ready(page, None, None)
     }
     /// A number that changes whenever a page would be drawn differently.
     fn look_of(&self, page: PageId) -> u64 {
@@ -1141,16 +1263,39 @@ impl Reader {
             )
         };
         let mut dirty = false;
-        if let Some((page, _)) = at {
-            if page.chapter != self.chapter {
-                self.leave_chapter(page.chapter);
-                self.show_chapter(ui, page.chapter);
-                self.entered(ui);
-                self.lay(None);
-                dirty = true;
-            }
+        if let Some((page, offset)) = at {
             let unit = Leaf::Unit(page.index);
-            if self.leaf != unit {
+            if page.chapter != self.chapter {
+                let mut from = self.chapter;
+                while let Some(next) = self
+                    .stage
+                    .get_mut()
+                    .flow
+                    .as_ref()
+                    .and_then(|f| f.next_towards(from, page.chapter))
+                {
+                    self.finish_chapter(from);
+                    from = next;
+                }
+                self.show_chapter(ui, page.chapter);
+                self.adopt_preferences();
+                self.entered(ui);
+                self.leaf = unit;
+                if self.is_strip() {
+                    self.lay(None);
+                } else {
+                    self.place(
+                        Some(Spot {
+                            chapter: page.chapter,
+                            page: page.index,
+                            offset,
+                        }),
+                        true,
+                    );
+                    self.guided_landed(true);
+                }
+                dirty = true;
+            } else if self.leaf != unit {
                 if let Leaf::Unit(old) = self.leaf {
                     self.movement
                         .turned(self.clock, i64::from(old), i64::from(page.index));
@@ -1204,6 +1349,9 @@ impl Reader {
         self.announced = Some(self.chapter);
         self.app.reading_now(self.ctx.page, Some(names));
         self.broken.retain(|id, _| *id == self.chapter);
+        let sides = self.sides();
+        self.deferred
+            .retain(|id, _| Some(*id) == sides.previous || Some(*id) == sides.next);
         self.told = None;
         self.picked.clear();
         self.load_editions(ui);
@@ -1229,10 +1377,19 @@ impl Reader {
     /// Going on into the next chapter means the present one has been read to its end.
     fn leave_chapter(&mut self, to: ChapterId) {
         let Some(book) = self.book() else { return };
-        if book.open.next.as_ref().is_some_and(|c| c.id == to) && book.pages() > 0 {
+        if book.open.next.as_ref().is_some_and(|c| c.id == to) {
+            self.finish_chapter(self.chapter);
+        }
+    }
+    fn finish_chapter(&mut self, chapter: ChapterId) {
+        if let Some(page) = self
+            .books
+            .get(&chapter)
+            .and_then(|b| b.pages().checked_sub(1))
+        {
             self.remember(Spot {
-                chapter: self.chapter,
-                page: book.pages() - 1,
+                chapter,
+                page,
                 offset: 1.,
             });
         }
@@ -1253,8 +1410,10 @@ impl Screen for Reader {
     fn keeps_awake(&self, ui: &Ui) -> bool {
         ui.settings().reader.keep_awake && self.focused && self.book().is_some()
     }
+    fn cover_tint(&self) -> Option<u32> {
+        self.tint
+    }
     fn view(&self, ui: &Ui, cx: &mut Cx<Ui>) -> El {
-        ui.use_tint(self.tint);
         // A press on a button must not take the keys away from the pages.
         cx.keyboard_focus_only();
         self.draw(ui, cx)
@@ -1269,11 +1428,11 @@ impl Screen for Reader {
                     self.follow_settings(ui);
                 }
             }
-            Event::Chapters(manga, _) if self.book().is_some_and(|b| b.open.manga.id == *manga) => {
-                self.load_marks(ui);
-                if self.list.is_some() {
-                    self.load_list(ui);
-                }
+            Event::Library => self.invalidate_chapters(&[]),
+            Event::Chapters(manga, ids)
+                if self.book().is_some_and(|b| b.open.manga.id == *manga) =>
+            {
+                self.invalidate_chapters(ids);
             }
             _ => {}
         }
@@ -1304,6 +1463,7 @@ impl Screen for Reader {
             self.stale = true;
         }
 
+        self.refresh_chapters(ui);
         self.attend(ui.window().focused && tx.window_visible());
         self.pad.start(ui);
         self.away = ui.settings().reader.immersive || frame().mobile;
@@ -1329,9 +1489,13 @@ impl Screen for Reader {
             stage.hold = None;
         }
         if moved || self.moving {
+            let mut note = still;
             if stage.is_strip() {
                 dirty |= stage.look();
-                dirty |= self.follow_strip(ui);
+                let drifting = stage.camera.is_drifting();
+                let changed = self.follow_strip(ui);
+                dirty |= changed;
+                note |= drifting && changed;
             }
             self.stage.get_mut().publish();
             let stage = self.stage.get_mut();
@@ -1342,7 +1506,7 @@ impl Screen for Reader {
             if !self.stale && !stage.bands().eq(self.bands.iter().copied()) {
                 self.stale = true;
             }
-            if still {
+            if note {
                 self.note();
             }
             self.lens_follow();
@@ -1444,6 +1608,12 @@ impl Reader {
         if std::mem::replace(&mut self.closed, true) {
             return;
         }
+        // A document provider can spend minutes opening a book. On return `arrive`
+        // asks again for the goal; the page and its other work stay in history.
+        #[cfg(any(target_os = "android", test))]
+        for (_, ctl) in self.loading.drain() {
+            ctl.cancel.cancel();
+        }
         // Capture a moving strip, but never save a provisional first page
         // while resume is loading, or replay a stationary window's position.
         if self.noted.is_some() {
@@ -1454,9 +1624,14 @@ impl Reader {
             self.app.reading_now(self.ctx.page, None);
         }
         self.pad.set_active(false);
-        self.advance = None;
+        self.stop_advance();
         self.text.forget(|_| false);
-        self.thumbs.poll(None);
+        self.thumbs.clear();
+        self.lens.made.clear();
+        if let Some(compare) = &mut self.compare {
+            compare.made.clear();
+        }
+        self.turn = None;
         self.engine.clear();
         self.wanted.clear();
     }

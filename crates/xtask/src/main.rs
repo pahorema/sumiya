@@ -43,7 +43,11 @@ enum Task {
     /// Make the key that signs releases, in `.secrets/`. Keep it out of the repository.
     Key,
     /// Pack Java and the bridge for the component installer, with their signed list.
-    Components,
+    Components {
+        /// Published packages.json from components-1, with packages.json.sig beside it.
+        #[arg(long, value_name = "FILE")]
+        previous: PathBuf,
+    },
     /// Build the program and make the archives (ZIP on Windows, tar.gz on Linux),
     /// update files and checksums.
     Dist {
@@ -98,7 +102,7 @@ fn main() -> ExitCode {
         Task::Shim => runtime::shim(),
         Task::Bridge => android::bridge(),
         Task::Key => dist::make_key(),
-        Task::Components => dist::components(),
+        Task::Components { previous } => dist::components(&previous),
         Task::Dist {
             full,
             update,

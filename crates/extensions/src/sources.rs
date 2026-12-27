@@ -1,5 +1,5 @@
 //! Installed sources: the reader's choices about them and their own settings.
-use crate::{Extensions, lock, missing_source, note, webview::WebTexts};
+use crate::{Extensions, gateway::Access, lock, missing_source, note, webview::WebTexts};
 use std::{collections::HashMap, path::PathBuf};
 use sumiya_core::{
     ContentHash, Context, Ctl, Error, ErrorKind, Field, FieldValue, PackageName, Priority, Result,
@@ -37,11 +37,22 @@ fn info(r: &Row<'_>) -> rusqlite::Result<SourceInfo> {
         },
     })
 }
-pub(crate) fn of_package(db: &Connection, package: &str) -> Result<Vec<SourceInfo>> {
-    db.prepare_cached(&format!("{SOURCE} WHERE s.package=? {ORDER}"))?
-        .query_map([package], info)?
-        .map(|r| Ok(r?))
-        .collect()
+pub(crate) fn group(
+    db: &Connection,
+    only: Option<&PackageName>,
+    mut packages: HashMap<&str, &mut Vec<SourceInfo>>,
+) -> Result<()> {
+    let mut statement = db.prepare_cached(&format!(
+        "{SOURCE} WHERE ?1 IS NULL OR s.package=?1 {ORDER}"
+    ))?;
+    let rows = statement.query_map([only.map(PackageName::as_str)], info)?;
+    for row in rows {
+        let source = row?;
+        if let Some(list) = packages.get_mut(source.package.as_str()) {
+            list.push(source);
+        }
+    }
+    Ok(())
 }
 
 /// Make the rows of a package match what its extension offers.
@@ -244,7 +255,7 @@ impl Extensions {
     /// The settings of a source. The text of [`sumiya_core::FieldControl::Text`] is never
     /// included, only whether there is one.
     pub async fn preferences(&self, source: SourceId, ctl: &Ctl) -> Result<Vec<Field>> {
-        self.with(source, ctl, |pool, at, ctl| async move {
+        self.with(source, ctl, Access::Read, |pool, at, ctl| async move {
             pool.preferences(&at, source, Vec::new(), &ctl).await
         })
         .await
@@ -258,7 +269,7 @@ impl Extensions {
         ctl: &Ctl,
     ) -> Result<Vec<Field>> {
         let fields = self
-            .with(source, ctl, |pool, at, ctl| {
+            .with(source, ctl, Access::Change, |pool, at, ctl| {
                 let edits = edits.clone();
                 async move { pool.preferences(&at, source, edits, &ctl).await }
             })
@@ -359,7 +370,7 @@ impl Extensions {
     ) -> Result<u32> {
         let page = page.map(str::to_owned);
         let origin = self
-            .with(source, ctl, |pool, at, ctl| {
+            .with(source, ctl, Access::Read, |pool, at, ctl| {
                 let page = page.clone();
                 async move { pool.origin(&at, source, page, &ctl).await }
             })
@@ -367,7 +378,7 @@ impl Extensions {
         let command = lock(&self.0.browser).clone();
         let cookies = crate::webview::ask(command, &origin, texts, ctl).await?;
         let count = self
-            .with(source, ctl, |pool, at, ctl| {
+            .with(source, ctl, Access::Change, |pool, at, ctl| {
                 let (origin, cookies) = (origin.clone(), cookies.clone());
                 async move {
                     pool.import_cookies(&at, source, &origin, cookies, &ctl)

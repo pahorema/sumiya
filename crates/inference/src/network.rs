@@ -146,7 +146,12 @@ impl Network {
                 dimensions: options.dimensions.clone(),
                 shapes: shapes.clone(),
             };
-            match engine.session(&spec, ctl).await {
+            let opened = if options.provider == Provider::Auto {
+                engine.checked_session(&spec, &name, 0, ctl).await
+            } else {
+                engine.session(&spec, ctl).await
+            };
+            match opened {
                 Ok(_) => {
                     return Ok(Self {
                         engine: engine.clone(),
@@ -158,7 +163,6 @@ impl Network {
                 Err(e) if e.is_cancelled() || is_memory(&e) => return Err(e),
                 Err(e) => {
                     tracing::warn!(model = name, %provider, "{e:#}");
-                    engine.remember_failure(provider, &name, &e);
                     last = Some(e);
                 }
             }
@@ -185,14 +189,35 @@ impl Network {
             );
             tensor.check()?;
         }
-        let session = self.engine.session(&self.spec, ctl).await?;
-        self.engine
-            .turn(ctl, session, move |session| run(session, inputs))
-            .await
+        let mut inputs = inputs;
+        let mut retried = false;
+        loop {
+            let session = self.engine.session(&self.spec, ctl).await?;
+            let (result, returned) = self
+                .engine
+                .turn(ctl, session, move |session| {
+                    Ok((run(session, &mut inputs), inputs))
+                })
+                .await?;
+            let Err(e) = &result else { return result };
+            if e.kind() != ErrorKind::Gpu {
+                return result;
+            }
+            // A driver reset invalidates the session, not the network file.
+            self.engine.discard(&self.spec);
+            if retried || is_memory(e) {
+                return result;
+            }
+            if crate::sessions::device_lost(e) {
+                self.engine.release(ctl).await?;
+            }
+            retried = true;
+            inputs = returned;
+        }
     }
 }
-fn run(session: &mut Session, mut inputs: Vec<(String, Tensor)>) -> Result<Vec<Tensor>> {
-    for (name, tensor) in &mut inputs {
+fn run(session: &mut Session, inputs: &mut [(String, Tensor)]) -> Result<Vec<Tensor>> {
+    for (name, tensor) in inputs.iter_mut() {
         let port = session.inputs().iter().find(|port| port.name() == name);
         let wants = port.and_then(|port| port.dtype().tensor_type());
         // The card has no half precision: see `precision`.
@@ -203,7 +228,7 @@ fn run(session: &mut Session, mut inputs: Vec<(String, Tensor)>) -> Result<Vec<T
         }
     }
     let mut values: Vec<(&str, SessionInputValue<'_>)> = Vec::with_capacity(inputs.len());
-    for (name, tensor) in &inputs {
+    for (name, tensor) in inputs.iter() {
         let shape = tensor.shape.clone();
         let value: SessionInputValue<'_> = match &tensor.data {
             TensorData::F32(v) => TensorRef::from_array_view((shape, &v[..]))

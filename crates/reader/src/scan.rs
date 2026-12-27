@@ -1,6 +1,6 @@
 //! Going through the reader's folders to find books, new, changed, moved or gone.
 use crate::{
-    book::{Book, BookFormat, Child, Node, Visit, folder_stamp},
+    book::{Book, BookFormat, Child, Contents, FolderFile, Node, Pages, Visit},
     info::ComicInfo,
     layout::guess_kind_with,
     naming::{NameGuess, guess, path_key, series_folder},
@@ -68,6 +68,8 @@ pub struct ScannedBook {
     pub path: PathBuf,
     pub stamp: Stamp,
     pub fingerprint: ContentHash,
+    /// The actual time of the file or folder, before mixing in page names.
+    pub file_time: i64,
     /// Where this same file was before.
     pub moved_from: Option<PathBuf>,
     pub format: BookFormat,
@@ -117,8 +119,8 @@ impl ScanReport {
 
 struct Candidate {
     path: PathBuf,
-    folder: bool,
-    stamp: Option<Stamp>,
+    files: Contents,
+    stamp: Stamp,
 }
 
 /// Walk `root` and report what differs from `known`. Indexes of the books read go to the
@@ -142,14 +144,28 @@ pub fn scan(
         }
     };
     let mut visit = Visit::new(true, ctl);
+    // Release the listing of an unchanged book before entering the next one.
+    let same = |path: &Path, files: &[FolderFile]| {
+        known
+            .by_path
+            .get(path_key(path).as_ref())
+            .and_then(|(_, file)| file.as_ref())
+            .is_some_and(|file| {
+                file.stamp != Stamp::default()
+                    && Pages::from_listing(path, files).is_ok_and(|pages| pages.stamp == file.stamp)
+            })
+    };
+    if !known.is_empty() {
+        visit.unchanged = Some(&same);
+    }
     let top = visit.folder(root, 0, true).map_err(lost)?;
     let mut candidates = Vec::new();
     match top {
         Node::Nothing => {}
-        Node::Book => candidates.push(Candidate {
+        Node::Book(files) => candidates.push(Candidate {
             path: root.to_path_buf(),
-            folder: true,
-            stamp: None,
+            files,
+            stamp: Stamp::of(&sumiya_files::meta(root).map_err(|e| lost(unreachable(root, e)))?),
         }),
         Node::Series(children) => flatten(children, &mut candidates),
     }
@@ -159,13 +175,6 @@ pub fn scan(
     };
 
     let present: HashSet<_> = candidates.iter().map(|c| path_key(&c.path)).collect();
-    // Files that left their place, to recognise them where they turn up.
-    let absent: HashMap<ContentHash, &Path> = known
-        .by_path
-        .iter()
-        .filter(|(key, _)| !present.contains(key.as_str()))
-        .filter_map(|(_, (path, file))| Some((file.as_ref()?.fingerprint, path.as_path())))
-        .collect();
 
     let total = candidates.len() as u32;
     let next = AtomicUsize::new(0);
@@ -178,7 +187,7 @@ pub fn scan(
             if ctl.check().is_err() {
                 return;
             }
-            match look(candidate, root, known, &absent, shelf, ctl) {
+            match look(candidate, root, known, &visit.files, shelf, ctl) {
                 Ok(Some(book)) => lock(&found).0.push(book),
                 Ok(None) => {
                     unchanged.fetch_add(1, Ordering::Relaxed);
@@ -190,7 +199,7 @@ pub fn scan(
     };
     std::thread::scope(|s| {
         for _ in 1..WORKERS.min(candidates.len()) {
-            s.spawn(work);
+            s.spawn(|| Ctl::in_job(ctl.cancel.clone(), work));
         }
         work();
     });
@@ -202,19 +211,10 @@ pub fn scan(
     report.failed = failed;
     report.failed.sort_by(|a, b| a.0.cmp(&b.0));
 
-    // One file cannot have moved to two places: the second one is a copy.
-    books.sort_by(|a, b| a.path.cmp(&b.path));
-    let mut claimed = HashSet::new();
-    for book in &mut books {
-        if let Some(from) = &book.moved_from
-            && !claimed.insert(from.clone())
-        {
-            book.moved_from = None;
-        }
-    }
-
     // The drive may have gone while we were reading it.
-    drop(sumiya_files::list(root).map_err(|e| lost(unreachable(root, e)))?);
+    sumiya_files::meta(root).map_err(|e| lost(unreachable(root, e)))?;
+    books.sort_by(|a, b| a.path.cmp(&b.path));
+    recognise_moves(&mut books, known, &present, &report.unreadable);
     let moved: HashSet<&Path> = books
         .iter()
         .filter_map(|b| b.moved_from.as_deref())
@@ -227,8 +227,8 @@ pub fn scan(
         .by_path
         .iter()
         .filter(|(key, (path, _))| {
-            under(key, root)
-                && !present.contains(key.as_str())
+            // Rows absorbed from an inner Android grant have a different prefix.
+            !present.contains(key.as_str())
                 && !moved.contains(path.as_path())
                 && !report.unreadable.iter().any(|(f, _)| under(key, f))
         })
@@ -239,13 +239,110 @@ pub fn scan(
     Ok(report)
 }
 
+fn recognise_moves(
+    books: &mut [ScannedBook],
+    known: &KnownFiles,
+    present: &HashSet<std::borrow::Cow<'_, str>>,
+    unreadable: &[(PathBuf, Error)],
+) {
+    if books.is_empty() || known.is_empty() {
+        return;
+    }
+    // Match only after seeing every new digest: a path can be occupied by
+    // another book, even when two books have simply exchanged their names.
+    // Of two equal books, the one whose name is free has moved before the one
+    // whose name now holds something else.
+    let mut moved: HashMap<ContentHash, Vec<(bool, &Path)>> = HashMap::new();
+    for (key, (path, file)) in &known.by_path {
+        if let Some(file) = file
+            && !present.contains(key.as_str())
+            && !unreadable
+                .iter()
+                .any(|(folder, _)| path.starts_with(folder))
+        {
+            moved
+                .entry(file.fingerprint)
+                .or_default()
+                .push((false, path));
+        }
+    }
+    for book in books.iter() {
+        if let Some((path, Some(old))) = known.by_path.get(path_key(&book.path).as_ref())
+            && old.fingerprint != book.fingerprint
+        {
+            moved.entry(old.fingerprint).or_default().push((true, path));
+        }
+    }
+    for paths in moved.values_mut() {
+        paths.sort_unstable_by(|a, b| b.cmp(a));
+    }
+    let mut destinations = HashMap::new();
+    for (i, book) in books.iter_mut().enumerate() {
+        if let Some(paths) = moved.get_mut(&book.fingerprint)
+            && !known
+                .by_path
+                .get(path_key(&book.path).as_ref())
+                .and_then(|(_, file)| file.as_ref())
+                .is_some_and(|old| old.fingerprint == book.fingerprint)
+            && let Some((_, path)) = paths.pop().filter(|(_, path)| drive_answers(path))
+        {
+            destinations.insert(path_key(path), i);
+            book.moved_from = Some(path.to_owned());
+        }
+    }
+    // A replacement normally keeps progress at its path. An exception is a
+    // run of renumbered volumes making room for a book in the same folder. The
+    // last of them may take the name of a deleted volume; a single one does so
+    // only if an earlier scan had already missed it.
+    let mut chain = Vec::new();
+    for i in 0..books.len() {
+        if books[i].moved_from.is_some() {
+            continue;
+        }
+        chain.clear();
+        let mut current = i;
+        let mut numbered = true;
+        while let Some(next) = destinations.remove(path_key(&books[current].path).as_ref()) {
+            numbered &= renumbered(&books[current], &books[next]);
+            chain.push(next);
+            current = next;
+        }
+        let taken = || {
+            known
+                .by_path
+                .get(path_key(&books[current].path).as_ref())
+                .is_some_and(|(_, file)| {
+                    file.as_ref()
+                        .is_none_or(|file| file.stamp != Stamp::default())
+                })
+        };
+        if !chain.is_empty() && (!numbered || (chain.len() == 1 && taken())) {
+            for &next in &chain {
+                books[next].moved_from = None;
+            }
+        }
+    }
+}
+
+fn renumbered(old: &ScannedBook, new: &ScannedBook) -> bool {
+    if old.path.parent() != new.path.parent() {
+        return false;
+    }
+    // A ComicInfo can still carry the old number. Compare the names themselves.
+    let name = |b: &ScannedBook| guess(&b.path, b.format == BookFormat::Folder, b.path.parent());
+    let (a, b) = (name(old), name(new));
+    a.series == b.series
+        && (a.volume.zip(b.volume).is_some_and(|(x, y)| x != y)
+            || a.number.zip(b.number).is_some_and(|(x, y)| x != y))
+}
+
 fn flatten(children: Vec<Child>, out: &mut Vec<Candidate>) {
     for child in children {
         match child.node {
             Node::Series(children) => flatten(children, out),
-            Node::Book => out.push(Candidate {
+            Node::Book(files) => out.push(Candidate {
                 path: child.path,
-                folder: child.stamp.is_none(),
+                files,
                 stamp: child.stamp,
             }),
             Node::Nothing => {}
@@ -258,15 +355,18 @@ fn look(
     candidate: &Candidate,
     root: &Path,
     known: &KnownFiles,
-    absent: &HashMap<ContentHash, &Path>,
+    files: &[FolderFile],
     shelf: Option<&Shelf>,
     ctl: &Ctl,
 ) -> Result<Option<ScannedBook>> {
     let path = &candidate.path;
-    let stamp = match candidate.stamp {
-        Some(stamp) => stamp,
-        None => folder_stamp(path, ctl)?,
+    let pages = match &candidate.files {
+        Contents::Unchanged => return Ok(None),
+        Contents::Folder(range) => Some(Pages::from_listing(path, &files[range.clone()])?),
+        Contents::Archive => None,
     };
+    let folder = pages.is_some();
+    let stamp = pages.as_ref().map_or(candidate.stamp, |p| p.stamp);
     let before = known.by_path.get(path_key(path).as_ref());
     if let Some((_, Some(file))) = before
         && stamp != Stamp::default()
@@ -274,34 +374,32 @@ fn look(
     {
         return Ok(None);
     }
-    let book = Book::open_with(path, ctl)?;
-    let fingerprint = if candidate.folder {
+    let book = match pages {
+        Some(pages) => Book::from_folder(path, pages)?,
+        None => Book::open_with(path, ctl)?,
+    };
+    let fingerprint = if folder {
         folder_fingerprint(&book)
     } else {
         fingerprint(path)?
     };
     let sizes = sample(&book, ctl)?;
     if let Some(shelf) = shelf {
+        shelf.close(path);
         shelf.save(&book);
     }
-    let name = guess(path, candidate.folder, Some(root));
+    let name = guess(path, folder, Some(root));
     let info = book.info().cloned();
     Ok(Some(ScannedBook {
         stamp: book.stamp(),
         fingerprint,
-        moved_from: before
-            .is_none()
-            .then(|| absent.get(&fingerprint))
-            .flatten()
-            // A copy is not a move, and neither is a file on a drive that is away.
-            .filter(|p| !sumiya_files::exists(p) && drive_answers(p))
-            .map(|p| p.to_path_buf()),
+        file_time: candidate.stamp.modified,
         format: book.format(),
         pages: book.len(),
         cover_page: book.cover_page(),
         solid: book.is_solid(),
         kind: guess_kind_with(&sizes, info.as_ref()),
-        ..describe(path, candidate.folder, name, info)
+        ..describe(path, folder, name, info)
     }))
 }
 
@@ -322,6 +420,7 @@ fn describe(path: &Path, folder: bool, name: NameGuess, info: Option<ComicInfo>)
     ScannedBook {
         path: path.to_path_buf(),
         stamp: Stamp::default(),
+        file_time: 0,
         fingerprint: ContentHash::from([0; 32]),
         moved_from: None,
         format: BookFormat::default(),

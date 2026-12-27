@@ -370,7 +370,7 @@ pub static COMMANDS: &[Command] = &[
         id: "reader-compare-pages",
         keys: &["Q"],
         glyph: &icons::SPLIT,
-        when: reading,
+        when: |ui| !crate::theme::is_mobile() && reading(ui),
         run: |ui, _| act(ui, |r, _| r.compare_with_next()),
     },
     Command {

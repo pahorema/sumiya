@@ -90,7 +90,7 @@ pub(crate) fn verify(candidate: &Candidate) -> Result<Verified> {
     let refused =
         |why: String| Error::new(ErrorKind::Integrity, why).key("error-extension-signature");
     // The older kind of signature covers the files one by one, not the package.
-    if !is_signed_whole(&fs::read(&candidate.apk)?) {
+    if !super::apk::is_signed_whole(&fs::read(&candidate.apk)?) {
         return Err(refused("the APK needs a v2 or v3 signature".into()));
     }
     let found = workers::inspect(&candidate.apk).map_err(|e| refused(e.to_string()))?;
@@ -112,17 +112,4 @@ pub(crate) fn verify(candidate: &Candidate) -> Result<Verified> {
         classes: found.classes,
         converted: false,
     })
-}
-/// Whether a block of signatures stands before the directory of the ZIP file.
-fn is_signed_whole(apk: &[u8]) -> bool {
-    const END: &[u8] = b"PK\x05\x06";
-    const MAGIC: &[u8] = b"APK Sig Block 42";
-    let tail = apk.len().saturating_sub((64 << 10) + 22);
-    let end = apk[tail..].windows(4).rposition(|w| w == END);
-    end.and_then(|at| apk.get(tail + at + 16..tail + at + 20))
-        .and_then(|offset| {
-            let directory = u32::from_le_bytes(offset.try_into().ok()?) as usize;
-            apk.get(directory.checked_sub(MAGIC.len())?..directory)
-        })
-        .is_some_and(|before| before == MAGIC)
 }

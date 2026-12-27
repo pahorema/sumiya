@@ -157,13 +157,14 @@ impl Decoder {
         &self.0.tokens
     }
 
-    /// Write every job. `done` hears about each as soon as it is finished.
+    /// A stop token or repeated sound ends the answer. Only a token limit
+    /// asks the caller to retry a line in smaller pieces.
     pub async fn write(
         &self,
         shared: &[u32],
         jobs: &[Job],
         ctl: &Ctl,
-        mut done: impl FnMut(usize, String),
+        mut done: impl FnMut(usize, Option<String>),
     ) -> Result<()> {
         ctl.check()?;
         let config = &self.0.config;
@@ -353,16 +354,20 @@ impl Decoder {
                     row.written.push(chosen);
                     row.pending.push_back(chosen);
                 }
-                if over || row.written.len() >= row.limit || is_stuck(&row.written) {
-                    finished.push(i);
+                let complete = over || is_stuck(&row.written);
+                if complete || row.written.len() >= row.limit {
+                    finished.push((i, complete));
                 }
             }
             finished.sort_unstable();
-            for i in finished.into_iter().rev() {
+            for (i, complete) in finished.into_iter().rev() {
                 let row = rows.remove(i);
                 promised -= jobs[row.job].prompt.len() + row.limit - row.places.len();
                 free.extend(row.places);
-                done(row.job, self.0.tokens.decode(&row.written));
+                done(
+                    row.job,
+                    complete.then(|| self.0.tokens.decode(&row.written)),
+                );
             }
         }
     }

@@ -42,8 +42,6 @@ const WORKS: [(&str, &str, &str, &str); 3] = [
 
 pub fn view(ui: &Ui, width: f32) -> El {
     let c = p();
-    let folder = ui.app.paths().root().to_owned();
-    let shown = folder.display().to_string();
     let wide = width >= 480.;
     let side = if wide { 128. } else { 96. };
     let version = t_args("about-version", &[("version", env!("CARGO_PKG_VERSION"))]);
@@ -73,24 +71,29 @@ pub fn view(ui: &Ui, width: f32) -> El {
                     .pt(6.),
                 ),
         );
-    let mut block = col().w_full().child(head).child(
-        col()
-            .w_full()
-            .border_sides([1., 0., 1., 0.], c.line)
-            .child(option(
-                t("about-data-folder"),
-                shown,
-                if crate::system::SHOWS_FOLDERS {
-                    button("about-folder", t("open-folder"))
-                        .glyph(&icons::OPEN)
-                        .on(move |ui, tx| {
-                            crate::screens::downloads::space::open_folder(ui, tx, &folder);
-                        })
-                } else {
-                    el()
-                },
-            )),
-    );
+    let mut block = col().w_full().child(head);
+    if !frame().mobile {
+        let folder = ui.app.paths().root().to_owned();
+        let shown = folder.display().to_string();
+        block = block.child(
+            col()
+                .w_full()
+                .border_sides([1., 0., 1., 0.], c.line)
+                .child(option(
+                    t("about-data-folder"),
+                    shown,
+                    if crate::system::SHOWS_FOLDERS {
+                        button("about-folder", t("open-folder"))
+                            .glyph(&icons::OPEN)
+                            .on(move |ui, tx| {
+                                crate::screens::downloads::space::open_folder(ui, tx, &folder);
+                            })
+                    } else {
+                        el()
+                    },
+                )),
+        );
+    }
     // ── Whose work this stands on ──
     block = block.child(super::heading(
         t("about-licences"),

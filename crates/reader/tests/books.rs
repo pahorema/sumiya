@@ -297,7 +297,10 @@ fn rar_in_volumes() {
         for (i, data) in volumes.iter().enumerate() {
             paths.push(library.put(&format!("{solid}/libro.part{}.rar", i + 1), data));
         }
-        check(&Book::open(&paths[0]).unwrap(), &pages, "volumes");
+        let book = Book::open(&paths[0]).unwrap();
+        check(&book, &pages, "volumes");
+        let index = book.index();
+        drop(book);
         // The name on a stream is not permission to read the neighbouring files.
         let e = Book::from_stream(
             paths[0].to_str().unwrap(),
@@ -313,6 +316,8 @@ fn rar_in_volumes() {
         let e = Book::open(&paths[1]).unwrap_err();
         assert_eq!(e.message_key(), "error-archive-volume", "{e:#}");
         std::fs::remove_file(&paths[1]).unwrap();
+        let e = Book::with_index(&paths[0], index, &ctl()).unwrap_err();
+        assert_eq!(e.message_key(), "error-archive-volume");
         let e = Book::open(&paths[0]).unwrap_err();
         assert_eq!(
             (e.message_key(), &e.args()[0].1[..]),
@@ -633,6 +638,46 @@ fn renaming_a_page_invalidates_the_saved_folder_index() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn pages_with_the_same_lossy_name_keep_their_own_bytes() -> Result<()> {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let library = Library::new();
+    let folder = library.dir.path();
+    let a = png(12, 20, 1);
+    let b = png(13, 30, 2);
+    std::fs::write(folder.join(OsStr::from_bytes(b"\x83e.png")), &a)?;
+    std::fs::write(folder.join(OsStr::from_bytes(b"\x84e.png")), &b)?;
+    let book = Book::open(folder)?;
+    for book in [Book::with_index(folder, book.index(), &ctl())?, book] {
+        assert_eq!(book.page(0, &ctl())?, a);
+        assert_eq!(book.page(1, &ctl())?, b);
+    }
+    Ok(())
+}
+
+#[test]
+fn reading_a_page_corrects_dimensions_claimed_by_comic_info() -> Result<()> {
+    let library = Library::new();
+    let page = png(12, 20, 1);
+    let info = format!(
+        r#"<ComicInfo><Pages><Page Image="0" ImageSize="{}" ImageWidth="20" ImageHeight="12"/></Pages></ComicInfo>"#,
+        page.len()
+    );
+    let data = zip(
+        &vec![
+            ("1.png".into(), page),
+            ("ComicInfo.xml".into(), info.into_bytes()),
+        ],
+        CompressionMethod::Stored,
+    );
+    let book = Book::open(&library.put("wrong.cbz", &data))?;
+    assert_eq!(book.dims(0), Some((20, 12)));
+    book.page(0, &ctl())?;
+    assert_eq!(book.index().pages[0].dims, Some((12, 20)));
+    Ok(())
+}
+
 #[test]
 fn a_changed_book_is_analysed_again() -> Result<()> {
     let library = Library::new();
@@ -670,6 +715,59 @@ fn epub(files: &[(&str, &str)], pictures: &[(&str, Vec<u8>)]) -> Vec<u8> {
     );
     all.extend(pictures.iter().map(|(n, d)| ((*n).to_owned(), d.clone())));
     zip(&all, CompressionMethod::Deflated)
+}
+
+#[test]
+fn nested_epub_links_and_subjects_do_not_multiply_long_text() {
+    let library = Library::new();
+    let nested = |open: &str, close: &str| {
+        format!(
+            "{}{}{}",
+            open.repeat(100),
+            "字".repeat(20_000),
+            close.repeat(100)
+        )
+    };
+    let opf = format!(
+        r#"<package><metadata>{}</metadata>
+        <manifest><item id="nav" href="nav.xhtml" properties="nav"/>
+        <item id="p" href="page.png"/></manifest><spine><itemref idref="p"/></spine></package>"#,
+        nested("<subject>", "</subject>")
+    );
+    let nav = format!(
+        r#"<nav type="toc">{}</nav>"#,
+        nested(r#"<a href="page.png">"#, "</a>")
+    );
+    let bytes = epub(
+        &[("OEBPS/book.opf", &opf), ("OEBPS/nav.xhtml", &nav)],
+        &[("OEBPS/page.png", png(11, 20, 1))],
+    );
+    let book = Book::open(&library.put("nested.epub", &bytes)).unwrap();
+    assert_eq!(book.toc().len(), 100);
+    assert_eq!(book.info().unwrap().genres.len(), 100);
+    assert!(serde_json::to_string(&book.index()).unwrap().len() < 400_000);
+}
+
+#[test]
+fn epub_creator_roles_follow_their_ids_instead_of_document_order() {
+    let library = Library::new();
+    let creators: String = (0..1000)
+        .map(|i| format!(r#"<creator id="a{i}">{i}</creator>"#))
+        .collect();
+    let opf = format!(
+        r##"<package><metadata>{creators}
+        <meta property="role" refines="#a999">art</meta><meta property="role" refines="#a999">aut</meta>
+        <meta property="role" refines="#a0">ill</meta></metadata>
+        <manifest><item id="p" href="page.png"/></manifest><spine><itemref idref="p"/></spine></package>"##
+    );
+    let bytes = epub(
+        &[("OEBPS/book.opf", &opf)],
+        &[("OEBPS/page.png", png(11, 20, 1))],
+    );
+    let book = Book::open(&library.put("roles.epub", &bytes)).unwrap();
+    let info = book.info().unwrap();
+    assert_eq!(info.penciller.as_deref(), Some("0, 999"));
+    assert_eq!(info.writer.as_ref().unwrap().split(", ").count(), 998);
 }
 
 #[test]

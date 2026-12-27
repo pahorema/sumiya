@@ -37,7 +37,6 @@ pub use history::HistoryDay;
 pub use marks::{MarkKey, RemovedMark};
 pub use progress::Progress;
 pub use releases::{CalendarDay, Prediction, ReleaseDay};
-pub use rules::check_rule;
 pub use search::{ChapterHit, MatchField, PageHit, SearchHint, SearchResults, TitleHit};
 pub use sessions::{Activity, SessionRecord, SessionTracker};
 pub use shelf::{Group, group};
@@ -54,7 +53,7 @@ pub use zone::Zone;
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard, PoisonError, Weak,
         atomic::{AtomicBool, AtomicI64},
     },
 };
@@ -74,6 +73,8 @@ struct Inner {
     exec: Exec,
     paths: Paths,
     policy: Mutex<PolicyCache>,
+    /// Open title pages, including those in the history of a tab.
+    visits: Mutex<BTreeMap<MangaId, Weak<MangaId>>>,
     /// Positions not written yet.
     pending: Mutex<BTreeMap<(u64, ChapterId), progress::Pending>>,
     /// Orders background writes with fresh reads and erasing statistics.
@@ -145,6 +146,7 @@ impl Library {
                 known: None,
                 revision: 0,
             }),
+            visits: Mutex::default(),
             pending: Mutex::default(),
             settling: Mutex::default(),
             scheduled: AtomicBool::new(false),

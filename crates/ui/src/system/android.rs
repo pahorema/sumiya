@@ -12,7 +12,7 @@ use std::{
 };
 use sumiya_core::{Context, Ctl, ErrorKind, Priority, Result, Theme};
 use sumiya_platform::{
-    Launch, Request,
+    Launch,
     activity::{self, Pick},
 };
 
@@ -53,14 +53,13 @@ fn kinds(options: &FileDialogOptions) -> &'static [&'static str] {
         &[]
     }
 }
-/// Activities can come and go while an export is still being written. Only the first
-/// start of the process clears what the previous one left behind.
+/// A picker may return to a new process. Keep recent exports for it.
 fn staging() -> Result<PathBuf> {
     static START: Once = Once::new();
     let cache = activity::cache_folder()?;
     START.call_once(|| {
         for name in [INCOMING, OUTGOING] {
-            if let Err(e) = std::fs::remove_dir_all(cache.join(name))
+            if let Err(e) = super::clear_stale(&cache.join(name), SystemTime::now())
                 && e.kind() != std::io::ErrorKind::NotFound
             {
                 tracing::warn!("clearing {name}: {e}");
@@ -233,6 +232,7 @@ fn place(ui: &Ui) -> Vec<u8> {
         Route::Read(reading) => Launch::Chapter(reading.chapter),
         Route::Manga(id) => Launch::Manga(*id),
         Route::Library => Launch::Library,
+        Route::Settings(section) => Launch::Settings(section.map(str::to_owned)),
         _ => return Vec::new(),
     };
     launch.link().unwrap_or_default().into_bytes()
@@ -246,6 +246,14 @@ fn go_back_to(ui: &mut Ui, place: &[u8]) {
         })),
         Some(Launch::Manga(id)) => ui.go(Route::Manga(id)),
         Some(Launch::Library) => ui.go(Route::Library),
+        Some(Launch::Settings(section)) => {
+            ui.go(Route::Settings(None));
+            if let Some(name) = section
+                && let Some(part) = crate::screens::sections().find(|&s| s == name)
+            {
+                ui.go(Route::Settings(Some(part)));
+            }
+        }
         _ => {}
     }
 }
@@ -253,7 +261,11 @@ fn go_back_to(ui: &mut Ui, place: &[u8]) {
 pub fn window(window: App<Ui>) -> App<Ui> {
     window
         .saved_state(place, go_back_to)
-        .on_open_url(|ui: &mut Ui, link, tx| ui.requested(Request::parse([link], None), tx))
+        .on_open_url(|ui: &mut Ui, link, tx| {
+            if let Some(launch) = Launch::from_link(link) {
+                ui.launch(launch, tx, false);
+            }
+        })
         .on_visibility(|ui: &mut Ui, shown, _| {
             if shown {
                 if let Some(reader) = ui.screen::<crate::reader::Reader>() {

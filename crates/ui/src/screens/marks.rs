@@ -25,14 +25,15 @@ use sumiya_i18n::{date_short, number, t, t_args};
 use sumiya_library::MarkKey;
 
 const MAX: f32 = 1900.;
-/// Small pages kept in memory.
-const KEEP: usize = 300;
+/// Decoded small pages, plus those still on screen.
+const PAGE_BUDGET: usize = 32 << 20;
 
 pub struct MarksScreen {
     ctx: Ctx,
     marks: Option<Vec<PageMark>>,
     failed: Option<Error>,
     stale: bool,
+    request: u64,
     kind: Option<MarkKind>,
     search: TextEdit,
     plan: Rc<Plan>,
@@ -41,7 +42,8 @@ pub struct MarksScreen {
     selection: Selection<MarkKey>,
     /// Pages already here; nothing for one that cannot be shown.
     pages: HashMap<PageId, Option<Small>>,
-    asked: HashSet<PageId>,
+    asked: HashMap<PageId, sumiya_core::CancellationToken>,
+    near: HashSet<PageId>,
     exporting: bool,
     place: Place,
 }
@@ -68,6 +70,7 @@ impl MarksScreen {
             marks: None,
             failed: None,
             stale: false,
+            request: 0,
             kind: None,
             search: TextEdit::new(""),
             plan: Rc::default(),
@@ -75,7 +78,8 @@ impl MarksScreen {
             version: 0,
             selection: Selection::default(),
             pages: HashMap::new(),
-            asked: HashSet::new(),
+            asked: HashMap::new(),
+            near: HashSet::new(),
             exporting: false,
             place: Place::default(),
         };
@@ -84,23 +88,29 @@ impl MarksScreen {
     }
     fn load(&mut self, ui: &mut Ui) {
         self.stale = false;
-        let app = ui.app.clone();
-        let page = self.ctx.page;
+        self.request += 1;
+        let (app, page, request) = (ui.app.clone(), self.ctx.page, self.request);
         let work = async move { app.query(|library| library.page_marks(None, None)).await };
         ui.work(&self.ctx.scope, work, move |ui, result, _| {
-            ui.with_page::<Self, _>(page, |s, _| match result {
-                Ok(marks) => {
-                    s.failed = None;
-                    if !s.selection.is_empty() {
-                        let known: HashSet<MarkKey> = marks.iter().map(MarkKey::from).collect();
-                        s.selection.retain(|id| known.contains(&id));
-                    }
-                    s.marks = Some(marks);
-                    s.arrange(s.cols);
-                }
-                Err(e) => s.failed = Some(e),
-            });
+            ui.with_page::<Self, _>(page, |s, _| s.arrived(request, result));
         });
+    }
+    fn arrived(&mut self, request: u64, result: sumiya_core::Result<Vec<PageMark>>) {
+        if self.request != request {
+            return;
+        }
+        match result {
+            Ok(marks) => {
+                self.failed = None;
+                if !self.selection.is_empty() {
+                    let known: HashSet<MarkKey> = marks.iter().map(MarkKey::from).collect();
+                    self.selection.retain(|id| known.contains(&id));
+                }
+                self.marks = Some(marks);
+                self.arrange(self.cols);
+            }
+            Err(e) => self.failed = Some(e),
+        }
     }
     /// Pages of one title together, the title with the newest one first.
     fn arrange(&mut self, cols: usize) {
@@ -136,7 +146,7 @@ impl MarksScreen {
     /// Load the pages near the viewport.
     fn want(&mut self, ui: &mut Ui, lines: Span<usize>) {
         let to = (lines.end + 2).min(self.plan.lines.len());
-        let near: Vec<PageId> = self.plan.lines[lines.start.min(to)..to]
+        let near: HashSet<PageId> = self.plan.lines[lines.start.min(to)..to]
             .iter()
             .flat_map(|l| {
                 if let Line::Cells(a, b) = l {
@@ -148,22 +158,34 @@ impl MarksScreen {
             .filter_map(|i| self.at(i))
             .map(|m| PageId::new(m.chapter, m.page))
             .collect();
-        if self.pages.len() > KEEP {
-            let keep: HashSet<PageId> = near.iter().copied().collect();
-            self.pages.retain(|id, _| keep.contains(id));
-        }
+        self.asked.retain(|at, task| {
+            if near.contains(at) {
+                true
+            } else {
+                task.cancel();
+                false
+            }
+        });
+        self.near = near;
+        self.trim();
         let side = (320. * frame().scale) as u32;
-        for at in near {
-            if self.pages.contains_key(&at) || !self.asked.insert(at) {
+        for &at in &self.near {
+            if self.pages.contains_key(&at) || self.asked.contains_key(&at) {
                 continue;
             }
             let app = ui.app.clone();
             let page = self.ctx.page;
-            let ctl = Ctl::new(Priority::Thumbnail).cancel_with(self.ctx.scope.clone());
+            let scope = self.ctx.scope.child_token();
+            self.asked.insert(at, scope.clone());
+            let ctl = Ctl::new(Priority::Thumbnail).cancel_with(scope.clone());
+            let task = scope.clone();
             ui.work(
-                &self.ctx.scope,
+                &scope,
                 async move { app.page_thumbnail(at, side, &ctl).await },
                 move |ui, result, _| {
+                    if task.is_cancelled() {
+                        return;
+                    }
                     let image = match result {
                         Ok(picture) => {
                             let (w, h) = picture.size();
@@ -185,10 +207,30 @@ impl MarksScreen {
                     ui.with_page::<Self, _>(page, |s, _| {
                         s.asked.remove(&at);
                         s.pages.insert(at, image);
+                        s.trim();
                     });
                 },
             );
         }
+    }
+
+    fn trim(&mut self) {
+        let bytes: usize = self
+            .pages
+            .values()
+            .map(|page| page.as_ref().map_or(64, |p| p.image.decoded_bytes()))
+            .sum();
+        if bytes > PAGE_BUDGET {
+            self.pages.retain(|at, _| self.near.contains(at));
+        }
+    }
+    fn release(&mut self) {
+        for (_, task) in self.asked.drain() {
+            task.cancel();
+        }
+        self.pages.clear();
+        self.near.clear();
+        self.version += 1;
     }
 
     fn export(&self, ui: &mut Ui, tx: &mut Tx, marks: Vec<PageMark>) {
@@ -415,6 +457,27 @@ impl MarksScreen {
     fn bulk(&self) -> El {
         let c = p();
         let n = self.selection.len();
+        if frame().mobile {
+            return selection_bar(
+                n,
+                |ui| screen(ui, |s, _| s.selection.clear()),
+                |ui| screen(ui, |s, _| s.selection.all(s.listed())),
+                |ui, _| {
+                    let items = vec![
+                        Item::new("chosen-export", t("marks-export"), |ui, tx| {
+                            screen(ui, |s, ui| s.export(ui, tx, s.chosen()))
+                        })
+                        .glyph(&icons::EXPORT),
+                        Item::new("chosen-remove", t("marks-remove"), |ui, _| {
+                            screen(ui, |s, ui| remove(ui, s.chosen()))
+                        })
+                        .glyph(&icons::TRASH)
+                        .danger(),
+                    ];
+                    ui.overlays().context_menu(0., 0., items);
+                },
+            );
+        }
         let slim = room() < 620.;
         let entry = |key: &'static str,
                      glyph: &'static Icon,
@@ -636,18 +699,23 @@ fn remove(ui: &mut Ui, marks: Vec<PageMark>) {
 /// Words about a page.
 struct Note {
     id: MarkKey,
+    changed: bool,
     edit: TextEdit,
 }
 impl Note {
     fn open(ui: &mut Ui, tx: &mut Tx, m: &PageMark) {
         ui.overlays().show(Self {
             id: MarkKey::from(m),
+            changed: false,
             edit: TextEdit::new(&m.note),
         });
         tx.focus_when_shown("mark-note", true);
     }
 }
 impl Dialog for Note {
+    fn dismiss(&mut self, ui: &mut Ui) -> bool {
+        ui.discard_changes(self.changed)
+    }
     fn view(&self, _: &Ui, _: &mut Cx<Ui>) -> El {
         dialog(
             "mark-note-dialog",
@@ -662,7 +730,11 @@ impl Dialog for Note {
                 },
                 110.,
                 |ui: &mut Ui| ui.overlays().dialog_mut::<Self>().map(|d| &mut d.edit),
-                |_, _| {},
+                |ui, _| {
+                    if let Some(note) = ui.overlays().dialog_mut::<Self>() {
+                        note.changed = true;
+                    }
+                },
             ),
             vec![
                 button("dismiss", t("cancel")).quiet().on(|ui, _| {
@@ -784,7 +856,7 @@ impl Screen for MarksScreen {
                         },
                         |_, _| {},
                     )
-                    .max_w(320.),
+                    .max_w(touch(320., 4000.)),
                     segmented(
                         "marks-kind",
                         &[t("filter-all"), t("marks-bookmarks"), t("marks-favourites")],
@@ -887,6 +959,13 @@ impl Screen for MarksScreen {
         }
         false
     }
+    fn hidden(&mut self, _: &mut Ui) {
+        self.release();
+    }
+    #[cfg(target_os = "android")]
+    fn spare_memory(&mut self) {
+        self.release();
+    }
     fn shown(&mut self, _: &mut Ui) {
         self.stale = true;
     }
@@ -896,9 +975,8 @@ impl Screen for MarksScreen {
 mod tests {
     use super::*;
     use sumiya_core::{MangaId, MarkId};
-    #[test]
-    fn pages_stay_with_their_title() {
-        let mark = |manga: i64, kind: MarkKind, note: &str| PageMark {
+    fn mark(manga: i64, kind: MarkKind, note: &str) -> PageMark {
+        PageMark {
             id: MarkId(0),
             chapter: sumiya_core::ChapterId(1),
             manga: MangaId(manga),
@@ -908,7 +986,25 @@ mod tests {
             kind,
             note: note.into(),
             created: sumiya_core::Timestamp(0),
-        };
+        }
+    }
+    #[test]
+    fn a_late_list_does_not_bring_back_a_deleted_mark() {
+        crate::test_window(Route::Marks, |window| {
+            window
+                .state
+                .with::<MarksScreen, _>(|s, ui| {
+                    let old = s.request;
+                    s.load(ui);
+                    s.arrived(s.request, Ok(Vec::new()));
+                    s.arrived(old, Ok(vec![mark(1, MarkKind::Bookmark, "old")]));
+                    assert!(s.marks.as_ref().unwrap().is_empty());
+                })
+                .unwrap();
+        });
+    }
+    #[test]
+    fn pages_stay_with_their_title() {
         let marks = [
             mark(1, MarkKind::Bookmark, "Perché no"),
             mark(2, MarkKind::Favourite, ""),

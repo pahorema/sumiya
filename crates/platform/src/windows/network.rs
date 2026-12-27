@@ -11,9 +11,12 @@ pub fn connection() -> Connection {
     let Ok(profile) = NetworkInformation::GetInternetConnectionProfile() else {
         return Connection::default();
     };
-    let online = profile
-        .GetNetworkConnectivityLevel()
-        .is_ok_and(|level| level == NetworkConnectivityLevel::InternetAccess);
+    // A network that blocks the page Windows checks with looks local, and is not. Constrained
+    // is the page of a hotel that wants a password.
+    let online = profile.GetNetworkConnectivityLevel().is_ok_and(|level| {
+        level == NetworkConnectivityLevel::InternetAccess
+            || level == NetworkConnectivityLevel::LocalAccess
+    });
     let metered = profile.GetConnectionCost().is_ok_and(|cost| {
         let kind = cost.NetworkCostType().unwrap_or(NetworkCostType::Unknown);
         matches!(kind, NetworkCostType::Fixed | NetworkCostType::Variable)

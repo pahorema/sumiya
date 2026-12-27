@@ -233,10 +233,13 @@ impl Media {
 }
 
 impl AniList {
-    pub fn new(at: Endpoints) -> Result<Self> {
+    pub fn new(
+        at: Endpoints,
+        closed: std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+    ) -> Result<Self> {
         endpoint(&at.api)?;
         Ok(Self {
-            http: Http::new(PER_MINUTE)?,
+            http: Http::new(PER_MINUTE, closed)?,
             at,
         })
     }

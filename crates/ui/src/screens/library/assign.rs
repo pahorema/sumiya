@@ -110,6 +110,7 @@ pub struct Assign {
     kind: Kind,
     field: TextEdit,
     facts: Option<Selected>,
+    creating: bool,
 }
 impl Assign {
     pub fn open(ui: &mut Ui, tx: &mut Tx, ids: Vec<MangaId>, kind: Kind) {
@@ -118,6 +119,7 @@ impl Assign {
             kind,
             field: TextEdit::new(""),
             facts: None,
+            creating: false,
         });
         tx.focus_when_shown("assign-field", false);
         refresh(ui, ids);
@@ -142,11 +144,17 @@ impl Assign {
 }
 fn refresh(ui: &mut Ui, ids: Vec<MangaId>) {
     let app = ui.app.clone();
-    ui.act(async move { app.selected(ids).await }, |ui, facts, _| {
-        if let Some(d) = ui.overlays().dialog_mut::<Assign>() {
-            d.facts = Some(facts);
-        }
-    });
+    let targets = ids.clone();
+    ui.act(
+        async move { app.selected(ids).await },
+        move |ui, facts, _| {
+            if let Some(d) = ui.overlays().dialog_mut::<Assign>()
+                && d.ids == targets
+            {
+                d.facts = Some(facts);
+            }
+        },
+    );
 }
 fn apply(ui: &mut Ui, what: Change) {
     let Some(d) = ui.overlays().dialog_mut::<Assign>() else {
@@ -166,6 +174,9 @@ fn create(ui: &mut Ui) {
     let Some(d) = ui.overlays().dialog_mut::<Assign>() else {
         return;
     };
+    if d.creating {
+        return;
+    }
     let Some(name) = d.fresh() else {
         // Return on a name that exists puts the titles there.
         if let [one] = d.choices().as_slice() {
@@ -176,10 +187,14 @@ fn create(ui: &mut Ui) {
         return;
     };
     let (ids, kind) = (d.ids.clone(), d.kind);
+    d.creating = true;
+    let targets = ids.clone();
+    let created = name.clone();
     let color = act::TAG_COLORS
         [d.facts.as_ref().map_or(0, |f| f.shelves.tags.len()) % act::TAG_COLORS.len()];
     let app = ui.app.clone();
-    ui.act(
+    ui.work(
+        &sumiya_core::CancellationToken::new(),
         async move {
             let what = app
                 .query(move |library| {
@@ -192,14 +207,22 @@ fn create(ui: &mut Ui) {
                     })
                 })
                 .await?;
-            app.change_titles(ids.clone(), what).await?;
-            Ok(ids)
+            app.change_titles(ids, what).await
         },
-        |ui, ids, _| {
-            if let Some(d) = ui.overlays().dialog_mut::<Assign>() {
-                d.field = TextEdit::new("");
+        move |ui, result, _| {
+            if let Some(d) = ui.overlays().dialog_mut::<Assign>()
+                && d.ids == targets
+                && d.kind == kind
+            {
+                d.creating = false;
+                if result.is_ok() && d.field.text.trim() == created {
+                    d.field = TextEdit::new("");
+                }
+                refresh(ui, targets);
             }
-            refresh(ui, ids);
+            if let Err(e) = result {
+                ui.report(&e);
+            }
         },
     );
 }
@@ -307,10 +330,14 @@ impl Dialog for Assign {
             && self.choices().is_empty()
         {
             list = list.child(
-                label(t("assign-none"), body(13., 450.).lh(19.), c.ink3)
-                    .w_full()
-                    .wrap()
-                    .padding(8.),
+                label(
+                    t("assign-none"),
+                    body(13., 450.).lh((19. * frame().text).round()),
+                    c.ink3,
+                )
+                .w_full()
+                .wrap()
+                .padding(8.),
             );
         }
         dialog(

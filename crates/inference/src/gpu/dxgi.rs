@@ -39,12 +39,19 @@ pub fn fastest() -> Result<Option<(Adapter, Description)>> {
             .unwrap_or(desc.Description.len());
         let vendor = Vendor::from_pci(desc.VendorId);
         let driver = [48, 32, 16, 0].map(|shift| (version >> shift) as u16);
+        // On integrated cards the local segment includes shared memory. On a
+        // discrete card its budget may be below the installed memory.
+        let adapter = Adapter(adapter);
+        let dedicated = desc.DedicatedVideoMemory as u64;
+        let memory = adapter
+            .memory()
+            .map_or(dedicated, |m| dedicated.max(m.budget));
         return Ok(Some((
-            Adapter(adapter),
+            adapter,
             Description {
                 name: String::from_utf16_lossy(&desc.Description[..length]),
                 vendor,
-                memory: desc.DedicatedVideoMemory as u64,
+                memory,
                 driver: windows_driver(vendor, driver),
                 cuda: vendor == Vendor::Nvidia,
                 halves: true,

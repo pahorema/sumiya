@@ -1,4 +1,4 @@
-//! Android may let an existing service go on out of sight, but not start a new one.
+//! Only a visible window or a press on a notification can start the download service.
 use super::*;
 use sumiya_downloads::Hold;
 
@@ -112,6 +112,23 @@ fn notice(command: Command, queue: &QueueProgress, done: u32, details: bool) -> 
 
 #[cfg(target_os = "android")]
 impl App {
+    /// Android has already promoted the service for this button press. Hand it to the
+    /// normal progress loop under the same lock as the decision to stop it.
+    pub async fn download_from_notice(&self, chapters: Vec<sumiya_core::ChapterId>) -> Result<()> {
+        let mut batch = self.download_notices().batch.lock().await;
+        self.downloads().now(chapters, false).await?;
+        self.download_service_state(true, true);
+        if let Err(e) = sumiya_platform::activity::adopt_downloads() {
+            self.set_download_service(false);
+            return Err(e);
+        }
+        batch.waiting = false;
+        batch.dismissed = false;
+        batch.service = Service::Working;
+        self.exec().emit(Event::Queue);
+        Ok(())
+    }
+
     pub(crate) fn download_service_lost(&self) {
         let app = self.clone();
         self.exec().vital(async move {

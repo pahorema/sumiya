@@ -35,7 +35,7 @@ pub use onnx::{Dimension, Element, Port};
 pub use profiles::GpuProfile;
 pub use sessions::{Engine, EngineStats, ResidentInfo};
 pub use tiles::Area;
-pub use upscale::{TileUpdate, Timing, Updates, UpscaleRequest, Upscaled, Upscaler};
+pub use upscale::{OutputLimit, TileUpdate, Timing, Updates, UpscaleRequest, Upscaled, Upscaler};
 
 /// The graphics card in use.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]

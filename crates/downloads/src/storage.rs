@@ -1,5 +1,7 @@
 //! Where saved chapters live: numbered files inside the profile, or a folder of
 //! pictures or a CBZ in a place chosen by the reader.
+mod remove;
+
 use crate::{
     Downloads, Inner,
     check::{self, MAX_PAGE_BYTES},
@@ -79,6 +81,15 @@ pub(crate) fn placed(db: &Connection, paths: &Paths, chapter: ChapterId) -> Resu
 pub(crate) fn page_file(dir: &Path, index: u32) -> PathBuf {
     dir.join(format!("{index}.img"))
 }
+fn profile_number(name: &str) -> Option<u32> {
+    let digits = name.strip_suffix(".img")?;
+    if !digits.as_bytes().first()?.is_ascii_digit() || (digits.len() > 1 && digits.starts_with('0'))
+    {
+        return None;
+    }
+    digits.parse().ok().filter(|n| *n < MAX_PAGES)
+}
+
 /// Numbered pages inside a folder of the profile, with their sizes.
 pub(crate) fn saved_pages(dir: &Path) -> Vec<(u32, u64)> {
     let mut out: Vec<(u32, u64)> = fs::read_dir(dir)
@@ -86,16 +97,9 @@ pub(crate) fn saved_pages(dir: &Path) -> Vec<(u32, u64)> {
         .flatten()
         .flatten()
         .filter_map(|e| {
-            let name = e.file_name();
-            let digits = name.to_str()?.strip_suffix(".img")?;
-            if !digits.as_bytes().first()?.is_ascii_digit()
-                || (digits.len() > 1 && digits.starts_with('0'))
-            {
-                return None;
-            }
-            let index = digits.parse().ok()?;
+            let index = profile_number(e.file_name().to_str()?)?;
             let meta = e.metadata().ok()?;
-            (meta.is_file() && index < MAX_PAGES).then_some((index, meta.len()))
+            meta.is_file().then_some((index, meta.len()))
         })
         .collect();
     out.sort_unstable();
@@ -107,11 +111,23 @@ pub(crate) fn remove_pages(dir: &Path) -> Result<()> {
     if dir.is_symlink() || dir.parent().is_some_and(Path::is_symlink) {
         return Ok(());
     }
-    for (index, _) in saved_pages(dir) {
-        gone(fs::remove_file(page_file(dir, index)))?;
+    for item in entries(dir)?.into_iter().flatten() {
+        let item = item?;
+        if item.file_name().to_str().and_then(profile_number).is_some()
+            && item.file_type()?.is_file()
+        {
+            gone(fs::remove_file(item.path()))?;
+        }
     }
     let _ = fs::remove_dir(dir);
     Ok(())
+}
+fn entries(dir: &Path) -> Result<Option<fs::ReadDir>> {
+    match fs::read_dir(dir) {
+        Ok(entries) => Ok(Some(entries)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
 }
 fn gone(result: std::io::Result<()>) -> Result<()> {
     match result {
@@ -520,13 +536,16 @@ fn remove_outside(spot: &Spot, root: Option<&Path>, pages: u32) -> Result<()> {
             path
         }
         Spot::Folder(dir) => {
-            if dir.is_symlink() {
-                return Ok(());
-            }
-            for item in fs::read_dir(dir).into_iter().flatten().flatten() {
-                let name = item.file_name().to_string_lossy().into_owned();
-                let ours = name == "ComicInfo.xml" || page_number(&name).is_some_and(|n| n < pages);
-                if ours && item.file_type().is_ok_and(|t| t.is_file()) {
+            ensure!(!dir.is_symlink(), Conflict, "chapter folder is a link");
+            for item in entries(dir)?.into_iter().flatten() {
+                let item = item?;
+                let name = item.file_name();
+                let ours = name == "ComicInfo.xml"
+                    || name
+                        .to_str()
+                        .and_then(page_number)
+                        .is_some_and(|n| n < pages);
+                if ours && item.file_type()?.is_file() {
                     gone(fs::remove_file(item.path()))?;
                 }
             }
@@ -534,6 +553,11 @@ fn remove_outside(spot: &Spot, root: Option<&Path>, pages: u32) -> Result<()> {
             dir
         }
     };
+    tidy_parents(path, root);
+    Ok(())
+}
+
+fn tidy_parents(path: &Path, root: Option<&Path>) {
     let root = root.and_then(|r| r.canonicalize().ok());
     let mut above = path.parent();
     while let (Some(dir), Some(root)) = (above, &root) {
@@ -546,7 +570,6 @@ fn remove_outside(spot: &Spot, root: Option<&Path>, pages: u32) -> Result<()> {
         }
         above = dir.parent();
     }
-    Ok(())
 }
 /// The verbatim prefix of long paths confuses other programs and people.
 fn shown(path: &Path) -> String {
@@ -591,7 +614,13 @@ pub(crate) fn publish(
     };
     let (location, bytes) = match &outside {
         Some((path, size)) => (Some(shown(path)), *size),
-        None => (None, bytes),
+        None => {
+            // When all pages came from the cache the folder can predate the save.
+            if let Err(e) = date_saved(&dir) {
+                tracing::warn!(chapter = chapter.0, "dating the saved chapter: {e}");
+            }
+            (None, bytes)
+        }
     };
     let kept = i.db.write(|tx| {
         ctl.check()?;
@@ -624,6 +653,18 @@ pub(crate) fn publish(
     }
     Ok((pages, bytes))
 }
+fn date_saved(dir: &Path) -> std::io::Result<()> {
+    let mut open = fs::File::options();
+    open.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_WRITE_ATTRIBUTES and FILE_FLAG_BACKUP_SEMANTICS for a directory.
+        open.access_mode(0x100).custom_flags(0x0200_0000);
+    }
+    open.open(dir)?.set_modified(std::time::SystemTime::now())
+}
+
 fn forget_cache(tx: &Transaction<'_>, chapter: ChapterId) -> Result<()> {
     tx.execute(
         "DELETE FROM cache_entry WHERE kind='online' AND key=?",
@@ -855,7 +896,103 @@ pub struct MoveReport {
     pub failed: Vec<(ChapterId, Error)>,
 }
 
+/// Only the six-character names our staging writers generate. Never descend
+/// through a link or remove a reader's other files in a working directory.
+fn stale_copies(folder: &Path, known: Option<&std::collections::HashSet<PathBuf>>) {
+    let profile = known.is_none();
+    if folder.is_symlink() || folder.parent().is_some_and(Path::is_symlink) {
+        return;
+    }
+    for item in fs::read_dir(folder).into_iter().flatten().flatten() {
+        let name = item.file_name();
+        let Some(token) = name.to_str().and_then(|s| s.strip_prefix(".sumiya-")) else {
+            continue;
+        };
+        let token = if profile {
+            Some(token)
+        } else {
+            token.strip_suffix(".part")
+        };
+        if !token.is_some_and(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+            || !old(&item)
+        {
+            continue;
+        }
+        let path = item.path();
+        // A chapter name chosen by the reader can look like a working folder.
+        if known.is_some_and(|folders| folders.contains(&path)) {
+            continue;
+        }
+        if item.file_type().is_ok_and(|t| t.is_file()) && !profile {
+            let _ = fs::remove_file(path);
+        } else if item.file_type().is_ok_and(|t| t.is_dir()) {
+            let _ = remove_pages(&path);
+            if !profile {
+                let _ = remove_outside(&Spot::Folder(path), None, MAX_PAGES);
+            }
+        }
+    }
+}
+
+fn old(item: &fs::DirEntry) -> bool {
+    item.metadata()
+        .and_then(|m| m.modified())
+        .is_ok_and(|t| t.elapsed().is_ok_and(|e| e.as_secs() > 86_400))
+}
+
+const OLD: &str = "c.finished AND c.offline AND NOT c.bookmark
+    AND coalesce(c.visited,nullif(c.modified,0)/1000)<=?1
+    AND NOT EXISTS(SELECT 1 FROM page_mark p WHERE p.chapter=c.id)
+    AND NOT EXISTS(SELECT 1 FROM download d WHERE d.chapter=c.id AND (d.state!='done' OR d.finished>?1))
+    AND EXISTS(SELECT 1 FROM manga m JOIN install n ON n.package=m.package WHERE m.id=c.manga)";
+
 impl Downloads {
+    /// Local books keep their original path. Downloads can live outside the profile.
+    pub async fn chapter_place(&self, chapter: ChapterId) -> Result<PathBuf> {
+        self.disk(&Ctl::new(Priority::Visible), move |i| {
+            let path: Option<String> = i.db.read(|db| {
+                db.prepare_cached(
+                    "SELECT CASE WHEN m.source=0 THEN c.url ELSE c.location END
+                     FROM chapter c JOIN manga m ON m.id=c.manga WHERE c.id=?",
+                )?
+                .query_row([chapter.0], |r| r.get(0))
+                .optional()?
+                .or_kind(ErrorKind::NotFound, "no such chapter")
+            })?;
+            Ok(path.map_or_else(|| i.paths.chapter(chapter), PathBuf::from))
+        })
+        .await
+    }
+
+    /// Sizes in a saved book, indexed by page number even with gaps or extra pictures.
+    /// The reader probes the profile's loose pages itself.
+    pub async fn measure_saved(
+        &self,
+        chapter: ChapterId,
+        pages: u32,
+        ctl: &Ctl,
+    ) -> Result<Option<Vec<sumiya_reader::layout::PageShape>>> {
+        let inner = ctl.clone();
+        self.disk(ctl, move |i| {
+            let row = i.db.read(|db| placed(db, &i.paths, chapter))?;
+            let Some(path) = row.spot.location() else {
+                return Ok(None);
+            };
+            let book = i.shelf.open(path, &inner)?;
+            book.measure(&inner)?;
+            let mut shapes = vec![sumiya_reader::layout::PageShape::default(); pages as usize];
+            for (entry, shape) in book.pages().iter().zip(book.shapes()) {
+                if let Some(n) = page_number(&entry.name)
+                    && let Some(slot) = shapes.get_mut(n as usize)
+                {
+                    *slot = shape;
+                }
+            }
+            Ok(Some(shapes))
+        })
+        .await
+    }
+
     /// Look at every page of a saved chapter.
     pub async fn verify(&self, chapter: ChapterId, ctl: &Ctl) -> Result<ChapterHealth> {
         let inner = ctl.clone();
@@ -933,42 +1070,13 @@ impl Downloads {
     pub async fn delete(&self, chapters: &[ChapterId]) -> Result<u64> {
         self.stop_jobs(chapters);
         let chapters = chapters.to_vec();
-        let (freed, touched) = self
-            .disk(&settled(), move |i| {
-                let root = (i.settings)().downloads.folder.clone();
-                let mut freed = 0;
-                let mut touched: Vec<(MangaId, ChapterId)> = Vec::new();
-                for chapter in chapters {
-                    let row = match i.db.read(|db| placed(db, &i.paths, chapter)) {
-                        Ok(row) if !row.source.is_local() => row,
-                        Ok(_) => continue,
-                        Err(e) if e.kind() == ErrorKind::NotFound => continue,
-                        Err(e) => return Err(e),
-                    };
-                    freed += i.db.write(|tx| {
-                        let bytes: i64 = tx.query_row(
-                            "SELECT bytes FROM chapter WHERE id=?",
-                            [chapter.0],
-                            |r| r.get(0),
-                        )?;
-                        tx.execute(
-                            "UPDATE chapter SET offline=0,bytes=0,location=NULL WHERE id=?",
-                            [chapter.0],
-                        )?;
-                        tx.execute("DELETE FROM download WHERE chapter=?", [chapter.0])?;
-                        forget_cache(tx, chapter)?;
-                        Ok(bytes as u64)
-                    })?;
-                    remove_outside(&row.spot, root.as_deref(), row.pages.unwrap_or(0))?;
-                    remove_pages(&i.paths.chapter(chapter))?;
-                    touched.push((row.manga, chapter));
-                }
-                Ok((freed, touched))
+        let me = self.clone();
+        self.0
+            .exec
+            .disk(&settled(), move || {
+                me.remove_chapters(chapters, None).map(|r| r.0)
             })
-            .await?;
-        self.changed(&touched);
-        self.0.exec.emit(Event::Queue);
-        Ok(freed)
+            .await
     }
 
     /// Bring saved chapters to the place the settings name now: inside the profile, or
@@ -976,6 +1084,7 @@ impl Downloads {
     pub async fn relocate(
         &self,
         target: &Target,
+        previous: Option<PathBuf>,
         ctl: &Ctl,
         step: Option<Step>,
     ) -> Result<MoveReport> {
@@ -985,11 +1094,16 @@ impl Downloads {
             .await?;
         let total = chapters.len() as u32;
         let mut report = MoveReport::default();
+        let previous = previous.map(Arc::<Path>::from);
         for (n, chapter) in chapters.into_iter().enumerate() {
             ctl.check()?;
             let _guard = self.guard(chapter);
             let inner = ctl.clone();
-            match self.disk(ctl, move |i| move_one(i, chapter, &inner)).await {
+            let root = previous.clone();
+            match self
+                .disk(ctl, move |i| move_one(i, chapter, root.as_deref(), &inner))
+                .await
+            {
                 Ok(true) => report.moved += 1,
                 Ok(false) => report.skipped += 1,
                 Err(e) if e.is_cancelled() => return Err(e),
@@ -1051,7 +1165,13 @@ impl Downloads {
     /// Bring the accounts in line with the disk: sizes nobody noted, pages left by
     /// version 0.2 or by a crash, folders of chapters that no longer exist.
     pub async fn reconcile(&self) -> Result<()> {
+        self.reconcile_profile().await?;
+        self.tidy_external().await
+    }
+
+    pub(crate) async fn reconcile_profile(&self) -> Result<()> {
         self.disk(&Ctl::new(Priority::Background), |i| {
+            remove::recover(i, false)?;
             let unsized_rows: Vec<i64> = i.db.read(|db| {
                 Ok(db
                     .prepare(
@@ -1078,6 +1198,7 @@ impl Downloads {
                 let Some(id) = item.file_name().to_str().and_then(|n| n.parse::<i64>().ok()) else {
                     continue;
                 };
+                stale_copies(&item.path(), None);
                 let row: Option<(bool, bool)> = i.db.read(|db| {
                     Ok(db
                         .prepare_cached(
@@ -1093,15 +1214,49 @@ impl Downloads {
                     Some(_) => {}
                 }
             }
-            // Requests interrupted by a crash leave their working folders behind.
-            for item in fs::read_dir(i.paths.temp()).into_iter().flatten().flatten() {
-                let old = item
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .is_ok_and(|t| t.elapsed().is_ok_and(|e| e.as_secs() > 86_400));
-                if old && item.file_name().to_string_lossy().starts_with("pages-") {
-                    let _ = fs::remove_dir_all(item.path());
+            let tmp = i.paths.temp();
+            if !tmp.is_symlink() {
+                for item in fs::read_dir(tmp).into_iter().flatten().flatten().filter(old) {
+                    if item.file_type()?.is_dir() {
+                        let _ = fs::remove_dir_all(item.path());
+                    } else if item.file_type()?.is_file()
+                        && let Ok(file) = fs::File::options().read(true).write(true).open(item.path())
+                        && file.try_lock().is_ok()
+                    {
+                        let _ = fs::remove_file(item.path());
+                    }
                 }
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    pub(crate) async fn tidy_external(&self) -> Result<()> {
+        self.disk(&Ctl::new(Priority::Background), |i| {
+            remove::recover(i, true)?;
+            let folders = i.db.read(|db| {
+                let mut folders = std::collections::HashSet::new();
+                let mut stmt = db.prepare(
+                    "SELECT location FROM chapter WHERE offline AND location IS NOT NULL",
+                )?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    let location = Spot::outside(&row.get::<_, String>(0)?);
+                    if let Some(parent) = location.location().and_then(Path::parent) {
+                        folders.insert(parent.to_owned());
+                    }
+                    if let Spot::Folder(path) = location {
+                        folders.insert(path);
+                    }
+                }
+                Ok(folders)
+            })?;
+            for folder in &folders {
+                if i.exec.stopping().is_cancelled() {
+                    break;
+                }
+                stale_copies(folder, Some(&folders));
             }
             Ok(())
         })
@@ -1113,50 +1268,18 @@ impl Downloads {
     pub async fn expire(&self, days: u16) -> Result<u32> {
         let me = self.clone();
         let before = Timestamp::now().0 - i64::from(days) * 86_400;
-        let (removed, touched) = self
-            .disk(&Ctl::new(Priority::Background), move |i| {
-                const OLD: &str = "c.finished AND c.offline AND NOT c.bookmark AND c.visited<=?1
-                    AND NOT EXISTS(SELECT 1 FROM page_mark p WHERE p.chapter=c.id)
-                    AND NOT EXISTS(SELECT 1 FROM download d WHERE d.chapter=c.id AND d.state!='done')
-                    AND EXISTS(SELECT 1 FROM manga m JOIN install n ON n.package=m.package WHERE m.id=c.manga)";
-                let rows: Vec<i64> = i.db.read(|db| {
+        self.0
+            .exec
+            .disk(&Ctl::new(Priority::Background), move || {
+                let chapters = me.0.db.read(|db| {
                     Ok(db
                         .prepare(&format!("SELECT c.id FROM chapter c WHERE {OLD}"))?
-                        .query_map([before], |r| r.get(0))?
+                        .query_map([before], |r| Ok(ChapterId(r.get(0)?)))?
                         .collect::<rusqlite::Result<_>>()?)
                 })?;
-                let root = (i.settings)().downloads.folder.clone();
-                let mut touched = Vec::new();
-                for id in rows {
-                    let chapter = ChapterId(id);
-                    if me.is_open(chapter) {
-                        continue;
-                    }
-                    let row = i.db.read(|db| placed(db, &i.paths, chapter))?;
-                    // Everything is checked again in the same breath as the change.
-                    let taken = i.db.write(|tx| {
-                        let n = tx.execute(
-                            &format!("UPDATE chapter AS c SET offline=0,bytes=0,location=NULL WHERE c.id=?2 AND {OLD}"),
-                            params![before, id],
-                        )?;
-                        if n == 1 {
-                            tx.execute("DELETE FROM download WHERE chapter=? AND state='done'", [id])?;
-                        }
-                        Ok(n == 1)
-                    })?;
-                    if taken {
-                        remove_outside(&row.spot, root.as_deref(), row.pages.unwrap_or(0))?;
-                        touched.push((row.manga, chapter));
-                    }
-                }
-                Ok((touched.len() as u32, touched))
+                me.remove_chapters(chapters, Some(before)).map(|r| r.1)
             })
-            .await?;
-        if removed > 0 {
-            self.changed(&touched);
-            self.0.exec.emit(Event::Queue);
-        }
-        Ok(removed)
+            .await
     }
 }
 
@@ -1184,7 +1307,7 @@ pub(crate) fn saved(db: &Connection, target: &Target) -> Result<Vec<ChapterId>> 
     }
 }
 
-fn move_one(i: &Inner, chapter: ChapterId, ctl: &Ctl) -> Result<bool> {
+fn move_one(i: &Inner, chapter: ChapterId, previous: Option<&Path>, ctl: &Ctl) -> Result<bool> {
     let row = i.db.read(|db| placed(db, &i.paths, chapter))?;
     let settings = (i.settings)();
     let pages = row
@@ -1249,7 +1372,8 @@ fn move_one(i: &Inner, chapter: ChapterId, ctl: &Ctl) -> Result<bool> {
     let old = row.spot;
     let changed = i.db.write(|tx| {
         Ok(tx.execute(
-            "UPDATE chapter SET location=?2,bytes=?3 WHERE id=?1 AND offline AND location IS ?4 AND pages=?5",
+            "UPDATE chapter SET location=?2,bytes=?3 WHERE id=?1 AND offline AND location IS ?4 AND pages=?5
+             AND NOT EXISTS(SELECT 1 FROM setting WHERE key='downloads/removing/'||?1)",
             params![chapter.0, location, bytes as i64, old.location().and_then(Path::to_str), pages],
         )?)
     });
@@ -1258,12 +1382,14 @@ fn move_one(i: &Inner, chapter: ChapterId, ctl: &Ctl) -> Result<bool> {
             if let Some(path) = old.location() {
                 i.shelf.close(path);
             }
-            remove_outside(&old, None, pages)?;
+            if let Err(e) = remove_outside(&old, previous, pages) {
+                tracing::warn!(chapter = chapter.0, "removing the previous copy: {e:#}");
+            }
         }
         other => {
             // Another move may have made the shared profile folder current.
             if copy.location().is_some() {
-                remove_outside(&copy, None, pages)?;
+                remove_outside(&copy, settings.downloads.folder.as_deref(), pages)?;
             }
             ensure!(other? == 1, Conflict, "the chapter changed meanwhile");
         }

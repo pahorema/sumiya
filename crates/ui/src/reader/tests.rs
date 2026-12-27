@@ -1,14 +1,19 @@
 //! The parts of the reader that need something to enhance pages with, or somebody to read
 //! them: both come later, so here stand simple ones that only pretend for the test.
-use super::{Aim, Goal, Reader, compare::Version};
-use crate::{At, Reading, Route, Ui, shell, state::MAIN};
+use super::{Aim, Goal, Reader, compare::Version, nav::Leaf};
+use crate::{
+    At, Reading, Route, Ui, shell,
+    state::{MAIN, Screen},
+};
 use rune::{Env, Runtime};
 use std::{
     io::Write,
     sync::Arc,
     time::{Duration, Instant},
 };
-use sumiya_core::{AutoMode, Ctl, Mode, Motion, PageId, Paths, Picture, Result};
+use sumiya_core::{
+    AutoMode, Ctl, Event, Mode, Motion, PageId, Paths, Picture, PreferenceScope, Priority, Result,
+};
 use sumiya_renderer::{Kernel, Textures, resample_rows};
 use sumiya_services::{
     App,
@@ -44,6 +49,7 @@ impl Enhance for Flat {
             .into()
     }
     async fn enhance_with(&self, model: &str, p: &Picture, _: u8, _: &Ctl) -> Result<Picture> {
+        sumiya_core::ensure!(matches!(model, "one" | "two"), Gpu, "network failed");
         let shade = if model == "one" { 10 } else { 90 };
         Picture::solid(p.width() * 2, p.height() * 2, [shade, shade, shade, 255])
     }
@@ -61,6 +67,9 @@ impl Bench {
         Self::books(enhances, 1)
     }
     fn books(enhances: bool, chapters: u8) -> Self {
+        Self::sized(enhances, chapters, (200, 300), (1200., 900.))
+    }
+    fn sized(enhances: bool, chapters: u8, page: (u32, u32), window: (f32, f32)) -> Self {
         let turn = crate::speak("en");
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("books").join("Book");
@@ -70,7 +79,7 @@ impl Bench {
             let mut zip = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
             for i in 0..4u8 {
                 let mut png = std::io::Cursor::new(Vec::new());
-                image::GrayImage::from_fn(200, 300, |x, y| {
+                image::GrayImage::from_fn(page.0, page.1, |x, y| {
                     let panel = i == 0
                         && ((30..90).contains(&x) || (110..170).contains(&x))
                         && ((30..135).contains(&y) || (165..270).contains(&y));
@@ -125,7 +134,7 @@ impl Bench {
             );
             ui.with::<Reader, _>(|r, _| (r.engine, r.own_engine) = (engine, true));
         }
-        let mut window = Runtime::new(ui, shell::view, (1200., 900.), Env::new(true, 1.));
+        let mut window = Runtime::new(ui, shell::view, window, Env::new(true, 1.));
         window.poll = Some(|ui, _, tx| ui.poll(tx));
         Self {
             window,
@@ -160,6 +169,16 @@ impl Bench {
             std::thread::sleep(Duration::from_millis(2));
         }
     }
+    fn edit(&mut self, f: impl FnOnce(&mut Reader, &mut Ui, &mut rune::Tx) + 'static) {
+        self.window.update(move |ui, tx| {
+            ui.with::<Reader, _>(|r, ui| f(r, ui, tx)).unwrap();
+        });
+    }
+    fn opened(chapters: u8) -> Self {
+        let mut b = Self::books(false, chapters);
+        b.until("first page", |r, _| r.noted.is_some() && r.goal.is_none());
+        b
+    }
     fn run(&mut self, command: &'static str) {
         self.window.update(move |ui, tx| {
             ui.enter(Some(MAIN));
@@ -182,6 +201,561 @@ fn is_better(r: &Reader) -> bool {
     r.engine
         .view(page)
         .is_some_and(|v| matches!(v.enhanced, Enhanced::Ready(_)) && !v.better.is_empty())
+}
+
+#[test]
+fn automatic_scrolling_saves_the_next_page_before_stopping() {
+    let mut b = Bench::opened(1);
+    b.edit(|r, ui, _| {
+        r.set_layout(ui, Mode::Strip);
+        let stage = r.stage.get_mut();
+        let top = stage
+            .flow
+            .as_ref()
+            .unwrap()
+            .top_of(PageId::new(r.chapter, 1))
+            .unwrap();
+        stage
+            .camera
+            .jump([0., top - stage.room.area[1] * super::stage::LINE + 1.]);
+        r.toggle_advance();
+    });
+    b.until("second page while drifting", |r, _| {
+        r.stage.borrow().camera.is_drifting() && r.leaf == Leaf::Unit(1)
+    });
+    let r = b.window.state.screen::<Reader>().unwrap();
+    assert_eq!(r.noted.unwrap().page, 1);
+    assert_eq!(b.app.library().chapter(r.chapter).unwrap().progress, 2);
+    b.edit(|r, ui, tx| {
+        let before = r.noted.unwrap();
+        r.stage.get_mut().camera.pan([0., 120.]);
+        r.advance.as_mut().unwrap().spent = 29.9;
+        r.timers(ui, tx, 0.1, 0.2);
+        let after = r.noted.unwrap();
+        assert_eq!(after.page, before.page);
+        assert!(after.offset > before.offset);
+    });
+}
+
+#[test]
+fn covering_the_reader_releases_the_overview_images() {
+    let mut b = Bench::opened(1);
+    b.run("reader-pages");
+    b.until("first thumbnail", |r, _| {
+        r.thumbs.get(PageId::new(r.chapter, 0), None).is_some()
+    });
+    b.edit(|r, _, _| {
+        r.close();
+        assert!(r.thumbs.get(PageId::new(r.chapter, 0), None).is_none());
+    });
+}
+
+#[test]
+fn a_pending_turn_tracks_the_page_when_a_wide_page_changes_the_plan() {
+    let mut b = Bench::opened(1);
+    b.edit(|r, ui, tx| {
+        r.change(ui, |p| {
+            p.layout = Mode::Single;
+            p.split = true;
+        });
+        r.engine.clear();
+        let first = PageId::new(r.chapter, 0);
+        r.turn_page(ui, tx, true);
+        r.learn(vec![(first, (900, 600))], true);
+        assert_eq!(r.goal_pages(), [PageId::new(r.chapter, 1)]);
+        r.goal = None;
+        r.learn(vec![(first, (200, 300))], true);
+        r.change(ui, |p| {
+            p.layout = Mode::Double;
+            p.cover = false;
+        });
+        r.leaf = Leaf::Unit(1);
+        r.engine.clear();
+        r.turn_page(ui, tx, false);
+        r.learn(vec![(first, (900, 600))], true);
+        assert!(r.goal_pages().contains(&PageId::new(r.chapter, 1)));
+    });
+}
+
+#[test]
+fn a_pair_shift_does_not_split_an_ordinary_page_in_single_mode() {
+    let mut b = Bench::opened(1);
+    b.edit(|r, ui, _| {
+        r.change(ui, |p| {
+            p.layout = Mode::Double;
+            p.cover = false;
+        });
+        r.shift_pairs();
+        assert_eq!(r.pages_on_screen(), Some((0, 0)));
+        r.change(ui, |p| {
+            p.layout = Mode::Single;
+            p.split = true;
+        });
+        assert_eq!(r.unit(), Some(sumiya_reader::layout::Unit::Page(0)));
+    });
+}
+
+#[test]
+fn a_vertical_swipe_starts_at_an_edge_and_a_landing_centres_the_page() {
+    let mut b = Bench::opened(1);
+    b.edit(|r, ui, tx| {
+        r.change(ui, |p| {
+            p.layout = Mode::Vertical;
+            p.fit = sumiya_core::Fit::Width;
+        });
+        assert!(!r.push_page([0., -60.], true));
+        r.stage.get_mut().camera.jump([0., f64::MAX]);
+        assert!(!r.push_page([0., -120.], false));
+        assert!(r.push_page([0., -120.], true));
+        assert_eq!(r.pushed.get(), [0., -120.]);
+        r.turn_page(ui, tx, true);
+    });
+    b.until("next page", |r, _| r.leaf == Leaf::Unit(1));
+    assert_eq!(
+        b.window.state.screen::<Reader>().unwrap().pushed.get(),
+        [0.; 2]
+    );
+}
+
+#[test]
+fn turning_a_page_during_a_peek_restores_the_original_zoom() {
+    let mut b = Bench::opened(1);
+    b.run("reader-peek");
+    assert!(
+        b.window
+            .state
+            .screen::<Reader>()
+            .unwrap()
+            .stage
+            .borrow()
+            .camera
+            .zoom()
+            > 1.
+    );
+    b.run("reader-next");
+    b.until("next page", |r, _| r.leaf == Leaf::Unit(1));
+    assert_eq!(
+        b.window
+            .state
+            .screen::<Reader>()
+            .unwrap()
+            .stage
+            .borrow()
+            .camera
+            .zoom(),
+        1.
+    );
+}
+
+#[test]
+fn returning_to_a_tab_does_not_restart_the_strip_without_automatic_advance() {
+    let mut b = Bench::opened(1);
+    b.edit(|r, ui, _| {
+        r.set_layout(ui, Mode::Strip);
+        r.toggle_advance();
+    });
+    b.until("drifting", |r, _| r.stage.borrow().camera.is_drifting());
+    b.window.state.open_tab(Route::Settings(None), true);
+    b.window.state.select_tab(0);
+    let at = |b: &Bench| {
+        let r = b.window.state.screen::<Reader>().unwrap();
+        assert!(r.advance.is_none());
+        (r.stage.borrow().camera.at(), r.noted)
+    };
+    let before = at(&b);
+    for _ in 0..10 {
+        b.window.frame(1. / 60.);
+    }
+    assert_eq!(at(&b), before);
+}
+
+#[test]
+fn a_turn_lands_as_soon_as_the_prefetched_band_fills_the_window() {
+    // One and a half windows fit in a band, two do not.
+    let mut b = Bench::sized(false, 1, (40, 840), (320., 1200.));
+    b.until("first page", |r, _| r.noted.is_some());
+    b.edit(|r, ui, _| {
+        r.change(ui, |p| {
+            p.layout = Mode::Single;
+            p.fit = sumiya_core::Fit::Width;
+        })
+    });
+    b.until("first band of the next page", |r, _| {
+        let next = PageId::new(r.chapter, 1);
+        let stage = r.stage.borrow();
+        let target = r.target_of(&stage, next);
+        r.engine
+            .view(next)
+            .and_then(|v| v.plain.fitted)
+            .is_some_and(|f| {
+                Some(f.size) == target
+                    && f.size.1 > 3 * super::BAND
+                    && f.covers((0, stage.room.area[1] as u32))
+            })
+    });
+    b.edit(|r, ui, tx| {
+        let next = PageId::new(r.chapter, 1);
+        let target = r.target_of(&r.stage.borrow(), next);
+        assert!(!r.engine.ready(next, target, Some((0, super::BAND + 1))));
+        r.turn_page(ui, tx, true);
+        assert_eq!(r.leaf, Leaf::Unit(1));
+        assert!(r.goal.is_none());
+    });
+}
+
+#[test]
+fn a_strip_retries_a_failed_neighbour_with_backoff_only_when_online() {
+    let mut b = Bench::opened(2);
+    b.edit(|r, ui, tx| {
+        r.set_layout(ui, Mode::Strip);
+        let next = r.sides().next.unwrap();
+        r.books.remove(&next);
+        r.lay(None);
+        r.clock = tx.clock();
+        let mut fail = |r: &mut Reader, ui: &mut Ui| {
+            if let Some(ctl) = r.loading.remove(&next) {
+                ctl.cancel.cancel();
+            }
+            r.opened(
+                ui,
+                tx,
+                next,
+                Err(sumiya_core::Error::new(
+                    sumiya_core::ErrorKind::Network,
+                    "offline",
+                )),
+            );
+        };
+        fail(r, ui);
+        r.follow_strip(ui);
+        assert!(!r.loading.contains_key(&next));
+        r.clock += 5.;
+        r.follow_strip(ui);
+        assert!(r.loading.contains_key(&next));
+        fail(r, ui);
+        r.clock += 5.;
+        r.follow_strip(ui);
+        assert!(!r.loading.contains_key(&next));
+        r.clock += 5.;
+        r.app.change_settings_here(|s| s.network.offline = true);
+        r.follow_strip(ui);
+        assert!(!r.loading.contains_key(&next));
+        r.app.change_settings_here(|s| s.network.offline = false);
+        r.follow_strip(ui);
+        assert!(r.loading.contains_key(&next));
+    });
+    b.until("neighbour joined", |r, _| {
+        r.stage
+            .borrow()
+            .flow
+            .as_ref()
+            .is_some_and(|flow| flow.has(r.sides().next.unwrap()))
+    });
+}
+
+#[test]
+fn declining_to_discard_a_reader_note_preserves_its_text() {
+    let mut b = Bench::opened(1);
+    b.run("reader-note");
+    b.until("note", |_, keys| has(keys, "note-text"));
+    b.window.click("note-text");
+    b.window.paste("Keep these words");
+    b.window.frame(1. / 60.);
+    assert!(b.window.state.dismiss());
+    assert!(
+        b.window
+            .state
+            .window()
+            .overlays
+            .dialog::<crate::overlay::Question>()
+            .is_some()
+    );
+    assert!(b.window.state.dismiss());
+    b.window.frame(1. / 60.);
+    b.window.click("note-save");
+    b.until("saved note", |r, _| {
+        r.book()
+            .unwrap()
+            .open
+            .marks
+            .iter()
+            .any(|m| m.note == "Keep these words")
+    });
+}
+
+#[test]
+fn returning_to_a_reader_left_while_opening_loads_the_requested_chapter() {
+    let mut b = Bench::new(false);
+    let r = b.window.state.screen::<Reader>().unwrap();
+    let chapter = r.chapter;
+    let first = r.loading[&chapter].cancel.clone();
+    b.window.state.go(Route::Library);
+    assert!(first.is_cancelled());
+    b.window.state.step(false);
+    b.until("the original chapter", |r, _| {
+        r.noted.is_some_and(|spot| spot.chapter == chapter) && r.goal.is_none()
+    });
+}
+
+#[test]
+fn automatic_advance_retries_a_failed_prefetch_and_waits_for_the_chapter() {
+    let mut b = Bench::opened(2);
+    b.edit(|r, ui, tx| {
+        r.set_layout(ui, Mode::Strip);
+        let next = r.sides().next.unwrap();
+        r.books.remove(&next);
+        r.opened(
+            ui,
+            tx,
+            next,
+            Err(sumiya_core::Error::new(
+                sumiya_core::ErrorKind::Network,
+                "offline",
+            )),
+        );
+        r.stage.get_mut().camera.jump([0., f64::MAX]);
+        r.toggle_advance();
+        r.timers(ui, tx, 0.1, 0.1);
+        assert!(r.advance.is_some());
+        assert_eq!(r.loading[&next].priority(), Priority::Visible);
+        assert_eq!(r.goal.unwrap().chapter, next);
+    });
+    b.until("the second chapter", |r, _| {
+        r.sides().previous.is_some() && r.goal.is_none()
+    });
+}
+
+#[test]
+fn a_chapter_already_on_its_way_takes_the_priority_of_a_page_turn() {
+    let mut b = Bench::opened(2);
+    b.edit(|r, ui, tx| {
+        let next = r.sides().next.unwrap();
+        r.books.remove(&next);
+        r.fetch(ui, next, Priority::Prefetch);
+        let queued = r.loading[&next].clone();
+        assert_ne!(queued.priority(), Priority::Visible);
+        r.go(ui, tx, next, Aim::First);
+        assert_eq!(queued.priority(), Priority::Visible);
+    });
+}
+
+#[test]
+fn a_chapter_with_a_lower_id_is_prefetched_from_the_top_when_it_comes_next() {
+    let mut b = Bench::opened(2);
+    b.edit(|r, ui, _| {
+        r.fetch(ui, r.sides().next.unwrap(), Priority::Adjacent);
+    });
+    b.until("next book", |r, _| r.books.len() == 2);
+    b.edit(|r, ui, _| {
+        let next = r.sides().next.unwrap();
+        let mut book = r.books.remove(&next).unwrap();
+        let small = sumiya_core::ChapterId(r.chapter.0 - 1);
+        book.open.chapter.id = small;
+        book.open.shapes[0].size = Some((200, 10_000));
+        r.books.insert(small, book);
+        r.books
+            .get_mut(&r.chapter)
+            .unwrap()
+            .open
+            .next
+            .as_mut()
+            .unwrap()
+            .id = small;
+        r.prefs.fit = sumiya_core::Fit::Width;
+        r.leaf = Leaf::Unit(3);
+        r.lay(None);
+        let mut requests = super::Requests::default();
+        r.wants(ui, &mut requests);
+        let first = requests
+            .wants
+            .iter()
+            .find(|w| w.page == PageId::new(small, 0))
+            .unwrap();
+        assert!(first.target.unwrap().1 > 3 * super::BAND);
+        assert_eq!(first.rows.unwrap().0, 0);
+    });
+}
+
+#[test]
+fn scrolling_into_another_chapter_changes_where_preferences_are_saved() {
+    let mut b = Bench::opened(2);
+    b.edit(|r, ui, _| r.fetch(ui, r.sides().next.unwrap(), Priority::Adjacent));
+    b.until("next book", |r, _| r.books.len() == 2);
+    b.edit(|r, ui, _| {
+        r.set_layout(ui, Mode::Strip);
+        let first = r.chapter;
+        let next = r.sides().next.unwrap();
+        r.set_scope(ui, PreferenceScope::Chapter(first));
+        r.change(ui, |p| p.margin = 15);
+        let stage = r.stage.get_mut();
+        let top = stage.flow.as_ref().unwrap().span(next).unwrap().0;
+        stage.camera.jump([0., top]);
+        assert!(r.follow_strip(ui));
+        assert_eq!(r.chapter, next);
+        assert_eq!(
+            r.scope,
+            PreferenceScope::Manga(r.book().unwrap().open.manga.id)
+        );
+        assert_ne!(r.prefs.margin, 15);
+        r.change(ui, |p| p.margin = 8);
+        assert_eq!(r.books[&first].open.preferences.margin, 15);
+    });
+}
+
+#[test]
+fn a_fling_past_a_short_chapter_finishes_each_chapter_crossed() {
+    let mut b = Bench::opened(3);
+    b.edit(|r, ui, _| r.fetch(ui, r.sides().next.unwrap(), Priority::Adjacent));
+    b.until("second chapter", |r, _| r.books.len() == 2);
+    b.edit(|r, ui, _| {
+        let second = r.sides().next.unwrap();
+        r.fetch(
+            ui,
+            r.books[&second].open.next.as_ref().unwrap().id,
+            Priority::Adjacent,
+        );
+    });
+    b.until("third chapter", |r, _| r.books.len() == 3);
+    b.edit(|r, ui, _| {
+        r.set_layout(ui, Mode::Strip);
+        let first = r.chapter;
+        let second = r.sides().next.unwrap();
+        let third = r.books[&second].open.next.as_ref().unwrap().id;
+        let stage = r.stage.get_mut();
+        let top = stage.flow.as_ref().unwrap().span(third).unwrap().0;
+        stage.camera.jump([0., top]);
+        r.follow_strip(ui);
+        assert_eq!(r.chapter, third);
+        for id in [first, second] {
+            assert!(r.app.library().chapter(id).unwrap().finished);
+        }
+    });
+}
+
+#[test]
+fn a_closed_chapter_panel_waits_to_refresh_and_a_library_refresh_reloads_marks_and_neighbours() {
+    let mut b = Bench::opened(2);
+    b.run("reader-chapters");
+    b.until("the list", |r, _| r.list.is_some() && !r.listing);
+    b.edit(|r, ui, tx| r.set_panel(ui, tx, None));
+    let chapter = b.window.state.screen::<Reader>().unwrap().chapter;
+    b.app
+        .library()
+        .add_page_mark(chapter, 0, sumiya_core::MarkKind::Bookmark, "")
+        .unwrap();
+    b.edit(|r, ui, _| {
+        let open = &mut r.books.get_mut(&r.chapter).unwrap().open;
+        open.next = None;
+        open.marks.clear();
+        r.event(ui, &Event::Library);
+        r.refresh_chapters(ui);
+        assert!(r.list.is_none() && !r.listing);
+    });
+    b.until("marks and the next chapter", |r, _| {
+        !r.book().unwrap().open.marks.is_empty() && r.sides().next.is_some()
+    });
+    b.edit(|r, ui, _| {
+        let open = &mut r.books.get_mut(&r.chapter).unwrap().open;
+        open.next = None;
+        let manga = open.manga.id;
+        r.event(ui, &Event::Chapters(manga, Vec::new()));
+    });
+    b.until("the new neighbour", |r, _| r.sides().next.is_some());
+}
+
+#[test]
+fn a_controller_dismisses_a_menu_without_turning_the_page_below_it() {
+    use sumiya_platform::pad::{PadButton, PadEvent};
+    let mut b = Bench::opened(1);
+    b.edit(|r, ui, tx| {
+        let (sender, events) = std::sync::mpsc::channel();
+        r.pad.events = Some(events);
+        ui.overlays().toggle("menu");
+        for button in [PadButton::A, PadButton::RightShoulder, PadButton::B] {
+            sender
+                .send(PadEvent::Pressed {
+                    button,
+                    repeat: false,
+                })
+                .unwrap();
+        }
+        r.pad_tick(ui, tx, 0.02);
+        assert!(!ui.window().overlays.busy());
+        assert!(r.goal.is_none() && r.leaf == Leaf::Unit(0));
+    });
+}
+
+#[test]
+fn moving_the_comparison_does_not_turn_the_page_underneath() {
+    let mut b = Bench::opened(1);
+    b.edit(|r, ui, tx| {
+        r.compare_with_next();
+        r.screenful(ui, tx, true);
+        let pages = |r: &Reader| r.compare.as_ref().unwrap().panes[0].page.index;
+        assert_eq!(pages(r), 1);
+        r.arrow(ui, tx, 1, true);
+        assert_eq!(pages(r), 2);
+        assert!(r.goal.is_none() && r.leaf == Leaf::Unit(0));
+    });
+}
+
+#[test]
+fn the_lens_switches_versions_and_abandons_obsolete_resamples() {
+    let mut b = Bench::new(true);
+    b.until("enhanced page", |r, _| {
+        is_better(r) && !r.moving && r.settle.is_none()
+    });
+    b.edit(|r, ui, _| {
+        let page = PageId::new(r.chapter, 0);
+        r.toggle_lens();
+        r.polish_lens(ui);
+        let enhanced = &r.lens.made[&page];
+        assert!(enhanced.factor.is_some());
+        let token = enhanced.cancel.clone();
+        r.toggle_original();
+        r.polish_lens(ui);
+        assert!(token.is_cancelled());
+        let plain = &r.lens.made[&page];
+        assert!(plain.factor.is_none());
+        let token = plain.cancel.clone();
+        r.close();
+        assert!(token.is_cancelled());
+        assert!(r.lens.made.is_empty());
+    });
+}
+
+#[test]
+fn a_failed_comparison_returns_to_the_original_and_can_be_tried_again() {
+    let mut b = Bench::new(true);
+    b.until("enhanced page", |r, _| is_better(r));
+    b.run("reader-compare-side");
+    for _ in 0..2 {
+        b.edit(|r, ui, _| {
+            let compare = r.compare.as_mut().unwrap();
+            compare.panes[0].version = Version::Model("unavailable".into());
+            r.make_renditions(ui);
+        });
+        b.until("original", |r, _| {
+            let compare = r.compare.as_ref().unwrap();
+            compare.panes[0].version == Version::Original && compare.made.is_empty()
+        });
+    }
+    b.edit(|r, ui, tx| {
+        r.compare.as_mut().unwrap().panes[0].version = Version::Model("one".into());
+        r.make_renditions(ui);
+        let token = r
+            .compare
+            .as_ref()
+            .unwrap()
+            .made
+            .values()
+            .next()
+            .unwrap()
+            .cancel
+            .clone();
+        r.turn_page(ui, tx, true);
+        assert!(token.is_cancelled());
+    });
 }
 
 #[test]
@@ -215,7 +789,7 @@ fn enhanced_pages_can_be_compared_every_way() {
     b.until("both networks", |r, _| {
         r.compare
             .as_ref()
-            .is_some_and(|c| c.made.values().filter(|m| m.is_some()).count() == 2)
+            .is_some_and(|c| c.made.values().filter(|m| m.image.is_some()).count() == 2)
     });
     b.run("reader-compare-side");
     b.until("one page", |r, keys| {
@@ -276,6 +850,32 @@ fn the_first_chapter_is_announced_like_any_other() {
 }
 
 #[test]
+fn resizing_a_strip_after_panel_reading_keeps_the_same_zoom_and_place() {
+    let mut b = Bench::opened(1);
+    b.edit(|r, ui, _| {
+        r.change(ui, |p| {
+            p.layout = Mode::Single;
+            p.guided = true;
+        })
+    });
+    b.until("framed", |r, _| r.guided.is_framed());
+    b.edit(|r, ui, _| {
+        r.set_layout(ui, Mode::Strip);
+        r.stage.get_mut().camera.jump([0., 700.]);
+        let before = r.spot().unwrap();
+        let original = r.laid_for.get();
+        r.fit_window(super::Room::new(1000., 900., 1., 46., 52.));
+        r.fit_window(original);
+        r.settled();
+        assert!(!r.guided.is_framed());
+        assert_eq!(r.stage.borrow().camera.zoom(), 1.);
+        let after = r.spot().unwrap();
+        assert_eq!(after.page, before.page);
+        assert!((after.offset - before.offset).abs() < 0.001);
+    });
+}
+
+#[test]
 fn panels_follow_the_current_direction_even_during_a_search() {
     let mut b = Bench::new(false);
     b.until("first page", |r, _| r.noted.is_some());
@@ -296,6 +896,13 @@ fn panels_follow_the_current_direction_even_during_a_search() {
     b.run("reader-direction");
     b.until("first panel from the left", |r, _| {
         r.guided.is_framed() && r.stage.borrow().camera.framing().middle[0] < 0.5
+    });
+    b.edit(|r, _, _| {
+        let old = r.stage.borrow().camera.framing();
+        r.fit_window(super::Room::new(280., 1100., 1., 0., 0.));
+        let resized = r.stage.borrow().camera.framing();
+        assert!(resized.middle[0] < 0.5 && resized.middle[1] < 0.5);
+        assert!((old.zoom - resized.zoom).abs() > 0.1);
     });
     b.window.update(|ui, tx| {
         (crate::commands::find("reader-crop").unwrap().run)(ui, tx);
@@ -400,8 +1007,17 @@ fn a_strip_resuming_near_the_bottom_requests_the_top_of_the_next_page() {
                 },
                 since: r.clock,
             });
-            let wants = r.wants(ui);
-            let rows = |page| wants.iter().find(|w| w.page == page).unwrap().rows.unwrap();
+            let mut requests = super::Requests::default();
+            r.wants(ui, &mut requests);
+            let rows = |page| {
+                requests
+                    .wants
+                    .iter()
+                    .find(|w| w.page == page)
+                    .unwrap()
+                    .rows
+                    .unwrap()
+            };
             assert!(rows(first).0 > 0);
             assert_eq!(rows(next), (0, 2 * r.stage.borrow().room.area[1] as u32));
         });
@@ -482,8 +1098,12 @@ fn words_lie_over_the_page_they_belong_to() {
             };
             r.text.set(super::text::Mode::Words);
             let settings = ui.settings();
-            r.text
-                .follow(&settings.ai, &settings.language, r.prefs.style.crop);
+            r.text.follow(
+                &settings.ai,
+                &settings.language,
+                r.prefs.style.crop,
+                r.prefs.rtl,
+            );
             r.text.put(ui, PageId::new(r.chapter, 0), words);
             r.read_text(ui);
         });

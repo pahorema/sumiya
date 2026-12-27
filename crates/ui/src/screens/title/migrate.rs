@@ -185,16 +185,24 @@ impl Dialog for Migrate {
         let none = self.editions.is_empty();
         if none {
             content = content.child(
-                label(t("migrate-none"), body(13.5, 450.).lh(20.), c.ink2)
-                    .w_full()
-                    .wrap(),
+                label(
+                    t("migrate-none"),
+                    body(13.5, 450.).lh((20. * frame().text).round()),
+                    c.ink2,
+                )
+                .w_full()
+                .wrap(),
             );
         } else {
             content = content
                 .child(
-                    label(t("title-migrate-keeps"), body(13., 450.).lh(19.), c.ink2)
-                        .w_full()
-                        .wrap(),
+                    label(
+                        t("title-migrate-keeps"),
+                        body(13., 450.).lh((19. * frame().text).round()),
+                        c.ink2,
+                    )
+                    .w_full()
+                    .wrap(),
                 )
                 .child(dialog_scroll("migrate-list", list).max_h(280.));
         }
@@ -212,10 +220,14 @@ impl Dialog for Migrate {
                     .items_start()
                     .child(icon(&icons::WARNING, 16.).color(c.danger))
                     .child(
-                        label(sumiya_i18n::error(e), body(13., 480.).lh(19.), c.ink)
-                            .grow(1.)
-                            .shrink()
-                            .wrap(),
+                        label(
+                            sumiya_i18n::error(e),
+                            body(13., 480.).lh((19. * frame().text).round()),
+                            c.ink,
+                        )
+                        .grow(1.)
+                        .shrink()
+                        .wrap(),
                     ),
                 Some(Ok(look)) => {
                     let mut told = col().w_full().gap(6.).child(
@@ -256,11 +268,15 @@ impl Dialog for Migrate {
                                     )),
                             )
                             .child(
-                                label(names, body(12., 440.).lh(17.), c.ink3)
-                                    .w_full()
-                                    .wrap()
-                                    .pl(24.)
-                                    .max_lines(3),
+                                label(
+                                    names,
+                                    body(12., 440.).lh((17. * frame().text).round()),
+                                    c.ink3,
+                                )
+                                .w_full()
+                                .wrap()
+                                .pl(24.)
+                                .max_lines(3),
                             );
                     }
                     told

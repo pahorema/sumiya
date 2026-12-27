@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 use sumiya_core::{
     Chapter, ChapterId, ContentKind, Ctl, Manga, MangaId, PageId, PageMark, Picture,
@@ -40,10 +40,16 @@ enum Home {
     Downloads,
 }
 
+#[derive(Default)]
+struct Homes {
+    entries: HashMap<ChapterId, Home>,
+    revision: u64,
+}
+
 /// Serves pages from books on disk and from everything else through the downloads.
 pub(crate) struct Pages {
     pub shelf: Shelf,
-    homes: Mutex<HashMap<ChapterId, Home>>,
+    homes: Mutex<Homes>,
 }
 impl Pages {
     pub fn new(shelf: Shelf) -> Self {
@@ -52,19 +58,24 @@ impl Pages {
             homes: Mutex::default(),
         }
     }
-    fn known(&self, id: ChapterId) -> Option<Home> {
-        self.homes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&id)
-            .cloned()
+    fn homes(&self) -> MutexGuard<'_, Homes> {
+        self.homes.lock().unwrap_or_else(PoisonError::into_inner)
     }
-    fn learn(&self, id: ChapterId, home: Home) {
-        let mut homes = self.homes.lock().unwrap_or_else(PoisonError::into_inner);
-        if homes.len() > 512 {
-            homes.clear();
+    pub(crate) fn forget_homes(&self) {
+        let mut homes = self.homes();
+        homes.revision += 1;
+        homes.entries.clear();
+    }
+    fn learn(&self, id: ChapterId, home: &Home, revision: u64) {
+        let mut homes = self.homes();
+        // A query started before a move must not put the old path back.
+        if revision != homes.revision {
+            return;
         }
-        homes.insert(id, home);
+        if homes.entries.len() > 512 {
+            homes.entries.clear();
+        }
+        homes.entries.insert(id, home.clone());
     }
 }
 
@@ -76,18 +87,33 @@ fn home_of(manga: &Manga, chapter: &Chapter) -> Home {
     }
 }
 
+fn neighbours(
+    library: &sumiya_library::Library,
+    id: ChapterId,
+) -> Result<(Option<Chapter>, Option<Chapter>)> {
+    let other = |id: Option<ChapterId>| id.map(|id| library.chapter(id)).transpose();
+    Ok((
+        other(library.previous_chapter(id)?)?,
+        other(library.next_chapter(id)?)?,
+    ))
+}
+
 impl App {
     async fn home(&self, id: ChapterId, ctl: &Ctl) -> Result<Home> {
-        if let Some(home) = self.0.pages.known(id) {
-            return Ok(home);
-        }
+        let revision = {
+            let homes = self.0.pages.homes();
+            if let Some(home) = homes.entries.get(&id) {
+                return Ok(home.clone());
+            }
+            homes.revision
+        };
         let home = self
             .query_with(ctl, move |library| {
                 let chapter = library.chapter(id)?;
                 Ok(home_of(&library.manga(chapter.manga)?, &chapter))
             })
             .await?;
-        self.0.pages.learn(id, home.clone());
+        self.0.pages.learn(id, &home, revision);
         Ok(home)
     }
     async fn book(&self, path: PathBuf, ctl: &Ctl) -> Result<Arc<Book>> {
@@ -99,25 +125,21 @@ impl App {
 
     /// Everything about a chapter except its pages.
     pub async fn open_chapter(&self, id: ChapterId, ctl: &Ctl) -> Result<OpenChapter> {
-        let (chapter, manga, next, previous, marks) = self
+        let revision = self.0.pages.homes().revision;
+        let (chapter, manga, (previous, next), marks) = self
             .query_with(ctl, move |library| {
                 let chapter = library.chapter(id)?;
                 let manga = library.manga(chapter.manga)?;
-                let other = |id: Option<ChapterId>| id.map(|id| library.chapter(id)).transpose();
                 Ok((
-                    other(library.next_chapter(id)?)?,
-                    other(library.previous_chapter(id)?)?,
-                    library.chapter_marks(id)?,
                     chapter,
                     manga,
+                    neighbours(library, id)?,
+                    library.chapter_marks(id)?,
                 ))
             })
-            .await
-            .map(|(next, previous, marks, chapter, manga)| {
-                (chapter, manga, next, previous, marks)
-            })?;
+            .await?;
         let home = home_of(&manga, &chapter);
-        self.0.pages.learn(id, home.clone());
+        self.0.pages.learn(id, &home, revision);
         let (pages, shapes, toc, lease, info) = match home {
             Home::Book(path) => {
                 let book = self.book(path, ctl).await?;
@@ -198,6 +220,9 @@ impl App {
                     .await
             }
             Home::Downloads => {
+                if let Some(shapes) = self.downloads().measure_saved(id, pages, ctl).await? {
+                    return Ok(shapes);
+                }
                 let folder = self.paths().chapter(id);
                 let inner = ctl.clone();
                 self.exec()
@@ -266,6 +291,13 @@ impl App {
     /// Page marks of a chapter, after one was added or removed.
     pub async fn chapter_marks(&self, id: ChapterId) -> Result<Vec<PageMark>> {
         self.query(move |library| library.chapter_marks(id)).await
+    }
+    /// The chapters before and after this one, in reading order.
+    pub async fn chapter_neighbours(
+        &self,
+        id: ChapterId,
+    ) -> Result<(Option<Chapter>, Option<Chapter>)> {
+        self.query(move |library| neighbours(library, id)).await
     }
     /// The whole chapter list of a title, for the overview inside the reader.
     pub async fn chapter_list(&self, id: MangaId) -> Result<Vec<Chapter>> {

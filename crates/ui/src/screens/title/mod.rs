@@ -110,6 +110,8 @@ pub struct TitleScreen {
     version: u64,
     selection: Selection<ChapterId>,
     jobs: HashMap<ChapterId, Job>,
+    jobs_stale: bool,
+    jobs_asked: u64,
     /// The wash behind the head, and what it was made for.
     backdrop: Option<((i64, Backdrop), Image)>,
     painting: Option<(i64, Backdrop)>,
@@ -131,7 +133,6 @@ pub struct TitleScreen {
 impl TitleScreen {
     pub fn new(ui: &mut Ui, ctx: Ctx, id: MangaId) -> Self {
         let seed = ui.opening.clone().filter(|m| m.id == id);
-        ui.use_tint(seed.as_ref().and_then(|m| m.tint));
         let mut screen = Self {
             ctx,
             id,
@@ -148,6 +149,8 @@ impl TitleScreen {
             version: 0,
             selection: Selection::default(),
             jobs: HashMap::new(),
+            jobs_stale: false,
+            jobs_asked: 0,
             backdrop: None,
             painting: None,
             told: false,
@@ -188,9 +191,6 @@ impl TitleScreen {
     fn arrived(&mut self, ui: &mut Ui, mut found: TitlePage) {
         let first = self.page.is_none();
         self.failed = None;
-        if ui.page().key == self.ctx.page {
-            ui.use_tint(found.title.tint);
-        }
         if !self.notes_focused
             && self.noted.is_none()
             && self.writing.is_none()
@@ -215,6 +215,9 @@ impl TitleScreen {
         }
     }
     fn load_jobs(&mut self, ui: &mut Ui) {
+        self.jobs_stale = false;
+        self.jobs_asked += 1;
+        let turn = self.jobs_asked;
         let app = ui.app.clone();
         let (id, page) = (self.id, self.ctx.page);
         ui.work(
@@ -222,6 +225,9 @@ impl TitleScreen {
             async move { app.downloads().list().await },
             move |ui, list, _| {
                 ui.with_page::<Self, _>(page, |s, _| {
+                    if s.jobs_asked != turn {
+                        return;
+                    }
                     let Ok(list) = list else { return };
                     s.jobs = list
                         .into_iter()
@@ -447,6 +453,10 @@ impl Screen for TitleScreen {
             .map_or_else(|| t("title").into_owned(), |m| m.title.clone())
     }
 
+    fn cover_tint(&self) -> Option<u32> {
+        self.seed.as_ref().and_then(|m| m.tint)
+    }
+
     fn view(&self, ui: &Ui, _: &mut Cx<Ui>) -> El {
         let g = gutter(MAX);
         if let Some(e) = &self.failed {
@@ -517,15 +527,37 @@ impl Screen for TitleScreen {
         if choosing {
             page = page.child(self.bulk());
         }
+        if frame().mobile {
+            let bar = row()
+                .key("header")
+                .w_full()
+                .px(4.)
+                .min_h(56.)
+                .center_y()
+                .child(tool("go-back", &icons::BACK, t("back"), |ui, _| {
+                    if ui.can_go(false) {
+                        ui.step(false);
+                    } else {
+                        ui.start(Route::Library);
+                    }
+                }))
+                .child(el().grow(1.))
+                .children(self.seed.as_ref().map(|m| self.secondary(m, width)));
+            return col()
+                .w_full()
+                .h_full()
+                .children((!frame().header_hidden).then_some(bar))
+                .child(page.shrink().min_h(0.));
+        }
         page
     }
 
-    fn event(&mut self, ui: &mut Ui, event: &Event) {
+    fn event(&mut self, _: &mut Ui, event: &Event) {
         match event {
             Event::Library | Event::Categories | Event::Collections => self.stale = true,
             Event::Manga(ids) if ids.contains(&self.id) => self.stale = true,
             Event::Chapters(id, _) | Event::Tracking(id) if *id == self.id => self.stale = true,
-            Event::Queue => self.load_jobs(ui),
+            Event::Queue => self.jobs_stale = true,
             Event::Download(d) if d.manga == self.id => {
                 if d.state == DownloadState::Done {
                     self.jobs.remove(&d.chapter);
@@ -586,6 +618,9 @@ impl Screen for TitleScreen {
     }
 
     fn tick(&mut self, ui: &mut Ui, tx: &mut Tx) -> bool {
+        if self.jobs_stale {
+            self.load_jobs(ui);
+        }
         if self.stale {
             self.load(ui);
         }
@@ -602,7 +637,6 @@ impl Screen for TitleScreen {
         false
     }
     fn shown(&mut self, ui: &mut Ui) {
-        ui.use_tint(self.seed.as_ref().and_then(|m| m.tint));
         if let Some(m) = &self.seed {
             ui.opening = Some(m.clone());
         }
@@ -639,6 +673,29 @@ mod tests {
     use super::*;
     use crate::screens::testing::{book, until};
     use chapters::Show;
+
+    #[test]
+    fn the_first_frame_uses_the_visible_cover_even_with_a_background_tab() {
+        crate::test_window(Route::Library, |window| {
+            let ui = &mut window.state;
+            ui.change(|s| s.appearance.accent = sumiya_core::AccentChoice::Dynamic);
+            let cover = |ui: &mut Ui, name, tint| {
+                let id = book(&ui.app, name);
+                let mut m = ui.app.library().summary(id).unwrap().unwrap();
+                m.tint = Some(tint);
+                ui.opening = Some(m);
+                Route::Manga(id)
+            };
+            let first = cover(ui, "Spring", 0x20c040);
+            ui.go(first);
+            assert_eq!(ui.cover_tint(), Some(0x20c040));
+            let other = cover(ui, "Winter", 0x2040c0);
+            ui.open_tab(other, false);
+            assert_eq!(ui.cover_tint(), Some(0x20c040));
+            ui.select_tab(1);
+            assert_eq!(ui.cover_tint(), Some(0x2040c0));
+        });
+    }
 
     #[test]
     fn only_a_title_in_the_library_can_move_to_another_edition() {

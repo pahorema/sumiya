@@ -966,6 +966,16 @@ impl SourceScreen {
             .max_w(460.),
         );
         let n = self.applied.len();
+        if frame().mobile {
+            out.push(tool_state(
+                "source-filters",
+                &icons::FILTER,
+                t("filters"),
+                self.panel || n > 0,
+                |ui, _| screen(ui, |s, ui| s.open_panel(ui, !s.panel)),
+            ));
+            return out;
+        }
         let face = button(
             "source-filters",
             if n > 0 {
@@ -1002,6 +1012,17 @@ impl SourceScreen {
             .fill(c.bg)
             .border_sides([0., 0., 0., 1.], c.line);
         let head = |first: El| {
+            if frame().mobile {
+                return if self
+                    .form
+                    .as_ref()
+                    .is_some_and(|form| form.fields().len() > 16 && form.is_useful())
+                {
+                    row().w_full().px(16.).pb(8.).child(first)
+                } else {
+                    el()
+                };
+            }
             row()
                 .w_full()
                 .pl(16.)
@@ -1018,9 +1039,13 @@ impl SourceScreen {
                     .padding(16.)
                     .gap(12.)
                     .child(
-                        label(sumiya_i18n::error(e), body(13., 450.).lh(19.), c.ink2)
-                            .w_full()
-                            .wrap(),
+                        label(
+                            sumiya_i18n::error(e),
+                            body(13., 450.).lh((19. * frame().text).round()),
+                            c.ink2,
+                        )
+                        .w_full()
+                        .wrap(),
                     )
                     .child(
                         row().child(
@@ -1034,9 +1059,13 @@ impl SourceScreen {
                     .center_y()
                     .child(spinner(16., c.accent_ink))
                     .child(
-                        label(t("source-starting"), body(13., 450.).lh(19.), c.ink2)
-                            .shrink()
-                            .wrap(),
+                        label(
+                            t("source-starting"),
+                            body(13., 450.).lh((19. * frame().text).round()),
+                            c.ink2,
+                        )
+                        .shrink()
+                        .wrap(),
                     ),
             };
             return panel
@@ -1052,9 +1081,13 @@ impl SourceScreen {
                 ))
                 .child(
                     el().padding(16.).child(
-                        label(t("sources-no-filters"), body(13., 450.).lh(19.), c.ink2)
-                            .w_full()
-                            .wrap(),
+                        label(
+                            t("sources-no-filters"),
+                            body(13., 450.).lh((19. * frame().text).round()),
+                            c.ink2,
+                        )
+                        .w_full()
+                        .wrap(),
                     ),
                 );
         }
@@ -1300,6 +1333,11 @@ impl Screen for SourceScreen {
             .map_or_else(|| t("source").into_owned(), |a| a.name.clone())
     }
     fn view(&self, ui: &Ui, _: &mut Cx<Ui>) -> El {
+        if frame().mobile && self.panel {
+            return Sheet::new(t("filters"), self.filters(ui, room()).shrink().min_h(0.))
+                .back(|ui, _| screen(ui, |s, _| s.panel = false))
+                .build();
+        }
         let docked = self.panel && room() >= DOCK;
         let g = gutter(4000.);
         let wide = room() - if docked { PANEL } else { 0. };
@@ -1386,8 +1424,10 @@ impl Screen for SourceScreen {
                 ui.app.extensions().forget_answers(Some(self.id));
                 self.start(ui);
             }
+            Key::Escape if self.panel && (frame().mobile || !self.selection.is_active()) => {
+                self.panel = false;
+            }
             Key::Escape if self.selection.is_active() => self.selection.clear(),
-            Key::Escape if self.panel => self.panel = false,
             Key::Command('a') => self.selection.all(self.titles.iter().map(|m| m.id)),
             _ if tx.focused().is_none() => return self.keys(ui, e, tx),
             _ => return false,

@@ -468,7 +468,10 @@ impl App {
             let Some(entry) = self.entry_of(title.id, asked, ctl).await? else {
                 continue;
             };
-            let entry = self.catalogue().entry(entry, asked, ctl).await?;
+            let entry = match self.catalogue().entry(entry, asked, ctl).await {
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                other => other?,
+            };
             let entries: Vec<Brief> = entry
                 .recommendations
                 .into_iter()

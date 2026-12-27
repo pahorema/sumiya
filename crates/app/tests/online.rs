@@ -62,6 +62,9 @@ impl Stage {
         self.play_at(screen, script, "1360x880")
     }
     fn play_at(&self, screen: &str, script: Value, size: &str) -> Scene {
+        self.render(screen, script, size, false)
+    }
+    fn render(&self, screen: &str, script: Value, size: &str, mobile: bool) -> Scene {
         let file = |name: &str| -> PathBuf { self.dir.path().join(name) };
         let last = script
             .as_array()
@@ -73,6 +76,7 @@ impl Stage {
             .env("MANGA_DATA", self.dir.path())
             .env("MANGA_SCREEN", screen)
             .env("MANGA_FAKE", self.mood)
+            .envs(mobile.then_some(("MANGA_MOBILE", "32,0,24,0")))
             .args(["--size", size, "--scale", "1", "--realtime", "--fps", "20"])
             .args(["--at", &format!("{}", last + 1.8)])
             .arg("--script")
@@ -205,6 +209,37 @@ fn search_offers_an_extension_when_a_repository_is_already_trusted() {
     let scene = stage.play("search", json!([]));
     assert!(scene.has("start-extension"));
     assert!(!scene.has("start-repository"));
+}
+
+#[test]
+fn phone_extension_details_replace_the_list_and_back_keeps_its_filter() {
+    let stage = Stage::new();
+    let extension = stage.app(|app| app.extensions().installed().unwrap().remove(0));
+    let key = format!("extension-{}", extension.package);
+    let mut steps = vec![
+        tap(1.2, "extensions-search"),
+        typed(1.7, &extension.name),
+        tap(3.5, &key),
+    ];
+    let detail = stage.render("extensions", json!(steps), "412x915", true);
+    assert!(detail.says(&extension.name) && detail.has("extension-detail"));
+    assert!(
+        !detail.has("extensions-search")
+            && !detail.has("extensions-tab")
+            && !detail.has("detail-close")
+    );
+    steps.push(tap(4.2, "go-back"));
+    let list = stage.render("extensions", json!(steps), "412x915", true);
+    assert!(list.has("extensions-search") && list.has(&key) && !list.has("extension-detail"));
+    assert_eq!(
+        list.0
+            .iter()
+            .filter(|e| e["key"]
+                .as_str()
+                .is_some_and(|k| k.starts_with("extension-org.example.extension.")))
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -470,9 +505,13 @@ fn the_library_answers_first_and_the_sources_when_asked() {
 #[test]
 fn a_result_is_looked_at_and_enters_the_library_from_the_chosen_source() {
     let stage = Stage::new();
-    let find = [typed(1.2, "Garden"), key(1.8, "Enter")];
-    let mut script = find.to_vec();
-    script.extend([key(4.0, "Down"), key(4.4, "Right")]);
+    // Both runs must open the same work, whichever source answers first.
+    let mut script = vec![
+        typed(1.2, "Northern Garden Club"),
+        key(2.4, "Enter"),
+        key(4.6, "Down"),
+        key(5.0, "Right"),
+    ];
     let scene = stage.play("search", json!(script));
     assert!(scene.has("preview-add"));
     let offers: Vec<String> = scene
@@ -483,7 +522,7 @@ fn a_result_is_looked_at_and_enters_the_library_from_the_chosen_source() {
         .map(str::to_owned)
         .collect();
     assert!(offers.len() > 1, "{offers:?}");
-    script.extend([tap(5.0, &offers[1]), tap(6.4, "preview-add")]);
+    script.extend([tap(5.6, &offers[1]), tap(7.0, "preview-add")]);
     let scene = stage.play("search", json!(script));
     assert!(scene.says("is in your library") || scene.says("In library"));
     let kept = stage.app(|app| app.library().summaries(&Default::default()).unwrap());

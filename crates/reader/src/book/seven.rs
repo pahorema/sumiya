@@ -2,11 +2,11 @@
 use super::{
     FoundEntry, encrypted,
     index::Place,
-    solid::{Solid, Walk, threaded},
+    solid::{Delivery, Solid, Walk, threaded},
     span::ensure_count,
 };
 use crate::{
-    limits::{MAX_DICTIONARY, MAX_PAGE_BYTES},
+    limits::{MAX_DICTIONARY, MAX_PAGE_BYTES, SOLID_SKIP},
     source::{Cursor, Source},
 };
 use bytes::Bytes;
@@ -98,8 +98,9 @@ impl Seven {
     fn walk(&self, block: usize) -> Result<Walk> {
         let archive = self.archive.clone();
         let mut source = Cursor::new(&self.source);
-        threaded("7z", move |send| {
+        threaded("7z", move |send, stop| {
             let mut entry = archive.stream_map.block_first_file_index[block];
+            let mut left = SOLID_SKIP;
             let password = Password::empty();
             let decoder = BlockDecoder::new_with_memory_limit(
                 1,
@@ -115,18 +116,58 @@ impl Seven {
                 if !file.has_stream() {
                     return Ok(true);
                 }
-                // BlockDecoder drains unread data when we continue. Ask the
-                // listener before walking over a potentially enormous entry.
-                let item = if file.size() > MAX_PAGE_BYTES {
-                    Vec::new()
-                } else {
-                    let mut out = Vec::with_capacity(file.size() as usize);
-                    data.read_to_end(&mut out)?;
-                    out
-                };
-                Ok(send.send(Ok((number, item))).is_ok())
+                if file.size() > MAX_PAGE_BYTES {
+                    // Continuing with unread bytes asks BlockDecoder to drain the
+                    // entire entry, without giving us another chance to stop.
+                    if file.size() > left {
+                        send.send(Delivery::Member(Err(super::too_large(file.size()))))
+                            .ok();
+                        return Ok(false);
+                    }
+                    left -= file.size();
+                    // Do not start a long skip just to prefetch a page.
+                    return Ok(send.send(Delivery::Skipping(true)).is_ok()
+                        && discard(data, stop)?
+                        && send.send(Delivery::Skipping(false)).is_ok());
+                }
+                let mut out = Vec::with_capacity(file.size() as usize + 1);
+                data.read_to_end(&mut out)?;
+                Ok(send.send(Delivery::Member(Ok((number, out)))).is_ok())
             });
             done.map(|_| ()).map_err(seven_error)
         })
+    }
+}
+
+fn discard(data: &mut dyn std::io::Read, stop: &rars::ReadCancellation) -> std::io::Result<bool> {
+    let mut buffer = [0; 64 << 10];
+    while !stop.is_cancelled() {
+        if data.read(&mut buffer)? == 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{self, Read};
+
+    #[test]
+    fn skipping_an_oversized_member_stops_between_reads() {
+        let stop = rars::ReadCancellation::new();
+        let mut data = io::repeat(0).take(MAX_PAGE_BYTES + 1);
+        let mut first = data.by_ref().take(100);
+        struct Cancel<'a>(&'a mut dyn Read, &'a rars::ReadCancellation);
+        impl Read for Cancel<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let read = self.0.read(buf)?;
+                self.1.cancel();
+                Ok(read)
+            }
+        }
+        assert!(!discard(&mut Cancel(&mut first, &stop), &stop).unwrap());
+        assert_eq!(data.limit(), MAX_PAGE_BYTES + 1 - 100);
     }
 }

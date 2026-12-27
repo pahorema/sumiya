@@ -24,10 +24,7 @@ impl App {
         self.run_task(TaskKind::Backup, |ctl, step| async move {
             app.query_with(&ctl, |library| library.flush_progress())
                 .await?;
-            app.backups()
-                .create(path.clone(), options, &ctl, Some(step))
-                .await?;
-            app.backups().verify(path, &ctl).await
+            app.backups().create(path, options, &ctl, Some(step)).await
         })
         .await
     }
@@ -38,10 +35,70 @@ impl App {
                 .backups()
                 .restore(path, choice, RestoreFiles::default(), &ctl, Some(step))
                 .await;
-            app.after_import(report).await
+            let restored = app.after_import(report).await?;
+            if restored.chapters > 0
+                && let Err(e) = app.check_restored_books(&ctl).await
+                && !e.is_cancelled()
+            {
+                tracing::warn!("checking restored books: {e:#}");
+            }
+            Ok(restored)
         })
         .await
     }
+    async fn check_restored_books(&self, ctl: &Ctl) -> Result<()> {
+        // The folder watcher may not be due for another half hour. A
+        // restored book has no local timestamp until we look at it here.
+        let db = self.database().clone();
+        let check = ctl.clone();
+        let single = self.exec().disk(ctl, move || {
+            let paths = db.read(|db| {
+                Ok(db.prepare(
+                    "SELECT f.path,f.chapter FROM local_file f JOIN chapter c ON c.id=f.chapter
+                     WHERE f.root IS NULL AND f.modified=? AND c.offline")?
+                    .query_map([sumiya_sync::UNCHECKED_FILE], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+                    .collect::<sumiya_database::rusqlite::Result<Vec<_>>>()?)
+            })?;
+            let mut checked = Vec::new();
+            for (name, id) in paths {
+                check.check()?;
+                let path = std::path::Path::new(&name);
+                let modified = match sumiya_files::meta(path) {
+                    Ok(meta) => Some(meta.modified),
+                    // A missing grant also looks like NotFound on Android.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                        && sumiya_files::documents(path).is_none() => None,
+                    Err(_) => continue,
+                };
+                checked.push((name, id, modified));
+            }
+            if checked.is_empty() {
+                return Ok(false);
+            }
+            db.write(|tx| {
+                let mut changed = false;
+                for (path, id, modified) in &checked {
+                    if tx.prepare_cached(
+                        "UPDATE local_file SET missing=?1 IS NULL,modified=coalesce(?1,0)
+                         WHERE path=?2 AND chapter=?3 AND root IS NULL AND modified=?4")?
+                        .execute(sumiya_database::params![modified,path,id,sumiya_sync::UNCHECKED_FILE])? > 0
+                        && modified.is_none()
+                    {
+                        tx.prepare_cached("UPDATE chapter SET offline=0 WHERE id=?")?.execute([id])?;
+                        changed = true;
+                    }
+                }
+                Ok(changed)
+            })
+        }).await;
+        if matches!(single, Ok(true)) {
+            self.exec().emit(Event::Library);
+        }
+        let folders = self.scan_folders(ctl).await;
+        single?;
+        folders.map(drop)
+    }
+
     pub async fn look_at_backup(&self, path: PathBuf) -> Result<BackupContents> {
         self.backups()
             .inspect(path, &Ctl::new(Priority::Visible))
@@ -176,6 +233,59 @@ mod tests {
         assert_eq!(app.settings().library, incoming.library);
         assert!(events.drain().contains(&Event::Library));
         app.shutdown();
+    }
+
+    #[test]
+    fn restoring_checks_single_books_and_rescans_folders_already_followed_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("books");
+        std::fs::create_dir(&root).unwrap();
+        let single = dir.path().join("single.cbz");
+        let gone = dir.path().join("gone.cbz");
+        std::fs::write(&single, b"still here").unwrap();
+        let a = App::open_quietly(Paths::single(dir.path().join("a"))).unwrap();
+        a.library().add_root(&root).unwrap();
+        a.database().write(|tx| {
+            for path in [&single, &gone] {
+                let name = path.to_str().unwrap();
+                tx.execute("INSERT INTO manga(package,source,url,title,favorite) VALUES('local',0,?,'one',1)",[name])?;
+                tx.execute("INSERT INTO chapter(manga,url,position,title,offline,progress) VALUES(last_insert_rowid(),?,0,'one',1,5)",[name])?;
+            }
+            Ok(())
+        }).unwrap();
+        let file = dir.path().join("books.sumiya");
+        a.exec()
+            .block_on(a.make_backup(file.clone(), BackupOptions::default()))
+            .unwrap();
+        a.shutdown();
+        let b = App::open_quietly(Paths::single(dir.path().join("b"))).unwrap();
+        b.library().add_root(&root).unwrap();
+        let result = b
+            .exec()
+            .block_on(b.restore(file, Choice::default()))
+            .unwrap();
+        assert_eq!(result.folders, 0);
+        let roots = b.library().roots().unwrap();
+        assert!(roots[0].enabled && roots[0].scanned.is_some());
+        b.database().read(|db| {
+            for (path, present) in [(single,true),(gone,false)] {
+                let state = db.query_row("SELECT c.offline,f.missing,c.progress FROM local_file f JOIN chapter c ON c.id=f.chapter WHERE path=?",
+                    [path.to_str().unwrap()], |r| Ok((r.get::<_,bool>(0)?,r.get::<_,bool>(1)?,r.get::<_,i64>(2)?)))?;
+                assert_eq!(state, (present,!present,5));
+            }
+            Ok(())
+        }).unwrap();
+        assert_eq!(b.library().forget_missing().unwrap(), 0);
+        b.database()
+            .read(|db| {
+                assert!(
+                    !db.prepare("SELECT 1 FROM local_file WHERE modified=?")?
+                        .exists([sumiya_sync::UNCHECKED_FILE])?
+                );
+                Ok(())
+            })
+            .unwrap();
+        b.shutdown();
     }
 
     fn fail_edit(app: &App) {

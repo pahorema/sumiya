@@ -54,10 +54,33 @@ pub fn scroller_at(key: impl Into<String>, place: &Place, content: El) -> El {
     let key = key.into();
     let (seen, back, left) = (place.clone(), place.clone(), place.clone());
     let name = key.clone();
+    let mut list = col().key(key);
+    if frame().mobile {
+        list = list.on_scroll_offset_state(|ui: &mut Ui, at, tx| {
+            let y = at.offset[1];
+            let window = ui.window_mut();
+            let old = window.header_hidden;
+            // Ignore small movements, including the clamp at the end when the viewport grows.
+            if old {
+                window.scroll_peak = window.scroll_peak.max(y.min(at.max[1]));
+                if y <= 0. || y + 24. < window.scroll_peak.min(at.max[1]) {
+                    window.header_hidden = false;
+                    window.scroll_peak = y;
+                }
+            } else {
+                window.scroll_peak = window.scroll_peak.min(y);
+                if y > window.scroll_peak + 80. && y + 64. < at.max[1] {
+                    window.header_hidden = true;
+                    window.scroll_peak = y;
+                }
+            }
+            if old == window.header_hidden {
+                tx.live_only();
+            }
+        });
+    }
     scrolling(
-        col()
-            .key(key)
-            .w_full()
+        list.w_full()
             .grow(1.)
             .shrink()
             .min_h(0.)
@@ -94,6 +117,7 @@ pub struct Sheet {
     pub max: f32,
     /// Something is loading.
     pub busy: bool,
+    back: Option<fn(&mut Ui, &mut Tx)>,
 }
 impl Sheet {
     pub fn new(title: impl Into<String>, body: El) -> Self {
@@ -105,6 +129,7 @@ impl Sheet {
             body,
             max: 1280.,
             busy: false,
+            back: None,
         }
     }
     pub fn count(mut self, count: usize) -> Self {
@@ -131,18 +156,32 @@ impl Sheet {
         self.busy = busy;
         self
     }
+    /// A detail view or form within this page, with the same heading and its own way back.
+    pub fn back(mut self, back: fn(&mut Ui, &mut Tx)) -> Self {
+        self.back = Some(back);
+        self
+    }
     pub fn build(self) -> El {
         let c = p();
         let g = gutter(self.max);
+        let f = frame();
+        let nested = self.back.is_some();
+        let back = self
+            .back
+            .or_else(|| f.back.then_some(|ui: &mut Ui, _: &mut Tx| ui.step(false)));
         let mut head = row()
             .key("header")
             .w_full()
-            .min_h(dense(64., 56., 48.))
-            .px(g)
-            .gaps(8., 10.)
+            .min_h(touch(dense(64., 56., 48.), 56.))
+            .pl(if back.is_some() { 4. } else { g })
+            .pr(touch(g, 6.))
+            .gaps(8., touch(10., 4.))
             .center_y()
+            .children(
+                back.map(|press| tool("go-back", &icons::BACK, sumiya_i18n::t("back"), press)),
+            )
             .child(
-                label(self.title.clone(), display(27., 620.), c.ink)
+                label(self.title.clone(), display(touch(27., 23.), 620.), c.ink)
                     .role("heading")
                     .level(1)
                     .truncate()
@@ -153,28 +192,26 @@ impl Sheet {
             head = head.child(
                 label(
                     sumiya_i18n::number(count as f64),
-                    figures(16., 500.),
+                    figures(touch(16., 14.), 500.),
                     c.ink3,
                 )
-                .mt(7.),
+                .ml(touch(0., 4.))
+                .mt(touch(7., 4.)),
             );
         }
         head = head.child(el().grow(1.).min_w(8.));
-        head = if frame().mobile {
-            // The name of the place comes first: tools that do not fit beside it go below.
-            let tools = row().gaps(8., 10.).center_y().children(self.tools);
-            head.flex_wrap().pb(8.).child(tools)
-        } else {
-            head.children(self.tools)
-        };
-        let mut page = col().w_full().h_full().child(head);
+        let mut page = col().w_full().h_full();
+        if nested || !f.header_hidden {
+            page = page.child(head.children(self.tools));
+        }
         if !self.bar.is_empty() {
             page = page.child(
                 row()
                     .key("toolbar")
                     .w_full()
                     .px(g)
-                    .pb(dense(16., 12., 8.))
+                    .pt(if f.header_hidden { 8. } else { 0. })
+                    .pb(touch(dense(16., 12., 8.), 10.))
                     .gaps(8., 8.)
                     .center_y()
                     .flex_wrap()
@@ -389,6 +426,36 @@ pub fn empty(
 ) -> El {
     let c = p();
     let hint = hint.into();
+    if frame().mobile {
+        let words = col()
+            .key("empty")
+            .w_full()
+            .max_w(420.)
+            .center()
+            .gap(10.)
+            .child(icon(&icons::LIBRARY, 38.).color(c.accent_ink).mb(8.))
+            .child(
+                label(title, display(23., 620.), c.ink)
+                    .w_full()
+                    .wrap()
+                    .align(Align::Center),
+            )
+            .children((!hint.is_empty()).then(|| {
+                label(hint, body(14., 450.).lh(21. * frame().text), c.ink2)
+                    .w_full()
+                    .wrap()
+                    .align(Align::Center)
+            }))
+            .children((!actions.is_empty()).then(|| {
+                col()
+                    .w_full()
+                    .max_w(280.)
+                    .pt(12.)
+                    .gap(8.)
+                    .children(actions.into_iter().map(|action| action.w_full()))
+            }));
+        return col().grow(1.).w_full().center().child(words);
+    }
     let mut block = col()
         .key("empty")
         .w_full()
@@ -396,7 +463,15 @@ pub fn empty(
         .gap(10.)
         .child(label(title, display(30., 620.), c.ink).w_full().wrap());
     if !hint.is_empty() {
-        block = block.child(label(hint, body(14., 450.).lh(21.), c.ink2).w_full().wrap());
+        block = block.child(
+            label(
+                hint,
+                body(14., 450.).lh((21. * frame().text).round()),
+                c.ink2,
+            )
+            .w_full()
+            .wrap(),
+        );
     }
     if !actions.is_empty() {
         block = block

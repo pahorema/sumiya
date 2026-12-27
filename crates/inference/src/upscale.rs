@@ -65,6 +65,35 @@ pub struct UpscaleRequest {
     pub focus: Option<Area>,
 }
 
+/// Output pixels allowed for this use of an enlarged page.
+#[derive(Clone, Copy)]
+pub enum OutputLimit {
+    /// Never substitute another model in a comparison.
+    Exact(u64),
+    /// Use a smaller automatic network when the selected one does not fit.
+    Fit(u64),
+    /// Same as reading, but an explicitly chosen network can use the disk.
+    Export(u64),
+}
+impl OutputLimit {
+    fn pixels(self, choice: &ModelChoice, overrides: &Overrides, area: u64) -> u64 {
+        let selected = if choice.gray {
+            &overrides.gray_model
+        } else {
+            &overrides.color_model
+        };
+        match self {
+            Self::Export(_)
+                if selected.as_ref() == Some(&choice.model.name)
+                    && area * u64::from(choice.model.factor).pow(2) <= MAX_OUTPUT =>
+            {
+                MAX_OUTPUT
+            }
+            Self::Exact(limit) | Self::Fit(limit) | Self::Export(limit) => limit.min(MAX_OUTPUT),
+        }
+    }
+}
+
 /// A part of the result that can be shown. A later update may refine the pixels along
 /// the border between two tiles.
 #[derive(Clone, Debug)]
@@ -327,6 +356,8 @@ struct Shared {
     /// same size and age.
     networks: Mutex<HashMap<ContentHash, (SystemTime, Arc<TileNetwork>)>>,
     saving: tokio_util::task::TaskTracker,
+    /// Results available before their files are visible to a second reader.
+    pending: Mutex<HashMap<ContentHash, Arc<Upscaled>>>,
     /// Tile buffers of the pages before: fresh memory costs as much as filling it.
     stock: Mutex<Vec<Buffers>>,
     last: Mutex<Timing>,
@@ -342,7 +373,10 @@ impl Upscaler {
     /// `results` is the cache of finished pages, with extension `png`. `folders` are
     /// searched for the official networks, first match first.
     pub fn new(engine: Engine, results: DiskCache, folders: Vec<PathBuf>) -> Self {
-        let custom = CustomModels::new(folders.first().map(|f| f.join("custom")));
+        let custom = CustomModels::new(
+            folders.first().map(|f| f.join("custom")),
+            engine.profiles().clone(),
+        );
         Self(Arc::new(Shared {
             engine,
             results,
@@ -353,6 +387,7 @@ impl Upscaler {
             gate: Gate::default(),
             networks: Mutex::default(),
             saving: tokio_util::task::TaskTracker::new(),
+            pending: Mutex::default(),
             stock: Mutex::default(),
             last: Mutex::default(),
         }))
@@ -440,6 +475,9 @@ impl Upscaler {
         request: &UpscaleRequest,
         ctl: &Ctl,
     ) -> Result<Option<Arc<Upscaled>>> {
+        if let Some(made) = lock(&self.0.pending).get(&key) {
+            return Ok(Some(made.clone()));
+        }
         let shared = self.0.clone();
         let (factor, model) = (choice.model.factor, choice.model.name.clone());
         let size = request.picture.size();
@@ -499,7 +537,25 @@ impl Upscaler {
         ctl: &Ctl,
         updates: Updates,
     ) -> Result<Arc<Upscaled>> {
-        self.work(request, ctl, Arc::new(updates), false).await
+        self.work(
+            request,
+            ctl,
+            Arc::new(updates),
+            false,
+            OutputLimit::Exact(MAX_OUTPUT),
+        )
+        .await
+    }
+    /// Apply the caller's budget before looking in the cache or starting work.
+    pub async fn upscale_with_limit(
+        &self,
+        request: &UpscaleRequest,
+        limit: OutputLimit,
+        ctl: &Ctl,
+        updates: Updates,
+    ) -> Result<Arc<Upscaled>> {
+        self.work(request, ctl, Arc::new(updates), false, limit)
+            .await
     }
     /// Like [`Self::upscale`], making the result again even if it is stored.
     pub async fn refresh(
@@ -508,7 +564,14 @@ impl Upscaler {
         ctl: &Ctl,
         updates: Updates,
     ) -> Result<Arc<Upscaled>> {
-        self.work(request, ctl, Arc::new(updates), true).await
+        self.work(
+            request,
+            ctl,
+            Arc::new(updates),
+            true,
+            OutputLimit::Exact(MAX_OUTPUT),
+        )
+        .await
     }
 
     async fn work(
@@ -517,15 +580,38 @@ impl Upscaler {
         ctl: &Ctl,
         listener: Listener,
         again: bool,
+        budget: OutputLimit,
     ) -> Result<Arc<Upscaled>> {
         ctl.check()?;
-        let choice = self.choice(request, ctl).await?;
-        let factor = u64::from(choice.model.factor);
-        ensure!(
-            request.picture.area() * factor * factor <= MAX_OUTPUT,
-            Unsupported,
-            "the result would exceed {MAX_OUTPUT} pixels"
-        );
+        let mut choice = self.choice(request, ctl).await?;
+        let limit = budget.pixels(&choice, &request.overrides, request.picture.area());
+        let fits = |factor: u8| request.picture.area() * u64::from(factor).pow(2) <= limit;
+        if !matches!(budget, OutputLimit::Exact(_)) && !fits(choice.model.factor) && fits(2) {
+            let factor = if fits(request.factor) {
+                request.factor
+            } else {
+                2
+            };
+            let analysis = self
+                .analysis(request.content, &request.picture, ctl)
+                .await?;
+            choice = select(
+                &analysis,
+                request.picture.size(),
+                factor,
+                request.profile,
+                request.noise,
+                &Overrides::default(),
+                &HashMap::new(),
+            )?;
+        }
+        if !fits(choice.model.factor) {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                format!("the result would exceed {limit} pixels"),
+            )
+            .key("error-page-too-tall"));
+        }
         let key = result_key(request, &choice);
         if !again && let Some(found) = self.read(key, &choice, request, ctl).await? {
             return Ok(found);
@@ -695,14 +781,14 @@ impl Upscaler {
                 &refused,
             ) else {
                 return Err(last.unwrap_or_else(|| {
-                    Error::new(ErrorKind::Gpu, "no provider left").key("error-gpu-failed")
+                    Error::new(ErrorKind::Gpu, "no provider left")
+                        .key("error-gpu-failed")
+                        .arg("provider", providers[0].title())
                 }));
             };
             let spec = network.spec(tiling.provider, tiling.side);
-            let opened = self.open(&network, &spec, tiling.side, ctl).await;
-            // A network that cannot be opened will not open tomorrow either. One that
-            // fails while running may be the victim of a driver that restarted.
-            let lasting = opened.is_err();
+            let opened = self.open(&network, &spec, tiling.side, true, ctl).await;
+            let opening_failed = opened.is_err();
             let result = match opened {
                 Ok((session, ready)) => {
                     self.attempt(
@@ -735,16 +821,20 @@ impl Upscaler {
                 "{e:#}"
             );
             engine.discard(&spec);
+            if !opening_failed && crate::sessions::device_lost(&e) {
+                engine.release(ctl).await?;
+            }
             if is_memory(&e) {
                 // Other networks can make room; if there are none, smaller tiles may fit.
                 if !engine.yield_memory(ctl).await? {
                     refused.push((tiling.provider, tiling.side));
                 }
-            } else if lasting {
-                engine.remember_failure(tiling.provider, &network.model.name, &e);
-                refused.push((tiling.provider, 0));
-            } else if retried {
-                refused.push((tiling.provider, 0));
+            } else if opening_failed || retried {
+                refused.push((
+                    tiling.provider,
+                    if opening_failed { tiling.side } else { 0 },
+                ));
+                retried = false;
             } else {
                 retried = true;
             }
@@ -883,9 +973,7 @@ impl Upscaler {
             )
         } else {
             finished.sort_by_key(|(i, _)| *i);
-            let bands: Vec<Picture> = finished.into_iter().map(|(_, p)| p).collect();
-            self.save(key, layout, bands.clone());
-            Pixels::Memory(bands)
+            Pixels::Memory(finished.into_iter().map(|(_, p)| p).collect())
         };
         tracing::debug!(
             model = model.name,
@@ -895,7 +983,7 @@ impl Upscaler {
             ms = timing.total,
             "page enlarged"
         );
-        Ok(Arc::new(Upscaled {
+        let made = Arc::new(Upscaled {
             key,
             width: layout.width,
             height: layout.height,
@@ -903,7 +991,11 @@ impl Upscaler {
             model: model.name.clone(),
             provider: tiling.provider,
             pixels,
-        }))
+        });
+        if !to_disk {
+            self.save(made.clone(), layout);
+        }
+        Ok(made)
     }
 
     /// One tile through all its stages.
@@ -991,14 +1083,17 @@ impl Upscaler {
     }
 
     /// Write a finished page to the cache when nothing more urgent is going on.
-    fn save(&self, key: ContentHash, layout: Layout, bands: Vec<Picture>) {
+    fn save(&self, made: Arc<Upscaled>, layout: Layout) {
         let shared = self.0.clone();
+        let key = made.key;
+        lock(&shared.pending).insert(key, made.clone());
         let ctl = Ctl::new(Priority::Background);
         let work = async move {
             let exec = shared.engine.exec().clone();
             let timer = Metric::ResultSave.timer();
             let result = async {
-                let raw = exec.cpu(&ctl, move || encode(layout, &bands)).await?;
+                let page = made.clone();
+                let raw = exec.cpu(&ctl, move || encode(layout, page.bands())).await?;
                 let results = shared.results.clone();
                 exec.disk(&ctl, move || {
                     results.put(&key.to_string(), &raw)?;
@@ -1007,6 +1102,11 @@ impl Upscaler {
                 .await
             }
             .await;
+            let mut pending = lock(&shared.pending);
+            if pending.get(&key).is_some_and(|p| Arc::ptr_eq(p, &made)) {
+                pending.remove(&key);
+            }
+            drop(pending);
             if let Err(e) = result {
                 timer.discard();
                 tracing::warn!("saving an enlarged page: {e:#}");
@@ -1168,7 +1268,9 @@ pub(crate) struct Buffers {
 impl TileNetwork {
     /// Understand a network file. `factor` is what its results are enlarged by.
     pub fn read(model: Model, file: PathBuf, raw: &[u8]) -> Result<Self> {
-        let signature = onnx::signature(raw)?;
+        Self::from_ports(model, file, onnx::signature(raw)?)
+    }
+    pub fn from_ports(model: Model, file: PathBuf, signature: onnx::Signature) -> Result<Self> {
         ensure!(
             signature.inputs.len() == 1 && signature.outputs.len() == 1,
             Unsupported,
@@ -1205,7 +1307,11 @@ impl TileNetwork {
             input_half: half(input.element)?,
             output_half: half(output.element)?,
             input_channels: channels(&input.shape[1])?,
-            output_channels: channels(&output.shape[1])?,
+            output_channels: match model.output_channels {
+                Some(n @ (1 | 3)) => usize::from(n),
+                Some(n) => sumiya_core::bail!(Unsupported, "the network has {n} output channels"),
+                None => channels(&output.shape[1])?,
+            },
             sides: [side(&input.shape[2]), side(&input.shape[3])],
             input: input.name.clone(),
             output: output.name.clone(),
@@ -1374,12 +1480,19 @@ impl Upscaler {
         network: &TileNetwork,
         spec: &SessionSpec,
         side: u32,
+        remember: bool,
         ctl: &Ctl,
     ) -> Result<(Arc<Resident>, bool)> {
         let engine = &self.0.engine;
         let resident = engine.is_resident(spec);
         let compiled = engine.loader().is_compiled(spec);
-        let session = engine.session(spec, ctl).await?;
+        let session = if remember {
+            engine
+                .checked_session(spec, &network.model.name, side, ctl)
+                .await?
+        } else {
+            engine.session(spec, ctl).await?
+        };
         // The first time includes the compilation, which never happens again.
         if !resident && compiled {
             let learned = engine.profiles().learn(
@@ -1458,7 +1571,7 @@ impl Upscaler {
             match engine.session(&spec, ctl).await {
                 Ok(_) => made += 1,
                 Err(e) if e.is_cancelled() => return Err(e),
-                Err(e) => engine.remember_failure(tiling.provider, &model.name, &e),
+                Err(e) => tracing::warn!(model = model.name, "compiling ahead: {e:#}"),
             }
         }
         Ok(made)
@@ -1487,7 +1600,15 @@ impl Upscaler {
             let usable = engine
                 .candidates(Provider::Auto, &model.name)
                 .is_ok_and(|list| list.contains(&entry.provider));
-            if !usable || !(160..=1024).contains(&entry.tile) {
+            if !usable
+                || !(160..=1024).contains(&entry.tile)
+                || engine.profiles().all().iter().any(|m| {
+                    m.provider == entry.provider
+                        && m.model == entry.model
+                        && m.tile == entry.tile
+                        && m.error.is_some()
+                })
+            {
                 continue;
             }
             let network = match self.network(model, ctl).await {
@@ -1496,11 +1617,10 @@ impl Upscaler {
                 Err(_) => continue,
             };
             let spec = network.spec(entry.provider, entry.tile);
-            match self.open(&network, &spec, entry.tile, ctl).await {
+            match self.open(&network, &spec, entry.tile, false, ctl).await {
                 Ok(_) => opened += 1,
                 Err(e) if e.is_cancelled() => return Err(e),
                 Err(e) => {
-                    engine.remember_failure(entry.provider, &model.name, &e);
                     tracing::warn!("warming up: {e:#}");
                 }
             }
@@ -1520,6 +1640,31 @@ struct Recent {
 mod tests {
     use super::*;
     use crate::tiles::Margins;
+
+    #[test]
+    fn only_a_hand_picked_network_can_export_above_the_readers_budget() {
+        let overrides = Overrides::default();
+        let choice = select(
+            &Analysis::default(),
+            (1800, 2600),
+            4,
+            sumiya_core::Profile::Speed,
+            sumiya_core::Noise::Off,
+            &overrides,
+            &HashMap::new(),
+        )
+        .unwrap();
+        let limit = OutputLimit::Export(IN_MEMORY);
+        assert_eq!(limit.pixels(&choice, &overrides, 4_680_000), IN_MEMORY);
+        let mut options = Overrides {
+            gray_model: Some(choice.model.name.clone()),
+            ..overrides
+        };
+        assert_eq!(limit.pixels(&choice, &options, 4_680_000), IN_MEMORY);
+        options.color_model = Some(choice.model.name.clone());
+        assert_eq!(limit.pixels(&choice, &options, 4_680_000), MAX_OUTPUT);
+        assert_eq!(limit.pixels(&choice, &options, 11_000_000), IN_MEMORY);
+    }
 
     #[test]
     fn exported_bands_keep_the_last_rows_and_transparency() {

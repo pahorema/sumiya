@@ -66,6 +66,10 @@ fn one_process_keeps_its_state_and_its_distance() {
             .await
             .unwrap_err();
         assert_eq!(e.kind(), ErrorKind::Unsupported);
+        let e = first_title(&pool, &at, &search("access"))
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Unsupported);
         let e = first_title(&pool, &at, &search("say")).await.unwrap_err();
         assert_eq!(e.message_key(), "error-source-message");
         assert_eq!(e.args()[0].1, "Sign in on the site first");
@@ -94,7 +98,7 @@ fn one_process_keeps_its_state_and_its_distance() {
             first_title(&pool, &at, &read).await.unwrap(),
             "AccessDeniedException"
         );
-        let own = pool.data_folder(&at.package).join("access.container");
+        let own = pool.data_folder(&at.package).join("worker.want");
         let read = search(&format!("read {}", own.display()));
         assert!(
             first_title(&pool, &at, &read)
@@ -118,6 +122,10 @@ fn one_process_keeps_its_state_and_its_distance() {
             .await
             .unwrap_err();
         assert_eq!(e.message_key(), "error-source-browser");
+        // Checking the installed components announces Ready without replacing them.
+        let before = process(&pool);
+        assert!(!pool.set_runtime(Some(runtime())).await);
+        assert_eq!(process(&pool), before);
         assert_eq!(pool.status().workers[0].restarts, 0);
     });
     let id = process(&pool);
@@ -126,6 +134,199 @@ fn one_process_keeps_its_state_and_its_distance() {
     let exec = common::exec();
     let later = common::pool(&exec, dir.path(), Isolation::Container);
     exec.block_on(later.forget_containers()).unwrap();
+    assert!(exec.shutdown(Duration::from_secs(10)));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs the Java runtime in runtime/"]
+fn a_link_in_an_extension_folder_cannot_overwrite_a_private_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let exec = exec();
+    let pool = pool(&exec, dir.path(), Isolation::Container);
+    let at = artifact(dir.path(), "fixture.link");
+    let own = pool.data_folder(&at.package);
+    let private = dir.path().join("private");
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::write(&private, "private").unwrap();
+    std::os::unix::fs::symlink(&private, own.join("access.container")).unwrap();
+    exec.block_on(pool.open(&at, &now())).unwrap();
+    assert_eq!(std::fs::read_to_string(private).unwrap(), "private");
+    assert!(exec.shutdown(Duration::from_secs(10)));
+}
+
+#[test]
+#[ignore = "needs the Java runtime in runtime/"]
+fn android_scripts_share_global_functions_and_variables_without_inheriting_strict_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut path = runtime().classpath;
+    path.insert(0, dir.path().to_owned());
+    let path = std::env::join_paths(path).unwrap();
+    output(
+        jdk("javac")
+            .args(["-proc:none", "-cp"])
+            .arg(&path)
+            .arg("-d")
+            .arg(dir.path())
+            .args(
+                [
+                    "sumiya/Away.java",
+                    "sumiya/Client.java",
+                    "sumiya/Wire.java",
+                    "app/cash/quickjs/QuickJs.java",
+                ]
+                .map(|file| folder.join("java/android").join(file)),
+            )
+            .arg(folder.join("tests/fixture/Scripts.java")),
+    );
+    output(jdk("java").arg("-cp").arg(path).arg("sumiya.Scripts"));
+}
+
+#[test]
+#[ignore = "needs the Java runtime in runtime/"]
+fn android_restores_cookies_for_domains_with_dots() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut path = runtime().classpath;
+    path.insert(0, dir.path().to_owned());
+    let path = std::env::join_paths(path).unwrap();
+    output(
+        jdk("javac")
+            .args(["-proc:none", "-cp"])
+            .arg(&path)
+            .arg("-d")
+            .arg(dir.path())
+            .args(
+                ["CookieContext.java", "Preferences.java", "Away.java"]
+                    .map(|file| folder.join("java/android/sumiya").join(file)),
+            )
+            .arg(folder.join("tests/fixture/Cookies.java")),
+    );
+    for action in ["save", "load"] {
+        output(
+            jdk("java")
+                .arg("-cp")
+                .arg(&path)
+                .arg("sumiya.Cookies")
+                .arg(dir.path().join("store.json"))
+                .arg(action),
+        );
+    }
+}
+
+#[test]
+fn runtime_availability_changes_only_when_the_components_are_checked() {
+    use sumiya_jvm::{JvmRuntime, PoolConfig};
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let runtime = JvmRuntime::new(dir, vec![dir.join("classes")]);
+    std::fs::create_dir_all(runtime.jvm_dll.parent().unwrap()).unwrap();
+    std::fs::write(&runtime.jvm_dll, []).unwrap();
+    std::fs::create_dir(&runtime.classpath[0]).unwrap();
+    let exec = exec();
+    let pool = Pool::new(
+        &exec,
+        Some(runtime.clone()),
+        PoolConfig {
+            program: "none".into(),
+            args: Vec::new(),
+            cache: dir.into(),
+            homes: dir.into(),
+            limits: limits(Isolation::Container),
+        },
+    );
+    std::fs::remove_file(&runtime.jvm_dll).unwrap();
+    assert!(pool.is_available());
+    assert!(exec.block_on(pool.set_runtime(Some(runtime))));
+    assert!(!pool.is_available());
+    assert!(exec.shutdown(Duration::from_secs(5)));
+}
+
+#[test]
+#[ignore = "needs the Java runtime in runtime/"]
+fn a_new_runtime_gets_its_own_class_archive() {
+    let dir = tempfile::tempdir().unwrap();
+    let exec = exec();
+    let at = artifact(dir.path(), "fixture.archive");
+    let pool = Pool::new(
+        &exec,
+        Some(runtime()),
+        sumiya_jvm::PoolConfig {
+            program: env!("CARGO_BIN_EXE_jvm-worker").into(),
+            args: Vec::new(),
+            cache: dir.path().join("cache"),
+            homes: dir.path().join("homes"),
+            limits: limits(Isolation::Container),
+        },
+    );
+    exec.block_on(async {
+        let archived = async || {
+            pool.open(&at, &now()).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while !pool.status().archived {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .unwrap();
+        };
+        archived().await;
+        let mut other = runtime();
+        other.classpath.push(at.jar.clone());
+        assert!(pool.set_runtime(Some(other)).await);
+        assert!(!pool.status().archived);
+        archived().await;
+    });
+    assert!(exec.shutdown(Duration::from_secs(10)));
+}
+
+#[test]
+#[ignore = "needs the Java runtime in runtime/"]
+fn a_manual_check_outlives_the_worker_that_received_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let exec = exec();
+    let pool = pool(&exec, dir.path(), Isolation::Container);
+    let at = artifact(dir.path(), "fixture.cookies");
+    exec.block_on(async {
+        pool.preferences(
+            &at,
+            SITE,
+            vec![("address".into(), text("https://www.example.org"))],
+            &now(),
+        )
+        .await
+        .unwrap();
+        let origin = pool.origin(&at, SITE, None, &now()).await.unwrap();
+        let cookies = vec![sumiya_jvm::WebCookie {
+            name: "check".into(),
+            value: "passed".into(),
+            path: "/".into(),
+            secure: true,
+            http_only: true,
+            expires: None,
+        }];
+        assert_eq!(
+            pool.import_cookies(&at, SITE, &origin, cookies, &now())
+                .await
+                .unwrap(),
+            1
+        );
+        pool.retire(&at.package).await;
+        assert_eq!(
+            first_title(&pool, &at, &search("cookies")).await.unwrap(),
+            "[check=passed]"
+        );
+        assert_eq!(
+            first_title(&pool, &at, &search("renew")).await.unwrap(),
+            "[check=renewed]"
+        );
+        pool.retire(&at.package).await;
+        assert_eq!(
+            first_title(&pool, &at, &search("cookies")).await.unwrap(),
+            "[check=renewed]"
+        );
+    });
     assert!(exec.shutdown(Duration::from_secs(10)));
 }
 
@@ -304,6 +505,49 @@ fn retiring_a_busy_worker_does_not_restart_it() {
 
 #[test]
 #[ignore = "needs the Java runtime in runtime/"]
+fn a_site_pause_follows_api_calls_and_picture_redirects_but_not_other_requests() {
+    let dir = tempfile::tempdir().unwrap();
+    let exec = exec();
+    let pool = pool(&exec, dir.path(), Isolation::LowIntegrity);
+    let at = artifact(dir.path(), "fixture.pauses");
+    let server = server();
+    let address = server.address.replace("127.0.0.1", "www.example.org");
+    exec.block_on(async {
+        pool.preferences(&at, SITE, vec![("address".into(), text(&address))], &now())
+            .await
+            .unwrap();
+        for query in ["coroutine", "observable", "without a response", "unrelated"] {
+            let error = first_title(&pool, &at, &search(query)).await.unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::RateLimited, "{query}: {error:?}");
+            if matches!(query, "coroutine" | "observable") {
+                assert!(
+                    retry_after(&error).is_some_and(|t| t.as_secs() > 70),
+                    "{query}: {error:?}"
+                );
+            } else {
+                assert!(retry_after(&error).is_none(), "{query}: {error:?}");
+            }
+        }
+        let chapter = SourceChapter {
+            url: "/redirect".into(),
+            title: "Redirect".into(),
+            ..SourceChapter::default()
+        };
+        let error = pool
+            .pages(&at, SITE, &chapter, 0, 1, dir.path(), &|_| {}, &now())
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::RateLimited);
+        assert!(
+            retry_after(&error).is_some_and(|t| t.as_secs() > 70),
+            "{error:?}"
+        );
+    });
+    assert!(exec.shutdown(Duration::from_secs(10)));
+}
+
+#[test]
+#[ignore = "needs the Java runtime in runtime/"]
 fn pages_arrive_as_files() {
     let dir = tempfile::tempdir().unwrap();
     let exec = exec();
@@ -376,11 +620,30 @@ fn pages_arrive_as_files() {
             .cover(&at, SITE, &format!("{}/status/404", server.address), &now())
             .await;
         assert_eq!(e.unwrap_err().kind(), ErrorKind::NotFound);
+        let limited = SourceChapter {
+            url: "/status/429".into(),
+            ..chapter.clone()
+        };
+        let e = pool
+            .pages(&at, SITE, &limited, 0, 1, &out, &|_| {}, &now())
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::RateLimited);
+        assert!(retry_after(&e).unwrap() > Duration::from_secs(70), "{e:?}");
         let e = first_title(&pool, &at, &search("status 429"))
             .await
             .unwrap_err();
         assert_eq!(e.kind(), ErrorKind::RateLimited);
         assert!(retry_after(&e).unwrap() > Duration::from_secs(70), "{e:?}");
+        let e = first_title(&pool, &at, &search("status 429?bare"))
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::RateLimited);
+        assert!(retry_after(&e).is_none());
+        let e = first_title(&pool, &at, &search("status 429?date"))
+            .await
+            .unwrap_err();
+        assert!((86_390..=86_400).contains(&retry_after(&e).unwrap().as_secs()));
         let e = first_title(&pool, &at, &search("status 403"))
             .await
             .unwrap_err();

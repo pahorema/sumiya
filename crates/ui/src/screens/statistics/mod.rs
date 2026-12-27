@@ -116,10 +116,7 @@ fn block(title: &str, note: Option<String>, tail: Option<El>, width: f32, conten
     }
     head = head.child(el().grow(1.).min_w(0.));
     head = if frame().phone() {
-        // What does not fit beside the title goes under it.
-        head.gaps(8., 12.)
-            .flex_wrap()
-            .children(tail.map(|tail| tail.max_w(width)))
+        col().w_full().gap(8.).child(head).children(tail)
     } else {
         head.children(tail)
     };
@@ -190,7 +187,7 @@ impl StatisticsScreen {
     }
 
     // ── Above everything ─────────────────────────────────────────────────────────────
-    fn controls(&self) -> Vec<El> {
+    fn controls(&self, ui: &Ui) -> Vec<El> {
         let c = p();
         let kinds: Vec<_> = Kind::ALL.iter().map(|k| t(k.key())).collect();
         let current = Kind::ALL.iter().position(|k| *k == self.period.kind);
@@ -207,13 +204,26 @@ impl StatisticsScreen {
                 s.set(ui, Period::around(kind, day));
             }),
         };
-        let mut bar = vec![segmented(
-            "statistics-range",
-            &kinds,
-            current,
-            if narrow { 86. } else { 112. },
-            pick,
-        )];
+        let width = room() - 2. * gutter(MAX);
+        let mut bar = vec![if frame().phone() && width < 350. * frame().text {
+            select(
+                ui,
+                "statistics-range",
+                t("nav-statistics"),
+                kinds,
+                current,
+                width,
+                pick,
+            )
+        } else {
+            segmented(
+                "statistics-range",
+                &kinds,
+                current,
+                if narrow { 86. } else { 112. },
+                pick,
+            )
+        }];
         if self.period.kind != Kind::All {
             let first = self.data.as_ref().and_then(|d| d.first);
             let back = first.is_some_and(|f| f < self.period.from);
@@ -283,10 +293,16 @@ impl StatisticsScreen {
             ],
         );
         vec![
-            button("statistics-story", name)
-                .primary()
-                .glyph(&icons::SPARK)
-                .on(move |ui, _| screen(ui, |s, ui| s.tell(ui, period))),
+            if frame().mobile {
+                tool("statistics-story", &icons::SPARK, name, move |ui, _| {
+                    screen(ui, |s, ui| s.tell(ui, period))
+                })
+            } else {
+                button("statistics-story", name)
+                    .primary()
+                    .glyph(&icons::SPARK)
+                    .on(move |ui, _| screen(ui, |s, ui| s.tell(ui, period)))
+            },
             tool("statistics-more", &icons::MORE, t("more"), |ui, _| {
                 ui.overlays().toggle("statistics-more")
             })
@@ -500,18 +516,18 @@ impl StatisticsScreen {
             Scale::new(most, 4)
         };
         let names: Vec<_> = Measure::ALL.iter().map(|m| t(m.key())).collect();
-        let mut tail = row()
-            .gaps(6., 8.)
-            .center_y()
-            .flex_wrap()
-            .justify_end()
-            .child(segmented(
-                "statistics-measure",
-                &names,
-                Measure::ALL.iter().position(|m| *m == measure),
-                78.,
-                |ui, i| screen(ui, |s, _| s.measure = Measure::ALL[i]),
-            ));
+        let mut tail = if frame().phone() {
+            col().w_full().gap(8.)
+        } else {
+            row().gaps(6., 8.).center_y().flex_wrap().justify_end()
+        }
+        .child(segmented(
+            "statistics-measure",
+            &names,
+            Measure::ALL.iter().position(|m| *m == measure),
+            78.,
+            |ui, i| screen(ui, |s, _| s.measure = Measure::ALL[i]),
+        ));
         if options.len() > 1 {
             let names: Vec<_> = options.iter().map(|g| t(g.key())).collect();
             let picks = options.clone();
@@ -1124,7 +1140,7 @@ impl Screen for StatisticsScreen {
             sheet = sheet
                 .busy(self.busy)
                 .tools(self.tools(ui))
-                .bar(self.controls());
+                .bar(self.controls(ui));
         }
         let off = || {
             note(

@@ -4,10 +4,10 @@
 #![cfg(target_os = "android")]
 #![forbid(unsafe_code)]
 
-use std::sync::{Mutex, PoisonError};
+use std::sync::OnceLock;
 use sumiya_core::Result;
 use sumiya_diagnostics::{LogConfig, LogGuard, logs};
-use sumiya_platform::{Request, activity};
+use sumiya_platform::{Launch, Request, activity};
 use sumiya_services::App;
 use sumiya_ui::Start;
 
@@ -54,20 +54,37 @@ const fn after(text: &[u8], part: &[u8]) -> usize {
 
 /// The services outlive the activity: Android takes the window away and gives another one
 /// to the same process, where downloads and scans went on meanwhile.
-static OPEN: Mutex<Option<(App, LogGuard)>> = Mutex::new(None);
+static OPEN: OnceLock<App> = OnceLock::new();
+
+/// Host serialises these calls on its services worker. A failed upgrade can be tried again.
+fn prepare() -> bool {
+    if OPEN.get().is_some() {
+        return true;
+    }
+    match open() {
+        Ok(app) => {
+            let _ = OPEN.set(app);
+            true
+        }
+        Err(e) => {
+            eprintln!("{e:#}");
+            sumiya_platform::alert(&format!("{}\n\n{e:#}", sumiya_i18n::error(&e)));
+            false
+        }
+    }
+}
 
 fn open() -> Result<App> {
-    let mut open = OPEN.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some((app, _)) = &*open {
-        return Ok(app.clone());
-    }
     sumiya_i18n::set_system_languages(activity::languages());
     let paths = sumiya_services::profile(sumiya_services::locate()?)?;
-    let log = logs::init(&LogConfig {
-        dir: paths.logs(),
-        level: "info".to_owned(),
-        name: "sumiya",
-    })?;
+    static LOG: OnceLock<LogGuard> = OnceLock::new();
+    if LOG.get().is_none() {
+        let _ = LOG.set(logs::init(&LogConfig {
+            dir: paths.logs(),
+            level: "info".to_owned(),
+            name: "sumiya",
+        })?);
+    }
     let app = App::open(paths)?;
     let diagnostics = &app.settings().diagnostics;
     logs::set_level(&diagnostics.level);
@@ -77,30 +94,44 @@ fn open() -> Result<App> {
         opened_ms = sumiya_platform::uptime().as_millis() as u64,
         "started"
     );
-    *open = Some((app.clone(), log));
     Ok(app)
 }
 
 /// Runs on the thread of the activity each time a window is made, and returns at once.
 fn start() {
-    match open() {
-        Ok(app) => {
-            let first = sumiya_ui::usual_route(&app.settings());
-            sumiya_ui::run(
-                app,
-                Start {
-                    first,
-                    request: Request::default(),
-                    headless: false,
-                    last: || {},
-                },
-            );
+    // Rune installs the window in a thread-local host. Never wait here for a migration.
+    let Some(app) = OPEN.get() else {
+        if let Err(e) = activity::wait_for_services() {
+            sumiya_platform::alert(&e.to_string());
         }
-        Err(e) => {
-            eprintln!("{e:#}");
-            sumiya_platform::alert(&format!("{}\n\n{e:#}", sumiya_i18n::error(&e)));
-        }
-    }
+        return;
+    };
+    let first = sumiya_ui::usual_route(&app.settings());
+    sumiya_ui::run(
+        app.clone(),
+        Start {
+            first,
+            request: Request::default(),
+            headless: false,
+            last: || {},
+        },
+    );
 }
 
+/// A receiver keeps the process alive until the write has finished, even on a cold start.
+fn act(link: &str) -> bool {
+    let Some(app) = OPEN.get() else {
+        return false;
+    };
+    let result = match Launch::from_link(link) {
+        Some(Launch::Save(ids)) => app.exec().block_on(app.download_from_notice(ids)),
+        Some(Launch::MarkRead(ids)) => app.exec().block_on(app.mark_read(ids, true)),
+        _ => return false,
+    };
+    result
+        .inspect_err(|e| tracing::warn!("notification: {e:#}"))
+        .is_ok()
+}
+
+sumiya_platform::android_services!(prepare, start, act);
 rune::android_main!(start);

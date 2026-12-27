@@ -1,7 +1,8 @@
 //! `libheif`, which most distributions have, with its decoders for AVIF and HEIC. It is
 //! looked for when the first such picture comes, and the application works without it.
 //!
-//! The numbers and the shapes are those of its C interface, the same since version 1.3.
+//! The numbers and the shapes are those of its C interface, the same since version 1.3 but
+//! for `heif_init`, which came with 1.13: before, the decoders are always part of it.
 use libloading::Library;
 use std::{
     ffi::{CStr, c_char, c_int, c_void},
@@ -35,6 +36,7 @@ macro_rules! library {
     ($($name:ident: fn($($argument:ty),*) $(-> $result:ty)?;)*) => {
         struct Heif {
             $($name: unsafe extern "C" fn($($argument),*) $(-> $result)?,)*
+            init: Option<unsafe extern "C" fn(Raw) -> Outcome>,
             _library: Library,
         }
         impl Heif {
@@ -46,14 +48,14 @@ macro_rules! library {
                     $(let $name = *library
                         .get(concat!("heif_", stringify!($name), "\0").as_bytes())
                         .ok()?;)*
-                    Some(Self { $($name,)* _library: library })
+                    let init = library.get(b"heif_init\0").ok().map(|init| *init);
+                    Some(Self { $($name,)* init, _library: library })
                 }
             }
         }
     };
 }
 library! {
-    init: fn(Raw) -> Outcome;
     context_alloc: fn() -> Raw;
     context_free: fn(Raw);
     context_read_from_memory_without_copy: fn(Raw, *const c_void, usize, *const c_void) -> Outcome;
@@ -78,9 +80,11 @@ fn heif() -> Option<&'static Heif> {
     let mut found = FOUND.lock().unwrap_or_else(PoisonError::into_inner);
     if found.is_none() {
         let heif = Heif::load()?;
-        // SAFETY: no parameters, as the header allows. It finds the decoders that are
-        // libraries of their own; without them it has those it was built with.
-        unsafe { (heif.init)(null_mut()) };
+        if let Some(init) = heif.init {
+            // SAFETY: no parameters, as the header allows. It finds the decoders that are
+            // libraries of their own; without them it has those it was built with.
+            unsafe { init(null_mut()) };
+        }
         *found = Some(Box::leak(Box::new(heif)));
     }
     *found

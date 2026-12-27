@@ -9,6 +9,8 @@ import android.os.IBinder
 import android.os.Parcel
 import android.os.ParcelFileDescriptor
 import android.os.RemoteException
+import android.os.SharedMemory
+import android.system.OsConstants
 import android.webkit.WebSettings
 import java.io.File
 import java.io.IOException
@@ -35,10 +37,13 @@ object Workers {
     const val RUN = IBinder.FIRST_CALL_TRANSACTION + 8
     const val LEAVE = IBinder.FIRST_CALL_TRANSACTION + 9
 
+    private const val SCRIPT_LIMIT = 3 shl 20
     private val alive = ConcurrentHashMap<Long, Worker>()
     private val threads = Executors.newCachedThreadPool { work ->
         Thread(work, "extension").apply { isDaemon = true }
     }
+    private val evaluations = RequestQueue.scripts(threads)
+    private val connections = RequestQueue.network(threads)
 
     /**
      * Start a process. [input] and [output] are its ends of the pipes, [code] the package of the
@@ -67,16 +72,29 @@ object Workers {
         }
     }
 
-    /** Put bytes in a call, however many: they go through a pipe. */
+    /** Script transfers have a fixed size. Neither side waits for a pipe to drain. */
     fun send(call: Parcel, bytes: ByteArray) {
-        val (read, write) = ParcelFileDescriptor.createPipe()
-        read.use { it.writeToParcel(call, 0) }
-        threads.execute {
+        require(bytes.size in 1..SCRIPT_LIMIT) { "invalid script size" }
+        SharedMemory.create("script", bytes.size).use { memory ->
+            val buffer = memory.mapReadWrite()
             try {
-                ParcelFileDescriptor.AutoCloseOutputStream(write).use { it.write(bytes) }
-            } catch (e: IOException) {
-                // Nobody waits any more.
+                buffer.put(bytes)
+            } finally {
+                SharedMemory.unmap(buffer)
             }
+            memory.setProtect(OsConstants.PROT_READ)
+            memory.writeToParcel(call, 0)
+        }
+    }
+
+    fun receive(memory: SharedMemory): ByteArray {
+        val size = memory.size
+        require(size in 1..SCRIPT_LIMIT) { "script too large" }
+        val buffer = memory.mapReadOnly()
+        try {
+            return ByteArray(size).also { buffer.get(it) }
+        } finally {
+            SharedMemory.unmap(buffer)
         }
     }
 
@@ -145,17 +163,18 @@ object Workers {
         private val home: File,
         private val contained: Boolean,
     ) : Binder() {
-        val scripts = Scripts(context)
+        val scripts = Scripts(context, evaluations.Share())
+        private val requests = connections.Share()
 
         override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
             when (code) {
                 RUN -> {
                     val back = data.readStrongBinder()
                     val page = data.readLong()
-                    val script = ParcelFileDescriptor.CREATOR.createFromParcel(data)
-                    answer(back) {
-                        val text = ParcelFileDescriptor.AutoCloseInputStream(script).use { it.readBytes() }
-                        val value = scripts.run(page, text.decodeToString()).toByteArray()
+                    val script = SharedMemory.CREATOR.createFromParcel(data)
+                    answer(back, 30_000, script, page) { left ->
+                        val text = receive(script).decodeToString()
+                        val value = scripts.run(page, text, left).toByteArray()
                         ({ send(this, value) })
                     }
                 }
@@ -178,9 +197,9 @@ object Workers {
                     val back = data.readStrongBinder()
                     val address = InetAddress.getByAddress(data.createByteArray())
                     val port = data.readInt()
-                    val limit = data.readInt()
-                    answer(back) {
-                        val made = connect(InetSocketAddress(address, port), limit)
+                    val limit = data.readInt().coerceIn(1_000, 60_000)
+                    answer(back, limit) { left ->
+                        val made = connect(InetSocketAddress(address, port), left)
                         ({
                             made.use { it.writeToParcel(this, 0) }
                         })
@@ -228,20 +247,47 @@ object Workers {
 
         private fun draft(file: File) = File(file.path + ".draft")
 
-        private fun answer(back: IBinder, work: () -> (Parcel.() -> Unit)) = threads.execute {
+        private fun answer(
+            back: IBinder,
+            limit: Int = 60_000,
+            script: SharedMemory? = null,
+            page: Long = 0,
+            work: (Int) -> (Parcel.() -> Unit),
+        ) {
+            val queue = if (script == null) requests else scripts.engines
+            val accepted = queue.offer(limit, page) { left ->
+                try {
+                    respond(back) {
+                        if (left == 0) throw SocketTimeoutException()
+                        work(left)
+                    }
+                } finally {
+                    script?.close()
+                }
+            }
+            if (!accepted) {
+                script?.close()
+                respond(back) { throw IOException("too many extension requests") }
+            }
+        }
+
+        private fun respond(back: IBinder, work: () -> (Parcel.() -> Unit)) {
             val data = Parcel.obtain()
             try {
-                val write = try {
-                    work().also { data.writeString(null) }
+                try {
+                    val write = work()
+                    data.writeString(null)
+                    data.write()
                 } catch (e: Exception) {
                     val why = when (e) {
                         is Nearby -> "nearby"
                         is SocketTimeoutException -> "timeout"
                         else -> e.message ?: e.toString()
                     }
-                    ({ writeString(why) })
+                    data.setDataSize(0)
+                    data.setDataPosition(0)
+                    data.writeString(why)
                 }
-                data.write()
                 back.transact(START, data, null, IBinder.FLAG_ONEWAY)
             } catch (e: RemoteException) {
                 // Nobody waits any more.

@@ -4,7 +4,7 @@ use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use std::path::{Path, PathBuf};
 use sumiya_core::{Result, Settings, digest, ensure, text};
 
-pub(crate) const LATEST: u32 = 9;
+pub(crate) const LATEST: u32 = 11;
 const STEPS: [&str; LATEST as usize] = [
     include_str!("../migrations/001.sql"),
     include_str!("../migrations/002.sql"),
@@ -15,6 +15,8 @@ const STEPS: [&str; LATEST as usize] = [
     include_str!("../migrations/007.sql"),
     include_str!("../migrations/008.sql"),
     include_str!("../migrations/009.sql"),
+    include_str!("../migrations/010.sql"),
+    include_str!("../migrations/011.sql"),
 ];
 
 pub(super) fn version(db: &Connection) -> Result<u32> {
@@ -415,6 +417,30 @@ mod tests {
             .query_row("PRAGMA journal_mode", [], |r| r.get(0))
             .unwrap();
         assert_eq!(mode, "delete");
+    }
+
+    #[test]
+    fn an_upgrade_reserves_numbers_still_in_use_outside_the_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reader.sqlite");
+        let db = crate::connect(&path).unwrap();
+        for step in &STEPS[..10] {
+            db.execute_batch(step).unwrap();
+        }
+        db.execute_batch(
+            "INSERT INTO cache_entry VALUES('covers','42-0',10,1),('online','54',20,1);
+             INSERT INTO setting VALUES('chapter/66','{}');",
+        )
+        .unwrap();
+        drop(db);
+        Database::open(&path)
+            .unwrap()
+            .write(|tx| {
+                assert_eq!(crate::next_manga_id(tx)?, 43);
+                assert_eq!(crate::next_chapter_id(tx)?, 67);
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]

@@ -133,16 +133,15 @@ impl Library {
     }
     /// The reader looked at these, or at all of them.
     pub fn mark_releases_seen(&self, chapters: Option<&[ChapterId]>) -> Result<()> {
-        let titles = self.write(|tx| {
-            row::collect(
+        let changed = self.write(|tx| match chapters {
+            Some(ids) => row::execute(
                 tx,
-                "UPDATE release SET seen=1 WHERE NOT seen AND (?1 IS NULL OR chapter IN (SELECT value FROM json_each(?1)))
-                 RETURNING manga",
-                [chapters.map(row::chapter_ids)],
-                |r| r.get(0).map(MangaId),
-            )
+                "UPDATE release SET seen=1 WHERE chapter IN (SELECT value FROM json_each(?)) AND seen=0",
+                &[&row::chapter_ids(ids)],
+            ),
+            None => row::execute(tx, "UPDATE release SET seen=1 WHERE NOT seen", &[]),
         })?;
-        if !titles.is_empty() {
+        if changed > 0 {
             self.emit(Event::Library);
         }
         Ok(())
@@ -216,22 +215,32 @@ fn predict_some(
 ) -> Result<Vec<Prediction>> {
     // Anything older than this cannot pass the test of being at most three turns late.
     let alive = zone.start(today.plus(-400)).0;
+    let (column, value) = only.map_or(("favorite", 1), |id| ("id", id.0));
     let titles = row::collect(
         db,
-        "SELECT m.id,m.title,m.cover_revision FROM manga m JOIN manga_stat t ON t.manga=m.id
-         WHERE (m.favorite=1 AND ?1 IS NULL OR m.id=?1) AND m.source!=0 AND t.latest>=?2 AND t.total>=4
-           AND m.publication IN (?3,?4) AND m.state!=?5 ORDER BY m.sort_key",
+        &format!(
+            "SELECT m.id,m.title,m.cover_revision FROM manga m JOIN manga_stat t ON t.manga=m.id
+         WHERE m.{column}=?1 AND m.source!=0 AND t.latest>=?2 AND t.total>=4
+           AND m.publication IN (?3,?4,?5) AND m.state!=?6 ORDER BY m.sort_key"
+        ),
         params![
-            only.map(|id| id.0),
+            value,
             alive,
             Publication::Ongoing.code(),
             Publication::Unknown.code(),
+            Publication::Finished.code(),
             ReadingState::Dropped.code()
         ],
-        |r| Ok((MangaId(r.get(0)?), r.get::<_, String>(1)?, r.get::<_, i64>(2)?)),
+        |r| {
+            Ok((
+                MangaId(r.get(0)?),
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        },
     )?;
     let mut stmt = db.prepare_cached(
-        "SELECT coalesce(uploaded,fetched),scanlator FROM chapter WHERE manga=? ORDER BY position LIMIT 40",
+        "SELECT coalesce(uploaded,fetched),scanlator FROM chapter WHERE manga=? AND NOT hidden ORDER BY position LIMIT 40",
     )?;
     let mut out = Vec::new();
     for (manga, title, cover_revision) in titles {
@@ -366,6 +375,17 @@ mod tests {
         assert_eq!(
             shape,
             [(-9, 1, 0), (-2, 1, 0), (5, 0, 1), (12, 0, 1), (19, 0, 1)]
+        );
+        let mut late = list(6);
+        let mut other = chapter("/7", "Ch. 7", 7.);
+        other.scanlator = Some("Other".into());
+        other.uploaded = today.plus(-1).start(0).0 * 1000;
+        late.chapters.insert(0, other);
+        t.lib.upsert_details(id, &late).unwrap();
+        t.lib.hide_group(id, "Other", true).unwrap();
+        assert_eq!(
+            t.lib.next_release(id, &zone).unwrap().unwrap().day,
+            today.plus(5)
         );
         t.lib.set_favorite(&[id], false).unwrap();
         assert!(

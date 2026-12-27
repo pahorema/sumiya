@@ -351,8 +351,8 @@ impl Panel {
             .label(t("filters"))
             .w(width)
             .h_full()
-            .fill(c.bg)
-            .border_sides([0., 0., 0., 1.], c.line)
+            .fill(if frame().mobile { c.surface } else { c.bg })
+            .border_sides([0., 0., 0., touch(1., 0.)], c.line)
             .child(
                 row()
                     .w_full()
@@ -387,15 +387,12 @@ impl Panel {
                         |_, tx| tx.scroll_to_instant("filter-list", 0., 0.),
                         |_, _| {},
                     ))
-                    .child(tool(
-                        "filters-close",
-                        &icons::CLOSE,
-                        t("close"),
-                        |ui, tx| {
+                    .children((!frame().mobile).then(|| {
+                        tool("filters-close", &icons::CLOSE, t("close"), |ui, tx| {
                             ui.with::<LibraryScreen, _>(|s, _| s.panel.open = false);
                             tx.focus("filters-toggle", true);
-                        },
-                    )),
+                        })
+                    })),
             )
             .child(scroller("filter-list", list))
     }
@@ -613,7 +610,7 @@ fn heading(part: Part, field: RuleField, shut: bool, on: usize, searching: bool)
         .key(format!("part-{part:?}"))
         .label(title.clone())
         .w_full()
-        .h(36.)
+        .h(touch(36., 48.))
         .mt(4.)
         .gap(8.)
         .center_y()
@@ -698,7 +695,7 @@ fn line_of(part: Part, choice: &Choice, state: Option<bool>) -> El {
     };
     line.focusable(true)
         .w_full()
-        .h((28. * frame().text).round())
+        .h((touch(28., 44.) * frame().text).round())
         .px(6.)
         .gap(9.)
         .center_y()

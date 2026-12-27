@@ -127,6 +127,16 @@ struct Inner {
 #[derive(Clone)]
 pub struct SyncService(Arc<Inner>);
 
+#[derive(Clone, Copy)]
+struct Retirement<'a> {
+    device: &'a str,
+    incomplete: bool,
+}
+
+fn damaged(e: &Error) -> bool {
+    matches!(e.kind(), ErrorKind::Corrupt | ErrorKind::Integrity)
+}
+
 fn sections(b: &BackupSettings) -> BTreeSet<Section> {
     let mut out = BTreeSet::new();
     if b.sync_library {
@@ -596,7 +606,7 @@ impl SyncService {
     pub async fn run(&self, ctl: &Ctl) -> Result<SyncReport> {
         self.exchange(ctl, None).await
     }
-    async fn exchange(&self, ctl: &Ctl, retiring: Option<&str>) -> Result<SyncReport> {
+    async fn exchange(&self, ctl: &Ctl, retiring: Option<Retirement<'_>>) -> Result<SyncReport> {
         let _turn = self.0.turn.lock().await;
         ctl.check()?;
         self.0.exec.emit(Event::Sync { running: true });
@@ -625,7 +635,7 @@ impl SyncService {
     async fn round(
         &self,
         ctl: &Ctl,
-        retiring: Option<&str>,
+        retiring: Option<Retirement<'_>>,
         touched: &mut Touched,
     ) -> Result<SyncReport> {
         // Never combine a new sharing policy with a connection to the old target.
@@ -633,7 +643,7 @@ impl SyncService {
         let sections = sections(&settings.backup);
         let mut state = self.state().await?;
         ensure!(
-            retiring != Some(state.device.as_str()),
+            retiring.is_none_or(|r| r.device != state.device),
             Invalid,
             "this device is in use"
         );
@@ -676,37 +686,57 @@ impl SyncService {
                 continue;
             };
             ctl.check()?;
-            // One broken device must not keep the others from meeting.
-            match self
-                .receive(
+            let retiring = retiring.filter(|r| r.device == device);
+            let discard = retiring.is_some_and(|r| r.incomplete);
+            let received = async {
+                let Some((raw, tag)) = remote.get(&entry.name, ctl).await? else {
+                    return Ok(0);
+                };
+                if retiring.is_some() {
+                    retire_tag = Some(tag);
+                }
+                let head = read_head(raw, key, &entry.name, device)?;
+                self.receive(
                     remote.as_ref(),
                     key,
-                    device,
+                    head,
                     &state,
                     &sections,
                     touched,
+                    discard,
                     ctl,
                 )
                 .await
-            {
-                Ok((pending, tag)) => {
-                    if retiring == Some(device) {
-                        ensure!(pending == 0, Conflict, "files not yet received");
-                        retire_tag = tag;
-                    }
-                    report.pending += pending;
-                }
+            }
+            .await;
+            // One broken device must not keep the others from meeting.
+            let pending = match received {
+                Ok(n) => n,
                 Err(e)
-                    if retiring != Some(device)
-                        && matches!(
-                            e.kind(),
-                            ErrorKind::Corrupt | ErrorKind::Integrity | ErrorKind::Unsupported
-                        ) =>
+                    if damaged(&e) && (retiring.is_none() || retire_tag.is_some())
+                        || retiring.is_none() && e.kind() == ErrorKind::Unsupported =>
                 {
                     tracing::warn!(device, "files of another device: {e:#}");
-                    report.pending += 1;
+                    // Even a device whose first head cannot be read can be forgotten.
+                    let id = device.to_owned();
+                    self.disk(move |i| i.db.write(|tx| {
+                        tx.execute(
+                            "INSERT OR IGNORE INTO sync_device(device,name,seen) VALUES(?1,?1,unixepoch())",
+                            [id],
+                        )?;
+                        Ok(())
+                    })).await?;
+                    1
                 }
                 Err(e) => return Err(e),
+            };
+            if retiring.is_some() {
+                if pending > 0 && !discard {
+                    return Err(Error::new(ErrorKind::Conflict, "files not yet received")
+                        .key("error-sync-incomplete"));
+                }
+            } else {
+                report.pending += pending;
             }
         }
         if touched.descriptions || !touched.kinds.is_empty() || state.compared == state.captured {
@@ -755,7 +785,7 @@ impl SyncService {
                 ctl,
             )
             .await?;
-        if let Some(device) = retiring {
+        if let Some(Retirement { device, .. }) = retiring {
             if let Some(tag) = retire_tag {
                 // Remove the reference first: interruption leaves only unused
                 // pieces, never a published head pointing to missing data.
@@ -797,6 +827,7 @@ impl SyncService {
         let since = (!thorough).then(|| state.captured - 300_000);
         let (device, exported, chosen) = (state.device.clone(), state.exported, sections.clone());
         let ctl = ctl.clone();
+        let initial = state.captured == 0;
         self.disk(move |i| {
             for kind in Kind::ALL {
                 ctl.check()?;
@@ -805,7 +836,16 @@ impl SyncService {
                 }
                 // What the reader changes between one group and the next has a later
                 // date, and is found next time.
-                let look = i.db.read(|db| look(db, kind, since))?;
+                let mut look = i.db.read(|db| look(db, kind, since))?;
+                if !initial {
+                    // A first edit to an undated row is new, not part of the
+                    // library that was already here at the first comparison.
+                    for row in &mut look.rows {
+                        if row.since == 0 {
+                            row.since = now;
+                        }
+                    }
+                }
                 for rows in look.rows.chunks(GROUP) {
                     ctl.check()?;
                     i.db.write(|tx| engine(tx, &device, &chosen, exported).notice_all(kind, rows))?;
@@ -843,7 +883,17 @@ impl SyncService {
             state.next = None;
             return Ok(None);
         };
-        let head = read_head(raw, key, &name, &state.device)?;
+        let head = match read_head(raw, key, &name, &state.device) {
+            Ok(head) => head,
+            Err(e) if damaged(&e) => {
+                tracing::warn!("replacing a damaged head: {e:#}");
+                state.settled = false;
+                state.exported = 0;
+                state.next = None;
+                return Ok(Some((Head::default(), tag)));
+            }
+            Err(e) => return Err(e),
+        };
         if let Some((seq, token, exported)) = state.next.take()
             && head.seq == seq
             && head.token == token
@@ -866,22 +916,19 @@ impl SyncService {
     }
 
     /// Take over what another device has written since last time. Returns how many of
-    /// its files have not arrived yet, and the head's tag for conditional removal.
+    /// its files have not arrived yet.
     async fn receive(
         &self,
         remote: &dyn Remote,
         key: Option<&Key>,
-        device: &str,
+        head: Head,
         state: &State,
         sections: &BTreeSet<Section>,
         touched: &mut Touched,
+        discard: bool,
         ctl: &Ctl,
-    ) -> Result<(u32, Option<String>)> {
-        let name = format!("{device}.head");
-        let Some((raw, tag)) = remote.get(&name, ctl).await? else {
-            return Ok((0, None));
-        };
-        let head = read_head(raw, key, &name, device)?;
+    ) -> Result<u32> {
+        let device = head.device.as_str();
         let (id, label, at) = (
             device.to_owned(),
             head.name.chars().take(60).collect::<String>(),
@@ -910,42 +957,59 @@ impl SyncService {
             .clone()
             .position(|p| p.seq == applied && last.as_ref() == Some(&p.name))
             .map_or(0, |n| n + 1);
+        let mut missing = 0;
         for (n, piece) in pieces.enumerate().skip(skip) {
             ctl.check()?;
-            let raw = remote.get(&piece.name, ctl).await?.map(|f| f.0);
-            // Folders that are copied around may show the head before the files.
-            let Some(raw) =
-                raw.filter(|r| r.len() as u64 == piece.bytes && digest(r) == piece.sha256)
-            else {
-                return Ok(((1 + head.changes.len() - n) as u32, None));
-            };
-            let mut input = unpack(raw, key, &piece.name)?;
-            let mut lines = Lines::default();
-            loop {
-                ctl.check()?;
-                let (me, from) = (state.device.clone(), device.to_owned());
-                let (exported, chosen) = (state.exported, sections.clone());
-                let (rest, buffer, done, now) = self
-                    .disk(move |i| {
-                        let group = lines.records(&mut input)?;
-                        let done = group.len() < GROUP;
-                        let mut now = Touched::default();
-                        if !group.is_empty() {
-                            i.db.write(|tx| {
-                                engine(tx, &me, &chosen, exported).absorb(group, &from, &mut now)
-                            })?;
-                        }
-                        Ok((input, lines, done, now))
-                    })
-                    .await?;
-                touched.records += now.records;
-                touched.descriptions |= now.descriptions;
-                touched.kinds.extend(now.kinds);
-                if done {
-                    break;
+            let result: Result<bool> = async {
+                let raw = remote.get(&piece.name, ctl).await?.map(|f| f.0);
+                // Folders that are copied around may show the head before the files.
+                let Some(raw) =
+                    raw.filter(|r| r.len() as u64 == piece.bytes && digest(r) == piece.sha256)
+                else {
+                    return Ok(false);
+                };
+                let mut input = unpack(raw, key, &piece.name)?;
+                let mut lines = Lines::default();
+                loop {
+                    ctl.check()?;
+                    let (me, from) = (state.device.clone(), device.to_owned());
+                    let (exported, chosen) = (state.exported, sections.clone());
+                    let (rest, buffer, done, now) = self
+                        .disk(move |i| {
+                            let group = lines.records(&mut input)?;
+                            let done = group.len() < GROUP;
+                            let mut now = Touched::default();
+                            if !group.is_empty() {
+                                i.db.write(|tx| {
+                                    engine(tx, &me, &chosen, exported)
+                                        .absorb(group, &from, &mut now)
+                                })?;
+                            }
+                            Ok((input, lines, done, now))
+                        })
+                        .await?;
+                    touched.records += now.records;
+                    touched.descriptions |= now.descriptions;
+                    touched.kinds.extend(now.kinds);
+                    if done {
+                        break;
+                    }
+                    input = rest;
+                    lines = buffer;
                 }
-                input = rest;
-                lines = buffer;
+                Ok(true)
+            }
+            .await;
+            match result {
+                Ok(false) if !discard => return Ok((1 + head.changes.len() - n) as u32),
+                Err(e) if !discard || !damaged(&e) => return Err(e),
+                Ok(false) | Err(_) => missing += 1,
+                Ok(true) => {}
+            }
+            // On a confirmed retirement recover later changes as well, but
+            // never acknowledge a gap if the retirement is interrupted.
+            if missing != 0 {
+                continue;
             }
             let (id, seq, file) = (device.to_owned(), piece.seq as i64, piece.name.clone());
             self.disk(move |i| {
@@ -963,7 +1027,7 @@ impl SyncService {
             })
             .await?;
         }
-        Ok((0, Some(tag)))
+        Ok(missing)
     }
 
     /// Write what changed here, if anything did.
@@ -978,6 +1042,15 @@ impl SyncService {
         ctl: &Ctl,
     ) -> Result<u32> {
         let until = self.disk(|i| i.db.read(last_serial)).await?;
+        if let Some((head, _)) = &own
+            && head
+                .snapshot
+                .iter()
+                .chain(&head.changes)
+                .any(|piece| !entries.iter().any(|entry| entry.name == piece.name))
+        {
+            state.settled = false;
+        }
         if own.is_some() && state.settled && until <= state.exported {
             return self.keep(state).await.map(|()| 0);
         }
@@ -1133,7 +1206,29 @@ impl SyncService {
     /// Retire a device only after publishing what it contributed here.
     pub async fn forget(&self, device: &str, ctl: &Ctl) -> Result<()> {
         ensure!(is_device(device), Invalid, "device");
-        self.exchange(ctl, Some(device)).await.map(drop)
+        self.exchange(
+            ctl,
+            Some(Retirement {
+                device,
+                incomplete: false,
+            }),
+        )
+        .await
+        .map(drop)
+    }
+
+    /// The reader confirmed that any changes we cannot recover may be lost.
+    pub async fn forget_incomplete(&self, device: &str, ctl: &Ctl) -> Result<()> {
+        ensure!(is_device(device), Invalid, "device");
+        self.exchange(
+            ctl,
+            Some(Retirement {
+                device,
+                incomplete: true,
+            }),
+        )
+        .await
+        .map(drop)
     }
 }
 

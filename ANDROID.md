@@ -58,8 +58,9 @@ MANGA_MOBILE=32,0,24,0 MANGA_SCREEN=library target/debug/sumiya --size 412x915 -
 ## What is there
 
 **Library.** Folders are followed through the Storage Access Framework, with a permission that survives restarts. CBZ, CBR, CB7, CBT, EPUB and folders of pictures are
-read in place, from the device or from any program that offers documents. Files open from the file manager and from "Share". Collections, search, history,
-statistics, backups, exchange with Mihon and sync over WebDAV work as on a computer.
+read in place, from the device or from any program that offers documents. Files open from the file manager and from "Share".
+When another application shares a file only temporarily, Sumiya keeps a copy of the last 20 such files, even if you add them to the library.
+Collections, search, history, statistics, backups, exchange with Mihon and sync over WebDAV work as on a computer.
 
 **Reader.** The whole engine, drawn with Vulkan: single, vertical, double and strip, bands for tall pages, colour adjustments, panel by panel. One page at a time by
 default. Swipe or touch the sides to turn, pinch or touch twice to zoom, hold for the menu, touch the middle for the bars.
@@ -68,8 +69,9 @@ default. Swipe or touch the sides to turn, pinch or touch twice to zoom, hold fo
 download. Each runs in an isolated process of Android, without permissions, files or network of its own: Sumiya opens the connections. The package has to be signed with the key of its
 repository. Preferences and cookies are kept, sites that ask for a check open in the browser of the system, and scripts run in an empty page of it.
 
-**Interface.** On a phone the places are at the bottom, with the others under "More"; a tablet keeps the sidebar and the tabs. Everything keeps clear of
-the bars of the system, the camera and the keyboard. Back closes what is on top, then goes back, then leaves.
+**Interface.** On a phone the main places are at the bottom. Turn the phone sideways and the same places move to the left. More holds the others, search, incognito and offline mode. Search opens recent titles and searches. There are no tabs. Scroll down for more room and up to bring the heading back. The button next to library search opens Filters, Sort and View, at the side in landscape. Long forms fill the screen. In Settings, open a section and use Back to return to the list. Links such as `sumiya://settings` and `sumiya://settings/reader` open these pages directly.
+
+Back closes a menu, sheet or selection first, then goes back, then leaves. Tap the middle of a page for the reader controls. On a phone, options and thumbnails sit at either end of the page number.
 
 **System.**
 

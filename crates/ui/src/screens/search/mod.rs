@@ -70,6 +70,8 @@ pub struct SearchScreen {
     sources: Vec<SourceInfo>,
     listing: CancellationToken,
     known: bool,
+    kept_stale: bool,
+    sources_stale: bool,
     footing: Option<Footing>,
     languages: Vec<String>,
     only_favourites: bool,
@@ -141,6 +143,8 @@ impl SearchScreen {
             sources: Vec::new(),
             listing: CancellationToken::new(),
             known: false,
+            kept_stale: false,
+            sources_stale: false,
             footing: None,
             languages,
             only_favourites: false,
@@ -748,10 +752,10 @@ impl Screen for SearchScreen {
     fn view(&self, ui: &Ui, _: &mut Cx<Ui>) -> El {
         self.page(ui)
     }
-    fn event(&mut self, ui: &mut Ui, event: &Event) {
+    fn event(&mut self, _: &mut Ui, event: &Event) {
         match event {
-            Event::Library => self.refresh_kept(ui),
-            Event::Extensions => self.meet_sources(ui),
+            Event::Library => self.kept_stale = true,
+            Event::Extensions => self.sources_stale = true,
             _ => {}
         }
     }
@@ -771,12 +775,21 @@ impl Screen for SearchScreen {
                 self.open = None;
                 return true;
             }
+            if frame().mobile {
+                return false;
+            }
             tx.focus(FIELD, true);
             return true;
         }
         tx.focused().is_none() && self.keys(ui, e, tx)
     }
-    fn tick(&mut self, _: &mut Ui, tx: &mut Tx) -> bool {
+    fn tick(&mut self, ui: &mut Ui, tx: &mut Tx) -> bool {
+        if std::mem::take(&mut self.kept_stale) {
+            self.refresh_kept(ui);
+        }
+        if std::mem::take(&mut self.sources_stale) {
+            self.meet_sources(ui);
+        }
         // A source turns slow while nothing else happens.
         if self.searching {
             let next = self
@@ -792,6 +805,7 @@ impl Screen for SearchScreen {
         false
     }
     fn shown(&mut self, ui: &mut Ui) {
+        self.kept_stale = false;
         if self.query.is_empty() {
             self.hints.recent(ui, &self.ctx);
         } else {

@@ -7,6 +7,7 @@ import android.os.IBinder
 import android.os.Parcel
 import android.os.ParcelFileDescriptor
 import android.os.Process
+import android.os.SharedMemory
 import android.util.Log
 import dalvik.system.InMemoryDexClassLoader
 import java.io.ByteArrayInputStream
@@ -121,8 +122,9 @@ private class Away(private val broker: IBinder) : Function<Array<Any?>, Any?> {
                 Array(readInt()) { createByteArray()!! }
             }
             "connect" -> {
-                val limit = what[3] as Int
-                later(Workers.CONNECT, if (limit > 0) limit + SLACK else PATIENCE, {
+                val requested = what[3] as Int
+                val limit = if (requested == 0) PATIENCE else requested.coerceIn(1_000, PATIENCE)
+                later(Workers.CONNECT, limit + SLACK, {
                     writeByteArray(what[1] as ByteArray)
                     writeInt(what[2] as Int)
                     writeInt(limit)
@@ -135,7 +137,7 @@ private class Away(private val broker: IBinder) : Function<Array<Any?>, Any?> {
             "run" -> later(Workers.RUN, PATIENCE, {
                 writeLong(what[1] as Long)
                 Workers.send(this, what[2] as ByteArray)
-            }) { opened().use(InputStream::readBytes) }
+            }) { SharedMemory.CREATOR.createFromParcel(this).use(Workers::receive) }
             "leave" -> {
                 now(Workers.LEAVE, { writeLong(what[1] as Long) }) {}
                 null

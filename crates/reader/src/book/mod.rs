@@ -7,7 +7,9 @@ mod seven;
 mod solid;
 mod span;
 
-pub(crate) use folder::{Child, Node, Visit, is_junk_path, stamp as folder_stamp};
+pub(crate) use folder::{
+    Child, Contents, File as FolderFile, Node, Pages, Visit, is_junk_path, stamp as folder_stamp,
+};
 pub use folder::{Classified, classify, is_archive_name};
 pub(crate) use index::Place;
 pub use index::{BookFormat, BookIndex, INDEX_VERSION, PageEntry, TocEntry};
@@ -79,7 +81,7 @@ impl FoundEntry {
 
 #[derive(Debug)]
 enum Store {
-    Folder,
+    Folder(Vec<PathBuf>),
     Image(Arc<Source>),
     Spans(Spans),
     Rar(Box<Rar>),
@@ -96,6 +98,7 @@ pub struct Book {
     /// while unknown.
     dims: Box<[AtomicU64]>,
     learned: AtomicBool,
+    stale: AtomicBool,
     source: Option<Arc<Source>>,
     /// Opened with the first page, so a book known already costs nothing until then.
     store: OnceLock<Store>,
@@ -175,18 +178,28 @@ impl Book {
             return Self::open_with(path, ctl);
         }
         let meta = sumiya_files::meta(path).map_err(|e| unreachable(path, e))?;
-        let same = if meta.is_dir() {
-            index.format == BookFormat::Folder && folder::stamp(path, ctl)? == index.stamp
-        } else {
-            index.format != BookFormat::Folder && Stamp::of(&meta) == index.stamp
-        };
-        if !same {
+        if meta.is_dir() {
+            let pages = folder::pages(path, ctl)?;
+            if index.format != BookFormat::Folder || pages.stamp != index.stamp {
+                return Self::from_folder(path, pages);
+            }
+            return Ok(Self::new(
+                path,
+                index,
+                None,
+                OnceLock::from(Store::Folder(pages.original)),
+            ));
+        }
+        if index.format == BookFormat::Folder || Stamp::of(&meta) != index.stamp {
             return Self::open_with(path, ctl);
         }
-        let source = (!meta.is_dir())
-            .then(|| Source::known(path, index.stamp))
-            .transpose()?;
-        Ok(Self::new(path, index, source, OnceLock::new()))
+        if !index.volumes_current(path) {
+            let book = Self::open_with(path, ctl)?;
+            book.learned.store(true, Ordering::Relaxed);
+            return Ok(book);
+        }
+        let source = Source::known(path, index.stamp)?;
+        Ok(Self::new(path, index, Some(source), OnceLock::new()))
     }
 
     fn new(
@@ -205,6 +218,7 @@ impl Book {
             index,
             dims,
             learned: AtomicBool::new(false),
+            stale: AtomicBool::new(false),
             source,
             store,
             opening: Mutex::new(()),
@@ -214,24 +228,36 @@ impl Book {
     fn analyse(path: &Path, ctl: &Ctl) -> Result<Self> {
         let meta = sumiya_files::meta(path).map_err(|e| unreachable(path, e))?;
         if meta.is_dir() {
-            if let Classified::Series(_) = classify(path)? {
-                return Err(
-                    Error::new(ErrorKind::Invalid, "a folder of books, not a book")
-                        .key("error-book-series"),
-                );
-            }
-            let (entries, stamp) = folder::pages(path, ctl)?;
-            let read = |entry: &FoundEntry| {
-                let source = Source::open(&path.join(&entry.name))?;
-                source.bytes(0, source.size().min(MAX_XML + 1) as usize)
-            };
-            let index = plain_index(BookFormat::Folder, stamp, &entries, false, |e| {
-                read(e).map(Bytes::from)
-            })?;
-            return Ok(Self::new(path, index, None, OnceLock::from(Store::Folder)));
+            return Self::from_folder(path, folder::pages(path, ctl)?);
         }
 
         Self::analyse_file(path, Source::open(path)?, ctl)
+    }
+
+    pub(crate) fn from_folder(path: &Path, pages: Pages) -> Result<Self> {
+        let index = plain_index(
+            BookFormat::Folder,
+            pages.stamp,
+            &pages.entries,
+            false,
+            |e| {
+                let source =
+                    Source::open(&path.join(folder_name(e.place, &e.name, &pages.original)?))?;
+                source
+                    .bytes(0, source.size().min(MAX_XML + 1) as usize)
+                    .map(Bytes::from)
+            },
+        )?;
+        Ok(Self::new(
+            path,
+            index,
+            None,
+            OnceLock::from(Store::Folder(pages.original)),
+        ))
+    }
+
+    pub(crate) fn stale(&self) -> bool {
+        self.stale.load(Ordering::Relaxed)
     }
     fn analyse_file(path: &Path, source: Arc<Source>, ctl: &Ctl) -> Result<Self> {
         ctl.check()?;
@@ -277,6 +303,7 @@ impl Book {
                         pages: book.pages,
                         toc: book.toc,
                         solid: false,
+                        volumes: Vec::new(),
                     }
                 } else {
                     plain_index(format, stamp, &entries, false, read)?
@@ -284,11 +311,12 @@ impl Book {
                 (index, Store::Spans(spans))
             }
             BookFormat::Rar => {
-                let rar = Rar::open(path, &source, ctl)?;
+                let mut rar = Rar::open(path, &source, ctl)?;
                 let solid = rar.is_solid();
-                let index = plain_index(format, stamp, &rar.list()?, solid, |e| {
+                let mut index = plain_index(format, stamp, &rar.list()?, solid, |e| {
                     entry_number(e).and_then(|n| rar.read(n, e.size, ctl))
                 })?;
+                index.volumes = std::mem::take(&mut rar.later);
                 (index, Store::Rar(Box::new(rar)))
             }
             BookFormat::SevenZip => {
@@ -313,6 +341,9 @@ impl Book {
     }
     pub fn stamp(&self) -> Stamp {
         self.index.stamp
+    }
+    pub(crate) fn volumes_current(&self) -> bool {
+        self.index.volumes_current(&self.path)
     }
     pub fn len(&self) -> u32 {
         self.index.pages.len() as u32
@@ -394,7 +425,7 @@ impl Book {
             return Ok(store);
         }
         let store = match self.index.format {
-            BookFormat::Folder => Store::Folder,
+            BookFormat::Folder => unreachable!("a folder is opened with its listing"),
             BookFormat::Image => Store::Image(self.source()?.clone()),
             BookFormat::Zip | BookFormat::Epub | BookFormat::Tar => {
                 Store::Spans(Spans::new(self.source()?.clone()))
@@ -424,7 +455,8 @@ impl Book {
                 return Err(e.context(format!("page {}", page + 1)));
             }
         };
-        if self.dims(page).is_none()
+        // ComicInfo may describe the unrotated pixels even when its byte count matches.
+        if (self.dims(page).is_none() || self.info().is_some_and(|info| !info.pages.is_empty()))
             && let Ok(head) = probe(&bytes)
         {
             self.learn(page, head.size());
@@ -435,13 +467,15 @@ impl Book {
     fn read(&self, entry: &PageEntry, head: Option<usize>, ctl: &Ctl) -> Result<Bytes> {
         let want = |size: u64| head.map_or(size as usize, |h| h.min(size as usize));
         match self.store(ctl)? {
-            Store::Folder => {
-                let inside = Path::new(&entry.name)
-                    .components()
-                    .all(|c| matches!(c, Component::Normal(_)));
-                ensure!(inside, Invalid, "a page outside its folder");
-                let path = self.path.join(&entry.name);
-                let source = Source::open(&path)?;
+            Store::Folder(original) => {
+                let path = self
+                    .path
+                    .join(folder_name(entry.place, &entry.name, original)?);
+                let source = Source::open(&path).inspect_err(|e| {
+                    if e.kind() == ErrorKind::NotFound {
+                        self.stale.store(true, Ordering::Relaxed);
+                    }
+                })?;
                 if source.size() > MAX_PAGE_BYTES {
                     return Err(too_large(source.size()));
                 }
@@ -522,6 +556,22 @@ impl Book {
         }
         shapes
     }
+}
+
+fn folder_name<'a>(place: Place, name: &'a str, original: &'a [PathBuf]) -> Result<&'a Path> {
+    let path = match place {
+        Place::Entry(at) => original
+            .get(at as usize)
+            .ok_or_else(|| Error::new(ErrorKind::Corrupt, "unknown page name"))?
+            .as_path(),
+        _ => Path::new(name),
+    };
+    ensure!(
+        path.components().all(|c| matches!(c, Component::Normal(_))),
+        Invalid,
+        "a page outside its folder"
+    );
+    Ok(path)
 }
 
 fn pack((w, h): (u32, u32)) -> u64 {
@@ -606,7 +656,11 @@ fn plain_index(
             continue;
         }
         ensure_pages(order.len() + 1)?;
-        let name = entry.name.replace('\\', "/");
+        let name = if format == BookFormat::Folder {
+            entry.name.clone()
+        } else {
+            entry.name.replace('\\', "/")
+        };
         let key = order_key(&name);
         charge_headers(&mut left, name.capacity() + key.capacity())?;
         order.push((key, name, entry));
@@ -652,6 +706,7 @@ fn plain_index(
         cover,
         toc,
         solid,
+        volumes: Vec::new(),
     })
 }
 

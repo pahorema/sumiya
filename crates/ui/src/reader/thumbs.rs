@@ -81,6 +81,15 @@ impl Thumbs {
         self.side = ((TALL * scale).ceil() as u32).clamp(160, 640);
     }
 
+    pub(super) fn clear(&mut self) {
+        if !self.pending.is_empty() {
+            // A thumbnail past its last cancellation check may still be sent.
+            self.arrivals = mpsc::channel();
+        }
+        self.poll(None);
+        self.have.clear();
+    }
+
     /// Take what has arrived and start what is missing. True when something new can be
     /// drawn.
     pub(super) fn poll(&mut self, book: Option<&super::Book>) -> bool {

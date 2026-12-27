@@ -3,13 +3,25 @@ use crate::Ui;
 use rune::{ScrollSpec, TextEdit, text_input};
 use std::rc::Rc;
 
+/// The mobile reader already uses the whole display. Preserve an imported desktop
+/// choice until the reader changes it, without offering it as a new action.
+pub fn double_taps(
+    current: sumiya_core::DoubleClick,
+) -> impl Iterator<Item = sumiya_core::DoubleClick> {
+    use sumiya_core::DoubleClick;
+    use sumiya_i18n::Named;
+    DoubleClick::CHOICES.iter().copied().filter(move |&action| {
+        !is_mobile() || action != DoubleClick::Fullscreen || action == current
+    })
+}
+
 const SEGMENT_PAD: f32 = 2.;
 fn segment_height() -> f32 {
-    (touch(30., 40.) * frame().text).round()
+    (touch(30., 44.) * frame().text).round()
 }
 /// Height of one line of an open list.
 fn option_height() -> f32 {
-    touch(30., 44.)
+    (touch(30., 48.) * frame().text).round()
 }
 
 fn track(key: &str, count: usize, current: Option<usize>, seg: f32, segments: El) -> El {
@@ -45,41 +57,64 @@ pub fn segmented(
     pick: impl Fn(&mut Ui, usize) + Clone + 'static,
 ) -> El {
     let c = p();
-    let mut seg = (seg * frame().text).round();
-    if frame().phone() {
-        // Every value stays in sight, whatever the width of the screen.
-        let room = room() - 2. * gutter(room()) - 2. * SEGMENT_PAD;
-        seg = seg.min((room / options.len().max(1) as f32).floor());
-    }
-    let mut segments = row();
+    let seg = (seg * frame().text).round();
+    let phone = frame().phone();
+    let mut segments = if phone {
+        row()
+            .key(key.to_owned())
+            .role("radiogroup")
+            .w_full()
+            .padding(SEGMENT_PAD)
+            .radius(6.)
+            .fill(c.raised)
+    } else {
+        row()
+    };
     for (i, name) in options.iter().enumerate() {
         let on = Some(i) == current;
         let pick = pick.clone();
-        segments = segments.child(
+        let cell = if phone {
             row()
-                .key(format!("{key}-{i}"))
+                .grow(1.)
+                .shrink()
+                .min_w(0.)
+                .flex_basis(0.)
+                .min_h(segment_height() - 2. * SEGMENT_PAD)
+                .fill(if on { c.thumb } else { Color::TRANSPARENT })
+        } else {
+            row().size(seg, segment_height() - 2. * SEGMENT_PAD)
+        };
+        segments = segments.child(
+            cell.key(format!("{key}-{i}"))
                 .role("radio")
                 .label(name.clone())
                 .checked(on)
                 .focusable(true)
-                .size(seg, segment_height() - 2. * SEGMENT_PAD)
                 .px(4.)
                 .center()
                 .radius(3.)
                 .cursor(Cursor::Pointer)
                 .hover(if on { Color::TRANSPARENT } else { c.hover })
-                .child(
-                    label(
+                .child({
+                    let text = label(
                         name.clone(),
                         body(12.5, if on { 620. } else { 520. }),
                         if on { c.ink } else { c.ink2 },
-                    )
-                    .truncate(),
-                )
+                    );
+                    if phone {
+                        text.shrink().wrap().align(Align::Center).py(4.)
+                    } else {
+                        text.truncate()
+                    }
+                })
                 .on_press(move |ui: &mut Ui| pick(ui, i)),
         );
     }
-    track(key, options.len(), current, seg, segments)
+    if phone {
+        segments
+    } else {
+        track(key, options.len(), current, seg, segments)
+    }
 }
 /// How wide each of `count` segments may be in a dialog, `seg` at most.
 pub fn dialog_segment(seg: f32, count: usize) -> f32 {
@@ -132,18 +167,12 @@ pub fn switch(
     } else {
         (36., 20., 14., 3.)
     };
-    el().key(key.into())
-        .role("switch")
-        .label(title.into())
-        .checked(on)
-        .focusable(true)
-        .no_window_drag()
+    let face = el()
         .size(w, h)
         .radius(4.)
         .fill(if on { c.accent } else { c.line_strong })
         .hover(c.hover)
         .motion(rune::tok::motion::SNAP)
-        .cursor(Cursor::Pointer)
         .child(
             el().key("knob")
                 .absolute(if on { w - knob - inset } else { inset }, inset)
@@ -151,7 +180,19 @@ pub fn switch(
                 .radius(2.)
                 .fill(if on { c.on_accent } else { c.ink })
                 .a11y_hidden(),
-        )
+        );
+    let hit = if frame().mobile {
+        el().size(w, 46.).center().child(face)
+    } else {
+        face
+    };
+    hit.key(key.into())
+        .role("switch")
+        .label(title.into())
+        .checked(on)
+        .focusable(true)
+        .no_window_drag()
+        .cursor(Cursor::Pointer)
         .on_press(move |ui: &mut Ui| flip(ui, !on))
 }
 /// A square tick, for rows that can be selected.
@@ -330,7 +371,7 @@ pub fn select(
             })
             .map(|(i, _)| i)
             .collect();
-        let options = Rc::new(options.clone());
+        let options = Rc::new(options);
         let shown: Rc<[usize]> = shown.into();
         let (keys, build) = (shown.clone(), shown.clone());
         let (name, list_key) = (options.clone(), key.to_owned());
@@ -360,15 +401,14 @@ pub fn select(
                     )
                 },
             );
-        let mut menu = popover(format!("{key}-menu"))
-            .role("listbox")
-            .min_w(width.max(168.))
-            .max_w(380.)
-            .anchored_fit(key.to_owned(), Side::Bottom, Align::Start, 4.);
-        if searchable {
-            menu = menu.child(filter_field(ui));
-        }
-        float(menu.child(option_list(list, shown.len())));
+        choices_menu(
+            ui,
+            key,
+            title.clone(),
+            searchable,
+            (width.max(168.), 380.),
+            option_list(list, shown.len()),
+        );
     }
     let own = key.to_owned();
     row()
@@ -457,11 +497,47 @@ fn option_row(
         )
         .on_press(pick)
 }
+fn choices_menu(
+    ui: &Ui,
+    key: &str,
+    title: Cow<'static, str>,
+    searchable: bool,
+    limits: (f32, f32),
+    list: El,
+) {
+    let name = format!("{key}-menu");
+    let search = searchable.then(|| filter_field(ui));
+    if frame().phone() || frame().landscape() {
+        let body = col()
+            .w_full()
+            .px(16.)
+            .gap(6.)
+            .child(
+                label(title.clone(), display(19., 620.), p().ink)
+                    .w_full()
+                    .wrap(),
+            )
+            .children(search)
+            .child(list);
+        float(crate::overlay::from_below(&name, title, body));
+    } else {
+        float(
+            popover(name)
+                .role("listbox")
+                .min_w(limits.0)
+                .max_w(limits.1)
+                .anchored_fit(key.to_owned(), Side::Bottom, Align::Start, 4.)
+                .children(search)
+                .child(list),
+        );
+    }
+}
+
 fn filter_field(ui: &Ui) -> El {
     let c = p();
     row()
         .w_full()
-        .h(34.)
+        .h((touch(34., 46.) * frame().text).round())
         .px(8.)
         .gap(8.)
         .center_y()
@@ -469,19 +545,22 @@ fn filter_field(ui: &Ui) -> El {
         .mb(4.)
         .child(icon(&icons::SEARCH, 14.).color(c.ink3))
         .child(
-            text_input(&ui.window().overlays.filter, body(13., 450.).lh(20.))
-                .key("menu-filter")
-                .label(sumiya_i18n::t("search"))
-                .placeholder(sumiya_i18n::t("search"), c.ink3)
-                .color(c.ink)
-                .caret(c.accent_ink, c.accent_soft)
-                .no_focus_ring()
-                .single_line()
-                .grow(1.)
-                .shrink()
-                .h(30.)
-                .py(5.)
-                .on_edit(|ui: &mut Ui| &mut ui.overlays().filter),
+            text_input(
+                &ui.window().overlays.filter,
+                body(13., 450.).lh((20. * frame().text).round()),
+            )
+            .key("menu-filter")
+            .label(sumiya_i18n::t("search"))
+            .placeholder(sumiya_i18n::t("search"), c.ink3)
+            .color(c.ink)
+            .caret(c.accent_ink, c.accent_soft)
+            .no_focus_ring()
+            .single_line()
+            .grow(1.)
+            .shrink()
+            .h((touch(30., 42.) * frame().text).round())
+            .py(5.)
+            .on_edit(|ui: &mut Ui| &mut ui.overlays().filter),
         )
 }
 
@@ -567,15 +646,14 @@ pub fn pick_many(
                     }
                 },
             );
-        let mut menu = popover(format!("{key}-menu"))
-            .role("listbox")
-            .min_w(width.max(220.))
-            .max_w(340.)
-            .anchored_fit(key.to_owned(), Side::Bottom, Align::Start, 4.);
-        if searchable {
-            menu = menu.child(filter_field(ui));
-        }
-        float(menu.child(option_list(list, count)));
+        choices_menu(
+            ui,
+            key,
+            caption.clone(),
+            searchable,
+            (width.max(220.), 340.),
+            option_list(list, count),
+        );
     }
     let own = key.to_owned();
     row()

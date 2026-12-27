@@ -27,7 +27,7 @@ pub enum Tab {
 fn line(title: Cow<'static, str>, control: El) -> El {
     row()
         .w_full()
-        .min_h((40. * frame().text).round())
+        .min_h((touch(40., 48.) * frame().text).round())
         .gap(12.)
         .center_y()
         .child(
@@ -61,10 +61,14 @@ fn head(title: Cow<'static, str>) -> El {
         .child(rule())
 }
 fn hint(words: Cow<'static, str>) -> El {
-    label(words, body(12., 450.).lh(17.), p().ink3)
-        .w_full()
-        .wrap()
-        .py(4.)
+    label(
+        words,
+        body(12., 450.).lh((17. * frame().text).round()),
+        p().ink3,
+    )
+    .w_full()
+    .wrap()
+    .py(4.)
 }
 
 /// One of the values of an enum, from a list that opens.
@@ -159,7 +163,7 @@ impl Reader {
             ("image", &icons::ADJUST, t("reader-tab-image")),
             ("hands", &icons::DRAG, t("reader-tab-hands")),
         ];
-        if self.engine.enhances() {
+        if !frame().mobile && self.engine.enhances() {
             tabs.push(("better", &icons::SPARK, t("reader-tab-better")));
         }
         const TABS: [Tab; 4] = [Tab::Page, Tab::Image, Tab::Hands, Tab::Better];
@@ -572,34 +576,39 @@ impl Reader {
         col()
             .w_full()
             .pt(8.)
-            .child(line(
-                t("set-reader-wheel"),
-                choice(
-                    ui,
-                    "wheel",
-                    "set-reader-wheel",
-                    s.wheel,
-                    |ui, v: WheelAction| ui.change(|s| s.reader.wheel = v),
-                ),
-            ))
-            .child(line(
-                t("set-reader-double-click"),
-                choice(
+            .children((!frame().mobile).then(|| {
+                line(
+                    t("set-reader-wheel"),
+                    choice(
+                        ui,
+                        "wheel",
+                        "set-reader-wheel",
+                        s.wheel,
+                        |ui, v: WheelAction| ui.change(|s| s.reader.wheel = v),
+                    ),
+                )
+            }))
+            .child(line(t("set-reader-double-click"), {
+                let options: Vec<DoubleClick> = double_taps(s.double_click).collect();
+                let current = options.iter().position(|v| *v == s.double_click);
+                select(
                     ui,
                     "double-click",
-                    "set-reader-double-click",
-                    s.double_click,
-                    |ui, v: DoubleClick| {
-                        ui.change(|s| s.reader.double_click = v);
-                    },
-                ),
-            ))
-            .child(flag(
-                "zoom-at-pointer",
-                "set-reader-zoom-at-pointer",
-                s.zoom_at_pointer,
-                |s, on| s.zoom_at_pointer = on,
-            ))
+                    t("set-reader-double-click"),
+                    options.iter().map(|v| v.name()).collect(),
+                    current,
+                    178.,
+                    move |ui, i| ui.change(|s| s.reader.double_click = options[i]),
+                )
+            }))
+            .children((!frame().mobile).then(|| {
+                flag(
+                    "zoom-at-pointer",
+                    "set-reader-zoom-at-pointer",
+                    s.zoom_at_pointer,
+                    |s, on| s.zoom_at_pointer = on,
+                )
+            }))
             .child(self.scale(
                 "zones",
                 "pref-zones",
@@ -617,19 +626,21 @@ impl Reader {
                 },
                 |ui, v| act(ui, |r, ui| r.change(ui, |p| p.zones = v as u8)),
             ))
-            .child(bar(
-                "scroll-speed",
-                "set-reader-scroll-speed",
-                s.scroll_speed,
-                percent(f64::from(s.scroll_speed)),
-                Range {
-                    min: 0.25,
-                    max: 4.,
-                    step: 0.05,
-                    neutral: 1.,
-                },
-                |s, v| s.scroll_speed = v,
-            ))
+            .children((!frame().mobile).then(|| {
+                bar(
+                    "scroll-speed",
+                    "set-reader-scroll-speed",
+                    s.scroll_speed,
+                    percent(f64::from(s.scroll_speed)),
+                    Range {
+                        min: 0.25,
+                        max: 4.,
+                        step: 0.05,
+                        neutral: 1.,
+                    },
+                    |s, v| s.scroll_speed = v,
+                )
+            }))
             .child(bar(
                 "inertia",
                 "set-reader-inertia",
@@ -657,12 +668,11 @@ impl Reader {
                 |ui, v| act(ui, |r, ui| r.change(ui, |p| p.preload = v as u8)),
             ))
             .child(head(t("reader-bars")))
-            .child(flag(
-                "immersive",
-                "set-reader-immersive",
-                s.immersive,
-                |s, on| s.immersive = on,
-            ))
+            .children((!frame().mobile).then(|| {
+                flag("immersive", "set-reader-immersive", s.immersive, |s, on| {
+                    s.immersive = on
+                })
+            }))
             .child(flag(
                 "show-chapter",
                 "set-reader-show-chapter",
@@ -693,33 +703,37 @@ impl Reader {
                 s.show_battery,
                 |s, on| s.show_battery = on,
             ))
-            .child(head(t("reader-lens")))
-            .child(bar(
-                "lens-zoom",
-                "set-reader-lens-zoom",
-                s.lens_zoom,
-                format!("{:.2}×", s.lens_zoom),
-                Range {
-                    min: 1.25,
-                    max: 8.,
-                    step: 0.25,
-                    neutral: 2.5,
-                },
-                |s, v| s.lens_zoom = v,
-            ))
-            .child(bar(
-                "lens-size",
-                "set-reader-lens-size",
-                f32::from(s.lens_size),
-                s.lens_size.to_string(),
-                Range {
-                    min: 120.,
-                    max: 640.,
-                    step: 20.,
-                    neutral: 260.,
-                },
-                |s, v| s.lens_size = v as u16,
-            ))
+            .children((!frame().mobile).then(|| head(t("reader-lens"))))
+            .children((!frame().mobile).then(|| {
+                bar(
+                    "lens-zoom",
+                    "set-reader-lens-zoom",
+                    s.lens_zoom,
+                    format!("{:.2}×", s.lens_zoom),
+                    Range {
+                        min: 1.25,
+                        max: 8.,
+                        step: 0.25,
+                        neutral: 2.5,
+                    },
+                    |s, v| s.lens_zoom = v,
+                )
+            }))
+            .children((!frame().mobile).then(|| {
+                bar(
+                    "lens-size",
+                    "set-reader-lens-size",
+                    f32::from(s.lens_size),
+                    s.lens_size.to_string(),
+                    Range {
+                        min: 120.,
+                        max: 640.,
+                        step: 20.,
+                        neutral: 260.,
+                    },
+                    |s, v| s.lens_size = v as u16,
+                )
+            }))
             .child(head(t("reader-advance")))
             .child(bar(
                 "advance-seconds",
@@ -813,11 +827,15 @@ impl Reader {
                     .center_y()
                     .child(icon(&icons::SPARK, 16.).color(p().accent_ink))
                     .child(
-                        label(state, body(13., 520.).lh(18.), p().ink)
-                            .role("status")
-                            .grow(1.)
-                            .shrink()
-                            .wrap(),
+                        label(
+                            state,
+                            body(13., 520.).lh((18. * frame().text).round()),
+                            p().ink,
+                        )
+                        .role("status")
+                        .grow(1.)
+                        .shrink()
+                        .wrap(),
                     ),
             )
             .child(line(
@@ -915,24 +933,50 @@ impl Reader {
 }
 
 pub fn panel_width() -> f32 {
-    (WIDTH * frame().text.min(1.2)).round().min(frame().w - 20.)
+    let f = frame();
+    let room = f.w - f.safe[1] - f.safe[3];
+    if f.landscape() {
+        f.side_width()
+    } else if f.phone() {
+        room
+    } else {
+        (WIDTH * f.text.min(1.2)).round().min(room - 20.)
+    }
 }
 /// A panel at one side of the window, between the bars.
 pub fn side_panel(key: &'static str, title: Cow<'static, str>, right: bool, width: f32) -> El {
     let c = p();
-    let edge = Some(10.);
+    let f = frame();
+    if f.landscape() {
+        return col()
+            .key(format!("{key}-panel"))
+            .role("dialog")
+            .label(title)
+            .pin(
+                (!right).then_some(f.safe[3]),
+                Some(f.safe[0]),
+                right.then_some(f.safe[1]),
+                Some(f.safe[2]),
+            )
+            .w(width)
+            .fill(c.surface)
+            .shadow(20., 48., c.shadow)
+            .modal(true, |ui: &mut Ui| act(ui, |r, _| r.chrome.panel = None))
+            .transition(from_side());
+    }
+    let inset = if f.phone() { 0. } else { 10. };
     col()
         .key(format!("{key}-panel"))
         .role("dialog")
         .label(title)
         .pin(
-            if right { None } else { edge },
-            Some(top() + 10.),
-            if right { edge } else { None },
+            if right { None } else { Some(f.safe[3] + inset) },
+            Some(top() + inset),
+            if right { Some(f.safe[1] + inset) } else { None },
             None,
         )
         // As tall as the window allows, but not an empty wall on a tall one.
-        .h((frame().h - top() - dock() - 20.).min(TALLEST))
+        .h((f.h - top() - dock() - 2. * inset).clamp(0., TALLEST))
         .w(width)
         .radius(6.)
         .clip_rounded(6.)

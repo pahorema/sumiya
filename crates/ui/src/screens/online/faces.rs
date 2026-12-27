@@ -195,7 +195,7 @@ pub fn strip<S: HasSlides>(
         .opacity(if on { 1. } else { 0.3 })
     };
     let mut end = row().gap(2.).center_y().children(tail);
-    if slide.max > 1. {
+    if !frame().mobile && slide.max > 1. {
         let (back, on) = slide.ends();
         end = end
             .child(arrow("back", &icons::PREV, "previous", -1., back))
@@ -222,6 +222,10 @@ pub fn strip<S: HasSlides>(
                 .scroll_mouse_drag(true)
                 .scroll_margin(g)
                 .on_scroll_offset_state(move |ui: &mut Ui, at, tx| {
+                    if frame().mobile {
+                        tx.live_only();
+                        return;
+                    }
                     let now = Slide {
                         at: at.offset[0],
                         max: at.max[0],

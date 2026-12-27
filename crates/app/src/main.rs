@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 use std::{
+    ffi::OsString,
     process::ExitCode,
     sync::{Mutex, MutexGuard, PoisonError},
     time::Instant,
@@ -20,16 +21,12 @@ const HIDDEN: [&str; 3] = ["--jvm", "--webview", "--thumbnail"];
 
 fn main() -> ExitCode {
     sumiya_platform::prepare();
-    let args: Vec<String> = std::env::args_os()
-        .skip(1)
-        .map(|a| a.to_string_lossy().into_owned())
-        .collect();
-    let result = match args.first().map(String::as_str) {
+    // Names of files on Linux need not be text: they travel as they came.
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let result = match args.first().and_then(|a| a.to_str()) {
         // A file manager asks for the cover of a comic. On Windows a library does this.
         #[cfg(not(windows))]
-        Some("--thumbnail") => {
-            sumiya_thumbnails::thumbnail(&std::env::args_os().skip(2).collect::<Vec<_>>())
-        }
+        Some("--thumbnail") => sumiya_thumbnails::thumbnail(&args[1..]),
         // Hidden: the application starts itself again to keep extensions apart.
         Some("--jvm") => sumiya_services::jvm_worker(),
         // The window of a manual check of a site. Elsewhere it is a program of its own.
@@ -42,23 +39,26 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("{e:#}");
-            tell(&e);
+            tell(&args, &e);
             ExitCode::FAILURE
         }
     }
 }
 
 /// Without a window yet, the only way to say that something went wrong.
-fn tell(e: &Error) {
-    let hidden =
-        std::env::args().any(|a| HIDDEN.contains(&a.as_str()) || HEADLESS.contains(&a.as_str()));
-    if !hidden {
+fn tell(args: &[OsString], e: &Error) {
+    if !any_of(args, &HIDDEN) && !any_of(args, &HEADLESS) {
+        sumiya_i18n::speak_early();
         sumiya_platform::alert(&format!("{}\n\n{e:#}", sumiya_i18n::error(e)));
     }
 }
+fn any_of(args: &[OsString], words: &[&str]) -> bool {
+    args.iter()
+        .any(|a| a.to_str().is_some_and(|a| words.contains(&a)))
+}
 
-fn window(args: &[String]) -> Result<()> {
-    let headless = args.iter().any(|a| HEADLESS.contains(&a.as_str()));
+fn window(args: &[OsString]) -> Result<()> {
+    let headless = any_of(args, &HEADLESS);
     // Do not open an unattended window when a build without Rune's tools is
     // accidentally used for a screenshot or a scripted benchmark.
     sumiya_core::ensure!(
@@ -89,9 +89,10 @@ fn window(args: &[String]) -> Result<()> {
             return Ok(());
         }
     }
-    if !headless && let Some(applied) = sumiya_services::swap_pending()? {
+    if !headless && let Some(applied) = sumiya_services::swap_pending(&root, |e| tell(args, e))? {
         // The files are the new ones now, but this process still runs from the old.
         eprintln!("{} → {}", applied.from, applied.to);
+        sumiya_ui::release_instance();
         std::process::Command::new(program).args(args).spawn()?;
         return Ok(());
     }

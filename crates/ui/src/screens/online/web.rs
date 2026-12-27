@@ -377,6 +377,9 @@ impl Preferences {
     }
 }
 impl Dialog for Preferences {
+    fn dismiss(&mut self, ui: &mut Ui) -> bool {
+        self.saving || ui.discard_changes(self.form.as_ref().is_some_and(|f| f.count() > 0))
+    }
     fn view(&self, ui: &Ui, _: &mut Cx<Ui>) -> El {
         let c = p();
         let words = |text: Cow<'static, str>| {
@@ -394,10 +397,12 @@ impl Dialog for Preferences {
             Some(form) if form.is_useful() => {
                 useful = true;
                 let fields = form.sheet(ui, "pref", FORM, Self::save).pr(8.);
-                content.child(dialog_scroll(
-                    "preferences",
-                    if self.saving { fields.inert() } else { fields },
-                ))
+                let fields = if self.saving { fields.inert() } else { fields };
+                content.child(if frame().mobile {
+                    fields
+                } else {
+                    dialog_scroll("preferences", fields)
+                })
             }
             Some(_) => content.child(words(t("sources-no-preferences"))),
             None if self.failed.is_some() => content,
@@ -422,6 +427,21 @@ impl Dialog for Preferences {
                 sumiya_i18n::error(e),
                 again,
             ));
+        }
+        if frame().mobile {
+            let action = useful.then(|| {
+                button("confirm", t("save"))
+                    .primary()
+                    .busy(self.saving)
+                    .disabled(self.saving)
+                    .on(Self::save)
+            });
+            return crate::overlay::form(
+                "source-preferences",
+                t_args("preferences-of", &[("source", &self.source.name)]).into(),
+                content,
+                action,
+            );
         }
         let close = |title: &'static str| {
             button("dismiss", t(title)).quiet().on(|ui, _| {

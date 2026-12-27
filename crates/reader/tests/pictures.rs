@@ -255,6 +255,24 @@ fn orient(raw: &mut Vec<u8>, orientation: u8) {
 }
 
 #[test]
+fn a_turned_webp_is_measured_after_the_exif_at_its_end() {
+    let mut raw = encode(&DynamicImage::ImageRgb8(scanned(160, 240, 1)), F::WebP);
+    assert!(raw.len() > 4096);
+    raw.splice(12..12, *b"VP8X\x0a\0\0\0\x08\0\0\0\x9f\0\0\xef\0\0");
+    let orientation = exif(6);
+    raw.extend(b"EXIF");
+    raw.extend((orientation.len() as u32).to_le_bytes());
+    raw.extend(orientation);
+    let length = raw.len() as u32 - 8;
+    raw[4..8].copy_from_slice(&length.to_le_bytes());
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("1.webp"), &raw).unwrap();
+    let book = Book::open(dir.path()).unwrap();
+    assert_eq!(book.head(0, &ctl()).unwrap().size(), (240, 160));
+    assert_eq!(book.dims(0), Some(full(&raw).size()));
+}
+
+#[test]
 fn turned_pictures() {
     let red = [230, 20, 20, 255];
     // Where the corner that was top left ends up: left or right, top or bottom.

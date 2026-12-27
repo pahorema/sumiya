@@ -44,12 +44,12 @@ impl Drop for Bench {
         self.exec.shutdown(Duration::from_secs(20));
     }
 }
-struct Bench {
-    exec: Exec,
-    upscaler: Upscaler,
+pub(crate) struct Bench {
+    pub exec: Exec,
+    pub upscaler: Upscaler,
     _folder: tempfile::TempDir,
 }
-fn setup() -> Bench {
+pub(crate) fn setup() -> Bench {
     let folder = tempfile::tempdir().unwrap();
     // Compiled graphs are shared between runs, or every test would compile them again.
     let paths = Paths::single(folder.path());
@@ -107,7 +107,7 @@ fn request(picture: Picture, factor: u8, profile: Profile) -> UpscaleRequest {
     }
 }
 impl Bench {
-    fn network(&self, model: &Model) -> Arc<TileNetwork> {
+    pub(crate) fn network(&self, model: &Model) -> Arc<TileNetwork> {
         self.exec
             .block_on(self.upscaler.network(model, &Ctl::new(Priority::Visible)))
             .unwrap()
@@ -196,7 +196,7 @@ fn correlation(a: &[f64], b: &[f64]) -> f64 {
     }
     ab / (aa * bb).sqrt()
 }
-fn model(part: &str) -> &'static Model {
+pub(crate) fn model(part: &str) -> &'static Model {
     official_models()
         .iter()
         .find(|m| m.name.contains(part))
@@ -437,6 +437,8 @@ fn pages_from_request_to_disk() {
             .await
             .unwrap();
         assert_eq!((result.size(), result.provider), ((2000, 2800), provider()));
+        let same = up.cached(&wanted, &ctl).await.unwrap().unwrap();
+        assert_eq!(same.picture(), result.picture());
         let picture = result.picture().unwrap().clone();
         {
             let updates = updates.lock().unwrap();
@@ -669,6 +671,155 @@ fn a_very_long_strip_goes_through_the_disk() {
 }
 
 #[test]
+#[ignore = "needs a GPU and the runtime"]
+fn a_chosen_network_cannot_exceed_the_callers_pixel_budget() {
+    let bench = setup();
+    let up = &bench.upscaler;
+    let ctl = Ctl::new(Priority::Visible);
+    let mut page = request(drawing(128, 128, false), 2, Profile::Speed);
+    let four = official_models()
+        .iter()
+        .find(|m| m.factor == 4 && matches!(m.purpose, crate::Use::Color { .. }))
+        .unwrap();
+    page.overrides.color_model = Some(four.name.clone());
+    let limit = page.picture.area() * 4;
+    bench.exec.block_on(async {
+        let err = up
+            .upscale_with_limit(
+                &page,
+                crate::OutputLimit::Fit(limit - 1),
+                &ctl,
+                Updates::None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.message_key(), "error-page-too-tall");
+        let err = up
+            .upscale_with_limit(&page, crate::OutputLimit::Exact(limit), &ctl, Updates::None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.message_key(), "error-page-too-tall");
+        assert!(up.engine().stats().sessions.is_empty());
+        for factor in [2, 4] {
+            page.factor = factor;
+            let made = up
+                .upscale_with_limit(&page, crate::OutputLimit::Fit(limit), &ctl, Updates::None)
+                .await
+                .unwrap();
+            assert_eq!(made.size(), (256, 256));
+            assert_ne!(made.model, four.name);
+        }
+        page.factor = 2;
+        let exported = up
+            .upscale_with_limit(
+                &page,
+                crate::OutputLimit::Export(limit),
+                &ctl,
+                Updates::None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(exported.size(), (512, 512));
+        assert_eq!(exported.model, four.name);
+    });
+}
+
+/// A one-channel network whose output channel count is not in the file.
+/// Its bias covers the whole tile, so it only runs at the size tried on import.
+fn gray_network(external: bool) -> Vec<u8> {
+    use crate::onnx::tests::{bytes, port_of};
+    let input = port_of("input", 1, &[Ok(1), Ok(1), Err("height"), Err("width")]);
+    let output = port_of("output", 1, &[Ok(1), Err("channels"), Err("h"), Err("w")]);
+    let node = [
+        bytes(1, b"input"),
+        bytes(1, b"bias"),
+        bytes(2, b"output"),
+        bytes(4, b"Add"),
+    ]
+    .concat();
+    let mut bias = vec![8, 1, 8, 1, 8, 128, 2, 8, 128, 2, 16, 1];
+    bias.extend(bytes(8, b"bias"));
+    if external {
+        let location = [bytes(1, b"location"), bytes(2, b"weights.data")].concat();
+        bias.extend(bytes(13, &location));
+        bias.extend([112, 1]);
+    } else {
+        bias.extend(bytes(9, &vec![0; 256 * 256 * 4]));
+    }
+    let graph = [
+        bytes(1, &node),
+        bytes(2, b"gray"),
+        bytes(5, &bias),
+        bytes(11, &input),
+        bytes(12, &output),
+    ]
+    .concat();
+    [vec![8, 8], bytes(7, &graph), bytes(8, &[16, 13])].concat()
+}
+
+#[test]
+#[ignore = "needs a GPU and the runtime"]
+fn added_networks_use_their_measured_channels_and_can_recover_from_a_wrong_tile() {
+    let bench = setup();
+    let models = tempfile::tempdir().unwrap();
+    let up = Upscaler::new(
+        bench.upscaler.engine().clone(),
+        bench.upscaler.results().clone(),
+        vec![models.path().to_owned()],
+    );
+    let ctl = Ctl::new(Priority::Visible);
+    let name = "one.onnx";
+    let file = models.path().join(name);
+    bench.exec.block_on(async {
+        std::fs::write(&file, gray_network(true)).unwrap();
+        std::fs::write(models.path().join("weights.data"), vec![0; 256 * 256 * 4]).unwrap();
+        let e = up.add_model(&file, &ctl).await.unwrap_err();
+        assert_eq!(e.message_key(), "error-model-refused");
+        assert!(up.custom().list().unwrap().is_empty());
+
+        std::fs::write(&file, gray_network(false)).unwrap();
+        let engine = up.engine();
+        engine.prepare(&ctl).await.unwrap();
+        engine.remember_failure(
+            provider(),
+            name,
+            0,
+            &sumiya_core::Error::new(ErrorKind::Gpu, "old network"),
+        );
+        let facts = up.add_model(&file, &ctl).await.unwrap();
+        assert_eq!(facts.output_channels, Some(1));
+        assert!(engine.profiles().failure(provider(), name).is_none());
+        assert!(engine.stats().sessions.is_empty());
+
+        let mut page = request(drawing(96, 80, true), 2, Profile::Speed);
+        page.overrides.provider = Provider::Auto;
+        page.overrides.gray_model = Some(name.into());
+        page.overrides.tile = 384;
+        assert!(up.upscale(&page, &ctl, Updates::None).await.is_err());
+        assert!(engine.profiles().failure(provider(), name).is_none());
+        assert!(
+            engine
+                .profiles()
+                .all()
+                .iter()
+                .any(|p| p.model == name && p.tile == 384 && p.error.is_some())
+        );
+        let before = Metric::SessionOpen.summary().count;
+        let err = up.upscale(&page, &ctl, Updates::None).await.unwrap_err();
+        assert!(
+            err.args()
+                .iter()
+                .any(|(key, name)| *key == "provider" && !name.is_empty())
+        );
+        assert_eq!(Metric::SessionOpen.summary().count, before);
+        page.overrides.tile = 0;
+        let result = up.upscale(&page, &ctl, Updates::None).await.unwrap();
+        assert_eq!(result.size(), page.picture.size());
+        assert_eq!(result.picture().unwrap().pixels(), page.picture.pixels());
+    });
+}
+
+#[test]
 #[ignore = "needs a GPU, the runtime and the official networks"]
 fn other_networks_and_added_ones() {
     let bench = setup();
@@ -708,6 +859,22 @@ fn other_networks_and_added_ones() {
                 .await
                 .is_err()
         );
+
+        // A valid tensor with the wrong shape reaches the driver. Its failing
+        // session must not stay resident, even if the second attempt fails too.
+        let wrong = Tensor::f16(vec![1, 2, 192, 192], vec![half; 2 * 192 * 192]);
+        let err = network
+            .run(vec![("input".into(), wrong)], &ctl)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Gpu);
+        assert!(up.engine().stats().sessions.is_empty());
+        let next = Tensor::f16(vec![1, 3, 192, 192], vec![half; 3 * 192 * 192]);
+        let out = network
+            .run(vec![("input".into(), next)], &ctl)
+            .await
+            .unwrap();
+        assert_eq!(out[0].shape, [1, 3, 384, 384]);
 
         // Without files the error says what to install.
         let page = request(drawing(200, 200, false), 2, Profile::Speed);

@@ -21,6 +21,7 @@ class DownloadService : Service() {
             .apply { setReferenceCounted(false) }
     }
     private var renew = 0L
+    private var pending = 0
 
     /** The queue reports even a stalled chapter every two seconds. If it stops reporting,
      * the lock must expire by itself. A network or battery hold releases it at once. */
@@ -48,14 +49,26 @@ class DownloadService : Service() {
             }
             // A start already sent to Android must be promoted even if the last chapter
             // finished before it got here. A new process has no queue running at all.
+            val tag = if (intent?.action == SAVE) intent.getStringExtra(NoticeAction.TAG) else null
+            val link = intent?.dataString
             running = this
             try {
                 val notice = latest ?: Host.bareDownloadNotice()
                 startForeground(ID, notice, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-                if (wanted) awake(working) else finish(false)
+                if (tag != null && link != null) {
+                    pending++
+                    awake(true)
+                    Host.button(link, tag) {
+                        synchronized(Companion) {
+                            pending--
+                            if (running === this && pending == 0 && !wanted) finish(false)
+                        }
+                    }
+                } else if (wanted) awake(working) else if (pending == 0) finish(false)
             } catch (e: RuntimeException) {
                 Log.w("Sumiya", "cannot keep downloads in the foreground", e)
                 finish(true)
+                if (tag != null) Host.refusedDownload(tag)
             }
         }
         return START_NOT_STICKY
@@ -86,6 +99,7 @@ class DownloadService : Service() {
 
     companion object {
         const val ID = 1
+        const val SAVE = "com.sumiya.mangareader.SAVE"
         private var running: DownloadService? = null
         private var latest: Notification? = null
         private var wanted = false
@@ -115,10 +129,17 @@ class DownloadService : Service() {
             }
         }
 
+        /** Hand the already promoted service over to the normal progress loop. */
+        @Synchronized
+        fun adopt() {
+            check((running?.pending ?: 0) > 0)
+            wanted = true
+        }
+
         @Synchronized
         fun end() {
             wanted = false
-            running?.finish(false)
+            running?.takeIf { it.pending == 0 }?.finish(false)
         }
 
         /** The immutable signed link goes straight back to the open queue, not a window. */

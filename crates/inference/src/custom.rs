@@ -4,6 +4,7 @@ use crate::{
     Upscaler,
     models::{Arch, Model, Use},
     onnx,
+    profiles::Profiles,
     tiles::{Plan, pack},
     upscale::TileNetwork,
 };
@@ -12,6 +13,7 @@ use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use sumiya_core::{ContentHash, Context, Ctl, Error, ErrorKind, Picture, Provider, Result, ensure};
 
@@ -28,6 +30,8 @@ pub struct CustomModel {
     pub factor: u8,
     /// 1 or 3.
     pub channels: u8,
+    /// Older trials only measured the input.
+    pub output_channels: Option<u8>,
     pub half_precision: bool,
     /// Set when it accepts tiles of one size only.
     pub tile: Option<u32>,
@@ -44,6 +48,7 @@ impl CustomModel {
             arch: Arch::Custom,
             purpose: Use::Any,
             tile: self.tile,
+            output_channels: self.output_channels,
             official: false,
         }
     }
@@ -52,10 +57,11 @@ impl CustomModel {
 /// The folder with the reader's networks. Each has a small file with its facts beside it.
 pub struct CustomModels {
     folder: Option<PathBuf>,
+    profiles: Arc<Profiles>,
 }
 impl CustomModels {
-    pub(crate) fn new(folder: Option<PathBuf>) -> Self {
-        Self { folder }
+    pub(crate) fn new(folder: Option<PathBuf>, profiles: Arc<Profiles>) -> Self {
+        Self { folder, profiles }
     }
     /// Blocks on the disk.
     pub fn list(&self) -> Result<Vec<CustomModel>> {
@@ -104,7 +110,7 @@ impl CustomModels {
                 _ => {}
             }
         }
-        Ok(())
+        self.profiles.forget_model(name)
     }
 }
 fn plain(name: &str) -> bool {
@@ -132,69 +138,81 @@ impl Upscaler {
             .file(&name)
             .or_kind(ErrorKind::Internal, "no folder for networks")?;
         let (exec, path) = (self.engine().exec().clone(), source.to_owned());
-        let raw = exec
+        let refuse = |e: Error| e.key("error-model-refused").arg("model", &name);
+        let model_name = name.clone();
+        let (temp, target, network, bytes) = exec
             .disk(ctl, move || {
                 ensure!(
                     path.metadata()?.len() <= MAX_FILE,
                     Unsupported,
                     "the file is too large"
                 );
-                Ok(fs::read(path)?)
+                let raw = fs::read(path)?;
+                let signature = onnx::standalone(&raw)?;
+                let model = Model {
+                    name: model_name,
+                    sha: ContentHash::of(&raw),
+                    factor: 1,
+                    arch: Arch::Custom,
+                    purpose: Use::Any,
+                    tile: fixed_side(&signature)?,
+                    output_channels: None,
+                    official: false,
+                };
+                // Try exactly the file we will install, away from the original's
+                // neighbours. They may include weights not in the file itself.
+                let folder = target
+                    .parent()
+                    .or_kind(ErrorKind::Internal, "networks folder")?;
+                fs::create_dir_all(folder)?;
+                let folder = folder.canonicalize()?;
+                let target = folder.join(&model.name);
+                let mut temp = tempfile::Builder::new()
+                    .suffix(".onnx")
+                    .tempfile_in(folder)?;
+                let network = TileNetwork::from_ports(model, temp.path().to_owned(), signature)?;
+                std::io::Write::write_all(&mut temp, &raw)?;
+                // The Windows runtime opens models with write sharing denied.
+                Ok((temp.into_temp_path(), target, network, raw.len() as u64))
             })
-            .await?;
-        let mut model = Model {
-            name: name.clone(),
-            sha: ContentHash::of(&raw),
-            factor: 1,
-            arch: Arch::Custom,
-            purpose: Use::Any,
-            tile: fixed_side(&raw)?,
-            official: false,
-        };
+            .await
+            .map_err(refuse)?;
         self.engine().prepare(ctl).await?;
-        let refuse = |e: Error| e.key("error-model-refused").arg("model", &name);
-        let network = TileNetwork::read(model.clone(), source.to_owned(), &raw).map_err(refuse)?;
-        let providers = self.engine().candidates(Provider::Auto, &name)?;
-        let trials = model.tile.map_or(TRIALS.to_vec(), |t| vec![t]);
+        let providers = self.engine().available()?;
+        let trials = network.model.tile.as_slice();
         let mut last = None;
-        for side in trials {
+        for &side in if trials.is_empty() { &TRIALS } else { trials } {
             for provider in &providers {
                 match self.trial(&network, *provider, side, ctl).await {
-                    Ok(factor) => {
-                        model.factor = factor;
-                        if side != TRIALS[0] {
-                            model.tile = Some(side);
-                        }
+                    Ok((factor, channels)) => {
                         let facts = CustomModel {
                             name: name.clone(),
-                            sha: model.sha,
+                            sha: network.model.sha,
                             factor,
                             channels: network.input_channels as u8,
+                            output_channels: Some(channels),
                             half_precision: network.input_half,
-                            tile: model.tile,
-                            bytes: raw.len() as u64,
+                            tile: network.model.tile.or((side != TRIALS[0]).then_some(side)),
+                            bytes,
                             provider: *provider,
                         };
-                        let written = facts.clone();
-                        exec.disk(ctl, move || {
-                            let folder = target
-                                .parent()
-                                .or_kind(ErrorKind::Internal, "networks folder")?;
-                            fs::create_dir_all(folder)?;
-                            let folder = folder.canonicalize()?;
-                            for (path, bytes) in [
-                                (target.clone(), raw),
-                                (facts_of(&target), serde_json::to_vec_pretty(&written)?),
-                            ] {
-                                let mut temp = tempfile::NamedTempFile::new_in(&folder)?;
-                                std::io::Write::write_all(&mut temp, &bytes)?;
-                                let name = path.file_name().unwrap_or_default();
-                                temp.persist(folder.join(name)).map_err(|e| e.error)?;
-                            }
-                            Ok(())
-                        })
-                        .await?;
-                        return Ok(facts);
+                        let profiles = self.engine().profiles().clone();
+                        return exec
+                            .disk(ctl, move || {
+                                let folder = target
+                                    .parent()
+                                    .or_kind(ErrorKind::Internal, "networks folder")?;
+                                let mut sidecar = tempfile::NamedTempFile::new_in(folder)?;
+                                serde_json::to_writer_pretty(&mut sidecar, &facts)?;
+                                temp.persist(&target).map_err(|e| e.error)?;
+                                sidecar
+                                    .into_temp_path()
+                                    .persist(facts_of(&target))
+                                    .map_err(|e| e.error)?;
+                                profiles.forget_model(&facts.name)?;
+                                Ok(facts)
+                            })
+                            .await;
                     }
                     Err(e) if e.is_cancelled() => return Err(e),
                     Err(e) => last = Some(e),
@@ -213,10 +231,10 @@ impl Upscaler {
         provider: Provider,
         side: u32,
         ctl: &Ctl,
-    ) -> Result<u8> {
+    ) -> Result<(u8, u8)> {
         let session = self
             .engine()
-            .session(&network.spec(provider, side), ctl)
+            .trial(network.spec(provider, side), ctl)
             .await?;
         let network = network.clone();
         self.engine()
@@ -239,7 +257,7 @@ impl Upscaler {
                     &mut buffers.input,
                 )?;
                 let (shape, values) = network.run_free(session, &mut buffers)?;
-                let [_, _, height, width] = shape[..] else {
+                let [1, channels @ (1 | 3), height, width] = shape[..] else {
                     sumiya_core::bail!(Unsupported, "the result is not a picture")
                 };
                 let factor = width / i64::from(side);
@@ -271,15 +289,14 @@ impl Upscaler {
                     Unsupported,
                     "the result does not look like the picture ({dark:.2}, {light:.2})"
                 );
-                Ok(factor as u8)
+                Ok((factor as u8, channels as u8))
             })
             .await
     }
 }
 
 /// The only tile size a file accepts, if its dimensions are written in it.
-fn fixed_side(raw: &[u8]) -> Result<Option<u32>> {
-    let signature = onnx::signature(raw)?;
+fn fixed_side(signature: &onnx::Signature) -> Result<Option<u32>> {
     let shape = &signature.inputs[0].shape;
     match shape.get(2..4) {
         Some([onnx::Dimension::Fixed(h), onnx::Dimension::Fixed(w)]) => {
@@ -309,9 +326,14 @@ fn test_picture(side: u32) -> Result<Picture> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn models(dir: &Path) -> CustomModels {
+        let db = sumiya_database::Database::open(&dir.join("reader.sqlite")).unwrap();
+        CustomModels::new(Some(dir.to_owned()), Arc::new(Profiles::new(db)))
+    }
     #[test]
     fn names_stay_inside_the_folder() {
-        let models = CustomModels::new(Some(PathBuf::from("C:/models/custom")));
+        let dir = tempfile::tempdir().unwrap();
+        let models = models(dir.path());
         assert!(models.file("mine.onnx").is_some());
         for bad in ["", "../x.onnx", "a/b.onnx", "c:x.onnx", "x.dll", ".onnx"] {
             assert!(models.file(bad).is_none(), "{bad}");
@@ -320,12 +342,13 @@ mod tests {
     #[test]
     fn lists_what_is_still_there() {
         let dir = tempfile::tempdir().unwrap();
-        let models = CustomModels::new(Some(dir.path().to_owned()));
+        let models = models(dir.path());
         let facts = CustomModel {
             name: "a.onnx".into(),
             sha: ContentHash::of(b"a"),
             factor: 4,
             channels: 1,
+            output_channels: Some(1),
             half_precision: true,
             tile: None,
             bytes: 1,

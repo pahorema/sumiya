@@ -12,8 +12,8 @@ and goes. The interface and the services had to stay one code for every system.
 computer: it opens the services, starts the interface, and holds the manifest, the resources and the Kotlin half.
 
 **The kernel is Linux, the rest is Java.** What the kernel says (memory, cores, Vulkan) is shared with Linux in `platform/src/kernel`. Everything else
-goes through one Kotlin object, `Host`, with static functions that answer at once with a number or with bytes. Rust calls it by name; it calls back with
-three functions: `attach`, `signal`, `answer`. No Java type is known outside `platform/src/android/sys`.
+goes through one Kotlin object, `Host`. Rust calls it by name; it calls back to open the services, start the window, pass on a signal or a button press and
+answer a question. No Java type is known outside `platform/src/android/sys`.
 
 **Documents are paths.** The Storage Access Framework hands out addresses, not files. Every document gets a path below `/documents`, made of a digest of the
 permission it comes under and the names that lead to it. It is the same after a restart, sorts and joins like any other, and lives in the database
@@ -26,7 +26,7 @@ the reader is made in the cache and then handed to the place they choose.
 **The interface asks what there is, not where it runs.** `Frame::mobile`, `phone()` and `safe` describe the window; `system::HAS_WINDOWS` and
 `SHOWS_FOLDERS`, what makes sense in it. With the `headless` feature `MANGA_MOBILE=24,0,24,0` draws the phone on a computer.
 
-**A foreground service for downloads.** Android can cut the network and freeze a process without a window. The queue starts a `dataSync` service while the window is visible and keeps the processor awake only while downloading.
+**A foreground service for downloads.** Android can cut the network and freeze a process without a window. The queue starts a `dataSync` service while the window is visible or when someone presses Download on a notification. It keeps the processor awake only while downloading.
 It waits up to ten minutes for a connection, an unmetered line or power. A pause, a full disk or the end of the chosen hours stops the service. If Android refuses it or its time runs out
 (six hours in 24 on Android 15 and later), work out of sight waits for the next opening. The queue and the pages already received stay on disk.
 

@@ -58,7 +58,13 @@ pub fn write_cbz(
         return Err(taken());
     }
 
-    let mut file = tempfile::Builder::new()
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    let mut file = builder
         .prefix(".sumiya-")
         .suffix(".part")
         .tempfile_in(&folder)?;

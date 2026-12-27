@@ -82,6 +82,10 @@ impl Library {
         let Some(days) = self.0.db.settings()?.privacy.history_days else {
             return Ok(0);
         };
+        self.keep_history_days(days)
+    }
+    /// Apply a live setting before the settings write reaches disk.
+    pub fn keep_history_days(&self, days: u16) -> Result<usize> {
         let through = Timestamp::now().0 - i64::from(days) * 86_400 - 1;
         self.edit_history(|tx| {
             tx.execute(

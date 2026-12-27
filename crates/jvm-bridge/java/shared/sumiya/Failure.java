@@ -46,10 +46,18 @@ final class Failure extends RuntimeException {
 
     static final class Status extends IOException {
         final int code;
+        final long retryAfter;
 
-        Status(int code) {
-            super("HTTP " + code);
-            this.code = code;
+        Status(okhttp3.Response response) {
+            super("HTTP " + response.code());
+            code = response.code();
+            retryAfter = Network.retryAfter(response);
+        }
+
+        Status(eu.kanade.tachiyomi.network.HttpException failure, String url, long started) {
+            super(failure.getMessage(), failure);
+            code = failure.getCode();
+            retryAfter = Network.retryAfter(code, url, started, false);
         }
     }
 
@@ -57,7 +65,11 @@ final class Failure extends RuntimeException {
         return new JSONObject().put("stage", "cancelled").put("message", "cancelled").put("class", "");
     }
 
-    static JSONObject describe(Throwable top, boolean loading) {
+    static JSONObject describe(Throwable top, String operation) {
+        return describe(top, operation, null);
+    }
+
+    static JSONObject describe(Throwable top, String operation, Task task) {
         print(top);
         var chain = chain(top);
         Throwable root = chain.get(chain.size() - 1);
@@ -78,13 +90,16 @@ final class Failure extends RuntimeException {
                 stage = "http";
                 out.put("status", code.intValue());
                 if (code == 429 || code == 503) {
-                    long wait = Network.retryAfter();
+                    long wait = t instanceof Status s ? s.retryAfter : sitePause(task, code);
                     if (wait > 0) {
                         out.put("retry_after", wait);
                     }
                 }
             } else if (t instanceof SecurityException) {
-                stage = "integrity";
+                stage = switch (operation) {
+                    case "verify", "convert", "load" -> "integrity";
+                    default -> "unsupported";
+                };
             }
             if (stage != null) {
                 root = t;
@@ -92,7 +107,7 @@ final class Failure extends RuntimeException {
             }
         }
         if (stage == null) {
-            stage = stage(top, root, loading);
+            stage = stage(top, root, operation.equals("load"));
         }
         String message = root.getMessage() == null ? "" : root.getMessage();
         // An initialiser that failed once, or was interrupted, stays failed in this process.
@@ -102,6 +117,19 @@ final class Failure extends RuntimeException {
         return out.put("stage", stage)
             .put("class", root.getClass().getName())
             .put("message", message.substring(0, Math.min(message.length(), LENGTH)));
+    }
+
+    // HttpException from a source's own coroutine carries the status but not the URL.
+    private static long sitePause(Task task, int code) {
+        if (task == null || task.site == null) {
+            return 0;
+        }
+        try {
+            return Network.retryAfter(code, task.site.getBaseUrl(), task.started, true);
+        } catch (RuntimeException e) {
+            // A broken source must not prevent reporting the original failure.
+            return 0;
+        }
     }
 
     private static List<Throwable> chain(Throwable top) {

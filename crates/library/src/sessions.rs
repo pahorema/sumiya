@@ -426,6 +426,29 @@ impl Library {
         self.emit(Event::Library);
         Ok(())
     }
+    /// Save up to now without losing what is on screen when the window returns.
+    pub fn checkpoint_sessions(&self) {
+        let mut sessions = lock(&self.0.sessions);
+        let now = millis();
+        let Sessions {
+            readers,
+            pending,
+            unverified,
+            ..
+        } = &mut *sessions;
+        for tracker in readers.values_mut() {
+            let hidden = tracker.hidden;
+            let ended = tracker
+                .feed(now, Activity::Hidden)
+                .or_else(|| tracker.open.take().and_then(Open::record));
+            tracker.hidden = hidden;
+            if let Some(record) = ended {
+                pending.push((record, *unverified));
+            }
+        }
+        self.schedule_sessions(&mut sessions, Duration::ZERO);
+    }
+
     /// End every open stretch at application shutdown.
     pub fn end_session(&self) {
         let mut sessions = lock(&self.0.sessions);
@@ -615,6 +638,23 @@ mod tests {
             pages: 0..=0,
             count: 10,
         }
+    }
+
+    #[test]
+    fn putting_the_window_away_saves_time_and_keeps_the_view_for_its_return() {
+        let t = Fixture::new();
+        let id = t.title(&["1"]);
+        t.lib.apply_settings(&Settings::default());
+        t.lib.track_at(1, START, reading(&t, id));
+        t.lib.track_at(1, START + 10_000, Activity::Hidden);
+        t.lib.checkpoint_sessions();
+        t.lib.flush_sessions().unwrap();
+        assert_eq!(t.lib.get(id).unwrap().seconds, 10);
+        t.lib.track_at(1, START + 20_000, Activity::Input);
+        t.lib.track_at(1, START + 40_000, Activity::Visible);
+        t.lib.track_at(1, START + 45_000, Activity::Closed);
+        t.lib.flush_sessions().unwrap();
+        assert_eq!(t.lib.get(id).unwrap().seconds, 15);
     }
 
     #[test]

@@ -4,6 +4,7 @@ use crate::{
     row::{self, bury, clip, unbury},
     rules,
 };
+use std::collections::HashSet;
 use sumiya_core::{
     Category, Collection, CollectionId, Error, ErrorKind, Event, MangaId, Result, Rule, RuleField,
     RuleOp, Tag, TagId, Timestamp,
@@ -371,6 +372,14 @@ impl Library {
             }
             if !old.eq_ignore_ascii_case(&name) {
                 bury(tx, "collection", &old)?;
+                // As in the rule compiler, an existing row number wins over a name.
+                if !is_collection_id(tx, &old)? {
+                    if is_collection_id(tx, &name)? {
+                        rename_in_rules(tx, RuleField::Collection, &old, &id.0.to_string())?;
+                    } else {
+                        rename_in_rules(tx, RuleField::Collection, &old, &name)?;
+                    }
+                }
             }
             unbury(tx, "collection", &name)
         })?;
@@ -444,29 +453,86 @@ impl Library {
     }
     /// Titles of a collection in their new order. Those left out follow.
     pub fn reorder_collection(&self, id: CollectionId, titles: &[MangaId]) -> Result<()> {
+        let given: HashSet<_> = titles.iter().copied().collect();
         self.write(|tx| {
-            let mut all: Vec<MangaId> = row::collect(
-                tx,
-                "SELECT manga FROM collection_item WHERE collection=? ORDER BY position,manga",
-                [id.0],
-                |r| r.get(0).map(MangaId),
-            )?;
-            all.retain(|m| !titles.contains(m));
-            for (position, manga) in titles.iter().chain(&all).enumerate() {
-                row::execute(
-                    tx,
-                    "UPDATE collection_item SET position=? WHERE collection=? AND manga=?",
-                    &[&(position as i64), &id.0, &manga.0],
-                )?;
-            }
-            Ok(())
+            let all = collection_order(tx, id)?;
+            let rest = all.iter().filter(|m| !given.contains(m));
+            write_order(tx, id, titles.iter().chain(rest))
         })?;
         self.emit(Event::Collections);
         Ok(())
     }
+
+    /// Move titles together in their current order. A previous drag may have
+    /// committed since the shelf was drawn. Return the actual order for Undo.
+    pub fn move_in_collection(
+        &self,
+        id: CollectionId,
+        titles: &[MangaId],
+        target: MangaId,
+    ) -> Result<Option<Vec<MangaId>>> {
+        let moving: HashSet<_> = titles.iter().copied().collect();
+        if moving.contains(&target) {
+            return Ok(None);
+        }
+        let previous = self.write(|tx| {
+            let all = collection_order(tx, id)?;
+            let Some(at) = all.iter().position(|m| *m == target) else {
+                return Ok(None);
+            };
+            let stays = |m: &&MangaId| !moving.contains(m);
+            let order = all[..at]
+                .iter()
+                .filter(stays)
+                .chain(all.iter().filter(|m| moving.contains(m)))
+                .chain(all[at..].iter().filter(stays));
+            if order.clone().eq(&all) {
+                return Ok(None);
+            }
+            write_order(tx, id, order)?;
+            Ok(Some(all))
+        })?;
+        if previous.is_some() {
+            self.emit(Event::Collections);
+        }
+        Ok(previous)
+    }
 }
 
-/// Only exact comparisons name a category or tag. A substring is a search, not a link.
+fn collection_order(db: &Connection, id: CollectionId) -> Result<Vec<MangaId>> {
+    row::collect(
+        db,
+        "SELECT manga FROM collection_item WHERE collection=? ORDER BY position,manga",
+        [id.0],
+        |r| r.get(0).map(MangaId),
+    )
+}
+
+fn write_order<'a>(
+    db: &Connection,
+    id: CollectionId,
+    order: impl Iterator<Item = &'a MangaId>,
+) -> Result<()> {
+    for (position, manga) in order.enumerate() {
+        row::execute(
+            db,
+            "UPDATE collection_item SET position=? WHERE collection=? AND manga=?",
+            &[&(position as i64), &id.0, &manga.0],
+        )?;
+    }
+    Ok(())
+}
+
+fn is_collection_id(db: &Connection, name: &str) -> Result<bool> {
+    let Ok(id) = name.parse::<i64>() else {
+        return Ok(false);
+    };
+    Ok(db
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM collection WHERE id=?)")?
+        .query_row([id], |r| r.get(0))?)
+}
+
+/// Only exact comparisons name an item. A substring is a search, not a link.
 fn rename_in_rules(db: &Connection, field: RuleField, from: &str, to: &str) -> Result<bool> {
     fn rename(rule: &mut Rule, field: RuleField, from: &str, to: &str) -> bool {
         match rule {
@@ -516,7 +582,7 @@ fn rename_in_rules(db: &Connection, field: RuleField, from: &str, to: &str) -> R
 
 fn encode(rule: Option<Rule>) -> Result<Option<String>> {
     rule.map(|rule| {
-        rules::check_rule(&rule)?;
+        sumiya_core::check_rule(&rule)?;
         Ok(serde_json::to_string(&rule)?)
     })
     .transpose()
@@ -652,6 +718,38 @@ mod tests {
         let list = t.lib.collections().unwrap();
         assert_eq!(list[0].rule, Some(rule("Birthday", "Surprise")));
         assert_eq!(list[0].count, 1);
+    }
+
+    #[test]
+    fn a_collection_referenced_by_name_can_be_renamed() {
+        let t = Fixture::new();
+        let title = t.title(&["1"]);
+        let hand = t.lib.create_collection("Old", "", None).unwrap();
+        t.lib.add_to_collection(hand, &[title]).unwrap();
+        let rule = Rule::is(RuleField::Collection, RuleOp::Is, "old");
+        t.lib.create_collection("Smart", "", Some(rule)).unwrap();
+        t.lib.edit_collection(hand, "New", "", None).unwrap();
+        assert_eq!(t.lib.collections().unwrap()[1].count, 1);
+    }
+
+    #[test]
+    fn a_numeric_collection_name_does_not_redirect_a_link_by_number() {
+        let t = Fixture::new();
+        let title = t.title(&["1"]);
+        let target = t.lib.create_collection("Target", "", None).unwrap();
+        t.lib.add_to_collection(target, &[title]).unwrap();
+        let number = target.0.to_string();
+        let named = t.lib.create_collection(&number, "", None).unwrap();
+        let rule = Rule::is(RuleField::Collection, RuleOp::Is, number);
+        t.lib.create_collection("Smart", "", Some(rule)).unwrap();
+        t.lib.edit_collection(named, "Renamed", "", None).unwrap();
+        assert_eq!(t.lib.collections().unwrap()[2].count, 1);
+        let rule = Rule::is(RuleField::Collection, RuleOp::Is, "Target");
+        t.lib.create_collection("Another", "", Some(rule)).unwrap();
+        t.lib
+            .edit_collection(target, &named.0.to_string(), "", None)
+            .unwrap();
+        assert_eq!(t.lib.collections().unwrap()[3].count, 1);
     }
 
     #[test]

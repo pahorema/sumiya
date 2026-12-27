@@ -4,13 +4,10 @@
 //! least" against a genre) is always "no", so any stored rule can be run.
 use crate::row;
 use sumiya_core::{
-    CollectionId, Condition, Error, ErrorKind, Result, Rule, RuleField, RuleOp, RuleValue,
-    Timestamp, ensure, text,
+    CollectionId, Condition, Error, ErrorKind, Result, Rule, RuleBudget, RuleField, RuleOp,
+    RuleValue, Timestamp, text,
 };
 use sumiya_database::{Connection, types::Value};
-
-const DEPTH: usize = 12;
-const CONDITIONS: usize = 300;
 
 /// A boolean expression over `manga m` and `manga_stat t`, never NULL.
 #[derive(Default)]
@@ -19,28 +16,13 @@ pub(crate) struct Filter {
     pub values: Vec<Value>,
 }
 
-/// Fails when a rule is too large to be run.
-pub fn check_rule(rule: &Rule) -> Result<()> {
-    fn walk(rule: &Rule, depth: usize, count: &mut usize) -> bool {
-        *count += 1;
-        depth <= DEPTH
-            && *count <= CONDITIONS
-            && match rule {
-                Rule::All(list) | Rule::Any(list) => list.iter().all(|r| walk(r, depth + 1, count)),
-                Rule::Not(inner) => walk(inner, depth + 1, count),
-                Rule::Is(_) => true,
-            }
-    }
-    ensure!(walk(rule, 0, &mut 0), Invalid, "the rule is too complex");
-    Ok(())
-}
-
 /// Compile a rule. Collections it mentions are looked up now.
 pub(crate) fn compile(db: &Connection, rule: &Rule, now: Timestamp) -> Result<Filter> {
     let mut c = Compiler {
         db,
         now,
         inside: Vec::new(),
+        budget: RuleBudget::default(),
         out: Filter::default(),
     };
     c.rule(rule)?;
@@ -56,6 +38,7 @@ pub(crate) fn compile_collection(
         db,
         now,
         inside: Vec::new(),
+        budget: RuleBudget::default(),
         out: Filter::default(),
     };
     c.collection(id)?;
@@ -73,6 +56,7 @@ struct Compiler<'a> {
     now: Timestamp,
     /// Smart collections being expanded, to stop one that contains itself.
     inside: Vec<CollectionId>,
+    budget: RuleBudget,
     out: Filter,
 }
 
@@ -165,9 +149,7 @@ impl Compiler<'_> {
     }
 
     fn rule(&mut self, rule: &Rule) -> Result<()> {
-        if self.inside.is_empty() {
-            check_rule(rule)?;
-        }
+        self.budget.check(rule)?;
         self.node(rule)
     }
     fn node(&mut self, rule: &Rule) -> Result<()> {
@@ -677,6 +659,20 @@ mod tests {
     }
 
     #[test]
+    fn nested_collections_share_one_complexity_limit() {
+        let t = Fixture::new();
+        let group = Rule::Any(vec![Rule::is(RuleField::Unread, RuleOp::AtLeast, 1); 100]);
+        t.lib.create_collection("One", "", Some(group)).unwrap();
+        let repeated = Rule::All(vec![Rule::is(RuleField::Collection, RuleOp::Is, "One"); 3]);
+        let id = t.lib.create_collection("Two", "", Some(repeated)).unwrap();
+        let query = LibraryQuery {
+            collection: Some(id),
+            ..Default::default()
+        };
+        assert_eq!(t.lib.count(&query).unwrap_err().kind(), ErrorKind::Invalid);
+    }
+
+    #[test]
     fn a_collection_may_mention_another_but_not_itself() {
         let t = Fixture::new();
         let a = t.title_at("/a", "A", &["1"]);
@@ -712,7 +708,7 @@ mod tests {
             .unwrap();
         assert_eq!(t.lib.summaries(&query(two)).unwrap().len(), 0);
         let deep = (0..40).fold(Rule::All(Vec::new()), |r, _| Rule::Not(Box::new(r)));
-        assert!(check_rule(&deep).is_err());
+        assert!(sumiya_core::check_rule(&deep).is_err());
         assert!(t.lib.create_collection("Deep", "", Some(deep)).is_err());
     }
 }

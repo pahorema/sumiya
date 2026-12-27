@@ -264,8 +264,8 @@ impl Talk {
         ensure!(!dismissed, Permission, "the keyring was not unlocked");
         Ok(())
     }
-    /// Where passwords go, unlocked.
-    fn collection(&self) -> Result<ObjectPath> {
+    /// Where passwords go, unlocked. `None` if there is only the place of this session.
+    fn collection(&self) -> Result<Option<ObjectPath>> {
         let service = Some("org.freedesktop.Secret.Service");
         let mut found: ObjectPath = self
             .bus
@@ -289,10 +289,13 @@ impl Talk {
                     ASK,
                 )
                 .map_err(failed)?;
-            let first = all
-                .as_array()
-                .and_then(|(_, list)| list.first()?.as_object_path().cloned());
-            found = first.or_kind(ErrorKind::NotFound, "the keyring is empty")?;
+            let list = all.as_array().map_or(&[][..], |(_, list)| list);
+            ensure!(!list.is_empty(), NotFound, "the keyring is empty");
+            let mut places = list.iter().filter_map(Value::as_object_path);
+            let Some(first) = places.find(|place| lasts(place.as_str())) else {
+                return Ok(None);
+            };
+            found = first.clone();
         }
         let (_, prompt): (Vec<ObjectPath>, ObjectPath) = self
             .bus
@@ -306,8 +309,12 @@ impl Talk {
             )
             .map_err(failed)?;
         self.answered(&prompt)?;
-        Ok(found)
+        Ok(Some(found))
     }
+}
+/// The collection of the session is in memory, and forgotten when the user logs out.
+fn lasts(collection: &str) -> bool {
+    collection != "/org/freedesktop/secrets/collection/session"
 }
 impl Desktop {
     fn find(&self, talk: &Talk, collection: &ObjectPath) -> Result<Option<Key>> {
@@ -380,7 +387,10 @@ impl Desktop {
 impl Keyring for Desktop {
     fn key(&self, make: bool) -> Result<Option<Key>> {
         let talk = Talk::start()?;
-        let collection = talk.collection()?;
+        let Some(collection) = talk.collection()? else {
+            ensure!(!make, NotFound, "the keyring forgets at logout");
+            return Ok(None);
+        };
         if let Some(key) = self.find(&talk, &collection)? {
             return Ok(Some(key));
         }
@@ -491,6 +501,12 @@ mod tests {
         assert_eq!(open(3).protect(b"x", b"a").unwrap()[0], IN_FILE);
     }
     #[test]
+    fn a_keyring_that_forgets_is_not_used() {
+        assert!(lasts("/org/freedesktop/secrets/collection/login"));
+        assert!(lasts("/org/freedesktop/secrets/collection/kdewallet"));
+        assert!(!lasts("/org/freedesktop/secrets/collection/session"));
+    }
+    #[test]
     fn a_key_others_can_read_is_closed_and_a_short_one_refused() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
@@ -518,7 +534,7 @@ mod tests {
         let key = ring.key(true).unwrap().unwrap();
         assert_eq!(*ring.key(false).unwrap().unwrap(), *key);
         let talk = Talk::start().unwrap();
-        let collection = talk.collection().unwrap();
+        let collection = talk.collection().unwrap().unwrap();
         let marks = HashMap::from([("xdg:schema", ring.schema)]);
         let items: Vec<ObjectPath> = talk
             .bus

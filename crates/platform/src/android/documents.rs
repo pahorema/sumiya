@@ -10,7 +10,7 @@ use super::sys::java::{self, Arg};
 use std::{
     collections::HashMap,
     fs::File,
-    io::{self, Seek, SeekFrom},
+    io,
     path::{Component, Path, PathBuf},
     sync::{LazyLock, Mutex, MutexGuard, PoisonError},
 };
@@ -18,9 +18,7 @@ use sumiya_files::{DOCUMENTS, Documents, Entry, Kind, Meta};
 
 /// Characters of the digest: enough to tell apart the few hundred grants Android keeps.
 const DIGITS: usize = 12;
-/// Numbers of documents remembered. A library is rarely larger, and forgetting only costs a
-/// question.
-const KNOWN: usize = 50_000;
+mod numbers;
 
 #[derive(Clone, Debug)]
 struct Grant {
@@ -32,7 +30,7 @@ struct Grant {
 struct State {
     grants: HashMap<String, Grant>,
     /// The number each document has with the program that keeps it.
-    numbers: HashMap<PathBuf, String>,
+    numbers: numbers::Numbers,
 }
 
 struct Saf;
@@ -146,11 +144,8 @@ fn look(grant: &Grant, number: &str) -> io::Result<(String, Meta)> {
 }
 fn children(path: &Path, grant: &Grant, number: &str) -> io::Result<Vec<Entry>> {
     let answer = java::texts("children", &[Arg::Text(&grant.address), Arg::Text(number)])?;
-    let mut state = state();
-    if state.numbers.len() > KNOWN {
-        state.numbers.clear();
-    }
-    Ok(described(&answer)
+    let mut numbers = HashMap::new();
+    let entries = described(&answer)
         // Two documents may have one name, and a name may not be one: only what a path can
         // say is there.
         .filter(|(_, entry)| {
@@ -158,12 +153,12 @@ fn children(path: &Path, grant: &Grant, number: &str) -> io::Result<Vec<Entry>> 
             !name.is_empty() && !matches!(name, "." | "..") && !name.contains('/')
         })
         .map(|(number, entry)| {
-            state
-                .numbers
-                .insert(path.join(&entry.name), number.to_owned());
+            numbers.insert(entry.name.clone(), number.to_owned());
             entry
         })
-        .collect())
+        .collect();
+    state().numbers.replace(path, numbers);
+    Ok(entries)
 }
 
 /// The number of a document, and what it is.
@@ -174,15 +169,12 @@ fn find(path: &Path) -> io::Result<(Grant, String, Meta)> {
         match look(&grant, &number) {
             Ok((number, meta)) => return Ok((grant, number, meta)),
             // It may be there again under another number.
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                state().numbers.remove(path);
-            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
     }
     if names.is_empty() {
         let (number, meta) = look(&grant, "")?;
-        state().numbers.insert(path.to_owned(), number.clone());
         return Ok((grant, number, meta));
     }
     // The files of the device are numbered by their names, which saves a walk.
@@ -192,7 +184,6 @@ fn find(path: &Path) -> io::Result<(Grant, String, Meta)> {
     )?;
     if let Some(number) = guess.first() {
         let (number, meta) = look(&grant, number)?;
-        state().numbers.insert(path.to_owned(), number.clone());
         return Ok((grant, number, meta));
     }
     let gone = || io::Error::new(io::ErrorKind::NotFound, "no such document");
@@ -227,18 +218,31 @@ impl Documents for Saf {
         }
         children(folder, &grant, &number)
     }
-    fn open(&self, path: &Path) -> io::Result<File> {
-        let (grant, number, _) = find(path)?;
-        let file = java::descriptor("open", &[Arg::Text(&grant.address), Arg::Text(&number)])?;
-        let mut file = File::from(file);
-        if file.stream_position().is_ok() {
-            return Ok(file);
-        }
-        // A program that makes the document as it goes, such as one that has it on a
-        // server, gives a pipe. Pages are read in any order, so it is taken in first.
-        let mut whole = tempfile::tempfile_in(super::activity::cache_folder()?)?;
-        io::copy(&mut file, &mut whole)?;
-        whole.seek(SeekFrom::Start(0))?;
-        Ok(whole)
+    fn open(&self, path: &Path) -> io::Result<(File, Meta)> {
+        let (grant, number, meta) = find(path)?;
+        let file = java::descriptor(
+            "open",
+            &[
+                Arg::Text(&grant.address),
+                Arg::Text(&number),
+                Arg::Number(meta.size.try_into().unwrap_or(i64::MAX)),
+                Arg::Number(meta.modified),
+            ],
+        )?;
+        Ok((File::from(file), meta))
+    }
+    fn contains_tree(&self, parent: &Path, child: &Path) -> bool {
+        let (Ok((above, a)), Ok((below, b))) = (split(parent), split(child)) else {
+            return false;
+        };
+        above.tree
+            && below.tree
+            && a.is_empty()
+            && b.is_empty()
+            && java::number(
+                "containsTree",
+                &[Arg::Text(&above.address), Arg::Text(&below.address)],
+            )
+            .is_ok_and(|yes| yes != 0)
     }
 }

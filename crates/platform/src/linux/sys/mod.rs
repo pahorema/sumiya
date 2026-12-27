@@ -5,3 +5,12 @@
 pub mod heif;
 pub mod input;
 pub mod start;
+
+/// glibc's localtime_r keeps using the old zone until tzset checks /etc/localtime.
+pub fn refresh_time_zone() {
+    unsafe extern "C" {
+        fn tzset();
+    }
+    // SAFETY: tzset takes no arguments and serializes changes to the zone.
+    unsafe { tzset() };
+}

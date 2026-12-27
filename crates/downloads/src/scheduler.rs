@@ -3,7 +3,7 @@ use crate::{
     Downloads,
     fetch::{MAX_PAGES, settled},
     lock,
-    progress::{Hold, QueueProgress, summarise},
+    progress::{Group, Hold, QueueProgress, summarise},
     queue::{self, Claim, Control, Outcome, Pick, Place, Target},
     storage::{self, RESERVE},
 };
@@ -67,6 +67,43 @@ impl Downloads {
         rate_of(&(self.0.settings)())
     }
 
+    /// A process holds a shared lock while it can own a job. A vacant lock after
+    /// a crash lets the next process start immediately, without stealing live jobs.
+    async fn register(&self) -> Result<std::fs::File> {
+        self.disk(&settled(), |i| {
+            let tmp = i.paths.temp();
+            std::fs::create_dir_all(&tmp)?;
+            let marker = |pid| tmp.join(format!("queue-{pid}"));
+            let owners = i.db.read(|db| {
+                Ok(db.prepare("SELECT owner FROM download WHERE state='active' AND owner IS NOT NULL")?
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .collect::<sumiya_database::rusqlite::Result<Vec<_>>>()?)
+            })?;
+            let mut released = false;
+            for owner in owners {
+                let Some(pid) = owner.split_once('-').and_then(|(pid, _)| pid.parse::<u32>().ok()) else {
+                    continue;
+                };
+                // Without a marker (older versions) let the lease expire as usual.
+                if let Ok(file) = std::fs::File::options().read(true).write(true).open(marker(pid))
+                    && file.try_lock().is_ok()
+                {
+                    released |= i.db.write(|tx| Ok(tx.execute(
+                        "UPDATE download SET state='queued',lease=NULL,owner=NULL WHERE state='active' AND owner=?",
+                        [owner],
+                    )? > 0))?;
+                }
+            }
+            if released {
+                i.exec.emit(Event::Queue);
+            }
+            let file = std::fs::File::options().create(true).truncate(false).read(true).write(true)
+                .open(marker(std::process::id()))?;
+            file.lock_shared()?;
+            Ok(file)
+        }).await
+    }
+
     /// Run the queue until the application closes.
     pub fn start(&self) {
         if self.0.started.swap(true, Ordering::Relaxed) {
@@ -74,10 +111,19 @@ impl Downloads {
         }
         let me = self.clone();
         self.0.exec.service("downloads", move |stop| async move {
-            if let Err(e) = me.reconcile().await {
+            let _marker = me
+                .register()
+                .await
+                .inspect_err(|e| tracing::warn!("registering the download queue: {e:#}"));
+            if let Err(e) = me.reconcile_profile().await {
                 tracing::warn!("saved chapters not checked: {e:#}");
             }
-            me.serve(stop).await;
+            // An unavailable external disk must not delay the queue.
+            tokio::join!(me.serve(stop), async {
+                if let Err(e) = me.tidy_external().await {
+                    tracing::warn!("cleaning the download folder: {e:#}");
+                }
+            });
         });
     }
 
@@ -114,6 +160,24 @@ impl Downloads {
 
     /// Claim jobs until every allowed worker has one.
     async fn fill(&self, jobs: &mut JoinSet<()>, stop: &CancellationToken) -> Result<()> {
+        while jobs.try_join_next().is_some() {}
+        if jobs.is_empty()
+            && !self
+                .disk(&settled(), |i| {
+                    i.db.read(|db| {
+                        Ok(db.prepare_cached(
+                        "SELECT EXISTS(SELECT 1 FROM download WHERE state IN ('queued','active'))",
+                    )?.query_row([], |r| r.get::<_, bool>(0))?)
+                    })
+                })
+                .await?
+        {
+            self.0.forced.store(false, Ordering::Relaxed);
+            if lock(&self.0.hold).take().is_some() {
+                self.0.exec.emit(Event::Queue);
+            }
+            return Ok(());
+        }
         loop {
             while jobs.try_join_next().is_some() {}
             // A change of hours, power or network applies to running jobs too.
@@ -163,21 +227,7 @@ impl Downloads {
             .disk(&settled(), move |i| {
                 let running: Vec<_> = lock(&i.jobs).keys().copied().collect();
                 i.db.write(|tx| {
-                    let claim = queue::claim(tx, &name, workers, per_source, Timestamp::now(), &running)?;
-                    // A retry that isn't due yet, or a job in another process, still
-                    // belongs to the queue the reader asked us to finish.
-                    if claim.is_none()
-                        && i.forced.load(Ordering::Relaxed)
-                        && !tx.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM download WHERE state IN ('queued','active'))",
-                            [],
-                            |r| r.get::<_, bool>(0),
-                        )?
-                    {
-                        i.forced.store(false, Ordering::Relaxed);
-                        i.wake.notify_one();
-                    }
-                    Ok(claim)
+                    queue::claim(tx, &name, workers, per_source, Timestamp::now(), &running)
                 })
             })
             .await?;
@@ -446,38 +496,31 @@ impl Downloads {
             let limit = run.min(batch_size(rate, average));
             self.obtain(chapter, first, limit, ctl).await?;
         };
-        // Every page still has a file here, even if the destination is a CBZ.
-        // On interruption the next attempt can use the same files.
-        if claim.upscale {
-            let processor = lock(&self.0.processor).clone();
-            let Some(processor) = processor else {
-                return Err(Error::new(
-                    ErrorKind::Component,
-                    "nothing can process the pages",
-                ));
-            };
+        // Enhancement only warms the cache. It must not cost us a complete chapter.
+        let processor = claim
+            .upscale
+            .then(|| lock(&self.0.processor).clone())
+            .flatten();
+        if let Some(processor) = processor {
             for index in 0..pages {
                 ctl.check()?;
                 let page = PageId::new(chapter, index);
-                if saved.is_none() {
+                let result = if saved.is_none() {
                     processor
                         .process(page, self.0.paths.page(chapter, index), ctl)
-                        .await?;
-                    continue;
-                }
-                match self.page(chapter, index, ctl).await? {
-                    crate::PageData::File(file) => processor.process(page, file, ctl).await?,
-                    crate::PageData::Bytes(raw) => {
-                        let file = self
-                            .disk(ctl, move |i| {
-                                std::fs::create_dir_all(i.paths.temp())?;
-                                let file = tempfile::NamedTempFile::new_in(i.paths.temp())?;
-                                std::fs::write(file.path(), &*raw)?;
-                                Ok(file)
-                            })
-                            .await?;
-                        processor.process(page, file.path().to_owned(), ctl).await?;
+                        .await
+                } else {
+                    self.process_saved(processor.as_ref(), page, ctl).await
+                };
+                if let Err(e) = result {
+                    if e.is_cancelled() {
+                        return Err(e);
                     }
+                    tracing::warn!(
+                        chapter = chapter.0,
+                        index,
+                        "enhancing a downloaded page: {e:#}"
+                    );
                 }
             }
         }
@@ -498,6 +541,28 @@ impl Downloads {
             storage::publish(i, &claim, &name, pages, &inner)
         })
         .await
+    }
+
+    async fn process_saved(
+        &self,
+        processor: &dyn PageProcessor,
+        page: PageId,
+        ctl: &Ctl,
+    ) -> Result<()> {
+        match self.page(page.chapter, page.index, ctl).await? {
+            crate::PageData::File(file) => processor.process(page, file, ctl).await,
+            crate::PageData::Bytes(raw) => {
+                let file = self
+                    .disk(ctl, move |i| {
+                        std::fs::create_dir_all(i.paths.temp())?;
+                        let file = tempfile::NamedTempFile::new_in(i.paths.temp())?;
+                        std::fs::write(file.path(), &*raw)?;
+                        Ok(file)
+                    })
+                    .await?;
+                processor.process(page, file.path().to_owned(), ctl).await
+            }
+        }
     }
 
     pub(crate) fn announce(&self, chapter: ChapterId) {
@@ -548,6 +613,31 @@ impl Downloads {
             self.0.wake.notify_one();
         }
         Ok(count)
+    }
+
+    /// A check in the browser succeeded for this source.
+    pub async fn site_checked(&self, source: sumiya_core::SourceId) -> Result<()> {
+        let released = self
+            .disk(&settled(), move |i| {
+                i.db.write(|tx| queue::checked(tx, source))
+            })
+            .await?;
+        if released > 0 {
+            self.0.exec.emit(Event::Queue);
+            self.nudge();
+        }
+        Ok(())
+    }
+
+    /// Whether a worker is busy or could start by the given time.
+    pub async fn work_by(&self, until: Timestamp) -> Result<bool> {
+        self.disk(&Ctl::new(Priority::Adjacent), move |i| {
+            i.db.read(|db| {
+                Ok(db.prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM download WHERE state='active' OR (state='queued' AND ready<=?))"
+                )?.query_row([until.0], |r| r.get(0))?)
+            })
+        }).await
     }
 
     /// Pause, resume, move or cancel one job, a title, a source or everything.
@@ -611,12 +701,17 @@ impl Downloads {
         let mut rows = self.rows().await?;
         let mut live = lock(&self.0.live);
         live.update(&mut rows);
-        let mut all = summarise(&rows, &mut live, Instant::now());
+        let mut all = summarise(rows.iter().map(Group::from), &mut live, Instant::now());
         all.hold = *lock(&self.0.hold);
         Ok((rows, all))
     }
     pub async fn progress(&self) -> Result<QueueProgress> {
-        Ok(self.snapshot().await?.1)
+        let groups = self
+            .disk(&Ctl::new(Priority::Adjacent), |i| i.db.read(queue::groups))
+            .await?;
+        let mut all = summarise(groups, &mut lock(&self.0.live), Instant::now());
+        all.hold = *lock(&self.0.hold);
+        Ok(all)
     }
     pub fn set_processor(&self, processor: Option<std::sync::Arc<dyn PageProcessor>>) {
         *lock(&self.0.processor) = processor;
@@ -783,6 +878,90 @@ mod tests {
                     .unwrap()
                     .len(),
                 1
+            );
+        });
+    }
+
+    #[test]
+    fn a_crash_releases_fresh_claims_but_another_running_queue_keeps_its_own() {
+        let profile = crate::TestProfile::new(false);
+        let d = &profile.downloads;
+        d.0.exec.block_on(async {
+            let marker = d.register().await.unwrap();
+            d.now(vec![ChapterId(1)], false).await.unwrap();
+            let (claim, _) = d.take().await.unwrap().unwrap();
+            let other = d.register().await.unwrap();
+            assert!(d.take().await.unwrap().is_none());
+            drop((marker, other));
+            let _new = d.register().await.unwrap();
+            assert_eq!(d.take().await.unwrap().unwrap().0.chapter, claim.chapter);
+        });
+    }
+
+    #[test]
+    fn a_long_retry_is_not_imminent_work_unless_another_job_is_ready_or_active() {
+        let profile = crate::TestProfile::new(false);
+        let d = &profile.downloads;
+        d.0.exec.block_on(async {
+            d.now(vec![ChapterId(1)], false).await.unwrap();
+            d.0.db
+                .write(|tx| Ok(tx.execute("UPDATE download SET ready=500", [])?))
+                .unwrap();
+            assert!(!d.work_by(Timestamp(499)).await.unwrap());
+            assert!(d.work_by(Timestamp(500)).await.unwrap());
+            d.0.db
+                .write(|tx| Ok(tx.execute("UPDATE download SET state='active'", [])?))
+                .unwrap();
+            assert!(d.work_by(Timestamp(499)).await.unwrap());
+        });
+    }
+
+    #[test]
+    fn a_quiet_queue_clears_the_override_and_the_previous_hold() {
+        let profile = crate::TestProfile::new(false);
+        let d = &profile.downloads;
+        d.hold(Some(Hold::Offline));
+        *lock(&d.0.hold) = Some(Hold::Offline);
+        d.force();
+        d.0.exec.block_on(async {
+            d.fill(&mut JoinSet::new(), &CancellationToken::new())
+                .await
+                .unwrap();
+            assert!(!d.0.forced.load(Ordering::Relaxed));
+            assert_eq!(d.progress().await.unwrap().hold, None);
+        });
+    }
+
+    #[test]
+    fn progress_matches_a_snapshot_including_jobs_ahead_of_the_disk() {
+        let profile = crate::TestProfile::new(false);
+        let d = &profile.downloads;
+        d.0.db
+            .write(|tx| {
+                tx.execute_batch(
+                    "INSERT INTO manga(id,package,source,url,title) VALUES(2,'b',42,'z','Second');
+                 INSERT INTO chapter(id,manga,url,position,pages) VALUES
+                    (2,1,'c',1,20),(3,2,'d',2,NULL),(4,2,'e',3,4),(5,2,'f',4,8),(6,2,'g',5,4);
+                 INSERT INTO download(chapter,state,priority,completed,bytes) VALUES
+                    (1,'active',6,0,0),(2,'done',2,20,800),(3,'queued',5,0,0),
+                    (4,'queued',4,5,50),(5,'paused',3,2,40),(6,'failed',1,1,25);",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let chapter = ChapterId(1);
+        lock(&d.0.live).start(chapter, MangaId(1), 1, 100);
+        d.0.exec.block_on(async {
+            let progress = d.progress().await.unwrap();
+            assert_eq!(progress, d.snapshot().await.unwrap().1);
+            assert_eq!(progress.all.bytes, 1015);
+            assert_eq!(
+                (
+                    progress.all.pages,
+                    progress.all.pages_done,
+                    progress.all.unknown
+                ),
+                (17, 8, 1)
             );
         });
     }

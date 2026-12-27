@@ -10,7 +10,8 @@ use std::{
     process::Command,
 };
 use sumiya_components::{
-    PLATFORM, PublicKey, SecretKey, UpdateManifest, pack_folder, pack_update, write_packages,
+    BRIDGE_VERSION, PLATFORM, Package, PackageList, PublicKey, SecretKey, UpdateManifest,
+    pack_folder, pack_update, write_packages,
 };
 use sumiya_core::{ContentHash, Context, ErrorKind, Result, ensure};
 
@@ -207,18 +208,23 @@ fn only_to_run(folder: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn components() -> Result<()> {
+pub fn components(previous: &Path) -> Result<()> {
     let (key, runtime, out) = (key()?, runtime::folder()?, output()?.join("components"));
-    empty(&out)?;
+    let mut packages = PackageList::published(previous, &key.public())?.packages;
+    ensure!(
+        !packages.is_empty(),
+        Invalid,
+        "the previous package list is empty"
+    );
     let catalogue = runtime::catalogue()?;
-    let version = |id: &str| -> Result<String> {
-        Ok(catalogue
-            .part(id)
-            .or_kind(ErrorKind::Internal, "part")?
-            .version
-            .replace('+', "_"))
-    };
-    let mut packages = Vec::new();
+    if out.exists() {
+        ensure!(
+            !previous.canonicalize()?.starts_with(out.canonicalize()?),
+            Invalid,
+            "keep the previous package list outside dist/components"
+        );
+    }
+    empty(&out)?;
     // On Linux Java comes straight from its authors.
     let made: &[(&str, &str)] = if cfg!(windows) {
         &[("java", "jre"), ("bridge", "shim")]
@@ -226,19 +232,53 @@ pub fn components() -> Result<()> {
         &[("bridge", "shim")]
     };
     for &(id, folder) in made {
+        let part = catalogue.part(id).or_kind(ErrorKind::Internal, "part")?;
+        // Never replace a file an installed reader can still be downloading.
+        if packages
+            .iter()
+            .any(|p| p.id == id && p.version == part.version)
+        {
+            continue;
+        }
+        if id == "bridge" {
+            check_bridge(&runtime, &part.version)?;
+        }
         let stage = tempfile::tempdir_in(output()?)?;
         copy(&runtime.join(folder), &stage.path().join(folder))?;
         only_to_run(&stage.path().join(folder))?;
-        let mut package = pack_folder(id, &version(id)?, stage.path(), &out)?;
-        // The name of the file cannot have a plus, the version keeps it.
-        package.version = catalogue
-            .part(id)
-            .map(|p| p.version.clone())
-            .unwrap_or_default();
-        println!("{}: {} bytes", package.file, package.size);
-        packages.push(package);
+        add_package(&mut packages, id, &part.version, stage.path(), &out)?;
     }
     write_packages(packages, &out, &key)
+}
+
+fn check_bridge(runtime: &Path, version: &str) -> Result<()> {
+    ensure!(
+        fs::read(runtime.join(BRIDGE_VERSION)).is_ok_and(|v| v == version.as_bytes()),
+        Invalid,
+        "run cargo xtask shim to build bridge {version}"
+    );
+    Ok(())
+}
+
+fn add_package(
+    packages: &mut Vec<Package>,
+    id: &str,
+    version: &str,
+    folder: &Path,
+    out: &Path,
+) -> Result<()> {
+    // The name of the file cannot have a plus, the version keeps it.
+    let mut package = pack_folder(id, &version.replace('+', "_"), folder, out)?;
+    ensure!(
+        !packages.iter().any(|p| p.file == package.file),
+        Conflict,
+        "{} is already published",
+        package.file
+    );
+    package.version = version.to_owned();
+    println!("{}: {} bytes", package.file, package.size);
+    packages.push(package);
+    Ok(())
 }
 
 /// A file of an archive: where it is and what it is called there.
@@ -470,7 +510,10 @@ pub fn dist(
                     copy(&from.join("jre"), &to.join("jre"))?;
                     only_to_run(&to.join("jre"))?;
                 }
-                "bridge" => copy(&from.join("shim"), &to.join("shim"))?,
+                "bridge" => {
+                    check_bridge(&from, &part.version)?;
+                    copy(&from.join("shim"), &to.join("shim"))?;
+                }
                 _ => {
                     for take in part.files.iter().flat_map(|f| &f.take) {
                         copy(&from.join(&take.to), &to.join(&take.to))?;
@@ -705,6 +748,53 @@ mod tests {
         write_zip(from.path(), &archive).unwrap();
         assert_eq!(sign(&key).unwrap_err().kind(), ErrorKind::Integrity);
         assert!(!out.exists());
+    }
+
+    #[test]
+    fn publishing_a_bridge_preserves_earlier_readers_exact_package() {
+        use clap::Parser;
+        let missing = crate::Cli::try_parse_from(["xtask", "components"])
+            .err()
+            .unwrap();
+        assert_eq!(
+            missing.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+        let (source, old, out) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let key = SecretKey::generate().unwrap();
+        let file = source.path().join("Host.class");
+        fs::write(&file, "old").unwrap();
+        let earlier = pack_folder("bridge", "0.3.0", source.path(), old.path()).unwrap();
+        write_packages(vec![earlier.clone()], old.path(), &key).unwrap();
+        let previous = old.path().join("packages.json");
+        let mut packages = PackageList::published(&previous, &key.public())
+            .unwrap()
+            .packages;
+        fs::write(&file, "new").unwrap();
+        add_package(&mut packages, "bridge", "0.4.0", source.path(), out.path()).unwrap();
+        write_packages(packages, out.path(), &key).unwrap();
+        let signed =
+            PackageList::published(&out.path().join("packages.json"), &key.public()).unwrap();
+        assert_eq!(
+            signed.clone().into_package("bridge", "0.3.0"),
+            Some(earlier)
+        );
+        let current = signed.into_package("bridge", "0.4.0").unwrap();
+        assert_eq!(
+            hash(&out.path().join(current.file)).unwrap(),
+            current.sha256
+        );
+        fs::write(&previous, "{}").unwrap();
+        assert_eq!(
+            PackageList::published(&previous, &key.public())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Integrity
+        );
     }
 
     #[test]

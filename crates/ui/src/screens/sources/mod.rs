@@ -239,8 +239,16 @@ impl SourcesScreen {
         });
     }
 
+    fn movable(&self) -> bool {
+        self.only == Only::All
+            && self.search.text.trim().is_empty()
+            && self.view.languages.is_empty()
+    }
     /// Put a group before another one, or at the end of its part of the list.
     fn move_group(&mut self, ui: &mut Ui, from: usize, to: usize) {
+        if !self.movable() {
+            return;
+        }
         self.landing = None;
         let Some(next) = reorder(&self.groups, from, to) else {
             return;
@@ -483,9 +491,7 @@ impl SourcesScreen {
         }
         let own = s.clone();
         let part = g.is_favourite();
-        let movable = self.only == Only::All
-            && self.search.text.trim().is_empty()
-            && self.view.languages.is_empty();
+        let movable = self.movable();
         face = face
             .on_press(move |ui: &mut Ui, tx: &mut Tx| {
                 screen(ui, |s, _| s.cursor = Some(n));
@@ -544,6 +550,21 @@ impl SourcesScreen {
             .min_w(180.)
             .max_w(380.),
         ];
+        if frame().phone() {
+            let active = self.only != Only::All || !self.view.languages.is_empty();
+            out.push(crate::overlay::options(
+                "sources-filter",
+                "filters",
+                active,
+                |ui| ui.screen::<Self>().map_or_else(Vec::new, |s| s.filters(ui)),
+            ));
+        } else {
+            out.extend(self.filters(ui));
+        }
+        out
+    }
+    fn filters(&self, ui: &Ui) -> Vec<El> {
+        let mut out = Vec::new();
         let all = languages(&self.groups);
         if all.len() > 1 || !self.view.languages.is_empty() {
             let wanted = &self.view.languages;
@@ -666,6 +687,14 @@ fn set(
 }
 fn menu(ui: &mut Ui, s: SourceInfo, i: usize, at: (f32, f32)) {
     let (id, on, favourite) = (s.id, s.enabled, s.favorite);
+    let can_move = |to: usize| {
+        ui.screen::<SourcesScreen>().is_some_and(|s| {
+            s.movable()
+                && s.groups
+                    .get(to)
+                    .is_some_and(|next| next.is_favourite() == s.groups[i].is_favourite())
+        })
+    };
     let (first, second, third) = (s.clone(), s.clone(), s.clone());
     let nudge = move |by: isize| {
         move |ui: &mut Ui, _: &mut Tx| {
@@ -697,10 +726,11 @@ fn menu(ui: &mut Ui, s: SourceInfo, i: usize, at: (f32, f32)) {
         Item::new("source-up", t("move-up"), nudge(-1))
             .glyph(&icons::UP)
             .hint("Alt+↑")
-            .enabled(i > 0),
+            .enabled(i > 0 && can_move(i - 1)),
         Item::new("source-down", t("move-down"), nudge(1))
             .glyph(&icons::DOWN)
-            .hint("Alt+↓"),
+            .hint("Alt+↓")
+            .enabled(can_move(i + 1)),
         Item::new(
             "source-switch",
             t(if on {
@@ -845,6 +875,24 @@ impl Screen for SourcesScreen {
                 ui.with::<Self, _>(|s, ui| s.keys(ui, e, tx))
                     .unwrap_or(false)
             });
+        if frame().mobile {
+            return sheet(list)
+                .count(shown)
+                .tool(tool(
+                    "search-everywhere",
+                    &icons::SEARCH,
+                    t("search-everywhere"),
+                    |ui, _| ui.go(Route::Search(String::new())),
+                ))
+                .tool(tool(
+                    "to-extensions",
+                    &icons::EXTENSIONS,
+                    t("nav-extensions"),
+                    |ui, _| ui.go(Route::Extensions),
+                ))
+                .bar(self.bar(ui))
+                .build();
+        }
         sheet(list)
             .count(shown)
             .tool(

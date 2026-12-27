@@ -112,6 +112,7 @@ final class Compat {
             Files.deleteIfExists(old.directory().toPath());
         }
         builder.cache(new Cache(home.resolve("cache").resolve("http").toFile(), CACHE));
+        builder.cookieJar(new CheckedCookies(made.cookieJar(), helper.getCookieStore()));
         OkHttpClient client = builder.build();
         for (String name : new String[] {"client$delegate", "cloudflareClient$delegate"}) {
             var field = NetworkHelper.class.getDeclaredField(name);

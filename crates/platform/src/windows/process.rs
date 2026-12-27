@@ -8,6 +8,7 @@ const DETACHED_PROCESS: u32 = 8;
 pub fn identify(app_id: &str) -> Result<()> {
     sys::process::identify(app_id).note("application identity")
 }
+pub fn refresh_time_zone() {}
 pub fn age() -> Option<Duration> {
     sys::process::age().ok()
 }

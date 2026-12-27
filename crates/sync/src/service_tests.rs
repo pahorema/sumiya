@@ -216,6 +216,63 @@ fn files_that_arrive_late_or_broken() {
 }
 
 #[test]
+fn a_device_republishes_its_data_when_its_head_or_snapshot_is_lost() {
+    let exec = exec();
+    let (_place, target, inside) = place();
+    let a = Computer::new(&exec, &target);
+    exec.block_on(async {
+        sql(&a.db, "UPDATE manga SET rating=42 WHERE id=1;");
+        a.sync.run(&ctl()).await.unwrap();
+        let id = a.sync.status().await.unwrap().device;
+        std::fs::write(inside.join(format!("{id}.head")), b"broken").unwrap();
+        assert_eq!(a.sync.run(&ctl()).await.unwrap().sent, 1);
+        let all = names(&inside)
+            .into_iter()
+            .find(|n| n.ends_with(".all"))
+            .unwrap();
+        std::fs::remove_file(inside.join(all)).unwrap();
+        assert_eq!(a.sync.run(&ctl()).await.unwrap().sent, 1);
+        assert_eq!(a.sync.status().await.unwrap().device, id);
+        let b = Computer::new(&exec, &target);
+        assert_eq!(b.sync.run(&ctl()).await.unwrap().pending, 0);
+        assert_eq!(number(&b.db, "SELECT rating FROM manga WHERE id=1"), 42);
+    });
+    exec.shutdown(Duration::from_secs(5));
+}
+
+#[test]
+fn a_new_category_beats_an_undated_one_from_before_the_first_exchange() {
+    let exec = exec();
+    let (_place, target, _) = place();
+    let (a, b) = (Computer::new(&exec, &target), Computer::new(&exec, &target));
+    exec.block_on(async {
+        // Give the older category the winning tie-breaker.
+        let (old, new) =
+            if a.sync.status().await.unwrap().device > b.sync.status().await.unwrap().device {
+                (&a, &b)
+            } else {
+                (&b, &a)
+            };
+        new.sync.run(&ctl()).await.unwrap();
+        sql(
+            &old.db,
+            "INSERT INTO category(name,position) VALUES('Series',1)",
+        );
+        old.sync.run(&ctl()).await.unwrap();
+        sql(
+            &new.db,
+            "INSERT INTO category(name,position) VALUES('Series',2)",
+        );
+        new.sync.run(&ctl()).await.unwrap();
+        old.sync.run(&ctl()).await.unwrap();
+        for computer in [old, new] {
+            assert_eq!(number(&computer.db, "SELECT position FROM category"), 2);
+        }
+    });
+    exec.shutdown(Duration::from_secs(5));
+}
+
+#[test]
 fn a_bad_record_does_not_acknowledge_the_file() {
     fn gzip(bytes: &[u8]) -> Vec<u8> {
         let mut writer = GzEncoder::new(Vec::new(), Compression::default());
@@ -303,6 +360,50 @@ fn retiring_a_device_keeps_its_work_for_new_readers() {
         c.sync.run(&ctl()).await.unwrap();
         assert_eq!(number(&c.db, "SELECT rating FROM manga WHERE id=1"), 45);
         assert_eq!(c.sync.status().await.unwrap().others.len(), 1);
+    });
+    exec.shutdown(Duration::from_secs(5));
+}
+
+#[test]
+fn forgetting_a_damaged_device_requires_consent_and_recovers_later_changes() {
+    let exec = exec();
+    let (_place, target, inside) = place();
+    let (a, b) = (Computer::new(&exec, &target), Computer::new(&exec, &target));
+    exec.block_on(async {
+        sql(&b.db, "UPDATE manga SET rating=10 WHERE id=1");
+        b.sync.run(&ctl()).await.unwrap();
+        let id = b.sync.status().await.unwrap().device;
+        let all = names(&inside)
+            .into_iter()
+            .find(|n| n.ends_with(".all"))
+            .unwrap();
+        sql(&b.db, "UPDATE manga SET rating=40 WHERE id=2");
+        b.sync.run(&ctl()).await.unwrap();
+        std::fs::remove_file(inside.join(all)).unwrap();
+        for (broken, pending) in [(id, 2), ("0123456789abcdef".to_owned(), 1)] {
+            let path = inside.join(format!("{broken}.head"));
+            if broken == "0123456789abcdef" {
+                std::fs::write(&path, b"broken").unwrap();
+            }
+            assert_eq!(a.sync.run(&ctl()).await.unwrap().pending, pending);
+            assert!(
+                a.sync
+                    .status()
+                    .await
+                    .unwrap()
+                    .others
+                    .iter()
+                    .any(|d| d.id == broken)
+            );
+            let e = a.sync.forget(&broken, &ctl()).await.unwrap_err();
+            assert_eq!(e.message_key(), "error-sync-incomplete");
+            assert!(path.exists());
+            a.sync.forget_incomplete(&broken, &ctl()).await.unwrap();
+            assert!(!path.exists());
+        }
+        let c = Computer::new(&exec, &target);
+        assert_eq!(c.sync.run(&ctl()).await.unwrap().pending, 0);
+        assert_eq!(number(&c.db, "SELECT rating FROM manga WHERE id=2"), 40);
     });
     exec.shutdown(Duration::from_secs(5));
 }

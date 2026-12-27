@@ -42,6 +42,17 @@ pub struct List {
     pub extensions: Vec<Extension>,
 }
 
+impl List {
+    /// Also used for JSON catalogues and for catalogues saved by older releases.
+    pub fn within_limits(&self) -> bool {
+        self.extensions.len() <= MOST_EXTENSIONS
+            && self
+                .extensions
+                .iter()
+                .all(|e| e.sources.len() <= MOST_SOURCES)
+    }
+}
+
 #[derive(Clone, PartialEq, Message, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Extension {
@@ -135,6 +146,10 @@ impl From<Error> for sumiya_core::Error {
     }
 }
 const LIMIT: usize = 16 << 20;
+const MOST_EXTENSIONS: usize = 20_000;
+const MOST_SOURCES: usize = 500;
+/// Even within the per-extension limit, millions of empty sources or mirrors fit.
+const MOST_ITEMS: usize = 100_000;
 
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 pub struct Validators {
@@ -233,16 +248,67 @@ fn warning<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<i32, D::Error
     }
 }
 
-fn message<T: Message + Default + DeserializeOwned>(data: &[u8]) -> Result<T> {
+// A repeated message can take just two bytes on the wire. Count those fields before
+// prost allocates their vectors, including across fragments of the same list.
+#[derive(Default)]
+struct Counts {
+    extensions: usize,
+    items: usize,
+}
+
+impl Counts {
+    fn check(&mut self, mut data: &[u8], field: u32) -> Result<()> {
+        use prost::encoding::{DecodeContext, WireType, decode_key, decode_varint, skip_field};
+        let mut sources = 0;
+        while !data.is_empty() {
+            let (tag, wire) = decode_key(&mut data)?;
+            if tag != field || wire != WireType::LengthDelimited {
+                skip_field(wire, tag, &mut data, DecodeContext::default())?;
+                continue;
+            }
+            let length = usize::try_from(decode_varint(&mut data)?)
+                .map_err(|_| Error::Invalid("field length"))?;
+            let entry = data
+                .split_off(..length)
+                .ok_or(Error::Invalid("short field"))?;
+            self.items += 1;
+            if self.items > MOST_ITEMS {
+                return Err(Error::Invalid("too many catalogue items"));
+            }
+            match field {
+                101 => self.check(entry, 1)?, // Store.extension_list
+                1 => {
+                    self.extensions += 1;
+                    if self.extensions > MOST_EXTENSIONS {
+                        return Err(Error::Invalid("too many extensions"));
+                    }
+                    self.check(entry, 8)?;
+                }
+                8 => {
+                    sources += 1;
+                    if sources > MOST_SOURCES {
+                        return Err(Error::Invalid("too many sources"));
+                    }
+                    self.check(entry, 5)?;
+                }
+                _ => {} // Source.mirror_urls
+            }
+        }
+        Ok(())
+    }
+}
+
+fn message<T: Message + Default + DeserializeOwned>(data: &[u8], field: u32) -> Result<T> {
     if data.trim_ascii_start().starts_with(b"{") {
         Ok(serde_json::from_slice(data)?)
     } else {
+        Counts::default().check(data, field)?;
         Ok(T::decode(data)?)
     }
 }
 
 pub fn decode(bytes: &[u8]) -> Result<Store> {
-    let store = message(&unpack(bytes)?)?;
+    let store = message(&unpack(bytes)?, 101)?;
     validate(&store)?;
     Ok(store)
 }
@@ -251,6 +317,10 @@ fn validate(store: &Store) -> Result<()> {
         || store.signing_key.len() != 64
         || !store.signing_key.bytes().all(|b| b.is_ascii_hexdigit())
         || store.extension_list.is_none() == store.extension_list_url.is_none()
+        || store
+            .extension_list
+            .as_ref()
+            .is_some_and(|list| !list.within_limits())
     {
         return Err(Error::Invalid("name, key or list"));
     }
@@ -447,13 +517,17 @@ pub async fn fetch(
             }
         }
     } else {
-        message(&plain)?
+        message(&plain, 101)?
     };
     validate(&store)?;
     if let Some(link) = store.extension_list_url.take() {
         validators = Validators::default();
         let data = download(http, &link, ctl).await?;
-        store.extension_list = Some(message(&unpack(&data)?)?);
+        let list: List = message(&unpack(&data)?, 1)?;
+        if !list.within_limits() {
+            return Err(Error::Invalid("too many extensions or sources"));
+        }
+        store.extension_list = Some(list);
     }
     Ok(Some((store, validators)))
 }
@@ -462,6 +536,37 @@ pub async fn fetch(
 mod tests {
     use super::*;
     const PB: &[u8] = include_bytes!("../fixtures/index.pb");
+    #[test]
+    fn empty_protobuf_records_cannot_expand_into_unbounded_lists() {
+        let list = [10, 0].repeat(MOST_EXTENSIONS + 1);
+        let err: sumiya_core::Error = message::<List>(&list, 1).unwrap_err().into();
+        assert_eq!(err.message_key(), "error-repository-format");
+        let wrap = |field, bytes: &[u8]| {
+            use prost::encoding::{WireType, encode_key, encode_varint};
+            let mut out = Vec::new();
+            encode_key(field, WireType::LengthDelimited, &mut out);
+            encode_varint(bytes.len() as u64, &mut out);
+            out.extend_from_slice(bytes);
+            out
+        };
+        let mut store = wrap(101, &list[..2]);
+        store.extend(wrap(101, &list[2..]));
+        assert!(matches!(
+            message::<Store>(&store, 101),
+            Err(Error::Invalid(_))
+        ));
+        let sources = [66, 0].repeat(MOST_SOURCES + 1);
+        assert!(matches!(
+            message::<List>(&wrap(1, &sources), 1),
+            Err(Error::Invalid(_))
+        ));
+        let mirrors = [42, 0].repeat(MOST_ITEMS);
+        assert!(matches!(
+            message::<List>(&wrap(1, &wrap(8, &mirrors)), 1),
+            Err(Error::Invalid(_))
+        ));
+    }
+
     #[test]
     fn snapshot() {
         use sha2::{Digest, Sha256};

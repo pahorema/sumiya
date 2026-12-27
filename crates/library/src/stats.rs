@@ -680,41 +680,51 @@ impl Library {
     pub fn title_time(&self, id: MangaId, zone: &Zone) -> Result<WorkTime> {
         self.fresh(|db| {
             let rows = load(db, i64::MIN, i64::MAX, Some(id))?;
+            if rows.is_empty() {
+                return Ok(WorkTime::default());
+            }
             let mut chapters: HashMap<ChapterId, u64> = HashMap::new();
             for r in &rows {
                 if let Some(c) = r.chapter {
                     *chapters.entry(c).or_default() += u64::from(r.seconds);
                 }
             }
-            let list = row::load_chapters(db, id)?;
+            // Keep time already spent on hidden chapters, but count only visible ones
+            // still to read. Look up the chapters we timed rather than loading them all.
+            let mut query = db.prepare_cached(
+                "SELECT c.id,c.volume,c.finished,t.unread FROM chapter c NOT INDEXED
+                 JOIN manga_stat t ON t.manga=c.manga
+                 WHERE c.manga=? AND c.id IN (SELECT value FROM json_each(?))
+                 ORDER BY c.position DESC,c.id DESC",
+            )?;
+            let mut timed =
+                query.query(params![id.0, row::json_ids(chapters.keys().map(|c| c.0))])?;
             let mut volumes: Vec<(Option<f64>, u64)> = Vec::new();
             let mut ordered = Vec::with_capacity(chapters.len());
-            for c in list.iter().rev() {
-                let Some(seconds) = chapters.get(&c.id) else {
-                    continue;
-                };
-                ordered.push((c.id, *seconds));
-                match volumes.iter_mut().find(|(v, _)| *v == c.volume) {
+            let (mut finished, mut duration, mut unread) = (0u64, 0u64, 0u64);
+            while let Some(c) = timed.next()? {
+                let chapter = ChapterId(c.get(0)?);
+                let volume = c.get(1)?;
+                let seconds = chapters[&chapter];
+                ordered.push((chapter, seconds));
+                match volumes.iter_mut().find(|(v, _)| *v == volume) {
                     Some((_, sum)) => *sum += seconds,
-                    None => volumes.push((c.volume, *seconds)),
+                    None => volumes.push((volume, seconds)),
+                }
+                if c.get(2)? {
+                    finished += 1;
+                    duration += seconds;
+                    unread = u64::from(c.get::<_, u32>(3)?);
                 }
             }
             volumes.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-            let read: Vec<u64> = list
-                .iter()
-                .filter(|c| c.finished)
-                .filter_map(|c| chapters.get(&c.id))
-                .copied()
-                .collect();
-            let unread = list.iter().filter(|c| !c.finished).count() as u64;
             Ok(WorkTime {
                 totals: totals(db, &rows, zone)?,
                 volumes,
                 chapters: ordered,
                 first: rows.first().map(|r| r.started),
                 last: rows.last().map(|r| r.started),
-                left: (!read.is_empty() && unread > 0)
-                    .then(|| read.iter().sum::<u64>() / read.len() as u64 * unread),
+                left: (finished > 0 && unread > 0).then(|| duration / finished * unread),
             })
         })
     }
@@ -1019,6 +1029,27 @@ mod tests {
         );
         // Nothing of Beta was finished, so there is no pace to go by.
         assert_eq!(s.t.lib.title_time(s.b, &zone).unwrap().left, None);
+    }
+
+    #[test]
+    fn time_left_only_counts_chapters_from_visible_groups() {
+        let s = shelf();
+        let zone = Zone::fixed(0);
+        s.read(s.a, s.ca[0], Timestamp(1_700_000_000), 10, true);
+        s.read(s.a, s.ca[2], Timestamp(1_700_001_000), 2, false);
+        s.t.lib
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE chapter SET scanlator='Other' WHERE id=?",
+                    [s.ca[2].0],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        s.t.lib.hide_group(s.a, "Other", true).unwrap();
+        let time = s.t.lib.title_time(s.a, &zone).unwrap();
+        assert_eq!(time.left, Some(600));
+        assert_eq!(time.chapters, [(s.ca[0], 600), (s.ca[2], 120)]);
     }
 
     #[test]

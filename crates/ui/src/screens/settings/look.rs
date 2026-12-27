@@ -23,6 +23,33 @@ fn preview(a: &Appearance, dark: bool, size: (f32, f32)) -> El {
     let bar = |x: f32, y: f32, wide: f32, tall: f32, ink: Color| {
         el().absolute(x, y).size(wide, tall).radius(1.).fill(ink)
     };
+    if frame().phone() {
+        let mut face = el()
+            .size(w, h)
+            .fill(c.bg)
+            .child(bar(8., 7., w * 0.42, 4., c.ink))
+            .child(bar(w - 14., 6., 6., 6., c.accent))
+            .child(bar(0., h - 12., w, 12., c.rail));
+        for i in 0..3 {
+            let x = 7. + i as f32 * (w - 10.) / 3.;
+            face = face
+                .child(bar(
+                    x,
+                    16.,
+                    (w - 24.) / 3.,
+                    h - 32.,
+                    if i == 1 { c.raised } else { c.surface },
+                ))
+                .child(bar(
+                    x + 7.,
+                    h - 9.,
+                    7.,
+                    5.,
+                    if i == 0 { c.accent } else { c.ink3 },
+                ));
+        }
+        return face;
+    }
     let rail = (w * 0.24).round();
     let mut face = el()
         .size(w, h)
@@ -76,7 +103,9 @@ pub fn themes(own: Own, ui: &Ui, width: f32) -> El {
     let a = &ui.settings().appearance;
     let count = Theme::CHOICES.len() as f32;
     let gap = 14.;
-    let cols = ((width + gap) / (108. + gap)).floor().clamp(2., count);
+    let cols = ((width + gap) / (touch(108., 108. * frame().text) + gap))
+        .floor()
+        .clamp(2., count);
     let wide = ((width - gap * (cols - 1.)) / cols).floor().min(200.);
     let tall = (wide * 0.58).round();
     let mut grid = row()
@@ -650,7 +679,7 @@ pub fn home(ui: &Ui) -> El {
                 .help(t(tip))
                 .focusable(on)
                 .disabled(!on)
-                .size(30., 30.)
+                .size(touch(30., 44.), touch(30., 44.))
                 .center()
                 .radius(4.)
                 .hover(c.hover)
@@ -670,7 +699,10 @@ pub fn home(ui: &Ui) -> El {
                 .border_sides([0., 0., 1., 0.], c.line)
                 .hover(c.hover)
                 .fill(c.bg)
-                .child(icon(&icons::DRAG, 18.).color(c.ink3).cursor(Cursor::Grab))
+                .children(
+                    (!frame().mobile)
+                        .then(|| icon(&icons::DRAG, 18.).color(c.ink3).cursor(Cursor::Grab)),
+                )
                 .child(
                     label(
                         name.clone(),

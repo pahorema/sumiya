@@ -85,11 +85,18 @@ impl Dictionary {
     /// The words of a sentence, one after the other.
     pub fn segments(&self, sentence: &str) -> Result<Vec<Segment>> {
         let letters: Vec<char> = sentence.chars().take(400).collect();
+        Self::cut(&self.db(), &letters, &mut HashMap::new())
+    }
+
+    pub(super) fn cut(
+        db: &sumiya_database::Connection,
+        letters: &[char],
+        known: &mut HashMap<String, Vec<Hit>>,
+    ) -> Result<Vec<Segment>> {
+        let letters = &letters[..letters.len().min(400)];
         let count = letters.len();
         let mut best: Vec<(f32, Option<Segment>)> = vec![(f32::MAX, None); count + 1];
         best[0].0 = 0.;
-        let db = self.db();
-        let mut known = HashMap::new();
         let mut from = 0;
         while from < count {
             let so_far = best[from].0;
@@ -125,7 +132,7 @@ impl Dictionary {
                     }) {
                         continue;
                     }
-                    for (hit, changes) in Self::entries(&db, &piece, &mut known)? {
+                    for (hit, changes) in Self::entries(db, &piece, known)? {
                         offer(length, cost(&piece, Some(&hit), changes.len()));
                     }
                 }

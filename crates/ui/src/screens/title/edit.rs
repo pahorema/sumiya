@@ -61,6 +61,7 @@ pub fn open(ui: &mut Ui, ids: Vec<MangaId>) {
     if ids.is_empty() {
         return;
     }
+    let page = ui.page().key;
     let app = ui.app.clone();
     ui.act(
         async move {
@@ -82,9 +83,14 @@ pub fn open(ui: &mut Ui, ids: Vec<MangaId>) {
             })
             .await
         },
-        |ui, before, tx| {
+        move |ui, before, tx| {
+            if ui.page().key != page {
+                return;
+            }
             ui.overlays().show(Edit::new(before));
-            tx.focus_when_shown("edit-title", false);
+            if !is_mobile() {
+                tx.focus_when_shown("edit-title", false);
+            }
         },
     );
 }
@@ -338,10 +344,16 @@ fn write(
 }
 
 impl Dialog for Edit {
+    fn dismiss(&mut self, ui: &mut Ui) -> bool {
+        self.saving.is_none()
+            && ui.discard_changes(
+                self.named || !self.touched.is_empty() || !self.returned.is_empty(),
+            )
+    }
     fn view(&self, ui: &Ui, _: &mut Cx<Ui>) -> El {
         let c = p();
         let many = self.many();
-        let wide = frame().w >= 720.;
+        let wide = !frame().mobile && frame().w >= 720.;
         let named = |field: MangaField, name: &'static str, control: El| {
             let mut head = row()
                 .w_full()
@@ -439,7 +451,9 @@ impl Dialog for Edit {
             }
         };
         // Inside a dialog a list as wide as its column needs to know how wide that is.
-        let half = if wide {
+        let half = if frame().mobile {
+            frame().w - 32.
+        } else if wide {
             ((frame().w - 32.).min(760.) - 56. - if many { 0. } else { 172. } - 14.) / 2.
         } else {
             (frame().w - 32.).min(760.) - 56.
@@ -632,6 +646,14 @@ impl Dialog for Edit {
         } else {
             t("title-edit")
         };
+        let submit = button("confirm", t("save"))
+            .primary()
+            .busy(saving)
+            .disabled(saving || self.edits().is_none())
+            .on(|ui, _| save(ui));
+        if frame().mobile {
+            return crate::overlay::form("edit-title-dialog", title, content, Some(submit));
+        }
         dialog(
             "edit-title-dialog",
             title,
@@ -651,11 +673,7 @@ impl Dialog for Edit {
                 button("dismiss", t("cancel")).quiet().on(|ui, _| {
                     ui.dismiss();
                 }),
-                button("confirm", t("save"))
-                    .primary()
-                    .busy(saving)
-                    .disabled(saving || self.edits().is_none())
-                    .on(|ui, _| save(ui)),
+                submit,
             ],
         )
     }
@@ -663,6 +681,50 @@ impl Dialog for Edit {
 
 fn cover_part(ui: &Ui, b: &Before) -> El {
     let id = b.manga.id;
+    if frame().mobile {
+        let key = "cover-change";
+        if ui.window().overlays.is_open(key) {
+            use crate::overlay::Item;
+            let mut items = vec![
+                Item::new("cover-file", t("title-cover-file"), move |ui, tx| {
+                    from_file(ui, tx, id)
+                })
+                .glyph(&icons::FILE),
+                Item::new("cover-paste", t("title-cover-paste"), move |ui, tx| {
+                    from_clipboard(ui, tx, id)
+                })
+                .glyph(&icons::COPY),
+                Item::new("cover-page", t("title-cover-page"), move |ui, tx| {
+                    PageCover::open(ui, tx, id)
+                })
+                .glyph(&icons::PAGE_SINGLE),
+            ];
+            if b.custom_cover {
+                items.push(
+                    Item::new("cover-reset", t("title-cover-reset"), move |ui, tx| {
+                        reset_cover(ui, tx, id)
+                    })
+                    .glyph(&icons::RESTORE),
+                );
+            }
+            crate::overlay::menu(ui, key, Align::Start, items);
+        }
+        return row()
+            .w_full()
+            .gap(16.)
+            .center_y()
+            .child(cover(
+                ui.covers.get(id, b.manga.cover_revision, 60.),
+                &b.manga.title,
+                60.,
+                90.,
+            ))
+            .child(
+                button(key, t("title-cover-change"))
+                    .glyph(&icons::EDIT)
+                    .on(move |ui, _| ui.overlays().toggle(key)),
+            );
+    }
     let entry = |key: &'static str,
                  glyph: &'static Icon,
                  title: &'static str,
@@ -698,13 +760,7 @@ fn cover_part(ui: &Ui, b: &Before) -> El {
             "cover-reset",
             &icons::RESTORE,
             "title-cover-reset",
-            |ui, _, id| {
-                let app = ui.app.clone();
-                ui.act(
-                    async move { app.reset_cover(id).await },
-                    move |ui, (), _| refreshed(ui, id),
-                );
-            },
+            reset_cover,
         ));
     }
     let face = cover(
@@ -719,6 +775,13 @@ fn cover_part(ui: &Ui, b: &Before) -> El {
         row().w_full().gap(16.).child(face).child(actions)
     }
 }
+fn reset_cover(ui: &mut Ui, _: &mut Tx, id: MangaId) {
+    let app = ui.app.clone();
+    ui.act(
+        async move { app.reset_cover(id).await },
+        move |ui, (), _| refreshed(ui, id),
+    );
+}
 /// The cover changed on disk: show the new one here too.
 fn refreshed(ui: &mut Ui, id: MangaId) {
     let app = ui.app.clone();
@@ -732,9 +795,11 @@ fn refreshed(ui: &mut Ui, id: MangaId) {
             })
             .await
         },
-        |ui, (revision, custom), _| {
+        move |ui, (revision, custom), _| {
             dialog_of(ui, |d| {
-                if let Some(b) = Arc::make_mut(&mut d.before).first_mut() {
+                if d.before.first().is_some_and(|b| b.manga.id == id)
+                    && let Some(b) = Arc::make_mut(&mut d.before).first_mut()
+                {
                     b.manga.cover_revision = revision;
                     b.custom_cover = custom;
                 }

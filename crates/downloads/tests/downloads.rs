@@ -560,7 +560,7 @@ fn a_move_does_not_discard_extra_pictures_from_a_cbz() {
     })
     .unwrap();
     let report = w
-        .run(w.downloads.relocate(&Target::All, &ctl(), None))
+        .run(w.downloads.relocate(&Target::All, None, &ctl(), None))
         .unwrap();
     assert_eq!(report.failed[0].1.kind(), ErrorKind::Conflict);
     assert_eq!(w.chapter(5).2.unwrap(), path.to_string_lossy());
@@ -596,7 +596,7 @@ fn a_cut_page_cannot_be_exported_or_moved() {
             });
             let report = w
                 .downloads
-                .relocate(&Target::All, &ctl(), None)
+                .relocate(&Target::All, None, &ctl(), None)
                 .await
                 .unwrap();
             assert_eq!(report.moved, 0);
@@ -765,7 +765,7 @@ fn chapters_in_the_readers_own_folder() {
         w.set(|s| s.downloads.as_cbz = false);
         let report = w
             .downloads
-            .relocate(&Target::All, &ctl(), None)
+            .relocate(&Target::All, Some(folder.clone()), &ctl(), None)
             .await
             .unwrap();
         assert_eq!(
@@ -791,7 +791,12 @@ fn chapters_in_the_readers_own_folder() {
         std::fs::write(place.parent().unwrap().join("appunti.txt"), b"miei").unwrap();
         w.set(|s| s.downloads.folder = None);
         w.downloads
-            .relocate(&Target::Title(MangaId(1)), &ctl(), None)
+            .relocate(
+                &Target::Title(MangaId(1)),
+                Some(folder.clone()),
+                &ctl(),
+                None,
+            )
             .await
             .unwrap();
         assert!(!place.exists() && place.parent().unwrap().join("appunti.txt").exists());
@@ -800,6 +805,67 @@ fn chapters_in_the_readers_own_folder() {
         let freed = w.downloads.delete(&chapters(&[1])).await.unwrap();
         assert!(freed > 0);
         assert_eq!((w.files(1), w.chapter(1).0), (0, false));
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn a_move_stays_successful_when_the_old_copy_cannot_be_removed() {
+    let w = World::new();
+    let original = w.dir.path().join("original");
+    std::fs::create_dir(&original).unwrap();
+    std::fs::write(original.join("0001.png"), picture("b1", 0)).unwrap();
+    let link = w.dir.path().join("book");
+    std::os::unix::fs::symlink(&original, &link).unwrap();
+    w.db.write(|tx| {
+        tx.execute(
+            "UPDATE chapter SET offline=1,pages=1,location=? WHERE id=5",
+            [link.to_string_lossy().as_ref()],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let report = w
+        .run(w.downloads.relocate(&Target::All, None, &ctl(), None))
+        .unwrap();
+    assert_eq!((report.moved, report.failed.len()), (1, 0));
+    assert!(w.chapter(5).2.is_none());
+    assert!(original.join("0001.png").exists());
+    assert!(
+        w.run(w.downloads.verify(ChapterId(5), &ctl()))
+            .unwrap()
+            .is_sound()
+    );
+}
+
+#[test]
+fn moving_saved_chapters_removes_only_empty_folders_below_the_old_root() {
+    let w = World::new();
+    let old = w.dir.path().join("old");
+    w.set(|s| {
+        s.downloads.folder = Some(old.clone());
+        s.downloads.name_pattern = "{source}/{title}/{chapter}".into();
+        s.downloads.as_cbz = true;
+    });
+    w.downloads.start();
+    w.run(async {
+        w.downloads.now(chapters(&[5]), false).await.unwrap();
+        w.until(5, DownloadState::Done).await;
+        w.set(|s| s.downloads.folder = Some(w.dir.path().join("new")));
+        let report = w
+            .downloads
+            .relocate(&Target::All, Some(old.clone()), &ctl(), None)
+            .await
+            .unwrap();
+        assert_eq!(report.moved, 1);
+        assert!(std::fs::read_dir(old).unwrap().next().is_none());
+        assert!(
+            w.downloads
+                .verify(ChapterId(5), &ctl())
+                .await
+                .unwrap()
+                .is_sound()
+        );
     });
 }
 
@@ -916,20 +982,121 @@ fn exports() {
     });
 }
 
+fn make_old(path: &Path) {
+    let mut open = std::fs::File::options();
+    open.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        open.access_mode(0x100).custom_flags(0x0200_0000);
+    }
+    open.open(path)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+        .unwrap();
+}
+
+#[test]
+fn a_new_download_of_an_old_read_chapter_survives_expiry_after_clearing_the_queue() {
+    let w = World::new();
+    w.sql(
+        "UPDATE chapter SET finished=1,modified=1000 WHERE id IN (1,2,3);
+           UPDATE chapter SET visited=1 WHERE id=2;",
+    );
+    // No new page is needed for the first chapter. Its cached files are old.
+    let cached = w.paths.chapter(ChapterId(1));
+    std::fs::create_dir_all(&cached).unwrap();
+    std::fs::write(cached.join("0.img"), picture("a1", 0)).unwrap();
+    make_old(&cached);
+    w.sql("UPDATE chapter SET pages=1 WHERE id=1;");
+    w.downloads.start();
+    w.run(async {
+        for id in 1..=3 {
+            w.set(|s| {
+                s.downloads.folder = (id != 1).then(|| w.dir.path().join("books"));
+                s.downloads.as_cbz = id == 2;
+            });
+            w.downloads.now(chapters(&[id]), false).await.unwrap();
+            w.until(id, DownloadState::Done).await;
+        }
+        w.downloads
+            .control(Target::All, Control::ClearDone)
+            .await
+            .unwrap();
+        assert_eq!(w.downloads.expire(7).await.unwrap(), 0);
+        for id in 1..=3 {
+            let path = w.downloads.chapter_place(ChapterId(id)).await.unwrap();
+            assert!(path.exists() && w.chapter(id).0);
+            make_old(&path);
+        }
+        assert_eq!(w.downloads.expire(7).await.unwrap(), 3);
+    });
+}
+
+#[test]
+fn deletion_and_expiry_keep_a_blocked_book_and_notify_about_the_others() {
+    for expire in [false, true] {
+        let w = World::new();
+        let blocked = w.dir.path().join("locked.cbz");
+        let other = w.dir.path().join("other.cbz");
+        std::fs::create_dir(&blocked).unwrap();
+        std::fs::write(&other, b"saved").unwrap();
+        make_old(&other);
+        w.db.write(|tx| {
+            for (id, path) in [(1, &blocked), (2, &other)] {
+                tx.execute(
+                    "UPDATE chapter SET pages=1,offline=1,finished=1,visited=1,bytes=5,location=? WHERE id=?",
+                    sumiya_database::params![path.to_string_lossy(), id],
+                )?;
+                tx.execute("INSERT INTO download(chapter,state) VALUES(?,'done')", [id])?;
+            }
+            Ok(())
+        }).unwrap();
+        let events = w.exec.bus().subscribe(None);
+        if expire {
+            w.run(w.downloads.expire(7)).unwrap_err();
+        } else {
+            w.run(w.downloads.delete(&chapters(&[1, 2]))).unwrap_err();
+        }
+        assert_eq!(
+            w.chapter(1),
+            (
+                true,
+                5,
+                Some(blocked.to_string_lossy().into_owned()),
+                Some(1)
+            )
+        );
+        assert_eq!(w.run(w.state(1)), Some(DownloadState::Done));
+        assert!(!w.chapter(2).0 && !other.exists());
+        let changes = events.drain();
+        assert!(changes.iter().any(|e| matches!(e, Event::Queue)));
+        assert!(
+            changes
+                .iter()
+                .any(|e| matches!(e, Event::Chapters(MangaId(1), ids) if ids == &[ChapterId(2)]))
+        );
+    }
+}
+
 #[test]
 fn expiry_is_opt_in_and_respects_marks() {
     let w = World::new();
     w.sql(
         "UPDATE chapter SET pages=1,offline=1,finished=1,visited=1 WHERE id IN (1,2,3);
          UPDATE chapter SET bookmark=1 WHERE id=2; INSERT INTO page_mark(chapter,page) VALUES(3,0);
+         UPDATE chapter SET pages=1,offline=1,finished=1,modified=1000 WHERE id=4;
+         UPDATE chapter SET pages=1,offline=1,finished=1 WHERE id=5;
+         UPDATE chapter SET modified=0 WHERE id=5;
          INSERT INTO manga(id,package,source,url,title) VALUES(9,'unbound/7',7,'u','U');
          INSERT INTO chapter(id,manga,url,position,pages,offline,finished,visited) VALUES(9,9,'u',0,1,1,1,1);",
     );
-    for id in [1, 2, 3, 9] {
+    for id in [1, 2, 3, 4, 5, 9] {
         let dir = w.paths.chapter(ChapterId(id));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("0.img"), picture("x", 0)).unwrap();
         std::fs::write(dir.join("note"), b"keep").unwrap();
+        make_old(&dir);
     }
     w.run(async {
         w.downloads.after_finish(&[MangaId(1)]).await.unwrap();
@@ -947,6 +1114,7 @@ fn expiry_is_opt_in_and_respects_marks() {
     assert!(w.paths.chapter(ChapterId(1)).join("note").exists());
     // A bookmark, a marked page, a source that is no longer installed.
     assert_eq!((w.files(2), w.files(3), w.files(9)), (2, 2, 2));
+    assert_eq!((w.files(4), w.files(5)), (1, 2));
     assert_eq!(w.run(w.downloads.expire(7)).unwrap(), 0);
 }
 
@@ -971,6 +1139,7 @@ fn automatic_downloads() {
             0
         );
         w.sql("UPDATE chapter SET finished=1,visited=9 WHERE id=1;");
+        assert_eq!(w.downloads.reading_titles().await.unwrap(), [MangaId(1)]);
         assert_eq!(
             w.downloads
                 .after_update(MangaId(1), chapters(&[4]))
@@ -997,6 +1166,7 @@ fn automatic_downloads() {
             .unwrap();
         assert_eq!(w.downloads.keep_ahead(MangaId(1)).await.unwrap(), 0);
         w.sql("UPDATE manga SET state=5 WHERE id=1; DELETE FROM download;");
+        assert_eq!(w.downloads.reading_titles().await.unwrap(), [MangaId(2)]);
         assert_eq!(w.downloads.keep_ahead(MangaId(1)).await.unwrap(), 0);
     });
 }
@@ -1090,6 +1260,33 @@ fn holds_and_limits() {
 }
 
 #[test]
+fn missing_or_failed_enhancement_still_leaves_the_original_chapter() {
+    struct Broken;
+    #[async_trait::async_trait]
+    impl PageProcessor for Broken {
+        async fn process(&self, _: PageId, _: PathBuf, _: &Ctl) -> Result<()> {
+            Err(Error::new(ErrorKind::Gpu, "card unavailable"))
+        }
+    }
+    let w = World::new();
+    w.downloads.start();
+    w.run(async {
+        for chapter in [5, 1] {
+            w.downloads.now(chapters(&[chapter]), true).await.unwrap();
+            w.until(chapter, DownloadState::Done).await;
+            assert!(
+                w.downloads
+                    .verify(ChapterId(chapter), &ctl())
+                    .await
+                    .unwrap()
+                    .is_sound()
+            );
+            w.downloads.set_processor(Some(Arc::new(Broken)));
+        }
+    });
+}
+
+#[test]
 fn enhancement_follows_the_download() {
     struct Count(AtomicU32);
     #[async_trait::async_trait]
@@ -1122,8 +1319,49 @@ fn leftovers_are_counted_or_removed() {
         }
     }
     w.sql("UPDATE chapter SET offline=1,pages=1 WHERE id=2;");
+    let tmp = w.paths.temp();
+    let external = w.dir.path().join("saved");
+    let book = external.join(".sumiya-123456.part");
+    std::fs::create_dir_all(&book).unwrap();
+    std::fs::write(book.join("0001.png"), b"keep").unwrap();
+    std::fs::create_dir_all(&tmp).unwrap();
+    w.db.write(|tx| {
+        tx.execute(
+            "UPDATE chapter SET offline=1,pages=1,location=? WHERE id=3",
+            [external.join("book.cbz").to_string_lossy().as_ref()],
+        )?;
+        tx.execute(
+            "UPDATE chapter SET offline=1,pages=1,location=? WHERE id=4",
+            [book.to_string_lossy().as_ref()],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let stale = [
+        w.paths.chapter(ChapterId(1)).join(".sumiya-abc123"),
+        external.join(".sumiya-def456.part"),
+        external.join(".sumiya-qrs899.part"),
+        tmp.join("pages-123"),
+        tmp.join(".tmp456"),
+    ];
+    let fresh = external.join(".sumiya-abcdef.part");
+    let other = external.join(".sumiya-not-mine.part");
+    for file in [&fresh, &other, &stale[2], &stale[4]] {
+        std::fs::write(file, b"file").unwrap();
+    }
+    for folder in [&stale[0], &stale[1], &stale[3]] {
+        std::fs::create_dir(folder).unwrap();
+        std::fs::write(folder.join("0.img"), b"page").unwrap();
+    }
+    std::fs::write(stale[1].join("0001.png"), b"page").unwrap();
+    for path in stale.iter().chain([&other, &book]) {
+        make_old(path);
+    }
     w.run(async {
         w.downloads.reconcile().await.unwrap();
+        assert!(stale.iter().all(|p| !p.exists()));
+        assert!(fresh.exists() && other.exists());
+        assert!(book.join("0001.png").exists());
         assert_eq!(w.downloads.online_usage().await.unwrap().0, 1);
     });
     assert_eq!(w.chapter(2).1 as usize, picture("x", 0).len());

@@ -139,7 +139,7 @@ impl Ui {
         let action = if pause {
             Control::Pause
         } else {
-            Control::Resume
+            Control::ResumePaused
         };
         self.act(
             async move { app.downloads().control(Target::All, action).await },
@@ -170,7 +170,10 @@ impl Ui {
         self.quit_if_alone(tx);
     }
     pub fn quit_if_alone(&mut self, tx: &mut Tx) {
-        if self.desktop.tray.is_none() && !self.windows.values().any(|w| w.open) {
+        // Some desktops have no place for the icon, and do not say so when it is made.
+        let tray = self.desktop.tray.as_ref();
+        let icon = tray.is_some_and(|tray| tray.host_shown() != Some(false));
+        if !icon && !self.windows.values().any(|w| w.open) {
             tx.quit();
         }
     }
@@ -188,7 +191,7 @@ impl Ui {
     }
 
     fn refresh_downloads(&mut self) {
-        let wanted = self.settings().windows.taskbar_progress;
+        let wanted = crate::system::HAS_WINDOWS && self.settings().windows.taskbar_progress;
         if (!wanted && self.desktop.tray.is_none()) || self.desktop.busy {
             return;
         }
@@ -331,6 +334,13 @@ impl Ui {
             Launch::Library => Route::Library,
             Launch::Updates => Route::Updates,
             Launch::Downloads => Route::Downloads,
+            Launch::Settings(None) => Route::Settings(None),
+            Launch::Settings(Some(name)) => {
+                let Some(section) = crate::screens::sections().find(|&s| s == name) else {
+                    return;
+                };
+                Route::Settings(Some(section))
+            }
             Launch::Manga(id) => Route::Manga(id),
             Launch::Chapter(chapter) => Route::Read(Reading {
                 chapter,

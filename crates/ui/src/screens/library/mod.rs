@@ -20,8 +20,8 @@ use std::{
     time::{Duration, Instant},
 };
 use sumiya_core::{
-    Collection, CollectionId, Error, Event, GroupBy, LibraryQuery, LibraryView, MangaId,
-    MangaSummary, Publication, ReadingState, SortKey, text::fold,
+    CancellationToken, Collection, CollectionId, Error, Event, GroupBy, LibraryQuery, LibraryView,
+    MangaId, MangaSummary, Publication, ReadingState, SortKey, text::fold,
 };
 use sumiya_i18n::{Named, language_name, number, t};
 use sumiya_services::lists::{Shelf, Shelves};
@@ -64,6 +64,7 @@ pub struct LibraryScreen {
     filters_failed: Option<Error>,
     filters_asked: u64,
     filters_stale: bool,
+    filters_last: Instant,
     busy: bool,
     /// Counts the questions asked: only the last answer matters.
     asked: u64,
@@ -101,6 +102,8 @@ pub struct LibraryScreen {
     preview: preview::Preview,
     /// In a collection ordered by hand: the cell a dragged title would land before.
     landing: Option<usize>,
+    /// Successive drops must be written in the order they were made.
+    last_move: Option<CancellationToken>,
     /// The rubber band being drawn over the grid, and what was chosen before it.
     band: Option<([f32; 4], Selection)>,
 }
@@ -118,6 +121,7 @@ impl LibraryScreen {
             filters_failed: None,
             filters_asked: 0,
             filters_stale: false,
+            filters_last: Instant::now(),
             busy: false,
             asked: 0,
             stale: false,
@@ -144,6 +148,7 @@ impl LibraryScreen {
             rewind: false,
             preview: preview::Preview::default(),
             landing: None,
+            last_move: None,
             band: None,
         };
         if collection.is_none() {
@@ -221,6 +226,7 @@ impl LibraryScreen {
         }
         self.busy = true;
         self.stale = false;
+        self.dirty.clear();
         self.last = Instant::now();
         self.asked += 1;
         let asked = self.asked;
@@ -274,6 +280,7 @@ impl LibraryScreen {
     }
     fn load_filters(&mut self, ui: &mut Ui) {
         self.filters_stale = false;
+        self.filters_last = Instant::now();
         self.filters_asked += 1;
         let asked = self.filters_asked;
         let app = ui.app.clone();
@@ -417,9 +424,15 @@ impl LibraryScreen {
         }
         self.plan.borrow().1.clone()
     }
-    /// The plan drawn last.
+    /// Poll can replace the shelf before Rune delivers input from the previous frame.
+    /// No cells from that frame are safe to use until the new shelf is drawn.
     fn drawn(&self) -> Rc<Plan> {
-        self.plan.borrow().1.clone()
+        let ((version, _), plan) = &*self.plan.borrow();
+        if *version == self.version {
+            plan.clone()
+        } else {
+            Rc::default()
+        }
     }
     fn title_at(&self, plan: &Plan, cell: usize) -> Option<&MangaSummary> {
         self.shelf
@@ -793,7 +806,7 @@ impl LibraryScreen {
                 move |_: &Ui, i| Cow::Owned(line_key(cols, i)),
                 build,
             )
-            .virtual_rows_version((cols, count))
+            .virtual_rows_version((self.version, cols, count, view == LibraryView::Detailed))
             .virtual_row_heights(move |_: &Ui, i| match heights.lines.get(i) {
                 Some(Line::Head(_)) => head,
                 _ => shape.line,
@@ -836,7 +849,7 @@ impl LibraryScreen {
             .pt(2.)
             .pb(if self.selection.is_active() { 96. } else { 40. })
             .child(list);
-        if matches!(view, LibraryView::Grid | LibraryView::Compact) {
+        if !frame().mobile && matches!(view, LibraryView::Grid | LibraryView::Compact) {
             if let Some(([x0, y0, x1, y1], _)) = &self.band {
                 content = content.child(
                     el().absolute(x0.min(*x1), y0.min(*y1))
@@ -871,12 +884,16 @@ impl LibraryScreen {
             content = col()
                 .w_full()
                 .child(
-                    label(about.description.clone(), body(13.5, 450.).lh(20.), c.ink2)
-                        .w_full()
-                        .max_w(760. + 2. * g)
-                        .px(g)
-                        .wrap()
-                        .pb(18.),
+                    label(
+                        about.description.clone(),
+                        body(13.5, 450.).lh((20. * frame().text).round()),
+                        c.ink2,
+                    )
+                    .w_full()
+                    .max_w(760. + 2. * g)
+                    .px(g)
+                    .wrap()
+                    .pb(18.),
                 )
                 .child(content);
         }
@@ -989,7 +1006,6 @@ impl LibraryScreen {
                     .inert(),
             );
         }
-        let name = m.title.clone();
         face = tiles::ready(face, m)
             .on_press(move |ui: &mut Ui, tx: &mut Tx| press(ui, tx, i))
             .on_middle_press(move |ui: &mut Ui| ui.open_tab(Route::Manga(id), false))
@@ -1009,7 +1025,12 @@ impl LibraryScreen {
                     };
                     act::menu(ui, ids, (at.x, at.y), from);
                 });
-            })
+            });
+        if frame().mobile && !self.by_hand(ui) {
+            return face;
+        }
+        let name = m.title.clone();
+        face = face
             .draggable(move |ui: &Ui| {
                 let s = ui.screen::<Self>()?;
                 let ids = if s.selection.has(id) {
@@ -1041,8 +1062,7 @@ impl LibraryScreen {
                     });
                 })
                 .on_payload_drop_as(move |ui: &mut Ui, titles: &Titles, _, _| {
-                    let ids = titles.0.clone();
-                    ui.with::<Self, _>(|s, ui| s.move_before(ui, &ids, i));
+                    ui.with::<Self, _>(|s, ui| s.move_before(ui, &titles.0, id));
                 });
         }
         if ui.settings().appearance.hover_preview
@@ -1100,37 +1120,28 @@ impl LibraryScreen {
     }
 
     /// Put titles before another one, in a collection ordered by hand.
-    fn move_before(&mut self, ui: &mut Ui, ids: &[MangaId], cell: usize) {
+    fn move_before(&mut self, ui: &mut Ui, ids: &[MangaId], target: MangaId) {
         self.landing = None;
-        let (Some(collection), Some(shelf)) = (self.collection, &mut self.shelf) else {
-            return;
-        };
-        let plan = self.plan.borrow().1.clone();
-        let Some(target) = plan.cells.get(cell).map(|i| shelf.titles[*i as usize].id) else {
+        let Some(collection) = self.collection else {
             return;
         };
         if ids.contains(&target) {
             return;
         }
-        let before: Vec<MangaId> = shelf.titles.iter().map(|m| m.id).collect();
-        let mut order: Vec<MangaId> = before
-            .iter()
-            .copied()
-            .filter(|id| !ids.contains(id))
-            .collect();
-        let at = order
-            .iter()
-            .position(|id| *id == target)
-            .unwrap_or(order.len());
-        order.splice(at..at, before.iter().copied().filter(|id| ids.contains(id)));
-        let app = ui.app.clone();
-        let next = order.clone();
+        let done = CancellationToken::new();
+        let previous = self.last_move.replace(done.clone());
+        let (app, ids) = (ui.app.clone(), ids.to_vec());
         ui.act(
             async move {
-                app.query(move |library| library.reorder_collection(collection, &next))
+                let _finished = done.drop_guard();
+                if let Some(previous) = previous {
+                    previous.cancelled().await;
+                }
+                app.query(move |library| library.move_in_collection(collection, &ids, target))
                     .await
             },
-            move |ui, (), _| {
+            move |ui, before, _| {
+                let Some(before) = before else { return };
                 let undo = sumiya_services::Undo::new(move |library| {
                     library.reorder_collection(collection, &before)
                 });
@@ -1471,13 +1482,20 @@ impl Screen for LibraryScreen {
                 self.stale = true;
             }
             Event::Library | Event::Categories | Event::Collections => {
+                if matches!(event, Event::Library) {
+                    self.synopses.clear();
+                }
                 self.filters_stale = true;
                 self.stale = true;
             }
-            Event::Manga(ids) => self.touch(ui, ids),
-            Event::Chapters(id, _) => self.touch(ui, std::slice::from_ref(id)),
+            Event::Manga(ids) => self.changed(ids),
+            Event::Chapters(id, _) => self.changed(std::slice::from_ref(id)),
             _ => {}
         }
+    }
+
+    fn takes_back(&self) -> bool {
+        self.selection.is_active() || self.panel.open
     }
 
     fn key(&mut self, ui: &mut Ui, e: &KeyEvent, tx: &mut Tx) -> bool {
@@ -1522,12 +1540,18 @@ impl Screen for LibraryScreen {
     }
 
     fn tick(&mut self, ui: &mut Ui, tx: &mut Tx) -> bool {
+        const REST: Duration = Duration::from_millis(350);
         if self.filters_stale {
-            self.load_filters(ui);
+            match REST.checked_sub(self.filters_last.elapsed()) {
+                Some(wait) if !wait.is_zero() => tx.wake_after(wait),
+                _ => self.load_filters(ui),
+            }
+        }
+        if !self.dirty.is_empty() && !self.touching && !self.stale {
+            self.touch(ui);
         }
         // During an update of the library changes come one after the other.
         if self.stale && !self.busy && (self.collection.is_none() || self.about.is_some()) {
-            const REST: Duration = Duration::from_millis(350);
             match REST.checked_sub(self.last.elapsed()) {
                 Some(wait) if !wait.is_zero() => tx.wake_after(wait),
                 _ => self.load(ui),
@@ -1547,7 +1571,8 @@ impl Screen for LibraryScreen {
 
 impl LibraryScreen {
     /// Some titles changed: draw them as they are now, where they are.
-    fn touch(&mut self, ui: &mut Ui, ids: &[MangaId]) {
+    fn changed(&mut self, ids: &[MangaId]) {
+        self.filters_stale = true;
         for id in ids {
             self.synopses.remove(id);
         }
@@ -1562,11 +1587,10 @@ impl LibraryScreen {
             self.dirty.clear();
             return;
         }
-        let Some(shelf) = &self.shelf else { return };
         self.dirty.extend(ids);
-        if self.touching {
-            return;
-        }
+    }
+    fn touch(&mut self, ui: &mut Ui) {
+        let Some(shelf) = &self.shelf else { return };
         let ids: Vec<MangaId> = shelf
             .titles
             .iter()
@@ -1599,12 +1623,13 @@ impl LibraryScreen {
                         }
                         changed |= shelf.replace(i, update);
                     }
-                    if changed && !s.search.text.trim().is_empty() {
+                    if s.order(ui).group != GroupBy::None {
+                        s.regroup(ui);
+                    } else if changed && !s.search.text.trim().is_empty() {
                         s.refilter();
+                    } else if ui.settings().library.view == LibraryView::Detailed {
+                        s.version += 1;
                     }
-                }
-                if !s.dirty.is_empty() {
-                    s.touch(ui, &[]);
                 }
             });
         });
@@ -1615,6 +1640,63 @@ impl LibraryScreen {
 mod tests {
     use super::*;
     use crate::screens::testing::{book, until};
+
+    #[test]
+    fn two_drops_before_the_collection_reloads_keep_both_moves() {
+        crate::test_window(Route::Library, |window| {
+            let app = window.state.app.clone();
+            let [a, b, c, d] = ["A", "B", "C", "D"].map(|name| book(&app, name));
+            let id = app.library().create_collection("Books", "", None).unwrap();
+            app.library().add_to_collection(id, &[a, b, c, d]).unwrap();
+            window.state.replace(Route::Collection(id));
+            let order = |ui: &Ui, expected: &[MangaId]| {
+                ui.screen::<LibraryScreen>()
+                    .and_then(|s| s.shelf.as_ref())
+                    .is_some_and(|s| s.titles.iter().map(|m| m.id).eq(expected.iter().copied()))
+            };
+            until(window, "collection", |w| order(&w.state, &[a, b, c, d]));
+            window.state.with::<LibraryScreen, _>(|s, ui| {
+                s.move_before(ui, &[c], a);
+                s.move_before(ui, &[d], c);
+            });
+            until(window, "both moves", |w| order(&w.state, &[d, c, a, b]));
+        });
+    }
+
+    #[test]
+    fn a_key_queued_before_the_shelf_shrank_cannot_select_another_title() {
+        crate::test_window(Route::Library, |window| {
+            let ui = &mut window.state;
+            let first = book(&ui.app, "First");
+            let last = book(&ui.app, "Last");
+            let shelf = || {
+                ui.app
+                    .exec()
+                    .block_on(ui.app.shelf(Default::default()))
+                    .unwrap()
+            };
+            let both = shelf();
+            ui.app.library().set_favorite(&[first], false).unwrap();
+            let one = shelf();
+            ui.with::<LibraryScreen, _>(|s, ui| {
+                s.arrived(ui, both);
+                s.plan(false, 2);
+                s.arrived(ui, one);
+                let mut tx = Tx::default();
+                for key in [Key::End, Key::Text("Z".into())] {
+                    let event = KeyEvent {
+                        key,
+                        mods: rune::Mods::SHIFT,
+                    };
+                    assert!(!s.keys(ui, &event, &mut tx));
+                }
+                assert!(s.selection.is_empty());
+                let plan = s.plan(false, 2);
+                assert_eq!(s.ids(&plan), [last]);
+            })
+            .unwrap();
+        });
+    }
 
     #[test]
     fn a_collection_can_be_retried_after_its_filters_could_not_be_read() {

@@ -12,8 +12,6 @@ use sumiya_database::{Connection, OptionalExtension, Transaction, params};
 /// Versions of the extension interface the host implements. Only 1.6 has been tried with
 /// real extensions; the older two are what Suwayomi says it accepts.
 pub(crate) const LIBRARIES: [&str; 3] = ["1.4", "1.5", "1.6"];
-const MOST_EXTENSIONS: usize = 20_000;
-const MOST_SOURCES: usize = 500;
 
 /// What a repository says of itself, for the reader to compare before trusting it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -116,8 +114,7 @@ impl Extensions {
     /// Read a repository without adding it.
     pub async fn preview(&self, url: &str, ctl: &Ctl) -> Result<RepoPreview> {
         let url = url.trim().to_owned();
-        let (store, _) = self
-            .fetch(&url, &Validators::default(), ctl)
+        let (store, _) = ext_repo::fetch(&self.0.http, &url, &Validators::default(), ctl)
             .await?
             .or_kind(ErrorKind::Network, "an unexpected answer")?;
         let list = store.extension_list.as_ref();
@@ -137,7 +134,7 @@ impl Extensions {
             known: None,
             url: url.clone(),
         };
-        lock(&self.0.previews).insert(url.clone(), store);
+        *lock(&self.0.preview) = Some((url.clone(), store));
         let known = self
             .disk(ctl, move |this| {
                 this.0.db.read(|db| {
@@ -161,11 +158,10 @@ impl Extensions {
         ctl: &Ctl,
     ) -> Result<Repository> {
         let url = url.trim().to_owned();
-        let seen = lock(&self.0.previews).remove(&url);
+        let seen = lock(&self.0.preview).take_if(|(at, _)| *at == url);
         let (store, validators) = match seen {
-            Some(store) => (store, Validators::default()),
-            None => self
-                .fetch(&url, &Validators::default(), ctl)
+            Some((_, store)) => (store, Validators::default()),
+            None => ext_repo::fetch(&self.0.http, &url, &Validators::default(), ctl)
                 .await?
                 .or_kind(ErrorKind::Network, "an unexpected answer")?,
         };
@@ -214,7 +210,7 @@ impl Extensions {
             })
             .await?;
         let validators = serde_json::from_str(&saved).unwrap_or_default();
-        let news = self.fetch(&url, &validators, ctl).await?;
+        let news = ext_repo::fetch(&self.0.http, &url, &validators, ctl).await?;
         if let Some((store, _)) = &news
             && !store.signing_key.eq_ignore_ascii_case(&key)
         {
@@ -274,22 +270,6 @@ impl Extensions {
             }
         }
         Ok(())
-    }
-
-    async fn fetch(
-        &self,
-        url: &str,
-        validators: &Validators,
-        ctl: &Ctl,
-    ) -> Result<Option<(Store, Validators)>> {
-        let news = ext_repo::fetch(&self.0.http, url, validators, ctl).await?;
-        if let Some((store, _)) = &news
-            && !usable(store)
-        {
-            return Err(Error::new(ErrorKind::Unsupported, "too many extensions")
-                .key("error-repository-format"));
-        }
-        Ok(news)
     }
 
     /// The added repositories, oldest first.
@@ -447,7 +427,11 @@ impl Extensions {
             .collect()
         })?;
         for (id, catalog) in old {
-            let store = serde_json::from_str::<Store>(&catalog).ok().filter(usable);
+            let store = serde_json::from_str::<Store>(&catalog).ok().filter(|s| {
+                s.extension_list
+                    .as_ref()
+                    .is_some_and(ext_repo::List::within_limits)
+            });
             self.0.db.write(|tx| {
                 if let Some(store) = &store {
                     fill(tx, id, store)?;
@@ -486,12 +470,6 @@ pub(crate) fn key_changed() -> Error {
         "the repository signs with another key than the one accepted",
     )
     .key("error-repository-key")
-}
-fn usable(store: &Store) -> bool {
-    store.extension_list.as_ref().is_some_and(|l| {
-        l.extensions.len() <= MOST_EXTENSIONS
-            && l.extensions.iter().all(|e| e.sources.len() <= MOST_SOURCES)
-    })
 }
 /// `pt` covers `pt-BR`; the other way round only the exact tag matches.
 pub(crate) fn same_language(wanted: &str, offered: &str) -> bool {
@@ -622,6 +600,32 @@ mod tests {
     use sumiya_core::{Event, Priority};
 
     #[test]
+    fn old_catalogues_are_checked_even_when_installing_updates_is_off() {
+        crate::with_profile(|x| {
+            let mut settings = x.0.db.settings().unwrap();
+            settings.updates.extensions = false;
+            x.configure(&settings);
+            x.0.exec.block_on(async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("https://{}/catalogue", listener.local_addr().unwrap());
+                x.0.db.write(|db| {
+                    db.execute("INSERT INTO repo(url,fingerprint,validators,catalog,refreshed)
+                        VALUES(?,'f','{}','{}',0)", [url])?;
+                    Ok(())
+                }).unwrap();
+                // The start of a connection is enough; no certificate or outside site.
+                let ctl = Ctl::new(Priority::Background);
+                tokio::select! {
+                    accepted = listener.accept() => { accepted.unwrap(); }
+                    result = x.update_automatically(&ctl) => panic!("no refresh: {result:?}"),
+                    () = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("no connection"),
+                }
+                ctl.cancel.cancel();
+            });
+        });
+    }
+
+    #[test]
     fn a_repository_is_announced_even_if_nobody_collects_the_answer() {
         crate::with_profile(|x| {
             let url = "https://example.org/index.pb";
@@ -632,7 +636,7 @@ mod tests {
                 extension_list: Some(ext_repo::List::default()),
                 ..Store::default()
             };
-            lock(&x.0.previews).insert(url.into(), store);
+            *lock(&x.0.preview) = Some((url.into(), store));
             let ctl = Ctl::new(Priority::Visible);
             let events = x.0.exec.bus().subscribe(None);
             let mut add = std::pin::pin!(x.add_repository(url, &key, &ctl));

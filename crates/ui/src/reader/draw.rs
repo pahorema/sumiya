@@ -184,9 +184,13 @@ impl Reader {
                     };
                     let rows = ((-y).max(0.) as u32, (cell.size[1] - y).clamp(0., ph) as u32);
                     let made = match &pane.version {
-                        Version::Model(m) => {
-                            Some(compare.made.get(&(pane.page, m.clone())).cloned().flatten())
-                        }
+                        Version::Model(m) => Some(
+                            compare
+                                .made
+                                .iter()
+                                .find(|((page, model), _)| *page == pane.page && model == m)
+                                .and_then(|(_, made)| made.image.as_ref()),
+                        ),
                         _ => None,
                     };
                     window = window.child(
@@ -195,7 +199,7 @@ impl Reader {
                             .size(point(cell.size[0]), point(cell.size[1]))
                             .clip_rounded(0.)
                             .child(match made {
-                                Some(made) => rendition(&placed, made.as_ref(), room, ground),
+                                Some(made) => rendition(&placed, made, room, ground),
                                 None => self.paper(
                                     &placed,
                                     self.engine.view(pane.page).as_ref(),
@@ -747,27 +751,34 @@ impl Reader {
             };
             let (a, b) = stage.rows(placed, 0.);
             let rows = ((f64::from(a) * zoom) as u32, (f64::from(b) * zoom) as u32);
-            sheet = sheet.child(match self.lens.made.get(&placed.page) {
-                Some((size, Some(image))) if placed.columns.is_none() => {
-                    let (w, h) = (
-                        room.points(f64::from(size.0)),
-                        room.points(f64::from(size.1)),
-                    );
-                    let snap = |v: f64| room.points(v.round());
-                    image
-                        .paint(w, h, room.scale as f32)
-                        .absolute(snap(big.x), snap(big.y))
-                }
-                _ => self.paper(
-                    &big,
-                    self.engine.view(placed.page).as_ref(),
-                    &version,
-                    rows,
-                    0.,
-                    large,
-                    ground,
-                ),
-            });
+            sheet = sheet.child(
+                match self
+                    .lens
+                    .made
+                    .get(&placed.page)
+                    .and_then(|m| Some((m.size, m.image.as_ref()?)))
+                {
+                    Some((size, image)) if placed.columns.is_none() => {
+                        let (w, h) = (
+                            room.points(f64::from(size.0)),
+                            room.points(f64::from(size.1)),
+                        );
+                        let snap = |v: f64| room.points(v.round());
+                        image
+                            .paint(w, h, room.scale as f32)
+                            .absolute(snap(big.x), snap(big.y))
+                    }
+                    _ => self.paper(
+                        &big,
+                        self.engine.view(placed.page).as_ref(),
+                        &version,
+                        rows,
+                        0.,
+                        large,
+                        ground,
+                    ),
+                },
+            );
         }
         let mut inside = el()
             .absolute(0., 0.)

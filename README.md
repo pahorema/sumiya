@@ -60,7 +60,7 @@ your computer.
 3. Add the rest when you need it, from **Settings → Components**: online sources, graphics card, text and translation. Every part
    comes from whoever publishes it and is verified before use.
 
-The **`-full`** archive already contains Java and the libraries for the graphics card, for computers without a network. The enhancement models are
+The **`-full`** archive (Windows, Linux on ARM) already contains Java and the libraries for the graphics card, for computers without a network. The enhancement models are
 always a separate download, because their licence forbids commercial use.
 
 > [!NOTE]

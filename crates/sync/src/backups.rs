@@ -2,8 +2,7 @@
 use crate::{
     BackupContents, BackupOptions, Choice, MihonContents, MihonExport, RestoreFiles, RestoreReport,
     SettingsSource, Step, create_backup, export_mihon, import_mihon, inspect_backup, inspect_mihon,
-    native::{EXTENSION, publish},
-    restore_backup, verify_backup,
+    native::{EXTENSION, restore_into},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -113,10 +112,15 @@ pub(crate) fn keep_newest(
         // The new copy disappeared or could not be enumerated. Don't rotate.
         return Ok(());
     }
-    for path in found.into_iter().skip(keep.max(1)) {
-        fs::remove_file(path)?;
-    }
+    remove_old(found.into_iter().skip(keep.max(1)));
     Ok(())
+}
+fn remove_old(paths: impl Iterator<Item = PathBuf>) {
+    for path in paths {
+        if let Err(e) = fs::remove_file(&path) {
+            tracing::warn!("old backup not deleted: {e}");
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -192,10 +196,6 @@ impl Backups {
     pub async fn inspect(&self, path: PathBuf, ctl: &Ctl) -> Result<BackupContents> {
         self.work(ctl, move |_, _| inspect_backup(&path)).await
     }
-    pub async fn verify(&self, path: PathBuf, ctl: &Ctl) -> Result<BackupContents> {
-        self.work(ctl, move |_, ctl| verify_backup(&path, ctl))
-            .await
-    }
     pub async fn restore(
         &self,
         path: PathBuf,
@@ -217,7 +217,8 @@ impl Backups {
         // Wait for the worker even if cancellation races the commit.
         let check = ctl.clone();
         self.work(&Ctl::new(ctl.priority()), move |i, _| {
-            restore_backup(
+            let mut report = RestoreReport::default();
+            let result = restore_into(
                 &i.db,
                 &i.paths,
                 &path,
@@ -225,7 +226,12 @@ impl Backups {
                 files,
                 &check,
                 Some(&notify),
-            )
+                &mut report,
+            );
+            if report.covers > 0 || report.saved_chapters > 0 {
+                i.exec.emit(Event::Library);
+            }
+            result.map(|()| report)
         })
         .await
     }
@@ -291,10 +297,10 @@ impl Backups {
                 let suffix = format!(".{EXTENSION}");
                 let target = next_path(&folder, AUTO, &suffix, now)?;
                 let options = BackupOptions::default();
-                publish(&i.db, &i.paths, &target, &options, ctl, None, |path| {
-                    verify_backup(path, ctl)
-                })?;
-                keep_newest(&folder, AUTO, &suffix, keep, &target)?;
+                create_backup(&i.db, &i.paths, &target, &options, ctl, None)?;
+                if let Err(e) = keep_newest(&folder, AUTO, &suffix, keep, &target) {
+                    tracing::warn!("could not list old backups: {e:#}");
+                }
                 Ok(target)
             })
             .await;
@@ -388,6 +394,15 @@ mod tests {
             ours(&format!("{AUTO}{now}.sumiya"), AUTO, ".sumiya").is_some(),
             "{now}"
         );
+    }
+
+    #[test]
+    fn a_failed_deletion_does_not_stop_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = dir.path().join("old.sumiya");
+        fs::write(&other, b"old").unwrap();
+        remove_old([dir.path().to_owned(), other.clone()].into_iter());
+        assert!(!other.exists());
     }
 
     #[test]

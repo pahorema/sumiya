@@ -101,16 +101,63 @@ impl Reader {
             |_, (), _| {},
         );
     }
-    pub(super) fn load_marks(&mut self, ui: &Ui) {
+    pub(super) fn invalidate_chapters(&mut self, ids: &[sumiya_core::ChapterId]) {
+        self.list_stale = true;
+        if self.chrome.panel != Some(Panel::Chapters) || self.closed {
+            // A stale row must not let a click resume at an old position.
+            self.list = None;
+        }
+        for (&id, book) in &mut self.books {
+            book.marks_stale |= ids.is_empty() || ids.contains(&id);
+            book.sides_stale |= ids.is_empty();
+        }
+    }
+    pub(super) fn refresh_chapters(&mut self, ui: &Ui) {
+        if self.list_stale && self.chrome.panel == Some(Panel::Chapters) {
+            self.load_list(ui);
+        }
+        let Some(book) = self.books.get_mut(&self.chapter) else {
+            return;
+        };
+        if book.refreshing || !(book.marks_stale || book.sides_stale) {
+            return;
+        }
+        book.refreshing = true;
+        book.marks_stale = false;
+        let sides = std::mem::take(&mut book.sides_stale);
         let (app, chapter, page) = (self.app.clone(), self.chapter, self.ctx.page);
         ui.work(
             &self.ctx.scope,
-            async move { app.chapter_marks(chapter).await },
-            move |ui, marks, _| {
-                let Ok(marks) = marks else { return };
+            async move {
+                let marks = app.chapter_marks(chapter).await;
+                let neighbours = if sides {
+                    app.chapter_neighbours(chapter).await.ok()
+                } else {
+                    None
+                };
+                (marks, neighbours)
+            },
+            move |ui, result, _| {
                 ui.with_page::<Self, _>(page, |r, _| {
-                    if let Some(book) = r.books.get_mut(&chapter) {
+                    let Some(book) = r.books.get_mut(&chapter) else {
+                        return;
+                    };
+                    book.refreshing = false;
+                    let (marks, neighbours) = result;
+                    if let Ok(marks) = marks {
                         book.open.marks = marks;
+                    }
+                    if let Some((previous, next)) = neighbours {
+                        let changed = book.open.previous.as_ref().map(|c| c.id)
+                            != previous.as_ref().map(|c| c.id)
+                            || book.open.next.as_ref().map(|c| c.id) != next.as_ref().map(|c| c.id);
+                        book.open.previous = previous;
+                        book.open.next = next;
+                        r.stale = true;
+                        if changed && r.is_strip() {
+                            r.lay(None);
+                            r.moving = true;
+                        }
                     }
                 });
             },
@@ -120,31 +167,42 @@ impl Reader {
         let Some(manga) = self.book().map(|b| b.open.manga.id) else {
             return;
         };
+        if self.listing {
+            return;
+        }
+        self.listing = true;
+        self.list_stale = false;
         let (app, page, here) = (self.app.clone(), self.ctx.page, self.chapter);
         ui.work(
             &self.ctx.scope,
             async move { app.chapter_list(manga).await },
             move |ui, list, tx| {
-                ui.with_page::<Self, _>(page, |r, ui| match list {
-                    Ok(list) => {
-                        // Another window may have moved on in a chapter kept nearby.
-                        if r.chapter == here {
-                            for chapter in &list {
-                                if chapter.id != here
-                                    && let Some(book) = r.books.get_mut(&chapter.id)
-                                {
-                                    let saved = &mut book.open.chapter;
-                                    saved.progress = chapter.progress;
-                                    saved.offset = chapter.offset;
-                                    saved.finished = chapter.finished;
+                ui.with_page::<Self, _>(page, |r, ui| {
+                    r.listing = false;
+                    if r.list_stale {
+                        return;
+                    }
+                    match list {
+                        Ok(list) => {
+                            // Another window may have moved on in a chapter kept nearby.
+                            if r.chapter == here {
+                                for chapter in &list {
+                                    if chapter.id != here
+                                        && let Some(book) = r.books.get_mut(&chapter.id)
+                                    {
+                                        let saved = &mut book.open.chapter;
+                                        saved.progress = chapter.progress;
+                                        saved.offset = chapter.offset;
+                                        saved.finished = chapter.finished;
+                                    }
                                 }
                             }
+                            if r.list.replace(list).is_none() {
+                                tx.scroll_to_instant("chapters-scroll", 0., r.list_place());
+                            }
                         }
-                        if r.list.replace(list).is_none() {
-                            tx.scroll_to_instant("chapters-scroll", 0., r.list_place());
-                        }
+                        Err(e) => ui.report(&e),
                     }
-                    Err(e) => ui.report(&e),
                 });
             },
         );
@@ -164,10 +222,11 @@ impl Reader {
             .picture(page, trim, &Ctl::new(Priority::Visible))
             .await
     }
-    fn shown_factor(&self, page: PageId) -> Option<u8> {
-        match self.engine.view(page)?.enhanced {
-            Enhanced::Ready(factor) if !self.original => Some(factor),
-            _ => None,
+    pub(super) fn shown_factor(&self, page: PageId) -> Option<u8> {
+        if self.original {
+            None
+        } else {
+            self.engine.enhancement_key(page)
         }
     }
     pub(super) fn copy_page(&mut self, ui: &mut Ui) {
@@ -364,8 +423,9 @@ impl Reader {
             return;
         }
         let settings = ui.settings();
+        let (crop, rtl) = (self.prefs.style.crop, self.prefs.rtl);
         self.text
-            .follow(&settings.ai, &settings.language, self.prefs.style.crop);
+            .follow(&settings.ai, &settings.language, crop, rtl);
         // A components refresh can temporarily leave us without a reader. Text
         // already shown is still usable and must not disappear during that gap.
         let Some(eyes) = self.app.text_reader() else {
@@ -384,12 +444,7 @@ impl Reader {
             let Some(token) = self.text.begin(page, &self.ctx.scope) else {
                 continue;
             };
-            let (engine, eyes, trim, id) = (
-                self.engine.clone(),
-                eyes.clone(),
-                self.prefs.style.crop,
-                self.ctx.page,
-            );
+            let (engine, eyes, id) = (self.engine.clone(), eyes.clone(), self.ctx.page);
             let translate = mode == super::text::Mode::Translation;
             let ctl = Ctl::new(if stage.is_seen(placed) {
                 Priority::Visible
@@ -400,8 +455,8 @@ impl Reader {
             ui.work(
                 &token.clone(),
                 async move {
-                    let picture = engine.picture(page, trim, &ctl).await?;
-                    eyes.read(page, &picture, translate, &ctl).await
+                    let picture = engine.picture(page, false, &ctl).await?;
+                    eyes.read(page, &picture, translate, crop, rtl, &ctl).await
                 },
                 move |ui, found, _| {
                     // The result may already be on the desk when its mode changes.
@@ -463,11 +518,17 @@ impl Reader {
             command("reader-copy"),
             command("reader-save"),
             command("reader-cover"),
+        ];
+        if frame().mobile {
+            ui.overlays().context_menu(x, y, items);
+            return;
+        }
+        items.extend([
             command("reader-folder").when(crate::system::SHOWS_FOLDERS),
             Item::rule(),
             command("reader-lens"),
             command("reader-compare-pages"),
-        ];
+        ]);
         if self.engine.enhances() {
             items.push(command("reader-upscale"));
             items.push(command("reader-compare"));
@@ -506,7 +567,7 @@ impl Reader {
             }
         };
         let mut items = Vec::new();
-        if slim {
+        if slim && !frame().mobile {
             items.extend([
                 command("reader-pages"),
                 command("reader-chapters"),
@@ -516,25 +577,29 @@ impl Reader {
         items.extend([
             command("reader-go"),
             command("reader-advance").checked(self.advance.is_some()),
-            command("reader-lens").checked(self.lens.on),
-            command("reader-guided").checked(self.prefs.guided),
-            command("reader-present").when(crate::system::HAS_WINDOWS),
-            Item::rule(),
         ]);
-        if self.engine.enhances() {
-            items.extend([command("reader-compare"), command("reader-compare-side")]);
-        }
-        items.push(command("reader-compare-pages"));
-        for (id, name) in self.editions.iter().take(6) {
-            let id = *id;
-            items.push(
-                Item::new(
-                    format!("edition-{id}"),
-                    t_args("reader-compare-edition", &[("name", name)]),
-                    move |ui, _| act(ui, |r, ui| r.compare_edition(ui, id)),
-                )
-                .glyph(&icons::COMPARE),
-            );
+        if !frame().mobile {
+            items.extend([
+                command("reader-lens").checked(self.lens.on),
+                command("reader-guided").checked(self.prefs.guided),
+                command("reader-present").when(crate::system::HAS_WINDOWS),
+                Item::rule(),
+            ]);
+            if self.engine.enhances() {
+                items.extend([command("reader-compare"), command("reader-compare-side")]);
+            }
+            items.push(command("reader-compare-pages"));
+            for (id, name) in self.editions.iter().take(6) {
+                let id = *id;
+                items.push(
+                    Item::new(
+                        format!("edition-{id}"),
+                        t_args("reader-compare-edition", &[("name", name)]),
+                        move |ui, _| act(ui, |r, ui| r.compare_edition(ui, id)),
+                    )
+                    .glyph(&icons::COMPARE),
+                );
+            }
         }
         items.push(Item::rule());
         if self.can_download() {
@@ -542,8 +607,8 @@ impl Reader {
         }
         items.extend([
             command("reader-mark-read"),
-            command("reader-folder").when(crate::system::SHOWS_FOLDERS),
-            command("reader-window").when(crate::system::HAS_WINDOWS),
+            command("reader-folder").when(crate::system::SHOWS_FOLDERS && !frame().mobile),
+            command("reader-window").when(crate::system::HAS_WINDOWS && !frame().mobile),
             command("reader-title"),
         ]);
         items
@@ -658,6 +723,7 @@ pub fn another_window(ui: &mut Ui, tx: &mut Tx) {
 struct Note {
     page: PageId,
     kept: Option<MarkKey>,
+    changed: bool,
     edit: TextEdit,
 }
 pub fn write_note(ui: &mut Ui, tx: &mut Tx) {
@@ -670,6 +736,7 @@ pub fn write_note(ui: &mut Ui, tx: &mut Tx) {
     let note = Note {
         page,
         kept: kept.map(MarkKey::from),
+        changed: false,
         edit: TextEdit::new(kept.map_or("", |m| m.note.as_str())),
     };
     ui.overlays().show(note);
@@ -695,6 +762,9 @@ fn save_note(ui: &mut Ui) {
     }
 }
 impl Dialog for Note {
+    fn dismiss(&mut self, ui: &mut Ui) -> bool {
+        ui.discard_changes(self.changed)
+    }
     fn view(&self, _: &Ui, _: &mut Cx<Ui>) -> El {
         let c = p();
         let style = body(14., 450.).lh((21. * frame().text).round());
@@ -708,7 +778,12 @@ impl Dialog for Note {
             .w_full()
             .min_h((126. * frame().text).round())
             .max_h((frame().h - 260.).max(120.))
-            .on_edit_opt(|ui: &mut Ui| ui.overlays().dialog_mut::<Note>().map(|n| &mut n.edit));
+            .on_edit_opt(|ui: &mut Ui| ui.overlays().dialog_mut::<Note>().map(|n| &mut n.edit))
+            .on_input_change(|ui: &mut Ui, _| {
+                if let Some(note) = ui.overlays().dialog_mut::<Note>() {
+                    note.changed = true;
+                }
+            });
         let shell = col()
             .w_full()
             .px(11.)
@@ -727,9 +802,9 @@ impl Dialog for Note {
             480.,
             shell,
             vec![
-                button("note-cancel", t("cancel"))
-                    .quiet()
-                    .on(|ui, _| ui.overlays().close_dialog()),
+                button("note-cancel", t("cancel")).quiet().on(|ui, _| {
+                    ui.dismiss();
+                }),
                 button("note-save", t("save"))
                     .primary()
                     .on(|ui, _| save_note(ui)),

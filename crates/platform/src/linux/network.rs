@@ -44,17 +44,25 @@ fn managed() -> Option<Connection> {
         state,
         number("Connectivity").unwrap_or(0),
         number("Metered").unwrap_or(0),
+        || routed(Path::new("/proc/net")),
     ))
 }
-/// The numbers are those of `nm-dbus-interface.h`.
-fn judge(state: u32, connectivity: u32, metered: u32) -> Connection {
+/// The numbers are those of `nm-dbus-interface.h`. `way_out` is what the kernel knows.
+fn judge(
+    state: u32,
+    connectivity: u32,
+    metered: u32,
+    way_out: impl FnOnce() -> bool,
+) -> Connection {
     const PORTAL: u32 = 2;
     const FULL: u32 = 4;
     const CONNECTED_SITE: u32 = 60;
     Connection {
         // A network that blocks the page NetworkManager checks with looks limited, and is
-        // not. A page of a hotel that wants a password does stop everything.
-        online: connectivity == FULL || connectivity != PORTAL && state >= CONNECTED_SITE,
+        // not. A page of a hotel that wants a password does stop everything. A line that
+        // belongs to another program, such as systemd-networkd, looks disconnected.
+        online: connectivity == FULL
+            || connectivity != PORTAL && (state >= CONNECTED_SITE || way_out()),
         // Yes, and "I think so" for phones.
         metered: matches!(metered, 1 | 3),
     }
@@ -137,11 +145,13 @@ mod tests {
 
     #[test]
     fn what_the_manager_means() {
-        let online = |state, connectivity| judge(state, connectivity, 0).online;
+        let online = |state, connectivity| judge(state, connectivity, 0, || false).online;
         assert!(online(70, 4) && online(70, 0) && online(60, 3));
         assert!(!online(20, 1) && !online(50, 1) && !online(60, 2));
+        // The line of another program, and a page that wants a password first.
+        assert!(judge(20, 1, 0, || true).online && !judge(60, 2, 0, || true).online);
         assert_eq!(
-            [0, 1, 2, 3, 4].map(|m| judge(70, 4, m).metered),
+            [0, 1, 2, 3, 4].map(|m| judge(70, 4, m, || false).metered),
             [false, true, false, true, false]
         );
     }

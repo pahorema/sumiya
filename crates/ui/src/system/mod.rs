@@ -37,6 +37,27 @@ pub fn written(ui: &mut Ui, text: String, path: std::path::PathBuf) {
     );
 }
 
+/// Rooms are named with the time they were made, in nanoseconds.
+#[cfg(any(target_os = "android", test))]
+fn clear_stale(root: &std::path::Path, now: std::time::SystemTime) -> std::io::Result<()> {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let before = now
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .saturating_sub(Duration::from_secs(86_400))
+        .as_nanos();
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        if let Some((stamp, _)) = entry.file_name().to_string_lossy().split_once('-')
+            && stamp.parse::<u128>().is_ok_and(|stamp| stamp < before)
+        {
+            remove_export(root, &entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 /// A document provider receives either the folder of one export or a file inside it.
 #[cfg(any(target_os = "android", test))]
 fn remove_export(root: &std::path::Path, sent: &std::path::Path) -> std::io::Result<()> {
@@ -59,6 +80,26 @@ fn remove_export(root: &std::path::Path, sent: &std::path::Path) -> std::io::Res
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn a_picker_can_still_save_a_recent_export_after_a_restart() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let cache = tempfile::tempdir().unwrap();
+        let now = Duration::from_secs(1_800_000_000);
+        let room = |age| {
+            let stamp = (now - Duration::from_secs(age)).as_nanos();
+            let folder = cache.path().join(format!("{stamp}-0"));
+            fs::create_dir(&folder).unwrap();
+            let file = folder.join("backup");
+            fs::write(&file, b"books").unwrap();
+            file
+        };
+        let old = room(86_401);
+        let recent = room(300);
+        clear_stale(cache.path(), UNIX_EPOCH + now).unwrap();
+        assert!(!old.exists());
+        assert_eq!(fs::read(recent).unwrap(), b"books");
+    }
 
     #[test]
     fn finishing_one_export_leaves_another_in_progress() {

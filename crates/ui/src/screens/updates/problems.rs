@@ -43,7 +43,7 @@ impl Dialog for Problems {
                     .pb(6.)
                     .child(icon(&icons::WARNING, 16.).color(c.danger).mt(2.))
                     .child(
-                        label(why, body(13., 560.).lh(19.), c.ink)
+                        label(why, body(13., 560.).lh((19. * frame().text).round()), c.ink)
                             .grow(1.)
                             .shrink()
                             .wrap(),
@@ -95,7 +95,7 @@ impl Dialog for Problems {
                             "updates-problems-explain",
                             &[("count", &self.0.len().to_string())],
                         ),
-                        body(13., 450.).lh(19.),
+                        body(13., 450.).lh((19. * frame().text).round()),
                         c.ink3,
                     )
                     .w_full()

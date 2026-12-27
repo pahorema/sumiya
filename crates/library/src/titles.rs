@@ -4,7 +4,7 @@ use crate::{
     edit::{self, FieldEdit, TITLE_CHARS},
     row::{self, clip},
 };
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 use sumiya_core::{
     Chapter, ChapterId, CollectionId, ContentKind, Event, Manga, MangaDetails, MangaId,
     MangaSummary, PackageName, Publication, ReadingState, Result, SourceChapter, SourceDetails,
@@ -122,23 +122,20 @@ pub(crate) fn insert(
                 .to_owned()
         });
     fields.retain(|f| !matches!(f, FieldEdit::Title(_)));
-    let id = MangaId(
-        tx.prepare_cached(
-            "INSERT INTO manga(package,source,url,title,sort_key,cover_url,memo) VALUES(?,?,?,?,?,?,?) RETURNING id",
-        )?
-        .query_row(
-            params![
-                new.package,
-                new.source.0,
-                new.url,
-                title,
-                text::sort_key(&title),
-                new.cover,
-                new.memo
-            ],
-            |r| r.get(0),
-        )?,
-    );
+    let id = MangaId(sumiya_database::next_manga_id(tx)?);
+    tx.prepare_cached(
+        "INSERT INTO manga(id,package,source,url,title,sort_key,cover_url,memo) VALUES(?,?,?,?,?,?,?,?)",
+    )?
+    .execute(params![
+        id.0,
+        new.package,
+        new.source.0,
+        new.url,
+        title,
+        text::sort_key(&title),
+        new.cover,
+        new.memo
+    ])?;
     edit::as_source(tx, id, || edit::write_fields(tx, id, &fields))?;
     Ok(id)
 }
@@ -259,6 +256,10 @@ impl Library {
                         fields(item, language),
                     )?,
                 };
+                tx.prepare_cached(
+                    "UPDATE manga SET listed=unixepoch() WHERE id=? AND listed IS NOT unixepoch()",
+                )?
+                .execute([id.0])?;
                 ids.push(id);
             }
             Ok(ids)
@@ -269,7 +270,7 @@ impl Library {
 
     /// Take over the page of a title: its description and its chapters.
     pub fn upsert_details(&self, id: MangaId, details: &SourceDetails) -> Result<DetailsChange> {
-        let change = self.write(|tx| {
+        let (change, chapters_changed) = self.write(|tx| {
             let now = row::load_manga(tx, id)?;
             let language: Option<String> = tx
                 .prepare_cached("SELECT nullif(language,'') FROM source WHERE id=?")?
@@ -277,17 +278,20 @@ impl Library {
                 .optional()?
                 .flatten()
                 .or_else(|| now.language.clone());
-            let mut change = DetailsChange {
-                changed: accept(tx, &now, &details.manga, language.as_deref())?,
-                ..DetailsChange::default()
-            };
+            let title_changed = accept(tx, &now, &details.manga, language.as_deref())?;
+            let mut change = DetailsChange::default();
             merge_chapters(tx, &now, &details.chapters, &mut change)?;
             tx.execute(
                 "UPDATE manga SET refreshed=? WHERE id=?",
                 params![Timestamp::now().0, id.0],
             )?;
-            Ok(change)
+            let chapters_changed = change.changed;
+            change.changed |= title_changed;
+            Ok((change, chapters_changed))
         })?;
+        if chapters_changed {
+            self.emit(Event::Chapters(id, Vec::new()));
+        }
         if change.changed {
             self.changed(vec![id]);
         }
@@ -296,6 +300,26 @@ impl Library {
 
     pub fn manga(&self, id: MangaId) -> Result<Manga> {
         self.0.db.read(|db| row::load_manga(db, id))
+    }
+
+    /// Keep the returned handle while the page is open, even across a long absence.
+    pub fn visit_title(&self, title: &Manga) -> Result<Arc<MangaId>> {
+        let id = title.id;
+        if !title.favorite && !title.source.is_local() {
+            self.write(|tx| {
+                Ok(tx
+                    .prepare_cached("UPDATE manga SET listed=unixepoch() WHERE id=? RETURNING id")?
+                    .query_row([id.0], |_| Ok(()))?)
+            })?;
+        }
+        let mut visits = crate::lock(&self.0.visits);
+        if let Some(visit) = visits.get(&id).and_then(|v| v.upgrade()) {
+            return Ok(visit);
+        }
+        visits.retain(|_, v| v.strong_count() > 0);
+        let visit = Arc::new(id);
+        visits.insert(id, Arc::downgrade(&visit));
+        Ok(visit)
     }
 
     /// Everything the page of a title shows.
@@ -349,12 +373,23 @@ impl Library {
     /// Put titles into the library or take them out. Reading progress stays either way.
     pub fn set_favorite(&self, ids: &[MangaId], favorite: bool) -> Result<()> {
         let done = self.write(|tx| {
-            row::execute(
+            let list = row::manga_ids(ids);
+            let done = row::execute(
                 tx,
-                "UPDATE manga SET favorite=?1,added=CASE WHEN ?1 THEN coalesce(added,unixepoch()) END
+                "UPDATE manga SET favorite=?1,added=CASE WHEN ?1 THEN coalesce(added,unixepoch()) END,
+                     listed=iif(?1,listed,unixepoch())
                  WHERE id IN (SELECT value FROM json_each(?2)) AND favorite!=?1",
-                &[&favorite, &row::manga_ids(ids)],
-            )
+                &[&favorite, &list],
+            )?;
+            if favorite && done < ids.len() {
+                let missing: Option<i64> = tx.prepare_cached(
+                    "SELECT value FROM json_each(?) WHERE NOT EXISTS(SELECT 1 FROM manga WHERE id=value) LIMIT 1",
+                )?.query_row([&list], |r| r.get(0)).optional()?;
+                if let Some(id) = missing {
+                    return Err(sumiya_core::Error::new(sumiya_core::ErrorKind::NotFound, format!("title {id}")));
+                }
+            }
+            Ok(done)
         })?;
         if done > 0 {
             self.emit(Event::Library);
@@ -431,25 +466,70 @@ impl Library {
     /// Forget titles that were only listed, or opened long ago and never read. Anything
     /// the reader did to a title keeps it.
     pub fn sweep(&self, days: u32) -> Result<usize> {
+        let before = Timestamp::now().0 - i64::from(days) * 86_400;
+        let mut after = 0;
+        let mut removed = 0;
+        let result = (|| {
+            // Find the next range without the writer. Check eligibility under it.
+            while let Some(last) = self.read(|db| {
+                Ok(db
+                    .prepare_cached(
+                        "SELECT max(id) FROM (SELECT id FROM manga WHERE id>? AND NOT favorite
+                     AND source!=0 AND listed<? ORDER BY id LIMIT 200)",
+                    )?
+                    .query_row([after, before], |r| r.get::<_, Option<i64>>(0))?)
+            })? {
+                if self.exec().stopping().is_cancelled() {
+                    break;
+                }
+                self.flush_progress()?;
+                removed += self.sweep_range(after, last, before)?;
+                after = last;
+            }
+            Ok(removed)
+        })();
+        if removed > 0 {
+            self.emit(Event::Library);
+        }
+        result
+    }
+
+    fn sweep_range(&self, after: i64, last: i64, before: i64) -> Result<usize> {
         self.write(|tx| {
-            let idle = row::collect(
+            let mut idle = row::collect(
                 tx,
                 "SELECT m.id FROM manga m JOIN manga_stat t ON t.manga=m.id
-                 WHERE NOT m.favorite AND m.source!=0 AND t.visited IS NULL AND t.saved=0 AND t.bookmarks=0
-                   AND t.unread=t.total AND coalesce(m.refreshed,0)<unixepoch()-?*86400
+                 WHERE m.id>? AND m.id<=? AND NOT m.favorite AND m.source!=0
+                   AND t.visited IS NULL AND t.saved=0 AND t.bookmarks=0 AND t.unread=t.total
+                   AND max(m.listed,coalesce(m.refreshed,0))<?
                    AND m.state=0 AND m.rating IS NULL AND m.notes='' AND NOT m.pinned AND NOT m.custom_cover
-                   AND (m.work IS NULL OR NOT EXISTS(SELECT 1 FROM work w WHERE w.id=m.work AND w.fixed))
+                   AND m.work IS NULL AND NOT EXISTS(SELECT 1 FROM work WHERE preferred=m.id)
                    AND NOT EXISTS(SELECT 1 FROM collection_item WHERE manga=m.id)
                    AND NOT EXISTS(SELECT 1 FROM membership WHERE manga=m.id)
                    AND NOT EXISTS(SELECT 1 FROM manga_tag WHERE manga=m.id)
                    AND NOT EXISTS(SELECT 1 FROM manga_override WHERE manga=m.id)
                    AND NOT EXISTS(SELECT 1 FROM tracking WHERE manga=m.id)
-                   AND NOT EXISTS(SELECT 1 FROM download d JOIN chapter c ON c.id=d.chapter WHERE c.manga=m.id)",
-                [days],
-                |r| r.get::<_, i64>(0),
+                   AND NOT EXISTS(SELECT 1 FROM track_queue WHERE manga=m.id)
+                   AND NOT EXISTS(SELECT 1 FROM manga_alias WHERE manga=m.id)
+                   AND NOT EXISTS(SELECT 1 FROM session WHERE manga=m.id)
+                   AND NOT EXISTS(SELECT 1 FROM excluded_scanlator WHERE manga=m.id)
+                   AND NOT EXISTS(SELECT 1 FROM setting WHERE key='book/'||m.id)
+                   AND NOT EXISTS(SELECT 1 FROM chapter c WHERE c.manga=m.id AND (
+                       c.progress>0 OR c.offset>0 OR c.finished
+                       OR EXISTS(SELECT 1 FROM download WHERE chapter=c.id)
+                       OR EXISTS(SELECT 1 FROM page_mark WHERE chapter=c.id)
+                       OR EXISTS(SELECT 1 FROM session WHERE chapter=c.id)
+                       OR EXISTS(SELECT 1 FROM ocr_region WHERE chapter=c.id AND edited)
+                       OR EXISTS(SELECT 1 FROM setting WHERE key='chapter/'||c.id)))",
+                [after, last, before],
+                |r| r.get(0).map(MangaId),
             )?;
-            for id in &idle {
-                delete(tx, MangaId(*id))?;
+            {
+                let visits = crate::lock(&self.0.visits);
+                idle.retain(|id| visits.get(id).is_none_or(|v| v.strong_count() == 0));
+            }
+            for &id in &idle {
+                delete(tx, id)?;
             }
             Ok(idle.len())
         })
@@ -458,11 +538,6 @@ impl Library {
 
 /// Remove a title and everything that hangs from it.
 pub(crate) fn delete(tx: &Transaction<'_>, id: MangaId) -> Result<()> {
-    row::execute(
-        tx,
-        "DELETE FROM setting WHERE key='book/'||?1 OR key IN (SELECT 'chapter/'||id FROM chapter WHERE manga=?1)",
-        &[&id.0],
-    )?;
     row::execute(tx, "DELETE FROM chapter WHERE manga=?", &[&id.0])?;
     row::execute(tx, "DELETE FROM manga WHERE id=?", &[&id.0])?;
     Ok(())
@@ -595,26 +670,23 @@ fn merge_chapters(
             // The first time a title is opened its chapters did not just arrive.
             let fetched = (known || uploaded.is_none()).then_some(now);
             latest = latest.max(fetched.or(uploaded));
-            let id = ChapterId(
-                tx.prepare_cached(
-                    "INSERT INTO chapter(manga,url,title,number,volume,scanlator,uploaded,fetched,memo,position)
-                     VALUES(?,?,?,?,?,?,?,?,?,-1) RETURNING id",
-                )?
-                .query_row(
-                    params![
-                        manga.id.0,
-                        c.source.url,
-                        c.title,
-                        c.number,
-                        c.volume,
-                        c.scanlator,
-                        uploaded.map(|t| t.0),
-                        fetched.map(Timestamp::get),
-                        c.source.memo
-                    ],
-                    |r| r.get(0),
-                )?,
-            );
+            let id = ChapterId(sumiya_database::next_chapter_id(tx)?);
+            tx.prepare_cached(
+                "INSERT INTO chapter(id,manga,url,title,number,volume,scanlator,uploaded,fetched,memo,position)
+                 VALUES(?,?,?,?,?,?,?,?,?,?,-1)",
+            )?
+            .execute(params![
+                id.0,
+                manga.id.0,
+                c.source.url,
+                c.title,
+                c.number,
+                c.volume,
+                c.scanlator,
+                uploaded.map(|t| t.0),
+                fetched.map(Timestamp::get),
+                c.source.memo
+            ])?;
             change.new.push(id);
             if known && manga.favorite {
                 row::execute(
@@ -924,6 +996,37 @@ mod tests {
     }
 
     #[test]
+    fn a_new_title_cannot_inherit_deleted_covers_pages_or_preferences() {
+        let t = Fixture::new();
+        let old = t.title(&["1"]);
+        let chapter = t.lib.chapters(old).unwrap()[0].id;
+        t.lib
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO setting VALUES('chapter/'||?,'{}')",
+                    [chapter.0],
+                )?;
+                tx.execute("DELETE FROM chapter WHERE id=?", [chapter.0])?;
+                Ok(())
+            })
+            .unwrap();
+        t.lib.delete_titles(&[old]).unwrap();
+        let new = t.title_at("/another", "Another", &["2"]);
+        assert_ne!(new, old);
+        assert_ne!(t.lib.chapters(new).unwrap()[0].id, chapter);
+        assert_eq!(
+            t.lib
+                .read(|db| Ok(db.query_row(
+                    "SELECT count(*) FROM setting WHERE key='chapter/'||?",
+                    [chapter.0],
+                    |r| r.get::<_, i64>(0),
+                )?))
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
     fn deleting_leaves_reading_times() {
         let t = Fixture::new();
         let id = t.title(&["1"]);
@@ -990,6 +1093,39 @@ mod tests {
     }
 
     #[test]
+    fn a_sweep_keeps_preferred_editions_and_corrected_text_across_batches() {
+        let t = Fixture::new();
+        let other = t.title_at("/other", "Other", &["1"]);
+        let chosen = t.title_at("/chosen", "Chosen", &["1"]);
+        let edited = t.title_at("/edited", "Edited", &["1"]);
+        t.lib.group_editions(&[other, chosen], false).unwrap();
+        t.lib.prefer_edition(chosen).unwrap();
+        t.lib.set_favorite(&[chosen, edited], false).unwrap();
+        t.lib.write(|tx| {
+            tx.execute("INSERT INTO ocr_page SELECT id,0,'text','en',1 FROM chapter WHERE manga=?", [edited.0])?;
+            tx.execute("INSERT INTO ocr_region(chapter,page,position,x,y,w,h,vertical,text,edited)
+                        SELECT id,0,0,0,0,10,10,0,'corrected',1 FROM chapter WHERE manga=?", [edited.0])?;
+            tx.execute_batch(
+                "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<450)
+                 INSERT INTO manga(package,source,url,title) SELECT 'pkg7',7,'/stale/'||i,'Old' FROM n;
+                 UPDATE manga SET listed=1,refreshed=1;",
+            )?;
+            Ok(())
+        }).unwrap();
+        t.events();
+        assert_eq!(t.lib.sweep(30).unwrap(), 450);
+        assert_eq!(t.events(), [Event::Library]);
+        assert_eq!(t.all(), [other, chosen, edited]);
+        assert_eq!(
+            t.lib
+                .editions(t.lib.manga(other).unwrap().work.unwrap())
+                .unwrap()[0]
+                .id,
+            chosen
+        );
+    }
+
+    #[test]
     fn sweeping_removes_only_strangers() {
         let t = Fixture::new();
         let source = info(7, "en");
@@ -1002,7 +1138,32 @@ mod tests {
             .unwrap();
         t.lib.set_rating(&ids[1..2], Some(50)).unwrap();
         t.lib.set_favorite(&ids[2..], true).unwrap();
+        let marked = t.title_at("/marked", "Marked", &["1"]);
+        let reading = t.title_at("/read", "Reading", &["1"]);
+        let hidden = t.title_at("/hidden", "Hidden", &["1"]);
+        t.lib
+            .set_favorite(&[marked, reading, hidden], false)
+            .unwrap();
+        t.lib.hide_group(hidden, "Other", true).unwrap();
+        t.lib
+            .write(|tx| {
+                tx.execute("UPDATE manga SET listed=1,refreshed=1", [])?;
+                tx.execute(
+                    "INSERT INTO page_mark(chapter,page) SELECT id,0 FROM chapter WHERE manga=?",
+                    [marked.0],
+                )?;
+                tx.execute("UPDATE chapter SET progress=2 WHERE manga=?", [reading.0])?;
+                Ok(())
+            })
+            .unwrap();
+        t.lib
+            .upsert_listing(&source, &[item("/fresh", "Fresh")])
+            .unwrap();
+        t.events();
         assert_eq!(t.lib.sweep(30).unwrap(), 1);
+        assert_eq!(t.events(), [Event::Library]);
+        assert_eq!(t.lib.sweep(30).unwrap(), 0);
+        assert!(t.events().is_empty());
         assert!(t.lib.manga(ids[0]).is_err());
         assert!(t.lib.manga(ids[1]).is_ok() && t.lib.manga(ids[2]).is_ok());
     }

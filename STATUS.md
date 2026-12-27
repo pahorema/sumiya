@@ -1,6 +1,17 @@
-# Status of Sumiya 0.3.3
+# Status of Sumiya 0.4.0
 
-## 0.3.3
+## 0.4.0
+
+- **Linux ARM64:** Arch Linux, Apple M5 Pro. The whole test suite, the journeys through the interface, on the computer and on the phone, and real Java workers in
+  their container.
+- **Upgrade:** a profile of 0.3.4 with 5,500 titles and 300,000 chapters goes from schema 9 to 11 in 1.5 seconds, with a copy made first. 0.3.4 refuses the
+  new schema and says why.
+- **Android:** screens, menus, keyboard, large text, English and Italian, the three themes, portrait and landscape on an emulator with Android 17. Cloud document
+  providers were only simulated, and no real phone was used.
+- **Windows x64:** the program and its tests pass `cargo check` with the compiler for C left out. Nothing was run there.
+- **Not tried:** a driver that restarts while a network runs, networks added by hand on Windows, signing in to AniList and MyAnimeList.
+
+## Earlier checks: 0.3.3
 
 - **Linux ARM64:** Arch Linux, Apple M5 Pro, Mesa Vulkan, Wayland. Native tests, the Rune reader journeys, real JVM workers under Landlock and seccomp, and
   signed Pepper&Carrot installation, reading, removal and rollback from the Keiyoushi repository. The base and full portable archives were checked for

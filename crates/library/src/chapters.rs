@@ -161,18 +161,20 @@ pub(crate) fn auto_state(tx: &Transaction<'_>, id: MangaId, opened: bool) -> Res
     if opened {
         done += row::execute(
             tx,
-            "UPDATE manga SET state=?2 WHERE id=?1 AND state IN (?3,?4)",
+            "UPDATE manga SET state=?2 WHERE id=?1 AND (state IN (?3,?4) OR
+             (state=?5 AND EXISTS(SELECT 1 FROM manga_stat WHERE manga=?1 AND unread>0)))",
             &[
                 &id.0,
                 &ReadingState::Reading.code(),
                 &ReadingState::Unset.code(),
                 &ReadingState::Planned.code(),
+                &ReadingState::Completed.code(),
             ],
         )?;
     }
     done += row::execute(
         tx,
-        "UPDATE manga SET state=?2 WHERE id=?1 AND state IN (?3,?4,?5) AND publication IN (?6,?7,?8)
+        "UPDATE manga SET state=?2 WHERE id=?1 AND state IN (?3,?4,?5) AND publication IN (?6,?7)
          AND EXISTS(SELECT 1 FROM manga_stat WHERE manga=?1 AND total>0 AND unread=0)",
         &[
             &id.0,
@@ -181,7 +183,6 @@ pub(crate) fn auto_state(tx: &Transaction<'_>, id: MangaId, opened: bool) -> Res
             &ReadingState::Planned.code(),
             &ReadingState::Reading.code(),
             &Publication::Completed.code(),
-            &Publication::Finished.code(),
             &Publication::Cancelled.code(),
         ],
     )?;
@@ -245,7 +246,15 @@ impl Library {
             } else {
                 "DELETE FROM excluded_scanlator WHERE manga=? AND name=?"
             };
-            row::execute(tx, sql, &[&id.0, &name])
+            let done = row::execute(tx, sql, &[&id.0, &name])?;
+            if done > 0 {
+                row::execute(
+                    tx,
+                    "UPDATE manga SET modified=CAST(unixepoch('subsec')*1000 AS INTEGER) WHERE id=?",
+                    &[&id.0],
+                )?;
+            }
+            Ok(done)
         })?;
         if done > 0 {
             self.emit(Event::Chapters(id, Vec::new()));
@@ -575,8 +584,22 @@ mod tests {
             (n.total, n.unread)
         };
         assert_eq!(counts(), (3, 3));
+        t.lib
+            .write(|tx| row::execute(tx, "UPDATE manga SET modified=0 WHERE id=?", &[&id.0]))
+            .unwrap();
         t.events();
         t.lib.hide_group(id, "B", true).unwrap();
+        let modified: i64 = t
+            .lib
+            .read(|db| {
+                Ok(
+                    db.query_row("SELECT modified FROM manga WHERE id=?", [id.0], |r| {
+                        r.get(0)
+                    })?,
+                )
+            })
+            .unwrap();
+        assert!(modified > 0);
         t.lib.hide_group(id, "B", true).unwrap();
         assert_eq!(t.events(), [Event::Chapters(id, Vec::new())]);
         assert_eq!(t.lib.hidden_groups(id).unwrap(), ["B"]);
@@ -610,13 +633,18 @@ mod tests {
         t.lib.mark(&[c[0].id, c[1].id], Mark::Read).unwrap();
         // The work goes on, so having read everything is not the end.
         assert_eq!(state(), ReadingState::Reading);
-        let details = SourceDetails {
+        let mut details = SourceDetails {
             manga: sumiya_core::SourceManga {
-                status: 2,
+                status: 4,
                 ..item("/t", "T")
             },
             chapters: Vec::<SourceChapter>::new(),
         };
+        t.lib.upsert_details(id, &details).unwrap();
+        t.lib.mark(&[c[0].id], Mark::Unread).unwrap();
+        t.lib.mark(&[c[0].id], Mark::Read).unwrap();
+        assert_eq!(state(), ReadingState::Reading);
+        details.manga.status = 2;
         t.lib.upsert_details(id, &details).unwrap();
         t.lib.mark(&[c[0].id], Mark::Unread).unwrap();
         t.lib.progress(Progress {
@@ -627,6 +655,17 @@ mod tests {
         });
         t.lib.flush_progress().unwrap();
         assert_eq!(state(), ReadingState::Completed);
+        details.chapters.push(chapter("/3", "Extra", 3.));
+        let extra = t.lib.upsert_details(id, &details).unwrap().new[0];
+        t.lib.progress(Progress {
+            chapter: extra,
+            page: 2,
+            offset: 0.,
+            pages: 10,
+        });
+        t.lib.flush_progress().unwrap();
+        assert_eq!(state(), ReadingState::Reading);
+        assert_eq!(t.lib.continue_reading(1).unwrap()[0].1.chapter, extra);
         // A state chosen by hand is not touched when the setting is off.
         t.lib.set_state(&[id], ReadingState::Planned).unwrap();
         t.settings(|s| s.library.auto_state = false);

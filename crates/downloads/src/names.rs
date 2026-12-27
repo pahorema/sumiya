@@ -3,6 +3,8 @@ use sumiya_core::digest;
 
 /// UTF-16 units one component may take, leaving room for a suffix and an extension.
 const COMPONENT: usize = 120;
+/// Linux counts UTF-8 bytes, including any counter and extension.
+const COMPONENT_BYTES: usize = 230;
 
 /// What the placeholders of a name pattern stand for.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -52,18 +54,20 @@ fn clean_to(raw: &str, limit: usize) -> String {
         out.push(c);
     }
     let mut out = trim(&out).to_owned();
-    if out.encode_utf16().count() > limit {
+    if out.len() > COMPONENT_BYTES || out.encode_utf16().count() > limit {
         // The digest keeps two long names with the same beginning apart.
         let mark = &digest(raw.as_bytes())[..8];
-        let mut units = 0;
-        let kept: String = out
-            .chars()
-            .take_while(|c| {
-                units += c.len_utf16();
-                units <= limit - 9
-            })
-            .collect();
-        out = format!("{} {mark}", trim(&kept));
+        let (mut units, mut bytes) = (0, 0);
+        for c in out.chars() {
+            units += c.len_utf16();
+            if units > limit - 9 || bytes + c.len_utf8() > COMPONENT_BYTES - 9 {
+                break;
+            }
+            bytes += c.len_utf8();
+        }
+        out.truncate(trim(&out[..bytes]).len());
+        out.push(' ');
+        out.push_str(mark);
     }
     if out.is_empty() {
         return "_".to_owned();
@@ -217,12 +221,17 @@ mod tests {
         }
         let (a, b) = ("x".repeat(400), format!("{}y", "x".repeat(399)));
         assert_ne!(clean_component(&a), clean_component(&b));
+        let long = "巻".repeat(110);
+        let short = clean_component(&long);
+        assert!(short.len() + " (999).cbz".len() <= 255);
+        assert_ne!(short, clean_component(&format!("{long}二")));
     }
     proptest! {
         #[test]
         fn always_a_single_safe_component(raw in "\\PC{0,200}") {
             let c = clean_component(&raw);
             prop_assert!(!c.is_empty() && c.encode_utf16().count() <= COMPONENT + 1);
+            prop_assert!(c.len() <= COMPONENT_BYTES + 1);
             prop_assert!(!c.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|']));
             prop_assert!(!c.ends_with(['.', ' ']) && !c.starts_with(' '));
             prop_assert!(!is_device(c.split('.').next().unwrap()));

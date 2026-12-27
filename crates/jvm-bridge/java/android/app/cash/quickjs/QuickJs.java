@@ -26,8 +26,10 @@ public final class QuickJs implements Closeable {
 
     public Object evaluate(String script) {
         try {
-            var said = new JSONObject(Client.run(number, "(function(){try{return{ok:(0,eval)("
-                + JSONObject.quote(script) + ")}}catch(e){return{error:String(e)}}})()"));
+            if (script.isEmpty()) {
+                return null;
+            }
+            var said = new JSONObject(Client.run(number, script));
             if (said.has("error")) {
                 throw new QuickJsException(said.getString("error"), null);
             }

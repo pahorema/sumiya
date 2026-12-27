@@ -1,6 +1,6 @@
 //! Between the tables of the database and records. Reading gives only values that differ
 //! from the usual ones; writing takes `null` for "back to the usual value".
-use crate::record::{INFO, Kind, Section};
+use crate::record::{Fields, INFO, Kind, Section};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -79,6 +79,14 @@ pub(crate) struct ChapterInfo {
     pub pages: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memo: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<LocalFile>,
+}
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct LocalFile {
+    fingerprint: String,
+    size: i64,
+    root: Option<String>,
 }
 /// Where a chapter was left: these four always move together.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,6 +119,12 @@ pub(crate) struct SessionData {
     pub completed: bool,
 }
 impl SessionData {
+    pub fn valid(&self) -> bool {
+        u32::try_from(self.pages).is_ok()
+            && u32::try_from(self.seconds).is_ok()
+            && (0..=sumiya_core::Timestamp::now().0 + 86_400).contains(&self.started)
+    }
+
     pub fn key(&self) -> String {
         digest(
             format!(
@@ -271,6 +285,16 @@ impl<'a> Tables<'a> {
         Ok(self.load(kind, &Want::Keys(&[key.to_owned()]))?.pop())
     }
 
+    pub fn find_record(&mut self, kind: Kind, key: &str, fields: &Fields) -> Result<Option<Row>> {
+        if kind == Kind::Session
+            && let Some(field) = fields.get("session")
+            && !field.value.is_null()
+        {
+            return self.session(key, &field.value);
+        }
+        self.find(kind, key)
+    }
+
     fn categories(&self, want: &Want<'_>) -> Result<Vec<Row>> {
         let rows = all(
             self.db,
@@ -404,7 +428,7 @@ impl<'a> Tables<'a> {
             _ => all(
                 self.db,
                 &format!(
-                    "{COLUMNS} WHERE (m.source!=0 OR ?) AND {} {ORDER}",
+                    "{COLUMNS} WHERE (m.source!=0 OR ?1) AND ({} OR (?1 AND (m.custom_cover OR m.work IS NOT NULL))) {ORDER}",
                     Self::KEPT
                 ),
                 [files],
@@ -553,6 +577,7 @@ impl<'a> Tables<'a> {
                 position: r.get(11)?,
                 pages: r.get(12)?,
                 memo: r.get::<_, Option<String>>(13)?.filter(|_| scope.memo),
+                file: None,
             };
             Ok((
                 Row {
@@ -592,7 +617,7 @@ impl<'a> Tables<'a> {
                         )?),
                         Some(Name::File(print)) => found.extend(one(
                             self.db,
-                            &format!("{COLUMNS} {on_disk} WHERE f.fingerprint=? ORDER BY f.missing,c.id LIMIT 1"),
+                            &format!("{COLUMNS} {on_disk} WHERE f.fingerprint=? AND f.fingerprint!='' ORDER BY {FILE_ORDER} LIMIT 1"),
                             [&print],
                             |r| row(r, Some(print.clone())),
                         )?),
@@ -632,7 +657,7 @@ impl<'a> Tables<'a> {
                     // Elsewhere the same book has another path, but the same content.
                     found.extend(all(
                         self.db,
-                        &format!("{COLUMNS},f.fingerprint {on_disk} WHERE m.source=0 AND c.modified>=?1 AND {filter} ORDER BY c.id"),
+                        &format!("{COLUMNS},f.fingerprint {on_disk} WHERE m.source=0 AND f.fingerprint!='' AND c.modified>=?1 AND ({filter} OR c.modified>0) ORDER BY {FILE_ORDER}"),
                         [since],
                         |r| row(r, Some(r.get(20)?)),
                     )?);
@@ -641,9 +666,18 @@ impl<'a> Tables<'a> {
         }
         let mut seen = HashSet::new();
         let mut out = Vec::new();
-        for (mut row, info) in found {
+        for (mut row, mut info) in found {
             if seen.insert(row.key.clone()) {
                 if !row.key.starts_with("[\"file\"") {
+                    if scope.files && row.key.starts_with("[0,") {
+                        info.file = one(
+                            self.db,
+                            "SELECT f.fingerprint,f.size,r.path FROM local_file f LEFT JOIN library_root r ON r.id=f.root
+                             WHERE f.chapter=? ORDER BY f.missing,f.path LIMIT 1",
+                            [row.id],
+                            |r| Ok(LocalFile { fingerprint: r.get(0)?, size: r.get(1)?, root: r.get(2)? }),
+                        )?;
+                    }
                     row.info = Some(serde_json::to_value(&info)?);
                 }
                 out.push(row);
@@ -664,7 +698,9 @@ impl<'a> Tables<'a> {
             let key = if source != 0 || files {
                 Some(json!([source, manga, url, page, kind]).to_string())
             } else {
-                print.map(|p| json!(["file", p, page, kind]).to_string())
+                print
+                    .filter(|p| !p.is_empty())
+                    .map(|p| json!(["file", p, page, kind]).to_string())
             };
             let created: i64 = r.get(7)?;
             let mut fields = Values::new();
@@ -722,7 +758,7 @@ impl<'a> Tables<'a> {
             ),
             Name::File(print) => one(
                 self.db,
-                "SELECT chapter FROM local_file WHERE fingerprint=? ORDER BY missing,chapter LIMIT 1",
+                &format!("SELECT c.id FROM local_file f JOIN chapter c ON c.id=f.chapter WHERE f.fingerprint=? AND f.fingerprint!='' ORDER BY {FILE_ORDER} LIMIT 1"),
                 [print],
                 |r| r.get(0),
             ),
@@ -829,6 +865,39 @@ impl<'a> Tables<'a> {
             _ => {}
         }
         Ok(())
+    }
+
+    // Session keys are digests. With the original visit we can use the time
+    // index instead of hashing the entire history for every incoming batch.
+    fn session(&self, key: &str, value: &Value) -> Result<Option<Row>> {
+        let Some(started) = value.get("started").and_then(Value::as_i64) else {
+            return Ok(None);
+        };
+        let mut stmt = self.db.prepare_cached(
+            "SELECT id,title,source,language,seconds,pages,completed FROM session WHERE started=?",
+        )?;
+        let mut rows = stmt.query([started])?;
+        while let Some(r) = rows.next()? {
+            let data = SessionData {
+                title: r.get(1)?,
+                source: r.get(2)?,
+                language: r.get(3)?,
+                started,
+                seconds: r.get(4)?,
+                pages: r.get(5)?,
+                completed: r.get(6)?,
+            };
+            if data.key() == key {
+                return Ok(Some(Row {
+                    key: key.to_owned(),
+                    id: r.get(0)?,
+                    fields: [("session".into(), json!(data))].into(),
+                    since: started.saturating_mul(1000),
+                    ..Row::default()
+                }));
+            }
+        }
+        Ok(None)
     }
 
     fn sessions(&mut self, want: &Want<'_>) -> Result<Vec<Row>> {
@@ -944,11 +1013,20 @@ impl<'a> Tables<'a> {
             [],
             |r| r.get(0),
         )?;
-        let Some(raw) = raw else {
-            return Ok(chosen(out, want));
-        };
-        let now = serde_json::to_value(Settings::from_saved(&serde_json::from_str(&raw)?))?;
         let usual = serde_json::to_value(Settings::default())?;
+        let now = match raw {
+            Some(raw) => serde_json::to_value(Settings::from_saved(&serde_json::from_str(&raw)?))?,
+            None if self.scope.files && matches!(want, Want::All) => {
+                for key in usual.as_object().into_iter().flatten().map(|(key, _)| key) {
+                    out.push(Row {
+                        key: key.clone(),
+                        ..Row::default()
+                    });
+                }
+                return Ok(out);
+            }
+            None => return Ok(chosen(out, want)),
+        };
         for (key, value) in now.as_object().into_iter().flatten() {
             if !self.scope.files && !PORTABLE.contains(&key.as_str()) {
                 continue;
@@ -967,29 +1045,41 @@ impl<'a> Tables<'a> {
     }
 
     fn preferences(&self, want: &Want<'_>) -> Result<Vec<Row>> {
-        let rows = all(
-            self.db,
-            "SELECT key,value FROM setting WHERE key='reader' OR key LIKE 'source/%' OR key LIKE 'book/%' OR key LIKE 'chapter/%'",
-            [],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-        )?;
         let mut out = Vec::new();
-        for (place, raw) in rows {
-            let Some(key) = self.preference_key(&place)? else {
-                continue;
-            };
-            let Ok(value) = serde_json::from_str::<Preferences>(&raw) else {
-                continue;
-            };
-            let mut fields = Values::new();
-            put(&mut fields, "value", serde_json::to_value(value.checked())?);
-            out.push(Row {
-                key,
-                fields,
-                ..Row::default()
-            });
+        let mut add = |key, raw: String| -> Result<()> {
+            if let Ok(value) = serde_json::from_str::<Preferences>(&raw) {
+                out.push(Row {
+                    key,
+                    fields: [("value".into(), serde_json::to_value(value.checked())?)].into(),
+                    ..Row::default()
+                });
+            }
+            Ok(())
+        };
+        if let Want::Keys(keys) = want {
+            for key in *keys {
+                if let Some(place) = self.preference_place(key)?
+                    && let Some(raw) = one(
+                        self.db,
+                        "SELECT value FROM setting WHERE key=?",
+                        [place],
+                        |r| r.get(0),
+                    )?
+                {
+                    add(key.clone(), raw)?;
+                }
+            }
+        } else {
+            let mut stmt = self.db.prepare_cached(
+                "SELECT key,value FROM setting WHERE key='reader' OR key LIKE 'source/%' OR key LIKE 'book/%' OR key LIKE 'chapter/%'")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                if let Some(key) = self.preference_key(&row.get::<_, String>(0)?)? {
+                    add(key, row.get(1)?)?;
+                }
+            }
         }
-        Ok(chosen(out, want))
+        Ok(out)
     }
     /// `book/12` means nothing elsewhere: the title itself takes the place of its row.
     fn preference_key(&self, place: &str) -> Result<Option<String>> {
@@ -1033,10 +1123,14 @@ impl<'a> Tables<'a> {
         };
         Ok(match kind {
             "source" => rest.parse::<i64>().ok().map(|id| format!("source/{id}")),
-            "manga" => self.manga_id(rest)?.map(|id| format!("book/{id}")),
+            "manga" if matches!(parse_key(rest), Some(Name::Manga(s, _)) if s != 0 || self.scope.files) => {
+                self.manga_id(rest)?.map(|id| format!("book/{id}"))
+            }
             "chapter" => match parse_key(rest) {
-                Some(name) => self.chapter_id(&name)?.map(|id| format!("chapter/{id}")),
-                None => None,
+                Some(name @ Name::Chapter(s, _, _)) if s != 0 || self.scope.files => {
+                    self.chapter_id(&name)?.map(|id| format!("chapter/{id}"))
+                }
+                _ => None,
             },
             _ => None,
         })
@@ -1164,11 +1258,12 @@ impl<'a> Tables<'a> {
         let id: i64 = self
             .db
             .prepare_cached(
-                "INSERT INTO manga(package,source,url,title,sort_key,author,artist,description,genres,publication,kind,cover_url,
-                    language,year,publisher,memo) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id",
+                "INSERT INTO manga(id,package,source,url,title,sort_key,author,artist,description,genres,publication,kind,cover_url,
+                    language,year,publisher,memo) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id",
             )?
             .query_row(
                 params![
+                    sumiya_database::next_manga_id(self.db)?,
                     self.package(source)?,
                     source,
                     url,
@@ -1269,7 +1364,8 @@ impl<'a> Tables<'a> {
                 None => match field.as_str() {
                     "library" => {
                         self.run(
-                            "UPDATE manga SET favorite=?,added=nullif(?,0) WHERE id=?",
+                            "UPDATE manga SET listed=iif(favorite AND NOT ?1,unixepoch(),listed),
+                                favorite=?1,added=nullif(?2,0) WHERE id=?3",
                             params![!value.is_null(), value.as_i64().unwrap_or(0), id],
                         )?;
                     }
@@ -1349,15 +1445,25 @@ impl<'a> Tables<'a> {
                 "DELETE FROM tracking WHERE manga=? AND service=?",
                 params![id, service],
             )?;
+            self.run(
+                "DELETE FROM track_queue WHERE manga=? AND service=?",
+                params![id, service],
+            )?;
             return Ok(());
         }
         let link: TrackLink = serde_json::from_value(value.clone()).unwrap_or_default();
         if !link.remote.is_empty() {
+            self.run(
+                "DELETE FROM track_queue WHERE manga=?1 AND service=?2 AND EXISTS(
+                 SELECT 1 FROM tracking WHERE manga=?1 AND service=?2 AND remote<>?3)",
+                params![id, service, link.remote],
+            )?;
             // What was agreed with the service belongs to the account of this computer.
             self.run(
                 "INSERT INTO tracking(manga,service,remote,title,url,total) VALUES(?,?,?,?,?,?)
                  ON CONFLICT(manga,service) DO UPDATE SET title=excluded.title,url=excluded.url,total=excluded.total,
                     synced=CASE WHEN remote=excluded.remote THEN synced END,
+                    local_progress=CASE WHEN remote=excluded.remote THEN local_progress END,
                     entry=CASE WHEN remote=excluded.remote THEN entry END,remote=excluded.remote",
                 params![id, service, link.remote, link.title, link.url, link.total],
             )?;
@@ -1439,13 +1545,14 @@ impl<'a> Tables<'a> {
                 let info: ChapterInfo = info
                     .and_then(|i| serde_json::from_value(i.clone()).ok())
                     .unwrap_or_default();
-                self.db
+                let id: i64 = self.db
                     .prepare_cached(
-                        "INSERT INTO chapter(manga,url,title,number,volume,scanlator,language,uploaded,fetched,position,pages,memo,offline)
-                         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id",
+                        "INSERT INTO chapter(id,manga,url,title,number,volume,scanlator,language,uploaded,fetched,position,pages,memo,offline)
+                         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id",
                     )?
                     .query_row(
                         params![
+                            sumiya_database::next_chapter_id(self.db)?,
                             manga,
                             url,
                             info.title,
@@ -1458,10 +1565,22 @@ impl<'a> Tables<'a> {
                             info.position,
                             info.pages,
                             info.memo,
-                            *source == 0
+                            *source == 0 && local_path(std::path::Path::new(url))
                         ],
                         |r| r.get(0),
-                    )?
+                    )?;
+                if *source == 0 {
+                    // A scan can recognise a moved book. Older backups give
+                    // only its path, so the file still needs to be checked.
+                    let file = info.file.unwrap_or_default();
+                    self.run(
+                        "INSERT INTO local_file(path,chapter,root,size,modified,fingerprint,missing)
+                         VALUES(?,?,(SELECT id FROM library_root WHERE path=?),?,?,?,0)
+                         ON CONFLICT DO NOTHING",
+                        params![url, id, file.root, file.size.max(0), crate::UNCHECKED_FILE, file.fingerprint],
+                    )?;
+                }
+                id
             }
             _ => return Ok(false),
         };
@@ -1565,7 +1684,10 @@ impl<'a> Tables<'a> {
                 }
                 "rule" => {
                     // A rule this version cannot read would break the whole list.
-                    let rule = serde_json::from_value::<sumiya_core::Rule>(value.clone()).ok();
+                    let rule = checked_rule(value);
+                    if self.scope.files && !value.is_null() && rule.is_none() {
+                        continue;
+                    }
                     let raw = rule.map(|r| serde_json::to_string(&r)).transpose()?;
                     self.run("UPDATE collection SET rule=? WHERE id=?", params![raw, id])?;
                 }
@@ -1598,9 +1720,8 @@ impl<'a> Tables<'a> {
         let Some(value) = values.get("session") else {
             return Ok(false);
         };
-        let known = self.find(Kind::Session, key)?;
         if value.is_null() {
-            if let Some(row) = known {
+            if let Some(row) = self.find(Kind::Session, key)? {
                 self.run("DELETE FROM session WHERE id=?", [row.id])?;
                 if let Some(map) = &mut self.sessions {
                     map.remove(key);
@@ -1608,12 +1729,14 @@ impl<'a> Tables<'a> {
             }
             return Ok(true);
         }
-        if known.is_some() {
-            return Ok(true);
-        }
-        let data: SessionData = serde_json::from_value(value.clone()).unwrap_or_default();
-        if data.key() != key {
+        let Ok(data) = serde_json::from_value::<SessionData>(value.clone()) else {
             return Ok(false);
+        };
+        if !data.valid() || data.key() != key {
+            return Ok(false);
+        }
+        if self.session(key, value)?.is_some() {
+            return Ok(true);
         }
         let place: Option<(i64, String, Option<String>)> =
             info.and_then(|i| serde_json::from_value(i.clone()).ok());
@@ -1743,6 +1866,29 @@ impl<'a> Tables<'a> {
         )?;
         Ok(true)
     }
+}
+
+// Copies of one book have one shared position. Always read and write the
+// copy that the reader changed last, even in a full comparison.
+const FILE_ORDER: &str =
+    "coalesce(nullif(c.modified,0),c.visited*1000,0) DESC,c.visited DESC,f.missing,c.id";
+
+// Never open a network share or resolve a foreign path against the
+// application folder just because a backup named a book there.
+fn local_path(path: &std::path::Path) -> bool {
+    use std::path::{Component, Prefix};
+    path.is_absolute()
+        && path.components().all(|c| match c {
+            Component::Prefix(prefix) => matches!(prefix.kind(), Prefix::Disk(_)),
+            Component::ParentDir => false,
+            _ => true,
+        })
+}
+
+pub(crate) fn checked_rule(value: &Value) -> Option<sumiya_core::Rule> {
+    let rule = serde_json::from_value(value.clone()).ok()?;
+    sumiya_core::check_rule(&rule).ok()?;
+    Some(rule)
 }
 
 fn preset_kind(name: &str) -> Option<ContentKind> {

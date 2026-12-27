@@ -15,6 +15,35 @@ fn open() -> Dictionary {
 
 #[test]
 #[ignore = "needs the dictionary part"]
+fn a_balloon_finds_the_same_words_as_successive_lookups() {
+    let d = open();
+    let sentence = "だから昨日早く寝ろって言ったのに。俺は絶対に諦めない。";
+    let mut expected = Vec::new();
+    let mut at = 0;
+    let mut cuts = 0;
+    let start = Instant::now();
+    while at < sentence.chars().count() {
+        cuts += 1;
+        if let Some(first) = d.look_up(sentence, at).unwrap().words.into_iter().next() {
+            at = first.from + first.length;
+            expected.push(first);
+        } else {
+            at += 1;
+        }
+    }
+    let separate = start.elapsed();
+    let start = Instant::now();
+    let found = d.words(sentence, 60).unwrap();
+    println!(
+        "{cuts} individual lookups: {separate:?}; one pass: {:?}",
+        start.elapsed()
+    );
+    assert_eq!(found, expected);
+    assert_eq!(d.words(sentence, 2).unwrap(), &expected[..2]);
+}
+
+#[test]
+#[ignore = "needs the dictionary part"]
 fn words_under_the_pointer() {
     let d = open();
     for (sentence, at, spelling, length, change) in [

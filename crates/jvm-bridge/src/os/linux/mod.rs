@@ -151,7 +151,7 @@ fn pidfd(id: u32) -> Result<OwnedFd> {
     pidfd_open(pid, PidfdFlags::empty()).map_err(|e| failed(e, "watching the extension process"))
 }
 
-/// Whether there is something to read before `limit`. The end of the other side counts.
+/// A hang-up alone is not data: on older kernels receiving a notification then blocks forever.
 fn ready(fd: impl AsFd, limit: Option<Duration>) -> bool {
     let end = limit.map(|limit| Instant::now() + limit);
     loop {
@@ -162,9 +162,10 @@ fn ready(fd: impl AsFd, limit: Option<Duration>) -> bool {
                 tv_nsec: left.subsec_nanos().into(),
             }
         });
-        match poll(&mut [PollFd::new(&fd, PollFlags::IN)], left.as_ref()) {
+        let mut fds = [PollFd::new(&fd, PollFlags::IN)];
+        match poll(&mut fds, left.as_ref()) {
             Err(rustix::io::Errno::INTR) => {}
-            Ok(count) => return count > 0,
+            Ok(_) => return fds[0].revents().contains(PollFlags::IN),
             Err(_) => return false,
         }
     }
@@ -233,6 +234,16 @@ mod tests {
         os::unix::fs::PermissionsExt,
         path::PathBuf,
     };
+
+    #[test]
+    fn a_hangup_only_wakes_the_guard_while_data_remains() {
+        let (mut read, mut write) = pipe().unwrap();
+        write.write_all(b"x").unwrap();
+        drop(write);
+        assert!(ready(&read, Some(Duration::ZERO)));
+        read.read_exact(&mut [0]).unwrap();
+        assert!(!ready(&read, Some(Duration::ZERO)));
+    }
 
     #[test]
     fn a_pipe_carries_bytes_and_ends() {

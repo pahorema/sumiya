@@ -1,4 +1,5 @@
 //! Hands on the page: pointer, wheel, fingers, pen and keys.
+use super::compare::Rendition;
 use super::{
     Reader, act,
     camera::Xy,
@@ -11,8 +12,6 @@ use rune::{
 };
 use std::collections::HashMap;
 use sumiya_core::{Ctl, DoubleClick, Fit, Mode, PageId, Priority, WheelAction};
-use sumiya_renderer::PageTexture;
-use sumiya_services::reading::Enhanced;
 
 /// A press may move this far, in points, and still be a click.
 const SLOP: f32 = 4.;
@@ -25,10 +24,10 @@ pub struct Hand {
     /// Where the window was when the drag began.
     grabbed: Option<Xy>,
     moved: bool,
-    /// A finger moves the page sideways to turn it: how far, in pixels.
+    /// How far a finger has pushed the page along the turning axis, in pixels.
     pub swipe: Option<f64>,
     /// The zoom to restore when the key or button is released.
-    peek: Option<f64>,
+    pub(super) peek: Option<f64>,
     /// When a click in the middle stops waiting for a second click.
     click: Option<f64>,
     /// The pointer over the pages, in pixels of the area.
@@ -53,7 +52,7 @@ impl Hand {
 pub struct Lens {
     pub on: bool,
     /// Pages made for the size they have under the glass.
-    pub made: HashMap<PageId, ((u32, u32), Option<PageTexture>)>,
+    pub made: HashMap<PageId, Rendition>,
     pub at: Live<[f32; 2]>,
     /// Moves what is inside against the glass.
     pub inside: Live<[f32; 2]>,
@@ -182,18 +181,8 @@ impl Reader {
                 let Some(from) = self.hand.grabbed else {
                     return tx.live_only();
                 };
-                let camera = &mut self.stage.get_mut().camera;
                 let by = [f64::from(d.dx) * scale, f64::from(d.dy) * scale];
-                // A page that fits follows the finger to be turned.
-                let turns = d.touch()
-                    && !camera.overflows(0)
-                    && !self.stage.get_mut().is_strip()
-                    && self.prefs.layout != Mode::Vertical;
-                if turns && (self.hand.swipe.is_some() || by[0].abs() > by[1].abs()) {
-                    self.hand.swipe = Some(by[0]);
-                    let shift = self.laid_for.get().points(by[0].round());
-                    self.pushed.set([shift, 0.]);
-                } else {
+                if !d.touch() || !self.push_page(by, first) {
                     let stage = self.stage.get_mut();
                     stage.camera.jump([from[0] - by[0], from[1] - by[1]]);
                     self.moving = true;
@@ -209,16 +198,38 @@ impl Reader {
             Phase::Up => self.dropped(ui, tx, d, at),
         }
     }
+    /// A vertical swipe turns only if it began at the edge, never at the end of a pan.
+    pub(super) fn push_page(&mut self, by: Xy, first: bool) -> bool {
+        let axis = usize::from(self.prefs.layout == Mode::Vertical);
+        let camera = &self.stage.get_mut().camera;
+        if self.hand.swipe.is_none()
+            && (self.prefs.layout == Mode::Strip
+                || by[axis].abs() <= by[1 - axis].abs()
+                || if axis == 1 {
+                    !first || camera.room(1, by[1] < 0.) >= 1.
+                } else {
+                    camera.overflows(0)
+                })
+        {
+            return false;
+        }
+        self.hand.swipe = Some(by[axis]);
+        let mut shift = [0.; 2];
+        shift[axis] = self.laid_for.get().points(by[axis].round());
+        self.pushed.set(shift);
+        true
+    }
     fn dropped(&mut self, ui: &mut Ui, tx: &mut Tx, d: &Drag, at: Xy) {
         let scale = self.laid_for.get().scale;
         let grabbed = self.hand.grabbed.take();
         let speed = d.velocity().map(|v| f64::from(v) * scale);
         if let Some(moved) = self.hand.swipe.take() {
-            let width = self.laid_for.get().area[0];
-            match swiped(moved, speed[0], width).filter(|_| !d.cancelled()) {
+            let axis = usize::from(self.prefs.layout == Mode::Vertical);
+            let span = self.laid_for.get().area[axis];
+            match swiped(moved, speed[axis], span).filter(|_| !d.cancelled()) {
                 Some(next) => {
-                    self.swiped_from = moved.abs() / width.max(1.);
-                    self.turn_page(ui, tx, next != self.prefs.rtl);
+                    self.swiped_from = moved.abs() / span.max(1.);
+                    self.turn_page(ui, tx, next != (axis == 0 && self.prefs.rtl));
                     self.swiped_from = 0.;
                 }
                 None => tx.live_only(),
@@ -327,12 +338,17 @@ impl Reader {
             self.stale = true;
             return true;
         }
+        let around = if ui.settings().reader.zoom_at_pointer {
+            at
+        } else {
+            self.middle()
+        };
         if (e.mods.cmd || e.mods.ctrl) && !e.touch {
             let factor = match e.ticks.filter(|_| !e.precise) {
                 Some(ticks) => 1.2f64.powf(f64::from(ticks)),
                 None => (by[1] / scale / 200.).exp(),
             };
-            self.zoom_by(tx, factor, at);
+            self.zoom_by(tx, factor, around);
             tx.live_only();
             return true;
         }
@@ -387,7 +403,7 @@ impl Reader {
             }
             Meant::Turn(forward) => self.turn_page(ui, tx, forward),
             Meant::Zoom(factor) => {
-                self.zoom_by(tx, factor, at);
+                self.zoom_by(tx, factor, around);
                 tx.live_only();
             }
             Meant::Nothing => tx.live_only(),
@@ -517,51 +533,67 @@ impl Reader {
     /// scaled by the GPU stands in until then, and beyond what is reasonable.
     pub(super) fn polish_lens(&mut self, ui: &Ui) {
         const MOST: u64 = 48_000_000;
-        if !self.lens.on || self.settle.is_some() || self.moving {
+        if !self.lens.on {
             return;
         }
         let power = f64::from(self.glass.get().1);
         let stage = self.stage.borrow();
-        let wanted: Vec<(PageId, (u32, u32))> = stage
-            .sheet
-            .pages
-            .iter()
-            .filter(|p| stage.is_seen(p))
-            .map(|p| {
-                (
-                    p.page,
-                    ((p.w * power).round() as u32, (p.h * power).round() as u32),
-                )
-            })
-            .filter(|(_, (w, h))| u64::from(*w) * u64::from(*h) <= MOST)
-            .collect();
-        drop(stage);
-        self.lens
-            .made
-            .retain(|page, _| wanted.iter().any(|w| w.0 == *page));
-        for (page, size) in wanted {
-            if self.lens.made.get(&page).is_some_and(|m| m.0 == size) || !self.is_ready(page) {
+        let trim = self.prefs.style.crop;
+        let wanted = || {
+            stage
+                .sheet
+                .pages
+                .iter()
+                .filter(|p| p.columns.is_none() && stage.is_seen(p))
+                .map(|p| {
+                    (
+                        p.page,
+                        ((p.w * power).round() as u32, (p.h * power).round() as u32),
+                    )
+                })
+                .filter(|(_, (w, h))| u64::from(*w) * u64::from(*h) <= MOST)
+        };
+        self.lens.made.retain(|page, m| {
+            m.trim == trim
+                && wanted().any(|p| p == (*page, m.size))
+                && m.factor
+                    == if self.original {
+                        None
+                    } else {
+                        self.engine.enhancement_key(*page)
+                    }
+        });
+        if self.settle.is_some() || self.moving {
+            return;
+        }
+        for (page, size) in wanted() {
+            if self.lens.made.contains_key(&page) || !self.is_ready(page) {
                 continue;
             }
-            self.lens.made.insert(page, (size, None));
-            let (engine, trim, id) = (self.engine.clone(), self.prefs.style.crop, self.ctx.page);
-            let factor = match self.engine.view(page).map(|v| v.enhanced) {
-                Some(Enhanced::Ready(f)) if !self.original => Some(f),
-                _ => None,
-            };
-            ui.work(
-                &self.ctx.scope,
-                async move {
-                    engine
-                        .enlarged(page, trim, factor, size, &Ctl::new(Priority::Visible))
-                        .await
+            let factor = self.shown_factor(page);
+            let (engine, id) = (self.engine.clone(), self.ctx.page);
+            let cancel = self.ctx.scope.child_token();
+            let ctl = Ctl::new(Priority::Visible).cancel_with(cancel.clone());
+            self.lens.made.insert(
+                page,
+                Rendition {
+                    size,
+                    trim,
+                    factor,
+                    image: None,
+                    cancel: cancel.clone(),
                 },
+            );
+            ui.work(
+                &cancel.clone(),
+                async move { engine.enlarged(page, trim, factor, size, &ctl).await },
                 move |ui, made, _| {
+                    if cancel.is_cancelled() {
+                        return;
+                    }
                     ui.with_page::<Self, _>(id, |r, _| {
-                        if let (Ok(image), Some(slot)) = (made, r.lens.made.get_mut(&page))
-                            && slot.0 == size
-                        {
-                            slot.1 = Some(image);
+                        if let (Ok(image), Some(slot)) = (made, r.lens.made.get_mut(&page)) {
+                            slot.image = Some(image);
                         }
                     });
                 },

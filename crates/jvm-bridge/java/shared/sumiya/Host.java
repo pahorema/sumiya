@@ -96,7 +96,7 @@ public final class Host {
             Compat.flush();
             answer.put("ok", new JSONObject());
         } catch (Throwable e) {
-            answer.put("error", Failure.describe(e, false));
+            answer.put("error", Failure.describe(e, "quit"));
         }
         send(answer, NOTHING, 0);
     }
@@ -117,14 +117,13 @@ public final class Host {
         threads.execute(() -> {
             JSONObject answer = new JSONObject().put("id", id);
             byte[] body = NOTHING;
-            boolean loading = request.getString("op").equals("load");
             try {
                 task.enter();
                 var result = answer(task, request);
                 body = result.body;
                 answer.put("ok", result.head);
             } catch (Throwable e) {
-                answer.put("error", Failure.describe(e, loading));
+                answer.put("error", Failure.describe(e, request.getString("op"), task));
             } finally {
                 task.leave();
                 tasks.remove(id, task);
@@ -176,7 +175,7 @@ public final class Host {
      * afterwards end with this explanation.
      */
     static void stranded(Failure.Browser error) {
-        JSONObject reason = Failure.describe(error, false);
+        JSONObject reason = Failure.describe(error, "browser");
         long since = System.nanoTime();
         threads.execute(() -> {
             LockSupport.parkNanos(GRACE);

@@ -9,11 +9,15 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Parcelable
 import android.util.Log
+import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
+import android.widget.TextView
 import dev.rune.RuneActivity
 import java.io.File
 
@@ -23,14 +27,29 @@ class MainActivity : RuneActivity() {
     private class Asked(val request: Long, val file: String?)
 
     private val asked = HashMap<Int, Asked>()
+    private var restoring: ByteArray? = null
+    private var loading: TextView? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         savedInstanceState?.getStringArray(ASKED)?.forEach { line ->
             val (code, request, file) = line.split('\n', limit = 3)
             asked[code.toInt()] = Asked(request.toLong(), file.ifEmpty { null })
         }
-        Host.made(this)
+        Host.made(this, lastNonConfigurationInstance != null)
         super.onCreate(savedInstanceState)
+        if (Host.waiting) {
+            restoring = savedInstanceState?.getByteArray(KEY_SAVED_STATE)
+            runeView.postDelayed({
+                if (Host.waiting && !isDestroyed) {
+                    loading = TextView(this).apply {
+                        gravity = Gravity.CENTER
+                        setText(R.string.opening_library)
+                        setBackgroundResource(R.color.ground)
+                        addContentView(this, ViewGroup.LayoutParams(-1, -1))
+                    }
+                }
+            }, 250)
+        }
         // Pages go under the camera too; what must be touched keeps clear of it by itself.
         window.attributes = window.attributes.apply {
             layoutInDisplayCutoutMode = if (Build.VERSION.SDK_INT >= 30) {
@@ -42,6 +61,28 @@ class MainActivity : RuneActivity() {
         // The colour under the buttons of the system is ours.
         window.isNavigationBarContrastEnforced = false
         dress()
+    }
+
+    /** Rune has already consumed and cleared the bundle from onCreate. */
+    fun restorePlace() {
+        runeView.restoreSavedState(restoring)
+        restoring = null
+    }
+
+    fun started() {
+        loading?.let { (it.parent as ViewGroup).removeView(it) }
+        loading = null
+        runeView.postWake()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        Host.resumed(true)
+    }
+
+    override fun onPause() {
+        Host.resumed(false)
+        super.onPause()
     }
 
     override fun onStart() {
@@ -70,6 +111,7 @@ class MainActivity : RuneActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
+        restoring?.let { outState.putByteArray(KEY_SAVED_STATE, it) }
         val lines = asked.map { (code, it) -> "$code\n${it.request}\n${it.file.orEmpty()}" }
         outState.putStringArray(ASKED, lines.toTypedArray())
     }
@@ -175,10 +217,10 @@ class MainActivity : RuneActivity() {
             super.onActivityResult(requestCode, resultCode, data)
             return
         }
-        val uri = data?.data.takeIf { resultCode == RESULT_OK }
+        val uri = data?.data
         when {
-            uri == null -> Host.answered(what.request, null)
-            what.file == null -> take(what.request, uri)
+            uri == null || resultCode != RESULT_OK -> Host.answered(what.request, null)
+            what.file == null -> take(what.request, uri, data.flags)
             else -> put(what.request, uri, File(what.file))
         }
     }
@@ -190,26 +232,30 @@ class MainActivity : RuneActivity() {
     )
 
     /** Work with documents, off the thread of the window. What goes wrong is said, once. */
-    private fun off(request: Long, act: () -> List<String>) = Host.work.execute {
-        val made = try {
-            act()
-        } catch (e: Exception) {
-            Log.w(TAG, "documents", e)
-            runOnUiThread {
-                if (!isFinishing && !isDestroyed) {
-                    AlertDialog.Builder(this)
-                        .setMessage(e.localizedMessage ?: e.toString())
-                        .setPositiveButton(android.R.string.ok, null)
-                        .show()
+    private fun off(request: Long, act: () -> List<String>) {
+        val executor = if (request == NOBODY) Host.arrivals else Host.work
+        executor.execute {
+            val made = try {
+                act()
+            } catch (e: Exception) {
+                Log.w(TAG, "documents", e)
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        AlertDialog.Builder(this)
+                            .setMessage(e.localizedMessage ?: e.toString())
+                            .setPositiveButton(android.R.string.ok, null)
+                            .show()
+                    }
                 }
+                null
             }
-            null
+            Host.answered(request, made)
         }
-        Host.answered(request, made)
     }
 
-    private fun take(request: Long, uri: Uri) = off(request) {
-        if (SafDocuments.keep(applicationContext, uri) || SafDocuments.isTree(uri)) {
+    private fun take(request: Long, uri: Uri, flags: Int) = off(request) {
+        val persistable = request != NOBODY || flags and Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION != 0
+        if ((persistable && SafDocuments.keep(applicationContext, uri)) || SafDocuments.isTree(uri)) {
             describe(uri)
         } else {
             val copy = SafDocuments.borrow(applicationContext, uri)
@@ -218,7 +264,8 @@ class MainActivity : RuneActivity() {
     }
 
     private fun put(request: Long, uri: Uri, from: File) = off(request) {
-        if (from.isDirectory) {
+        // A missing staged folder must never turn a chosen tree into a disposable file.
+        if (from.isDirectory || (SafDocuments.isTree(uri) && uri.pathSegments.size == 2)) {
             SafDocuments.fillTree(applicationContext, uri, from)
         } else {
             SafDocuments.fill(applicationContext, uri, from)
@@ -236,7 +283,7 @@ class MainActivity : RuneActivity() {
         if (intent?.action != Intent.ACTION_VIEW || uri?.scheme != ContentResolver.SCHEME_CONTENT) {
             return super.dispatchViewIntent(intent)
         }
-        if (!isOld(intent)) take(NOBODY, uri)
+        if (!isOld(intent)) take(NOBODY, uri, intent.flags)
         return true
     }
 
@@ -246,10 +293,10 @@ class MainActivity : RuneActivity() {
             intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
         } else {
             @Suppress("DEPRECATION")
-            intent.getParcelableExtra(Intent.EXTRA_STREAM)
+            intent.getParcelableExtra<Parcelable>(Intent.EXTRA_STREAM) as? Uri
         }
         if (uri?.scheme != ContentResolver.SCHEME_CONTENT) return false
-        take(NOBODY, uri)
+        take(NOBODY, uri, intent.flags)
         return true
     }
 

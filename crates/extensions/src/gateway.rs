@@ -66,6 +66,11 @@ fn again(e: &Error, attempt: u32, retries: u32, ctl: &Ctl) -> Option<Duration> {
     }
 }
 
+pub(crate) enum Access {
+    Read,
+    Change,
+}
+
 impl Extensions {
     fn online(&self, pages: bool) -> Result<()> {
         ensure!(
@@ -83,6 +88,7 @@ impl Extensions {
         &self,
         source: SourceId,
         ctl: &Ctl,
+        access: Access,
         ask: impl Fn(Pool, Artifact, Ctl) -> Fut + Send + Sync,
     ) -> Result<T>
     where
@@ -90,6 +96,7 @@ impl Extensions {
         Fut: Future<Output = Result<T>> + Send,
     {
         let mut restored = false;
+        let mut retried = false;
         loop {
             let at = self.disk(ctl, move |this| this.artifact(source)).await?;
             let door = self.door(&at.package);
@@ -110,6 +117,21 @@ impl Extensions {
                 self.compare_later(source, &current);
             }
             match result {
+                // The worker can be retired while the caller still needs the answer.
+                // Ask the current installation once, but never replay a change.
+                Err(e)
+                    if e.is_cancelled()
+                        && !ctl.cancel.is_cancelled()
+                        && !self.0.exec.stopping().is_cancelled() =>
+                {
+                    if retried || matches!(access, Access::Change) {
+                        return Err(Error::new(
+                            ErrorKind::Worker,
+                            "the extension stopped during a request",
+                        ));
+                    }
+                    retried = true;
+                }
                 Err(e) if e.kind() == ErrorKind::Load && !restored => {
                     restored = true;
                     if !self.restore_previous(&current, source, ctl).await {
@@ -157,7 +179,7 @@ impl Extensions {
         loop {
             self.online(false)?;
             let start = Instant::now();
-            let result = self.with(source, ctl, &ask).await;
+            let result = self.with(source, ctl, Access::Read, &ask).await;
             let time = timed.then(|| start.elapsed());
             self.record_request(source, result.as_ref().err(), time, ctl, false)?;
             let wait = match &result {
@@ -348,7 +370,7 @@ impl SourceGateway for Extensions {
                 (first..end).find(|i| !seen.1.contains(i)).unwrap_or(end)
             };
             let result = self
-                .with(source, ctl, |pool, at, ctl| {
+                .with(source, ctl, Access::Read, |pool, at, ctl| {
                     let announce = &announce;
                     async move {
                         pool.pages(&at, source, chapter, from, end - from, dir, announce, &ctl)
@@ -404,7 +426,7 @@ impl SourceGateway for Extensions {
                 ctl,
                 move |ctl| async move {
                     let fields = this
-                        .with(source, &ctl, |pool, at, ctl| async move {
+                        .with(source, &ctl, Access::Read, |pool, at, ctl| async move {
                             pool.filters(&at, source, &ctl).await
                         })
                         .await?;

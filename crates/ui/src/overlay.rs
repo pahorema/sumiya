@@ -111,7 +111,7 @@ impl Item {
     }
     /// Only where the window has tabs.
     pub fn in_tab(self) -> Self {
-        self.glyph(&icons::TAB_NEW).when(!frame().phone())
+        self.glyph(&icons::TAB_NEW).when(!frame().mobile)
     }
 }
 
@@ -194,6 +194,16 @@ impl Overlays {
         let top: &mut dyn Any = self.dialogs.last_mut()?.as_deref_mut()?;
         top.downcast_mut()
     }
+    /// Async answers may belong to a form covered by a question.
+    pub(crate) fn find_dialog_mut<T: Dialog>(
+        &mut self,
+        matches: impl Fn(&T) -> bool,
+    ) -> Option<&mut T> {
+        self.dialogs.iter_mut().rev().find_map(|slot| {
+            let dialog: &mut dyn Any = slot.as_deref_mut()?;
+            dialog.downcast_mut::<T>().filter(|d| matches(d))
+        })
+    }
     pub fn close_dialog(&mut self) {
         self.dialogs.pop();
     }
@@ -264,15 +274,35 @@ impl Ui {
             over.close();
             return true;
         }
-        let Some(mut top) = over.dialogs.last_mut().and_then(Option::take) else {
+        let Some(index) = over.dialogs.len().checked_sub(1) else {
             return false;
         };
+        let Some(mut top) = over.dialogs[index].take() else {
+            return false;
+        };
+        // A form can ask for confirmation, adding a new top while it is borrowed.
         if top.dismiss(self) {
-            self.overlays().dialogs.pop();
-        } else if let Some(slot) = self.overlays().dialogs.last_mut() {
-            *slot = Some(top);
+            self.overlays().dialogs.remove(index);
+        } else {
+            self.overlays().dialogs[index] = Some(top);
         }
         true
+    }
+    pub fn discard_changes(&mut self, changed: bool) -> bool {
+        if changed {
+            self.confirm(
+                Question::new(
+                    t("discard-title"),
+                    t("discard-body"),
+                    t("discard"),
+                    |ui, _| {
+                        ui.overlays().close_dialog();
+                    },
+                )
+                .danger(),
+            );
+        }
+        !changed
     }
     /// Ask before doing something that cannot be taken back.
     pub fn confirm(&mut self, question: Question) {
@@ -314,9 +344,13 @@ impl Dialog for Question {
     fn view(&self, _: &Ui, _: &mut Cx<Ui>) -> El {
         let c = p();
         let content = col().w_full().child(
-            label(self.text.clone(), body(13.5, 450.).lh(20.), c.ink2)
-                .w_full()
-                .wrap(),
+            label(
+                self.text.clone(),
+                body(13.5, 450.).lh((20. * frame().text).round()),
+                c.ink2,
+            )
+            .w_full()
+            .wrap(),
         );
         let tone = if self.danger {
             Tone::Danger
@@ -367,6 +401,35 @@ pub fn dialog(
 ) -> El {
     framed(key, title.into(), true, width, content, actions)
 }
+/// A long editor takes the safe part of the window. Its action stays above the keyboard.
+pub fn form(key: &'static str, title: Cow<'static, str>, content: El, action: Option<El>) -> El {
+    let f = frame();
+    let body = scroller(
+        format!("{key}-scroll"),
+        content.w_full().px(16.).pt(8.).pb(32.),
+    );
+    let page = Sheet::new(title.clone(), body)
+        .back(|ui, _| {
+            ui.dismiss();
+        })
+        .tools(action)
+        .build();
+    // Like a centred dialog, keep the modal inside its surface. A direct modal on
+    // the root would be raised over a second dialog or picker opened above it.
+    el().key(format!("{key}-scrim"))
+        .absolute(0., 0.)
+        .size(f.w, f.h)
+        .child(
+            page.key(key)
+                .role("dialog")
+                .label(title)
+                .fill(p().bg)
+                .modal(true, |ui: &mut Ui| {
+                    ui.dismiss();
+                }),
+        )
+}
+
 /// The same for content that brings its own heading.
 pub fn sheet_dialog(
     key: &str,
@@ -439,22 +502,29 @@ pub fn from_below(key: &str, title: impl Into<Cow<'static, str>>, content: El) -
     } else {
         rune::Transition::none()
     };
-    let panel = col()
+    let panel = if f.landscape() {
+        col()
+            .pin(None, Some(f.safe[0]), Some(f.safe[1]), Some(f.safe[2]))
+            .w(f.side_width())
+    } else {
+        col()
+            .pin(Some(f.safe[3]), None, Some(f.safe[1]), Some(f.safe[2]))
+            .max_h((h - f.safe[0] - f.safe[2] - 24.).max(0.))
+            .corners([10., 10., 0., 0.])
+    };
+    let panel = panel
         .key(key.to_owned())
         .role("dialog")
         .label(title.into())
         .modal(true, |ui: &mut Ui| {
             ui.dismiss();
         })
-        .pin(Some(0.), None, Some(0.), Some(0.))
-        .max_h(h - f.safe[0] - 48.)
         .pt(12.)
-        .pb(f.safe[2] + 10.)
-        .corners([10., 10., 0., 0.])
+        .pb(10.)
         .fill(c.surface)
         .border_sides([1., 0., 0., 0.], c.line_strong)
         .shadow(24., 64., c.shadow)
-        .transition(enter)
+        .transition(if f.landscape() { from_side() } else { enter })
         .child(
             scrolling(
                 col()
@@ -475,6 +545,50 @@ pub fn from_below(key: &str, title: impl Into<Cow<'static, str>>, content: El) -
         .transition(transition(false))
         .child(panel)
 }
+/// Live controls from the current page; picking from a list closes just that list.
+struct Options {
+    title: &'static str,
+    controls: fn(&Ui) -> Vec<El>,
+}
+impl Dialog for Options {
+    fn view(&self, ui: &Ui, _: &mut Cx<Ui>) -> El {
+        let title = t(self.title);
+        let body = col()
+            .w_full()
+            .px(16.)
+            .gap(12.)
+            .child(
+                label(title.clone(), display(20., 620.), p().ink)
+                    .w_full()
+                    .wrap(),
+            )
+            .children(
+                (self.controls)(ui)
+                    .into_iter()
+                    .map(|el| el.w_full().max_w(frame().w - 32.)),
+            )
+            .child(
+                button("options-done", t("done"))
+                    .primary()
+                    .wide()
+                    .on(|ui, _| ui.overlays().close_dialog()),
+            );
+        from_below("options", title, body)
+    }
+}
+
+pub fn options(
+    key: &'static str,
+    title: &'static str,
+    on: bool,
+    controls: fn(&Ui) -> Vec<El>,
+) -> El {
+    tool_state(key, &icons::FILTER, t(title), on, move |ui, tx| {
+        tx.blur();
+        ui.overlays().show(Options { title, controls });
+    })
+}
+
 /// Content of a dialog that may be taller than the window.
 pub fn dialog_scroll(key: &str, content: El) -> El {
     scrolling(
@@ -506,7 +620,7 @@ pub fn menu(ui: &Ui, anchor: &str, align: Align, items: Vec<Item>) {
         return;
     }
     let key = format!("{anchor}-menu");
-    float(if frame().phone() {
+    float(if frame().mobile {
         sheet(&key, None, items)
     } else {
         list(None, items)
@@ -516,8 +630,12 @@ pub fn menu(ui: &Ui, anchor: &str, align: Align, items: Vec<Item>) {
 }
 /// A menu on a phone: a sheet at the bottom, near the thumb, as tall as it has to be.
 fn sheet(key: &str, open: Option<&str>, items: Vec<Item>) -> El {
-    let lines = col().role("menu").w_full().px(8.);
-    from_below(key, t("more"), entries(lines, open, items))
+    let lines = col().role("menu").w_full().max_w(540.).px(8.);
+    from_below(
+        key,
+        t("more"),
+        col().w_full().center().child(entries(lines, open, items)),
+    )
 }
 fn list(open: Option<&str>, items: Vec<Item>) -> El {
     let menu = popover("menu").role("menu").min_w(208.);
@@ -570,7 +688,7 @@ fn entries(mut menu: El, open: Option<&str>, items: Vec<Item>) -> El {
             .focusable(item.enabled)
             .disabled(!item.enabled)
             .self_stretch()
-            .h((touch(32., 46.) * frame().text).round())
+            .min_h((touch(32., 48.) * frame().text).round())
             .px(9.)
             .gap(10.)
             .center_y()
@@ -592,9 +710,12 @@ fn entries(mut menu: El, open: Option<&str>, items: Vec<Item>) -> El {
         }
         // The space is an element of its own: a label that grows would not count for the
         // width of the menu.
-        line = line
-            .child(label(item.title.clone(), body(13., 520.), ink).nowrap())
-            .child(el().grow(1.));
+        let title = label(item.title.clone(), body(touch(13., 14.5), 520.), ink);
+        line = if frame().mobile {
+            line.child(title.grow(1.).shrink().py(10.).wrap())
+        } else {
+            line.child(title.nowrap()).child(el().grow(1.))
+        };
         if !item.hint.is_empty() && !frame().mobile {
             line = line.child(
                 label(item.hint.clone(), body(11.5, 500.), c.ink3)
@@ -609,7 +730,7 @@ fn entries(mut menu: El, open: Option<&str>, items: Vec<Item>) -> El {
             }),
             Kind::Sub(items) => {
                 let shown = open == Some(item.key.as_str());
-                let phone = frame().phone();
+                let phone = frame().mobile;
                 let mut below = None;
                 if shown && phone {
                     // There is nothing beside a sheet: the others open under the line.
@@ -662,7 +783,7 @@ pub(crate) fn layers(ui: &Ui, cx: &mut Cx<Ui>) -> Vec<El> {
     if let Some(menu) = &over.context {
         let f = frame();
         let (open, items) = (menu.open.as_deref(), menu.items.clone());
-        layers.push(if f.phone() {
+        layers.push(if f.mobile {
             sheet("context-menu", open, items)
         } else {
             list(open, items).key("context-menu").anchored_rect_fit(
@@ -736,11 +857,15 @@ fn toasts(list: &[Toast]) -> El {
                 .transition(rise())
                 .child(icon(glyph, 16.).color(c.bg))
                 .child(
-                    label(toast.text.clone(), body(13., 520.).lh(18.), c.bg)
-                        .grow(1.)
-                        .shrink()
-                        .wrap()
-                        .max_lines(4),
+                    label(
+                        toast.text.clone(),
+                        body(13., 520.).lh((18. * frame().text).round()),
+                        c.bg,
+                    )
+                    .grow(1.)
+                    .shrink()
+                    .wrap()
+                    .max_lines(4),
                 );
             if let Some((title, run)) = toast.action.clone() {
                 slip = slip.child(small(format!("toast-{id}-act"), title).on_press(

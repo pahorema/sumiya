@@ -4,7 +4,7 @@ use std::{
     path::PathBuf,
     sync::{LazyLock, Mutex, MutexGuard, PoisonError},
 };
-use sumiya_components::{Applied, Available, Fetcher, Installation, PublicKey};
+use sumiya_components::{Applied, Available, Installation, PublicKey};
 use sumiya_core::{Context, Ctl, Error, ErrorKind, Event, Priority, Result};
 
 /// Where releases are published.
@@ -58,12 +58,46 @@ pub(crate) fn installation() -> Result<Installation> {
             .or_kind(ErrorKind::Internal, "own version")?,
     })
 }
+
+/// A rollback changes the program for every profile. Never replace the reader's
+/// current library with a copy made before the upgrade.
+fn can_return(base: &std::path::Path, previous: &Installation) -> Result<()> {
+    use sumiya_database::{Connection, rusqlite::OpenFlags};
+    if (previous.version.major, previous.version.minor) >= (0, 4) {
+        return Ok(());
+    }
+    let profiles = sumiya_sync::Profiles::new(base);
+    for profile in profiles.list()? {
+        let path = profiles.paths(&profile)?.database();
+        if path.try_exists()? {
+            let db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            let schema: u32 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+            if schema > 9 {
+                return Err(Error::new(
+                    ErrorKind::Unsupported,
+                    format!("{} cannot open schema {schema}", previous.version),
+                )
+                .key("error-update-profile"));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The first thing at every start: put a downloaded update in place, or take back one
 /// that does not work. If it says something, start again and leave.
-pub fn swap_pending() -> Result<Option<Applied>> {
+pub fn swap_pending(
+    base: &std::path::Path,
+    report: impl FnOnce(&Error),
+) -> Result<Option<Applied>> {
     // A build without a key has never downloaded anything.
     match PublicKey::built_in() {
-        Some(key) => sumiya_components::swap_pending(&installation()?, Some(&key)),
+        Some(key) => sumiya_components::swap_pending(
+            &installation()?,
+            Some(&key),
+            |previous| can_return(base, previous),
+            report,
+        ),
         None => Ok(None),
     }
 }
@@ -95,6 +129,7 @@ impl App {
     }
     /// Ask whether there is a newer version. Nothing is downloaded.
     pub async fn check_update(&self) -> Result<()> {
+        self.components().fetcher().online()?;
         if matches!(self.update(), Update::Downloading(..) | Update::Ready(_)) {
             return Ok(());
         }
@@ -107,7 +142,7 @@ impl App {
                     &self.feed(),
                     key.as_ref(),
                     self.exec(),
-                    &Fetcher::new()?,
+                    self.components().fetcher(),
                     &ctl,
                 )
                 .await?;
@@ -125,6 +160,7 @@ impl App {
     }
     /// Download what changed. The swap happens at the next start.
     pub async fn download_update(&self) -> Result<()> {
+        self.components().fetcher().online()?;
         let Update::Available(found) = self.update() else {
             return Ok(());
         };
@@ -136,7 +172,7 @@ impl App {
                 .download(
                     &found,
                     self.exec(),
-                    &Fetcher::new()?,
+                    self.components().fetcher(),
                     &ctl,
                     move |done, total| {
                         app.say_update(Update::Downloading(done, total));
@@ -179,9 +215,12 @@ impl App {
     }
     /// Go back to the version before the last update, at the next start.
     pub async fn return_to_previous(&self) -> Result<Applied> {
+        let base = self.paths().base().to_owned();
         self.exec()
-            .disk(&Ctl::new(Priority::Visible), || {
-                sumiya_components::rollback(&installation()?.folder)
+            .disk(&Ctl::new(Priority::Visible), move || {
+                sumiya_components::rollback(&installation()?.folder, |previous| {
+                    can_return(&base, previous)
+                })
             })
             .await
     }
@@ -203,5 +242,47 @@ impl App {
                 tracing::warn!("confirming the version: {e:#}");
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_older_version_must_be_able_to_open_every_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let profiles = sumiya_sync::Profiles::new(base);
+        let another = profiles.create("Second").unwrap();
+        let path = profiles.paths(&another).unwrap().database();
+        let db = sumiya_database::Connection::open(&path).unwrap();
+        db.pragma_update(None, "user_version", 9).unwrap();
+        let mut previous = Installation {
+            folder: base.into(),
+            version: "0.3.4".parse().unwrap(),
+        };
+        can_return(base, &previous).unwrap();
+        db.pragma_update(None, "user_version", 10).unwrap();
+        assert_eq!(
+            can_return(base, &previous).unwrap_err().message_key(),
+            "error-update-profile"
+        );
+        previous.version = "0.4.0".parse().unwrap();
+        can_return(base, &previous).unwrap();
+    }
+
+    #[test]
+    fn offline_mode_blocks_update_checks_downloads_and_installing_parts() {
+        let b = crate::testing::Bench::new(0);
+        b.app.change_settings(|s| s.network.offline = true);
+        for result in [
+            b.run(b.app.check_update()),
+            b.run(b.app.download_update()),
+            b.run(b.app.install_component("bridge")),
+        ] {
+            assert_eq!(result.unwrap_err().kind(), ErrorKind::Offline);
+        }
+        assert!(matches!(b.app.update(), Update::Unknown));
     }
 }

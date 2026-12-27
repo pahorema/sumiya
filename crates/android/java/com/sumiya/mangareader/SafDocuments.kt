@@ -2,13 +2,28 @@ package com.sumiya.mangareader
 
 import android.content.Context
 import android.content.Intent
+import android.database.ContentObserver
 import android.database.Cursor
 import android.net.Uri
+import android.os.Build
+import android.os.CancellationSignal
+import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
 import android.provider.OpenableColumns
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
+import android.system.StructPollfd
 import java.io.File
 import java.io.FileNotFoundException
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 
 /**
  * Documents by the address of the grant they come under, and the number their program gave them.
@@ -17,6 +32,18 @@ import java.io.FileNotFoundException
 internal object SafDocuments {
     /** The program that keeps the files of the device itself. Its numbers are paths. */
     private const val DEVICE = "com.android.externalstorage.documents"
+
+    private const val QUERY_SECONDS = 15L
+    // A provider may download the entire book before returning a descriptor, without
+    // reporting progress. Once it gives us a pipe, only a gap in the stream costs time.
+    private const val OPEN_SECONDS = 600L
+
+    private fun <T> ask(uri: Uri, seconds: Long = QUERY_SECONDS, block: (CancellationSignal) -> T): T {
+        val signal = CancellationSignal()
+        return DocumentIO.ask(uri.authority.orEmpty(), seconds, signal::cancel, Host::cancelled) {
+            block(signal)
+        }
+    }
 
     private val COLUMNS = arrayOf(
         Document.COLUMN_DOCUMENT_ID,
@@ -36,8 +63,10 @@ internal object SafDocuments {
     fun name(context: Context, uri: Uri): String {
         val document = if (isTree(uri)) root(uri) else uri
         val columns = arrayOf(OpenableColumns.DISPLAY_NAME)
-        val name = context.contentResolver.query(document, columns, null, null, null)?.use {
-            if (it.moveToFirst()) it.getString(0) else null
+        val name = ask(document) { signal ->
+            context.contentResolver.query(document, columns, null, null, null, signal)?.use {
+                if (it.moveToFirst()) it.getString(0) else null
+            }
         }
         return name ?: uri.lastPathSegment?.substringAfterLast('/') ?: ""
     }
@@ -74,20 +103,52 @@ internal object SafDocuments {
 
     fun look(context: Context, address: String, number: String): List<String> {
         val uri = document(address, number)
-        val found = context.contentResolver.query(uri, COLUMNS, null, null, null)?.use {
-            if (it.moveToFirst()) describe(it) else null
+        val found = ask(uri) { signal ->
+            context.contentResolver.query(uri, COLUMNS, null, null, null, signal)?.use {
+                if (it.moveToFirst()) describe(it) else null
+            }
         }
         return found ?: throw FileNotFoundException(address)
     }
 
     fun children(context: Context, address: String, number: String): List<String> {
         val uri = DocumentsContract.buildChildDocumentsUriUsingTree(Uri.parse(address), number)
-        val rows = context.contentResolver.query(uri, COLUMNS, null, null, null)
-            ?: throw FileNotFoundException(address)
-        return rows.use {
-            val all = ArrayList<String>(it.count * COLUMNS.size)
-            while (it.moveToNext()) all += describe(it)
-            all
+        return ask(uri) { signal ->
+            val until = SystemClock.elapsedRealtime() + QUERY_SECONDS * 1000
+            while (SystemClock.elapsedRealtime() < until) {
+                signal.throwIfCanceled()
+                val rows = context.contentResolver.query(uri, COLUMNS, null, null, null, signal)
+                    ?: throw FileNotFoundException(address)
+                rows.use {
+                    val extras = it.extras
+                    val listing = DocumentIO.complete(
+                        extras.getString(DocumentsContract.EXTRA_ERROR),
+                        extras.getBoolean(DocumentsContract.EXTRA_LOADING),
+                        { waitForChange(it) },
+                    ) {
+                        if (it.count > 100_000) throw IOException("too many documents")
+                        val all = ArrayList<String>(it.count * COLUMNS.size)
+                        while (it.moveToNext()) all += describe(it)
+                        all
+                    }
+                    if (listing != null) return@ask listing
+                }
+            }
+            throw TimeoutException("folder still loading")
+        }
+    }
+
+    private fun waitForChange(rows: Cursor) {
+        val changed = CountDownLatch(1)
+        val observer = object : ContentObserver(null) {
+            override fun onChange(selfChange: Boolean) = changed.countDown()
+        }
+        rows.registerContentObserver(observer)
+        try {
+            // The notification may already have arrived before registration.
+            changed.await(1, TimeUnit.SECONDS)
+        } finally {
+            rows.unregisterContentObserver(observer)
         }
     }
 
@@ -99,20 +160,96 @@ internal object SafDocuments {
         return if (above.endsWith(":") || above.endsWith("/")) above + path else "$above/$path"
     }
 
-    /** The descriptor is no longer ours: whoever gets it closes it. */
-    fun open(context: Context, address: String, number: String): Long {
-        val file = context.contentResolver.openFileDescriptor(document(address, number), "r")
-            ?: throw FileNotFoundException(address)
-        return file.detachFd().toLong()
+    fun containsTree(parent: String, child: String): Boolean {
+        val above = Uri.parse(parent)
+        val below = Uri.parse(child)
+        return above.authority == DEVICE && below.authority == DEVICE && DocumentIO.inside(
+            DocumentsContract.getTreeDocumentId(above),
+            DocumentsContract.getTreeDocumentId(below),
+        )
+    }
+
+    private var pipes: PipeCache? = null
+
+    @Synchronized
+    private fun pipes(context: Context) =
+        pipes ?: PipeCache(File(context.cacheDir, "pipes")).also { pipes = it }
+
+    private fun read(file: File) = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+
+    /** Keep the error channel of a reliable pipe until EOF. Only seekable files go to Rust. */
+    fun open(context: Context, address: String, number: String, size: Long, modified: Long): Long {
+        val key = PipeCache.Key(address, number, size, modified)
+        val opened = pipes(context).open(key, ::read, Host::cancelled) { temporary ->
+            val uri = document(address, number)
+            val file = ask(uri, OPEN_SECONDS) { signal ->
+                context.contentResolver.openFileDescriptor(uri, "r", signal)
+                    ?: throw FileNotFoundException(address)
+            }
+            try {
+                Os.lseek(file.fileDescriptor, 0, OsConstants.SEEK_CUR)
+                file
+            } catch (e: ErrnoException) {
+                file.use {
+                    if (e.errno != OsConstants.ESPIPE) throw e
+                    val whole = temporary()
+                    ParcelFileDescriptor.AutoCloseInputStream(file).use { input ->
+                        whole.outputStream().use { out ->
+                            transfer(uri, file, input, out, whole, size)
+                        }
+                    }
+                    read(whole)
+                }
+            }
+        }
+        return opened.detachFd().toLong()
+    }
+
+    private fun transfer(
+        uri: Uri,
+        file: ParcelFileDescriptor,
+        input: InputStream,
+        out: OutputStream,
+        to: File,
+        size: Long,
+    ) {
+        val poll = arrayOf(StructPollfd().apply {
+            fd = file.fileDescriptor
+            events = OsConstants.POLLIN.toShort()
+        })
+        DocumentIO.ask(uri.authority.orEmpty(), QUERY_SECONDS, file::close, Host::cancelled) { silence ->
+            DocumentIO.copy(input, out, size, { to.usableSpace }) {
+                silence.progress()
+                // The caller owns the silence budget. A single poll can span a freeze.
+                while (Os.poll(poll, DocumentIO.PERIOD) == 0) {
+                    if (!poll[0].fd.valid()) throw IOException("document closed")
+                }
+            }
+            if (file.canDetectErrors()) file.checkError()
+        }
     }
 
     /** Keep a permission after a restart. False when it was lent only for this time. */
-    fun keep(context: Context, uri: Uri): Boolean = try {
-        context.contentResolver
-            .takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        true
-    } catch (_: SecurityException) {
-        false
+    @Synchronized
+    fun keep(context: Context, uri: Uri): Boolean {
+        val resolver = context.contentResolver
+        val grants = resolver.persistedUriPermissions
+        val limit = if (Build.VERSION.SDK_INT < 30) 128 else 512
+        val read = Intent.FLAG_GRANT_READ_URI_PERMISSION
+        if (grants.size >= limit && grants.none { it.uri == uri }) {
+            val oldest = DocumentIO.oldestFile(grants, { isTree(it.uri) }, { it.persistedTime })
+            if (oldest == null) {
+                if (isTree(uri)) throw IOException("too many folders")
+                return false
+            }
+            resolver.releasePersistableUriPermission(oldest.uri, read)
+        }
+        return try {
+            resolver.takePersistableUriPermission(uri, read)
+            true
+        } catch (_: SecurityException) {
+            false
+        }
     }
 
     fun release(context: Context, address: String) {
@@ -129,27 +266,56 @@ internal object SafDocuments {
 
     fun borrow(context: Context, uri: Uri): File {
         val folder = File(context.filesDir, LENT)
-        val old = folder.listFiles().orEmpty().sortedByDescending { it.lastModified() }
-        for (one in old.drop(LENT_KEPT - 1)) one.deleteRecursively()
-        val name = name(context, uri).replace('/', '_').ifEmpty { "document" }
+        val name = name(context, uri).replace('/', '_')
+            .takeUnless { it.isEmpty() || it == "." || it == ".." } ?: "document"
         // The same document again takes the place of the first copy.
         val room = File(folder, uri.toString().hashCode().toUInt().toString(16))
         room.mkdirs()
         val copy = File(room, name)
-        val part = File(room, "$name.part")
-        val input = context.contentResolver.openInputStream(uri)
-            ?: throw FileNotFoundException(uri.toString())
-        input.use { from -> part.outputStream().use { from.copyTo(it) } }
-        if (!part.renameTo(copy)) throw java.io.IOException("no room for $name")
+        val part = File.createTempFile("in-", ".part", room)
+        try {
+            val asset = ask(uri, OPEN_SECONDS) { signal ->
+                context.contentResolver.openAssetFileDescriptor(uri, "r", signal)
+                    ?: throw FileNotFoundException(uri.toString())
+            }
+            asset.use {
+                val size = it.length
+                it.createInputStream().use { input ->
+                    part.outputStream().use { out ->
+                        transfer(uri, asset.parcelFileDescriptor, input, out, part, size)
+                    }
+                }
+            }
+            if (!part.renameTo(copy)) throw IOException("no room for $name")
+        } finally {
+            part.delete()
+        }
         room.setLastModified(System.currentTimeMillis())
+        val old = folder.listFiles().orEmpty().filter { it != room }.sortedByDescending { it.lastModified() }
+        for (one in old.drop(LENT_KEPT - 1)) one.deleteRecursively()
         return copy
     }
 
-    /** Write a file into a document that was just made for it. */
-    fun fill(context: Context, document: Uri, from: File) {
-        val out = context.contentResolver.openOutputStream(document, "wt")
-            ?: throw FileNotFoundException(document.toString())
-        out.use { to -> from.inputStream().use { it.copyTo(to) } }
+    /** The picker can also offer an existing file for replacement. */
+    fun fill(context: Context, document: Uri, from: File, created: Boolean = false) {
+        val resolver = context.contentResolver
+        fun empty(): Boolean {
+            if (created) return true
+            val columns = arrayOf(OpenableColumns.SIZE)
+            return try {
+                ask(document) { signal ->
+                    resolver.query(document, columns, null, null, null, signal)?.use {
+                        it.moveToFirst() && !it.isNull(0) && it.getLong(0) == 0L
+                    } == true
+                }
+            } catch (_: SecurityException) {
+                // A write-only grant cannot tell us whether the document is new.
+                false
+            }
+        }
+        DocumentIO.export(from, ::empty, {
+            resolver.openOutputStream(document, "wt") ?: throw FileNotFoundException(document.toString())
+        }, { DocumentsContract.deleteDocument(resolver, document) })
     }
 
     /** Write the files of a folder of ours into one a person chose. */
@@ -157,11 +323,12 @@ internal object SafDocuments {
 
     private fun fillFolder(context: Context, folder: Uri, from: File) {
         val resolver = context.contentResolver
-        for (file in from.listFiles().orEmpty().sortedBy { it.name }) {
+        val files = from.listFiles() ?: throw FileNotFoundException(from.name)
+        for (file in files.sortedBy { it.name }) {
             val kind = if (file.isDirectory) Document.MIME_TYPE_DIR else kind(file.name)
             val made = DocumentsContract.createDocument(resolver, folder, kind, file.name)
                 ?: throw FileNotFoundException(file.name)
-            if (file.isDirectory) fillFolder(context, made, file) else fill(context, made, file)
+            if (file.isDirectory) fillFolder(context, made, file) else fill(context, made, file, true)
         }
     }
 

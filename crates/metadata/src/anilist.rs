@@ -13,7 +13,8 @@ use std::{
     time::{Duration, Instant},
 };
 use sumiya_core::{
-    ContentKind, Ctl, Day, Error, ErrorKind, Publication, Result, Timestamp, digest, ensure,
+    ContentKind, Ctl, Day, Error, ErrorKind, Publication, Result, Settings, Timestamp, digest,
+    ensure,
 };
 use sumiya_database::{Database, OptionalExtension, params};
 use sumiya_diagnostics::{Counter, Metric};
@@ -38,6 +39,8 @@ const KEEP: i64 = 60 * 24 * HOUR;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Asked {
     ByReader,
+    /// The reader explicitly asked for a fresh answer.
+    Refresh,
     InBackground,
 }
 
@@ -198,15 +201,14 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 #[derive(Default)]
 struct Pace {
     sent: VecDeque<Instant>,
-    closed: Option<Instant>,
+    closed: Arc<Mutex<Option<Instant>>>,
 }
 impl Pace {
     /// How long to wait before sending; books the request when that is nothing.
     fn book(&mut self, now: Instant) -> Duration {
-        if let Some(until) = self.closed.filter(|u| *u > now) {
+        if let Some(until) = lock(&self.closed).filter(|u| *u > now) {
             return until - now;
         }
-        self.closed = None;
         while self
             .sent
             .front()
@@ -239,6 +241,7 @@ struct Inner {
     db: Database,
     exec: Exec,
     pace: Mutex<Pace>,
+    settings: Arc<dyn Fn() -> Arc<Settings> + Send + Sync>,
 }
 
 const FIELDS: &str = "id idMal title{romaji english native} synonyms format status countryOfOrigin isAdult
@@ -250,12 +253,23 @@ const BRIEF: &str =
  averageScore coverImage{extraLarge large color}";
 
 impl AniList {
-    pub fn new(db: Database, exec: Exec) -> Result<Self> {
-        Self::at(ENDPOINT, db, exec)
+    pub fn new(
+        db: Database,
+        exec: Exec,
+        settings: Arc<dyn Fn() -> Arc<Settings> + Send + Sync>,
+        closed: Arc<Mutex<Option<Instant>>>,
+    ) -> Result<Self> {
+        Self::at(ENDPOINT, db, exec, settings, closed)
     }
     /// The service at another address. Only for tests, which run one on this computer.
     #[doc(hidden)]
-    pub fn at(endpoint: &str, db: Database, exec: Exec) -> Result<Self> {
+    pub fn at(
+        endpoint: &str,
+        db: Database,
+        exec: Exec,
+        settings: Arc<dyn Fn() -> Arc<Settings> + Send + Sync>,
+        closed: Arc<Mutex<Option<Instant>>>,
+    ) -> Result<Self> {
         let local = endpoint.starts_with("http://127.0.0.1:");
         ensure!(
             local || endpoint.starts_with("https://"),
@@ -275,7 +289,11 @@ impl AniList {
             endpoint: endpoint.to_owned(),
             db,
             exec,
-            pace: Mutex::default(),
+            pace: Mutex::new(Pace {
+                closed,
+                sent: VecDeque::new(),
+            }),
+            settings,
         })))
     }
 
@@ -433,17 +451,16 @@ impl AniList {
         let body = serde_json::to_vec(&json!({"query":query,"variables":variables}))?;
         let key = format!("anilist:{}", digest(&body));
         let (db, k) = (self.0.db.clone(), key.clone());
-        let (saved, settings) = self
+        let saved = self
             .0
             .exec
             .disk(ctl, move || {
-                let saved = db.read(|db| {
+                db.read(|db| {
                     Ok(db
                         .prepare_cached("SELECT body,expires FROM http_cache WHERE url=?")?
                         .query_row([&k], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?)))
                         .optional()?)
-                })?;
-                Ok((saved, db.settings()?.network))
+                })
             })
             .await?;
         let now = Timestamp::now().get();
@@ -455,15 +472,17 @@ impl AniList {
         let old = match saved {
             Some((raw, expires)) => {
                 let value = parse(&raw);
-                if expires > now
+                if asked != Asked::Refresh
+                    && expires > now
                     && let Some(value) = value
                 {
                     return Ok(value);
                 }
-                parse(&raw)
+                value
             }
             None => None,
         };
+        let settings = &(self.0.settings)().network;
         if settings.offline {
             return old.ok_or_else(|| Error::new(ErrorKind::Offline, "offline mode is on"));
         }
@@ -551,9 +570,11 @@ impl AniList {
                     .get("Retry-After")
                     .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
                     .unwrap_or(60)
-                    .clamp(1, 600);
+                    .clamp(1, 3600);
                 let wait = Duration::from_secs(seconds);
-                lock(&self.0.pace).closed = Some(Instant::now() + wait);
+                let pace = lock(&self.0.pace);
+                let mut closed = lock(&pace.closed);
+                *closed = (*closed).max(Some(Instant::now() + wait));
                 return Err(busy(wait));
             }
             let mut raw = Vec::new();
@@ -976,7 +997,7 @@ mod tests {
         let wait = pace.book(now);
         assert!(wait > Duration::from_secs(40) && wait < Duration::from_secs(60));
         assert_eq!(pace.book(now + wait), Duration::ZERO);
-        pace.closed = Some(now + Duration::from_secs(200));
+        *lock(&pace.closed) = Some(now + Duration::from_secs(200));
         assert_eq!(
             pace.book(now + Duration::from_secs(100)),
             Duration::from_secs(100)

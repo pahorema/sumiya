@@ -279,7 +279,7 @@ impl HomeScreen {
                     .on(all),
             );
         }
-        if slide.max > 1. {
+        if !frame().mobile && slide.max > 1. {
             let (back, on) = slide.ends();
             tail = tail
                 .child(arrow("back", &icons::PREV, "previous", -1., back))
@@ -298,6 +298,10 @@ impl HomeScreen {
                     .scroll_mouse_drag(true)
                     .scroll_margin(g)
                     .on_scroll_offset_state(move |ui: &mut Ui, at, tx| {
+                        if frame().mobile {
+                            tx.live_only();
+                            return;
+                        }
                         let now = Slide {
                             at: at.offset[0],
                             max: at.max[0],
@@ -586,11 +590,11 @@ impl HomeScreen {
                 .focusable(true)
                 .role("listitem")
                 .label(section.name())
-                .child(
+                .children((!frame().mobile).then(|| {
                     icon(&icons::DRAG, 16.)
                         .color(c.ink3)
-                        .help(t("drag-to-reorder")),
-                )
+                        .help(t("drag-to-reorder"))
+                }))
                 .child(
                     label(
                         section.name(),
@@ -626,7 +630,12 @@ impl HomeScreen {
                     section.name(),
                     slot.visible,
                     move |ui, on| set_visible(ui, section, on),
-                ))
+                ));
+            if frame().mobile {
+                list = list.child(entry);
+                continue;
+            }
+            entry = entry
                 .draggable(move |_: &Ui| Some(DragPayload::new(MovedSection(section))))
                 .drag_preview_label(section.name())
                 .accepts_payload(|_: &Ui, payload| payload.is::<MovedSection>())
@@ -656,9 +665,13 @@ impl HomeScreen {
                 .pb(40.)
                 .gap(14.)
                 .child(
-                    label(t("home-edit-hint"), body(13.5, 450.).lh(20.), c.ink2)
-                        .w_full()
-                        .wrap(),
+                    label(
+                        t("home-edit-hint"),
+                        body(13.5, 450.).lh((20. * frame().text).round()),
+                        c.ink2,
+                    )
+                    .w_full()
+                    .wrap(),
                 )
                 .child(list),
         )
@@ -843,7 +856,7 @@ fn welcome(ui: &Ui, width: f32, g: f32) -> El {
                     .child(
                         label(
                             t(note),
-                            body(12.5, 460.).lh(18.),
+                            body(12.5, 460.).lh((18. * frame().text).round()),
                             if primary {
                                 c.on_accent.alpha(0.78)
                             } else {
@@ -863,22 +876,50 @@ fn welcome(ui: &Ui, width: f32, g: f32) -> El {
         .min_w(0.)
         .max_w(590.)
         .gap(12.)
+        .children(
+            frame()
+                .mobile
+                .then(|| row().w_full().justify_center().pb(8.).child(ui.brand(72.))),
+        )
         .child(
             label(
                 t("welcome-title"),
-                display(if width < 620. { 34. } else { 48. }, 660.),
+                display(
+                    if frame().mobile {
+                        28.
+                    } else if width < 620. {
+                        34.
+                    } else {
+                        48.
+                    },
+                    660.,
+                ),
                 c.ink,
             )
             .role("heading")
             .level(1)
             .w_full()
+            .align(if frame().mobile {
+                Align::Center
+            } else {
+                Align::Start
+            })
             .wrap(),
         )
         .child(
-            label(t("welcome-body"), body(15.5, 450.).lh(23.), c.ink2)
-                .w_full()
-                .wrap()
-                .pb(14.),
+            label(
+                t("welcome-body"),
+                body(15.5, 450.).lh((23. * frame().text).round()),
+                c.ink2,
+            )
+            .w_full()
+            .align(if frame().mobile {
+                Align::Center
+            } else {
+                Align::Start
+            })
+            .wrap()
+            .pb(14.),
         )
         .child(way(
             "welcome-folder",
@@ -923,7 +964,7 @@ fn welcome(ui: &Ui, width: f32, g: f32) -> El {
         "welcome",
         col()
             .w_full()
-            .min_h(frame().page() - 1.)
+            .min_h(frame().page() + touch(0., BAR) - 1.)
             .justify_center()
             .px(g)
             .py(36.)
@@ -1070,26 +1111,35 @@ impl Screen for HomeScreen {
                     .ml(-11.),
             ),
         );
-        el().w_full()
-            .h_full()
-            .child(
-                col()
-                    .w_full()
-                    .h_full()
-                    .child(scroller_at("home-scroll", &self.place, content)),
-            )
+        crate::shell::home(
+            ui,
+            el().w_full()
+                .h_full()
+                .child(col().w_full().h_full().child(scroller_at(
+                    "home-scroll",
+                    &self.place,
+                    content,
+                ))),
+        )
     }
     fn event(&mut self, _: &mut Ui, event: &Event) {
         if matches!(
             event,
-            Event::Library
-                | Event::Manga(_)
-                | Event::Chapters(..)
-                | Event::Collections
-                | Event::LibraryUpdate { .. }
+            Event::Library | Event::Manga(_) | Event::Chapters(..) | Event::Collections
         ) {
             self.stale = true;
         }
+    }
+    fn takes_back(&self) -> bool {
+        self.editing
+    }
+    fn key(&mut self, ui: &mut Ui, e: &rune::KeyEvent, _: &mut Tx) -> bool {
+        if frame().mobile && self.editing && e.key == rune::Key::Escape {
+            self.editing = false;
+            self.load(ui);
+            return true;
+        }
+        false
     }
     fn tick(&mut self, ui: &mut Ui, tx: &mut Tx) -> bool {
         if self.stale && !self.busy && !self.editing {

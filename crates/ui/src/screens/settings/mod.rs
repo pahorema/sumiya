@@ -181,36 +181,51 @@ fn line(
         .center_y()
         .child(lit(title, body(13.5, 560.), c.ink, needles).shrink().wrap());
     if let Some(back) = back {
-        head = head.child(
-            row()
-                .key(format!("back-{id}"))
-                .role("button")
-                .label(t("settings-changed"))
-                .help(t("settings-changed"))
-                .focusable(true)
-                .size(20., 20.)
-                .center()
-                .radius(3.)
-                .hover(c.hover)
-                .hover_group()
-                .cursor(Cursor::Pointer)
-                .child(
-                    el().absolute(7., 7.)
-                        .size(6., 6.)
-                        .radius(3.)
-                        .fill(c.accent)
-                        .border(if c.dark { 0. } else { 1. }, c.accent_ink)
-                        .group_opacity(1., 0.),
-                )
-                .child(
-                    icon(&icons::RESTORE, 14.)
-                        .color(c.ink2)
-                        .group_opacity(0., 1.),
-                )
-                .on_press(back),
-        );
+        head = if frame().phone() {
+            head.child(tool(
+                format!("back-{id}"),
+                &icons::RESTORE,
+                t("settings-changed"),
+                back,
+            ))
+        } else {
+            head.child(
+                row()
+                    .key(format!("back-{id}"))
+                    .role("button")
+                    .label(t("settings-changed"))
+                    .help(t("settings-changed"))
+                    .focusable(true)
+                    .size(20., 20.)
+                    .center()
+                    .radius(3.)
+                    .hover(c.hover)
+                    .hover_group()
+                    .cursor(Cursor::Pointer)
+                    .child(
+                        el().absolute(7., 7.)
+                            .size(6., 6.)
+                            .radius(3.)
+                            .fill(c.accent)
+                            .border(if c.dark { 0. } else { 1. }, c.accent_ink)
+                            .group_opacity(1., 0.),
+                    )
+                    .child(
+                        icon(&icons::RESTORE, 14.)
+                            .color(c.ink2)
+                            .group_opacity(0., 1.),
+                    )
+                    .on_press(back),
+            )
+        };
     }
-    let mut words = col().grow(1.).shrink().min_w(190.).gap(3.).child(head);
+    // Only a switch belongs next to the words. Choices and sliders get a line of their own.
+    let min = if frame().phone() {
+        room() - 2. * gutter(MAX) - 74.
+    } else {
+        190.
+    };
+    let mut words = col().grow(1.).shrink().min_w(min).gap(3.).child(head);
     if !hint.is_empty() {
         words = words.child(
             lit(
@@ -317,6 +332,10 @@ impl SettingsScreen {
         self.pattern = Some(TextEdit::new(&ui.settings().downloads.name_pattern));
     }
     fn go(&mut self, ui: &mut Ui, section: &'static str) {
+        if frame().mobile {
+            ui.go(crate::Route::Settings(Some(section)));
+            return;
+        }
         if self.section != section || !self.search.text.is_empty() {
             self.section = section;
             self.search = TextEdit::new("");
@@ -472,6 +491,37 @@ impl SettingsScreen {
         )
     }
 
+    fn index(&self, width: f32) -> El {
+        let c = p();
+        col()
+            .key("settings-nav")
+            .w(width)
+            .pb(20.)
+            .children(sections().map(|section| {
+                let title = name(section);
+                row()
+                    .key(format!("section-{section}"))
+                    .role("link")
+                    .label(title.clone())
+                    .w_full()
+                    .min_h(56.)
+                    .gap(14.)
+                    .center_y()
+                    .py(10.)
+                    .press(c.press)
+                    .border_sides([0., 0., 1., 0.], c.line)
+                    .child(icon(glyph(section), 20.).color(c.accent_ink))
+                    .child(
+                        label(title, body(15., 560.), c.ink)
+                            .grow(1.)
+                            .shrink()
+                            .wrap(),
+                    )
+                    .child(chevron())
+                    .on_press(move |ui: &mut Ui| ui.go(crate::Route::Settings(Some(section))))
+            }))
+    }
+
     fn nav(&self) -> El {
         let c = p();
         let searching = !self.search.text.trim().is_empty();
@@ -579,11 +629,15 @@ impl Screen for SettingsScreen {
     fn view(&self, ui: &Ui, _: &mut Cx<Ui>) -> El {
         let g = gutter(MAX);
         let inside = room() - 2. * g;
-        let beside = inside >= 700.;
+        let mobile = frame().mobile;
+        let index = mobile && matches!(ui.route(), crate::Route::Settings(None));
+        let beside = !mobile && inside >= 700.;
         let width = if beside { inside - NAV - 48. } else { inside };
         let searching = !self.search.text.trim().is_empty();
         let content = if searching {
             self.results(ui, width)
+        } else if index {
+            self.index(width)
         } else {
             self.section_view(ui, width, beside)
         };
@@ -602,6 +656,9 @@ impl Screen for SettingsScreen {
                 .pl(if beside { 0. } else { g })
                 .child(content),
         );
+        if mobile && !index {
+            return Sheet::new(name(self.section), content).max(MAX).build();
+        }
         let search = field(
             Field {
                 key: "settings-search",
@@ -620,6 +677,12 @@ impl Screen for SettingsScreen {
             },
             |_, _| {},
         );
+        if index {
+            return Sheet::new(self.title(ui), content)
+                .max(MAX)
+                .bar([search])
+                .build();
+        }
         let mut sheet = Sheet::new(self.title(ui), el()).max(MAX);
         sheet = sheet.tool(
             row()

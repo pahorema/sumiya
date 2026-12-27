@@ -33,3 +33,6 @@ pub use profiles::{DeletionToken, Profile, Profiles};
 pub use record::{Field, Fields, Kind, Record, Section, merge};
 pub use restore::{Choice, RestoreReport, Rule};
 pub use service::{Device, SettingsSource, SyncReport, SyncService, SyncStatus};
+
+/// Local stamp until a restored book is checked. Zero is a real date or an undated document.
+pub const UNCHECKED_FILE: i64 = i64::MIN;

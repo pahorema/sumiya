@@ -66,13 +66,22 @@ pub struct Frame {
     pub whole: [f32; 4],
     /// Height of the places at the bottom of the window, on a phone.
     pub nav: f32,
+    pub back: bool,
+    pub header_hidden: bool,
     /// What must stay free under messages.
     pub low: f32,
 }
 impl Frame {
     /// One hand holds it: the places are at the bottom, and one thing at a time is on show.
     pub fn phone(&self) -> bool {
-        self.mobile && self.w < PHONE
+        self.mobile && self.whole[2] < PHONE
+    }
+    /// Use the whole display: opening the keyboard does not turn a tablet into a phone.
+    pub fn landscape(&self) -> bool {
+        self.mobile && self.whole[2] >= PHONE && self.whole[3] < PHONE
+    }
+    pub fn side_width(&self) -> f32 {
+        (self.w * 0.48).clamp(318., 420.)
     }
     /// Height left to a page between the band at the top and what is at the bottom.
     pub fn page(&self) -> f32 {
@@ -104,7 +113,7 @@ pub fn touch(pointer: f32, finger: f32) -> f32 {
 
 thread_local! {
     static PALETTE: Cell<Option<Palette>> = const { Cell::new(None) };
-    static FRAME: Cell<Frame> = const { Cell::new(Frame { w: 1280., h: 820., scale: 1., trailing: 0., motion: true, hover: true, text: 1., density: 1, sidebar: 212., mobile: false, safe: [0.; 4], whole: [0., 0., 1280., 820.], nav: 0., low: 0. }) };
+    static FRAME: Cell<Frame> = const { Cell::new(Frame { w: 1280., h: 820., scale: 1., trailing: 0., motion: true, hover: true, text: 1., density: 1, sidebar: 212., mobile: false, safe: [0.; 4], whole: [0., 0., 1280., 820.], nav: 0., back: false, header_hidden: false, low: 0. }) };
     /// Whether the system is dark, and its accent, for settings that show other themes.
     static SYSTEM: Cell<(bool, Option<u32>)> = const { Cell::new((true, None)) };
     static LAYER: RefCell<Vec<El>> = const { RefCell::new(Vec::new()) };
@@ -411,7 +420,7 @@ pub fn set(ui: &Ui, cx: &mut Cx<Ui>, reading: bool) {
     // What covers the window makes room for the system by itself.
     let [top, right, bottom, left] = if reading { [0.; 4] } else { safe };
     let (w, h) = (window.0 - left - right, window.1 - top - bottom);
-    let phone = mobile && w < PHONE;
+    let phone = mobile && window.0 < PHONE;
     let nav = if phone && !reading && keyboard <= 0. {
         NAV
     } else {
@@ -430,11 +439,13 @@ pub fn set(ui: &Ui, cx: &mut Cx<Ui>, reading: bool) {
         scale: cx.env().scale,
         trailing: cx.chrome_insets().trailing,
         motion,
-        hover: !cx.hover_none(),
+        hover: !mobile && !cx.hover_none(),
         text: f32::from(a.text_scale) / 100. * cx.system_text_scale().clamp(1., 1.6),
         density: a.density,
         sidebar: if phone {
             0.
+        } else if mobile && window.1 < PHONE {
+            80.
         } else if slim {
             SIDEBAR_SLIM
         } else {
@@ -444,9 +455,17 @@ pub fn set(ui: &Ui, cx: &mut Cx<Ui>, reading: bool) {
         safe,
         whole: [-left, -top, window.0, window.1],
         nav,
+        back: mobile && ui.can_go(false) && !crate::shell::primary(ui.route()),
+        header_hidden: mobile && ui.window().header_hidden && keyboard <= 0.,
         low: if reading { safe[2] } else { nav },
     });
-    cx.titlebar_height(if reading { crate::reader::TOP } else { BAR });
+    cx.titlebar_height(if mobile {
+        0.
+    } else if reading {
+        crate::reader::TOP
+    } else {
+        BAR
+    });
     cx.caption_color(palette.ink);
     cx.foreground(palette.ink);
     cx.focus_ring(2., 2., palette.accent_ink);

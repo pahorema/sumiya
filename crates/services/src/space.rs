@@ -127,20 +127,16 @@ impl App {
             })
             .await
     }
-    /// Keep results in another folder from the next start on. Those made so far are
-    /// removed: they can be made again.
+    /// Start writing to the new folder as soon as the old results have been removed.
     pub async fn move_results(&self, folder: Option<std::path::PathBuf>) -> Result<()> {
         let app = self.clone();
         let target = folder.clone();
         self.exec()
             .disk(&Ctl::new(Priority::Visible), move || {
-                if let Some(folder) = &target {
-                    // Better to hear now that nothing can be written there.
-                    let own = folder.join("Sumiya");
-                    std::fs::create_dir_all(&own)?;
-                    tempfile::NamedTempFile::new_in(&own)?;
-                }
-                app.results().clear()
+                let next = target.map_or_else(|| app.paths().upscaled(), |f| f.join("Sumiya"));
+                std::fs::create_dir_all(&next)?;
+                tempfile::NamedTempFile::new_in(&next)?;
+                app.results().relocate(next)
             })
             .await?;
         self.change_settings(|s| s.cache.folder = folder);
@@ -280,11 +276,11 @@ impl App {
             .collect())
     }
     /// Bring every saved chapter to the folder the settings name.
-    pub async fn move_saved(&self) -> Result<MoveReport> {
+    pub async fn move_saved(&self, previous: Option<std::path::PathBuf>) -> Result<MoveReport> {
         let app = self.clone();
         self.run_task(TaskKind::Move, |ctl, step| async move {
             app.downloads()
-                .relocate(&Target::All, &ctl, Some(step))
+                .relocate(&Target::All, previous, &ctl, Some(step))
                 .await
         })
         .await
@@ -369,6 +365,38 @@ mod tests {
     }
 
     #[test]
+    fn saved_books_provide_their_location_page_sizes_and_cover() {
+        for as_cbz in [false, true] {
+            let b = Bench::new(1);
+            let title = b.titles[0];
+            let chapter = b.app.library().chapters(title).unwrap()[0].id;
+            save(&b, chapter, 2);
+            let folder = b.app.paths().root().join("books");
+            b.app.change_settings(|s| {
+                s.downloads.folder = Some(folder.clone());
+                s.downloads.as_cbz = as_cbz;
+                s.network.offline = true;
+            });
+            assert_eq!(b.run(b.app.move_saved(None)).unwrap().moved, 1);
+            let place = b.run(b.app.chapter_place(chapter)).unwrap();
+            assert!(
+                place
+                    .canonicalize()
+                    .unwrap()
+                    .starts_with(folder.canonicalize().unwrap())
+            );
+            assert_eq!(place.is_file(), as_cbz);
+            let ctl = Ctl::new(Priority::Visible);
+            let sizes = b.run(b.app.measure_chapter(chapter, 2, &ctl)).unwrap();
+            assert_eq!(sizes[1].size, Some((8, 12)));
+            assert_eq!(
+                b.run(b.app.cover(title, 120, &ctl)).unwrap().size(),
+                (8, 12)
+            );
+        }
+    }
+
+    #[test]
     fn pressure_reduces_the_automatic_page_cache_but_not_an_explicit_limit() {
         let b = Bench::new(0);
         b.app.update_ram(8 << 30, 2 << 30);
@@ -422,6 +450,26 @@ mod tests {
         assert_eq!((done.chapters, done.kept), (vec![first[0].id], 2));
         assert!(done.bytes > 0);
         assert_eq!(b.run(b.app.saved_of(b.titles[0])).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn new_results_go_to_the_chosen_folder_without_restarting() {
+        let b = Bench::new(0);
+        let folder = b.app.paths().root().join("new");
+        let old = b.app.results().put("one", &[1]).unwrap();
+        b.run(b.app.move_results(Some(folder.clone()))).unwrap();
+        assert!(!old.exists());
+        let new = b.app.results().put("two", &[2]).unwrap();
+        assert!(new.starts_with(folder.join("Sumiya")));
+        b.run(b.app.move_results(None)).unwrap();
+        assert!(!new.exists());
+        assert!(
+            b.app
+                .results()
+                .put("three", &[3])
+                .unwrap()
+                .starts_with(b.app.paths().upscaled())
+        );
     }
 
     #[test]

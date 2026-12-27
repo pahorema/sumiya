@@ -486,6 +486,10 @@ pub fn working_on(
 }
 
 fn check(ui: &mut Ui, target: Target) {
+    let title = match &target {
+        Target::Title(id) => Some(*id),
+        _ => None,
+    };
     let page = ui.page().key;
     let app = ui.app.clone();
     ui.act(
@@ -501,7 +505,14 @@ fn check(ui: &mut Ui, target: Target) {
                 level,
                 t_args("downloads-check-done", &[("count", &bad.to_string())]),
             );
-            ui.with_page::<DownloadsScreen, _>(page, |s, _| s.space.check = Some(check));
+            ui.with_page::<DownloadsScreen, _>(page, |s, _| {
+                if let (Some(id), Some(all)) = (title, &mut s.space.check) {
+                    all.damaged.retain(|d| d.manga != id);
+                    all.damaged.extend(check.damaged);
+                } else {
+                    s.space.check = Some(check);
+                }
+            });
         },
     );
 }
@@ -680,11 +691,12 @@ fn set_folder(ui: &mut Ui, path: Option<PathBuf>) {
     if ui.settings().downloads.folder == path {
         return;
     }
+    let previous = ui.settings().downloads.folder.clone();
     ui.change(move |s| s.downloads.folder = path);
     let app = ui.app.clone();
     ui.act(
         async move { app.downloads().usage().await },
-        |ui, usage, _| {
+        move |ui, usage, _| {
             if usage.chapters == 0 {
                 return;
             }
@@ -698,23 +710,27 @@ fn set_folder(ui: &mut Ui, path: Option<PathBuf>) {
                     ],
                 ),
                 t("dialog-move-downloads-yes"),
-                |ui, _| {
+                move |ui, _| {
                     let app = ui.app.clone();
-                    ui.act(async move { app.move_saved().await }, |ui, report, _| {
-                        let text = t_args("space-moved", &[("count", &report.moved.to_string())]);
-                        match report.failed.first() {
-                            None => ui.overlays().toast(NoticeLevel::Success, text),
-                            Some((_, e)) => {
-                                let more = t_args(
-                                    "space-move-failed",
-                                    &[("count", &report.failed.len().to_string())],
-                                );
-                                let text = format!("{text}. {more} {}", sumiya_i18n::error(e));
-                                ui.overlays().toast(NoticeLevel::Error, text);
+                    ui.act(
+                        async move { app.move_saved(previous).await },
+                        |ui, report, _| {
+                            let text =
+                                t_args("space-moved", &[("count", &report.moved.to_string())]);
+                            match report.failed.first() {
+                                None => ui.overlays().toast(NoticeLevel::Success, text),
+                                Some((_, e)) => {
+                                    let more = t_args(
+                                        "space-move-failed",
+                                        &[("count", &report.failed.len().to_string())],
+                                    );
+                                    let text = format!("{text}. {more} {}", sumiya_i18n::error(e));
+                                    ui.overlays().toast(NoticeLevel::Error, text);
+                                }
                             }
-                        }
-                        screen(ui, |s, _| s.space.stale = true);
-                    });
+                            screen(ui, |s, _| s.space.stale = true);
+                        },
+                    );
                 },
             ));
         },
@@ -822,10 +838,14 @@ impl Dialog for Exporting {
                     )
                 }))
                 .child(
-                    label(t("export-note"), body(12.5, 450.).lh(18.), c.ink3)
-                        .w_full()
-                        .wrap()
-                        .pt(10.),
+                    label(
+                        t("export-note"),
+                        body(12.5, 450.).lh((18. * frame().text).round()),
+                        c.ink3,
+                    )
+                    .w_full()
+                    .wrap()
+                    .pt(10.),
                 ),
             vec![
                 button("dismiss", t("cancel")).quiet().on(|ui, _| {

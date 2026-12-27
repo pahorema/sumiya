@@ -439,6 +439,7 @@ fn from_title(t: &proto::Title, categories: &HashMap<i64, String>) -> Result<Vec
             position: c.order,
             pages: None,
             memo: json_object(&c.memo),
+            file: None,
         };
         let visited = visits.get(c.url.as_str()).copied();
         let reading = Reading {
@@ -644,6 +645,9 @@ fn keep_time(tx: &Transaction<'_>, manga: i64, t: &proto::Title) -> Result<u32> 
             pages: 0,
             completed: completed && have == 0,
         };
+        if !data.valid() {
+            continue;
+        }
         tx.prepare_cached(
             "INSERT INTO session(manga,chapter,title,source,language,started,seconds,pages,completed) VALUES(?,?,?,?,?,?,?,?,?)",
         )?

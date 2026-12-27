@@ -4,8 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use sumiya_core::{
     Ctl, Error, Event, Feed, Field, FieldControl, FieldValue, MangaDetails, MangaId, MangaSummary,
-    PackageName, Priority, RepoId, Result, SourceGateway, SourceId, SourceInfo, SourceManga,
-    Timestamp, text,
+    PackageName, Priority, RepoId, Result, SourceId, SourceInfo, SourceManga, Timestamp, text,
 };
 use sumiya_database::{Database, OptionalExtension};
 use sumiya_extensions::{Installed, WebTexts};
@@ -225,7 +224,8 @@ pub struct Footing {
 }
 
 impl App {
-    /// Installed extensions by name, those turned off included.
+    /// Installed extensions by name, those turned off included. File sizes are read
+    /// separately for the open detail panel.
     pub async fn installed_extensions(&self) -> Result<Vec<Extension>> {
         let extensions = self.extensions().clone();
         let db = self.database().clone();
@@ -247,7 +247,7 @@ impl App {
                     Ok(rows.collect::<std::result::Result<HashMap<_, _>, _>>()?)
                 })?;
                 Ok(extensions
-                    .installed()?
+                    .installed_brief()?
                     .into_iter()
                     .map(|installed| {
                         let icon = offers.remove(&(installed.repo, installed.package.clone()));
@@ -261,19 +261,30 @@ impl App {
             })
             .await
     }
-    pub async fn footing(&self) -> Result<Footing> {
+    pub async fn extension_size(&self, package: PackageName) -> Result<(u64, u64)> {
         let extensions = self.extensions().clone();
-        self.exec()
-            .disk(&Ctl::new(Priority::Visible), move || {
-                let repositories = extensions.repositories()?.len();
-                let count = extensions.installed()?.len();
-                Ok(Footing {
-                    repositories,
-                    extensions: count,
-                    sources: extensions.sources()?.len(),
-                })
+        self.query(move |_| {
+            let one = extensions.installed_one(&package)?;
+            Ok((one.code_bytes, one.data_bytes))
+        })
+        .await
+    }
+    pub async fn footing(&self) -> Result<Footing> {
+        self.query(|library| {
+            library.database().read(|db| {
+                Ok(db.query_row(
+                    "SELECT (SELECT count(*) FROM repo), (SELECT count(*) FROM install),
+                        (SELECT count(*) FROM source s JOIN install i ON i.package=s.package
+                         LEFT JOIN source_state t ON t.source=s.id WHERE i.enabled AND coalesce(t.enabled,1))",
+                    [],
+                    |r| Ok(Footing {
+                        repositories: r.get::<_, i64>(0)? as usize,
+                        extensions: r.get::<_, i64>(1)? as usize,
+                        sources: r.get::<_, i64>(2)? as usize,
+                    }),
+                )?)
             })
-            .await
+        }).await
     }
 
     /// Sources that can be asked.
@@ -535,13 +546,18 @@ impl App {
         texts: WebTexts,
         ctl: &Ctl,
     ) -> Result<u32> {
-        #[cfg(feature = "fake-sources")]
-        if let Some(fake) = self.fake() {
-            return fake.check(ctl).await;
+        let cookies = async {
+            #[cfg(feature = "fake-sources")]
+            if let Some(fake) = self.fake() {
+                return fake.check(ctl).await;
+            }
+            self.extensions()
+                .web_check(source, page.as_deref(), &texts, ctl)
+                .await
         }
-        self.extensions()
-            .web_check(source, page.as_deref(), &texts, ctl)
-            .await
+        .await?;
+        self.downloads().site_checked(source).await?;
+        Ok(cookies)
     }
 }
 
@@ -557,6 +573,33 @@ mod tests {
             summary: None,
             control,
         }
+    }
+
+    #[test]
+    fn the_source_count_excludes_disabled_sources_and_packages() {
+        let b = Bench::new(0);
+        b.app
+            .database()
+            .write(|db| {
+                db.execute_batch(
+                    "INSERT INTO install(package,repo,version,hash,classes,sources,enabled)
+                    VALUES('other',1,1,'h','c','[]',0);
+                 INSERT INTO source(id,package,name,language) VALUES
+                    (8,'other','Other','it'),(9,'pkg','Second','it');
+                 INSERT INTO source_state(source,enabled) VALUES(9,0);",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            b.run(b.app.footing()).unwrap(),
+            Footing {
+                repositories: 1,
+                extensions: 2,
+                sources: 1,
+            }
+        );
+        b.app.shutdown();
     }
 
     #[test]

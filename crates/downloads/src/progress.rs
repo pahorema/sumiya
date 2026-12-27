@@ -192,7 +192,43 @@ pub struct QueueProgress {
     pub hold: Option<Hold>,
 }
 
-pub(crate) fn summarise(rows: &[Download], live: &mut Live, now: Instant) -> QueueProgress {
+/// Chapters of one title in the same state. Active chapters stand alone so that
+/// their newer counts in memory can take the place of those on disk.
+pub(crate) struct Group {
+    pub manga: MangaId,
+    pub state: DownloadState,
+    pub active: Option<ChapterId>,
+    pub count: u32,
+    pub known: u32,
+    pub pages: u32,
+    pub pages_done: u32,
+    pub bytes: u64,
+    pub completed: u64,
+    pub measured_bytes: u64,
+}
+
+impl From<&Download> for Group {
+    fn from(row: &Download) -> Self {
+        Self {
+            manga: row.manga,
+            state: row.state,
+            active: (row.state == DownloadState::Active).then_some(row.chapter),
+            count: 1,
+            known: u32::from(row.pages.is_some()),
+            pages: row.pages.unwrap_or(0),
+            pages_done: row.completed.min(row.pages.unwrap_or(0)),
+            bytes: row.bytes,
+            completed: u64::from(row.completed),
+            measured_bytes: if row.completed > 0 { row.bytes } else { 0 },
+        }
+    }
+}
+
+pub(crate) fn summarise(
+    groups: impl IntoIterator<Item = Group>,
+    live: &mut Live,
+    now: Instant,
+) -> QueueProgress {
     let mut chapters = Vec::new();
     let mut titles: Vec<(MangaId, Totals)> = Vec::new();
     let mut all = Totals::default();
@@ -202,44 +238,43 @@ pub(crate) fn summarise(rows: &[Download], live: &mut Live, now: Instant) -> Que
     let mut length = 0u64;
     let mut page_count = 0u64;
     let mut size = 0u64;
-    for row in rows {
-        let (completed, pages, bytes) = (row.completed, row.pages, row.bytes);
-        if completed > 0 {
-            page_count += u64::from(completed);
-            size += bytes;
+    for mut row in groups {
+        if let Some(id) = row.active
+            && let Some(p) = live.progress(id, now)
+        {
+            if let Some(pages) = p.pages {
+                row.pages = pages;
+                row.known = 1;
+            }
+            row.completed = u64::from(p.completed);
+            row.pages_done = p.completed.min(row.pages);
+            row.bytes = p.bytes;
+            row.measured_bytes = if p.completed > 0 { p.bytes } else { 0 };
+            *speeds.entry(row.manga).or_default() += p.bytes_per_second;
+            chapters.push(p);
         }
-        if let Some(p) = pages {
-            known += 1;
-            length += u64::from(p);
-        }
+        page_count += row.completed;
+        size += row.measured_bytes;
+        known += u64::from(row.known);
+        length += u64::from(row.pages);
         let at = *place.entry(row.manga).or_insert_with(|| {
             titles.push((row.manga, Totals::default()));
             titles.len() - 1
         });
         for t in [&mut titles[at].1, &mut all] {
             match row.state {
-                DownloadState::Active => t.active += 1,
-                DownloadState::Queued => t.queued += 1,
-                DownloadState::Paused => t.paused += 1,
-                DownloadState::Failed => t.failed += 1,
-                DownloadState::Done => t.done += 1,
+                DownloadState::Active => t.active += row.count,
+                DownloadState::Queued => t.queued += row.count,
+                DownloadState::Paused => t.paused += row.count,
+                DownloadState::Failed => t.failed += row.count,
+                DownloadState::Done => t.done += row.count,
             }
-            t.bytes += bytes;
+            t.bytes += row.bytes;
             if row.state != DownloadState::Done {
-                match pages {
-                    Some(p) => {
-                        t.pages += p;
-                        t.pages_done += completed.min(p);
-                    }
-                    None => t.unknown += 1,
-                }
+                t.pages += row.pages;
+                t.pages_done += row.pages_done;
+                t.unknown += row.count - row.known;
             }
-        }
-        if row.state == DownloadState::Active
-            && let Some(p) = live.progress(row.chapter, now)
-        {
-            *speeds.entry(row.manga).or_default() += p.bytes_per_second;
-            chapters.push(p);
         }
     }
     // What an average page and an average chapter look like in this queue.
@@ -353,7 +388,11 @@ mod tests {
             done,
         ];
         live.update(&mut rows);
-        let sum = summarise(&rows, &mut live, now + Duration::from_secs(2));
+        let sum = summarise(
+            rows.iter().map(Group::from),
+            &mut live,
+            now + Duration::from_secs(2),
+        );
         assert_eq!(sum.chapters.len(), 1);
         let t = sum.titles[0].1;
         assert_eq!(
@@ -369,7 +408,11 @@ mod tests {
         rows[0].state = DownloadState::Paused;
         live.arrived(ChapterId(1), 2000, now + Duration::from_secs(3));
         live.update(&mut rows);
-        let sum = summarise(&rows, &mut live, now + Duration::from_secs(3));
+        let sum = summarise(
+            rows.iter().map(Group::from),
+            &mut live,
+            now + Duration::from_secs(3),
+        );
         assert_eq!(
             (sum.all.paused, sum.all.pages_done, sum.all.bytes_per_second),
             (1, 2, 0)

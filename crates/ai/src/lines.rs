@@ -39,7 +39,9 @@ pub fn windows(width: u32, height: u32, look: (u32, u32)) -> Vec<Rect> {
             .collect()
     };
     if h > w * shape * 1.25 {
-        let part = w * shape;
+        // A thin spacer should not cost thousands of passes through each detector.
+        // Keep the overlap and cover the whole strip in at most 120 looks.
+        let part = (w * shape).max(h / 90.);
         spread(h, part)
             .into_iter()
             .map(|y| Rect::new(0., y, w, part))
@@ -279,6 +281,13 @@ mod tests {
             (line(81.), true),
         ]);
         assert_eq!(kept, [line(80.), line(98.)]);
+    }
+    #[test]
+    fn a_thin_strip_is_covered_in_a_bounded_number_of_looks() {
+        let looks = windows(8, 48_000, LOOK);
+        assert!(looks.len() <= 120);
+        assert!(looks.windows(2).all(|p| p[0].bottom() > p[1].y));
+        assert_eq!(looks.last().unwrap().bottom(), 48_000.);
     }
     #[test]
     fn one_of_two_looks() {

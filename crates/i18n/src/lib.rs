@@ -226,6 +226,18 @@ pub fn set_language(tag: &str) -> &'static str {
     found.tag()
 }
 
+/// Speak like the system unless a language was chosen already: for what has to be said when
+/// the settings could not be read.
+pub fn speak_early() {
+    let silent = CURRENT
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_none();
+    if silent {
+        set_language("");
+    }
+}
+
 /// Said once per key: a key may be asked for in every frame.
 fn missing(key: &str) {
     static SAID: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());

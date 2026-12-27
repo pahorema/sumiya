@@ -32,7 +32,7 @@ impl Folders {
                     .roots()?
                     .into_iter()
                     .map(|r| {
-                        let there = sumiya_files::is_dir(&r.path);
+                        let there = !r.enabled || sumiya_files::is_dir(&r.path);
                         (r, there)
                     })
                     .collect::<Vec<_>>())
@@ -265,10 +265,7 @@ pub fn view(s: &SettingsScreen) -> El {
                 .child(switch(format!("{key}-on"), name, on, move |ui, on| {
                     let app = ui.app.clone();
                     ui.act(
-                        async move {
-                            app.query(move |library| library.set_root_enabled(id, on))
-                                .await
-                        },
+                        async move { app.set_root_enabled(id, on).await },
                         |_, (), _| {},
                     );
                 })),
@@ -352,7 +349,7 @@ impl Dialog for Remove {
                 .child(
                     label(
                         sumiya_files::shown(&self.root.path).display().to_string(),
-                        mono(12.5).lh(18.),
+                        mono(12.5).lh((18. * frame().text).round()),
                         p().ink2,
                     )
                     .w_full()

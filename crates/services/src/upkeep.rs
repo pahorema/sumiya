@@ -2,7 +2,7 @@
 //! waits for the conditions it needs instead of failing without them.
 use crate::App;
 use std::{future::Future, pin::Pin, time::Duration};
-use sumiya_core::{Ctl, Event, Notice, NoticeLevel, Priority, Result, Timestamp};
+use sumiya_core::{Ctl, Event, Notice, NoticeLevel, Priority, Result, Settings, Timestamp};
 use sumiya_library::UpdateScope;
 
 const MINUTE: Duration = Duration::from_secs(60);
@@ -28,22 +28,27 @@ const JOBS: &[Job] = &[
         quiet: false,
         run: |app, ctl| {
             Box::pin(async move {
-                let update = app.update_library(UpdateScope::Due, &ctl);
-                tokio::pin!(update);
-                loop {
-                    let changed = app.0.changed.notified();
-                    if !app.automatic_updates_allowed() {
-                        // A long check can span a change to a metered network. Keep
-                        // what was found, but leave the remaining titles due.
-                        ctl.cancel.cancel();
-                        return update.await.map(drop);
-                    }
-                    tokio::select! {
-                        biased;
-                        () = changed => {}
-                        result = &mut update => return result.map(drop),
-                    }
-                }
+                app.while_allowed(
+                    &ctl,
+                    App::automatic_updates_allowed,
+                    app.update_library(UpdateScope::Due, &ctl),
+                )
+                .await
+            })
+        },
+    },
+    Job {
+        name: "extensions",
+        every: |app| app.extension_updates_allowed().then_some(MINUTE * 30),
+        quiet: false,
+        run: |app, ctl| {
+            Box::pin(async move {
+                app.while_allowed(
+                    &ctl,
+                    App::extension_updates_allowed,
+                    app.extensions().update_automatically(&ctl),
+                )
+                .await
             })
         },
     },
@@ -80,18 +85,11 @@ const JOBS: &[Job] = &[
         quiet: false,
         run: |app, ctl| {
             Box::pin(async move {
-                if app
-                    .settings()
-                    .backup
-                    .sync_target
-                    .as_deref()
-                    .is_some_and(|target| !target.trim().is_empty())
-                {
-                    app.sync().note_changes(&ctl).await?;
-                }
+                app.prune_visits(&ctl).await?;
                 app.query_with(&ctl, |library| {
-                    library.prune_history()?;
+                    sumiya_platform::refresh_time_zone();
                     library.prune_releases(180)?;
+                    library.sweep(30)?;
                     Ok(())
                 })
                 .await
@@ -120,7 +118,103 @@ const JOBS: &[Job] = &[
     },
 ];
 
+fn wait_until_due(now: Timestamp, last: Timestamp, every: Duration) -> Duration {
+    if last > now {
+        return Duration::ZERO;
+    }
+    every.saturating_sub(Duration::from_secs(now.since(last) as u64))
+}
+
 impl App {
+    /// Recheck the computer's time zone when the window gets focus.
+    pub fn refresh_time_zone(&self) {
+        let _ = self.exec().disk_pool().post(
+            &Ctl::new(Priority::Background),
+            sumiya_platform::refresh_time_zone,
+        );
+    }
+
+    async fn prune_visits(&self, ctl: &Ctl) -> Result<()> {
+        if self
+            .settings()
+            .backup
+            .sync_target
+            .as_deref()
+            .is_some_and(|target| !target.trim().is_empty())
+        {
+            self.sync().note_changes(ctl).await?;
+        }
+        let app = self.clone();
+        self.query_with(ctl, move |library| {
+            if let Some(days) = app.settings().privacy.history_days {
+                library.keep_history_days(days)?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    pub(crate) fn upkeep_follows(&self, before: &Settings, after: &Settings) {
+        if before.privacy.history_days != after.privacy.history_days
+            && after.privacy.history_days.is_some()
+        {
+            let app = self.clone();
+            self.exec().vital(async move {
+                if let Err(e) = app.prune_visits(&Ctl::new(Priority::Background)).await {
+                    tracing::warn!("pruning history: {e:#}");
+                }
+            });
+        }
+        if after.downloads.keep_ahead > before.downloads.keep_ahead {
+            let app = self.clone();
+            self.exec().spawn(async move {
+                let downloads = app.downloads();
+                let titles = match downloads.reading_titles().await {
+                    Ok(titles) => titles,
+                    Err(e) => {
+                        tracing::warn!("finding titles being read: {e:#}");
+                        return;
+                    }
+                };
+                for title in titles {
+                    if app.exec().stopping().is_cancelled() {
+                        break;
+                    }
+                    if let Err(e) = downloads.keep_ahead(title).await {
+                        tracing::warn!("keeping chapters ahead: {e:#}");
+                    }
+                }
+            });
+        }
+    }
+
+    /// A long check may span a switch to mobile data. Keep what finished but leave
+    /// the remaining titles or extensions due when conditions improve.
+    async fn while_allowed<T>(
+        &self,
+        ctl: &Ctl,
+        allowed: fn(&Self) -> bool,
+        work: impl Future<Output = Result<T>>,
+    ) -> Result<()> {
+        tokio::pin!(work);
+        loop {
+            let changed = self.0.changed.notified();
+            if !allowed(self) {
+                ctl.cancel.cancel();
+                return work.await.map(drop);
+            }
+            tokio::select! {
+                biased;
+                () = changed => {}
+                result = &mut work => return result.map(drop),
+            }
+        }
+    }
+
+    fn extension_updates_allowed(&self) -> bool {
+        self.background_network() && !self.is_saving()
+    }
+
     /// Give back the room taken by files that can be made again.
     pub async fn trim_caches(&self, ctl: &Ctl) -> Result<()> {
         let budgets = self.budgets();
@@ -129,8 +223,11 @@ impl App {
         let app = self.clone();
         self.exec()
             .disk(ctl, move || {
-                app.0.covers.trim()?;
-                app.0.results.trim()?;
+                for (kind, cache) in [("covers", &app.0.covers), ("results", &app.0.results)] {
+                    if let Err(e) = cache.reconcile().and_then(|_| cache.trim()) {
+                        tracing::warn!(kind, "trimming cache: {e:#}");
+                    }
+                }
                 app.0.pages.shelf.prune(sumiya_reader::KEEP_INDEXES)?;
                 Ok(())
             })
@@ -163,8 +260,7 @@ impl App {
                         last = Some(app.last_run(&mark).await);
                         continue;
                     };
-                    let elapsed = Duration::from_secs(Timestamp::now().since(when) as u64);
-                    let mut wait = every.saturating_sub(elapsed);
+                    let mut wait = wait_until_due(Timestamp::now(), when, every);
                     if wait.is_zero() && job.quiet {
                         let idle = app
                             .exec()
@@ -270,8 +366,162 @@ mod tests {
     use crate::testing::Bench;
 
     #[test]
-    fn upkeep_makes_room_for_recent_text_by_removing_old_results() {
+    fn switching_to_energy_saving_stops_a_check_in_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::open_quietly(sumiya_core::Paths::single(dir.path())).unwrap();
+        let ctl = Ctl::new(Priority::Background);
+        app.exec().block_on(async {
+            let work = async {
+                ctl.check()?;
+                app.change_settings(|settings| settings.power.always_save = true);
+                ctl.cancel.cancelled().await;
+                ctl.check()
+            };
+            let check = app.while_allowed(&ctl, |app| !app.is_saving(), work);
+            assert!(
+                tokio::time::timeout(Duration::from_secs(2), check)
+                    .await
+                    .unwrap()
+                    .unwrap_err()
+                    .is_cancelled()
+            );
+            assert!(app.is_saving());
+        });
+        app.shutdown();
+    }
+
+    #[test]
+    fn putting_the_clock_back_does_not_suspend_upkeep() {
+        assert_eq!(
+            wait_until_due(Timestamp(10), Timestamp(100), DAY),
+            Duration::ZERO
+        );
+        assert_eq!(wait_until_due(Timestamp(100), Timestamp(100), DAY), DAY);
+    }
+
+    #[test]
+    fn reducing_history_applies_without_waiting_for_the_daily_job() {
+        let b = Bench::new(1);
+        b.app
+            .database()
+            .write(|tx| {
+                tx.execute("UPDATE chapter SET visited=1", [])?;
+                Ok(())
+            })
+            .unwrap();
+        b.app.change_settings(|s| s.privacy.history_days = Some(7));
+        assert!(b.app.shutdown());
+        assert!(
+            b.app
+                .library()
+                .history(None, 1, &sumiya_library::Zone::fixed(0))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn increasing_the_reserve_queues_chapters_without_another_page_turn() {
+        // No chapter event: only the setting can start the downloads.
         let b = Bench::new(0);
+        b.app
+            .database()
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO manga(id,package,source,url,title,state) VALUES(1,'pkg',7,'/a','A',?)",
+                    [sumiya_core::ReadingState::Reading.code()],
+                )?;
+                tx.execute(
+                    "INSERT INTO chapter(manga,url,position,number) VALUES(1,'1',2,1),(1,'2',1,2),(1,'3',0,3)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let bell = std::sync::Arc::new(tokio::sync::Notify::new());
+        let ring = bell.clone();
+        let events = b
+            .app
+            .exec()
+            .bus()
+            .subscribe(Some(std::sync::Arc::new(move || ring.notify_one())));
+        b.app.change_settings(|s| {
+            s.network.offline = true;
+            s.downloads.keep_ahead = 2;
+        });
+        b.app.exec().block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    bell.notified().await;
+                    if events.drain().contains(&Event::Queue) {
+                        break;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        });
+        assert_eq!(b.run(b.app.downloads().list()).unwrap().len(), 2);
+        b.app.shutdown();
+    }
+
+    #[test]
+    fn trimming_includes_covers_and_results_left_out_of_the_accounts() {
+        let b = Bench::new(0);
+        let result = b
+            .app
+            .paths()
+            .upscaled()
+            .join(format!("{}.png", sumiya_core::ContentHash::of(b"result")));
+        let cover = b.app.paths().cover(sumiya_core::MangaId(4), 0);
+        for path in [&cover, &result] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"orphan").unwrap();
+        }
+        b.run(b.app.trim_caches(&Ctl::new(Priority::Background)))
+            .unwrap();
+        assert_eq!(b.app.results().usage().unwrap().bytes, 6);
+        assert_eq!(b.app.cover_cache().usage().unwrap().bytes, 6);
+        b.app.shutdown();
+    }
+
+    #[test]
+    fn trimming_a_chosen_folder_only_removes_enhanced_pages() {
+        let b = Bench::new(0);
+        let dir = tempfile::tempdir().unwrap();
+        b.run(b.app.move_results(Some(dir.path().to_owned())))
+            .unwrap();
+        let folder = dir.path().join("Sumiya");
+        let hash = sumiya_core::ContentHash::of(b"page");
+        let result = folder.join(format!("{hash}.png"));
+        let foreign = folder.join("artwork.png");
+        let longer = folder.join(format!("{hash}0.png"));
+        let sub = folder.join(format!("{}.png", sumiya_core::ContentHash::of(b"album")));
+        std::fs::create_dir(&sub).unwrap();
+        let nested = sub.join(format!("{hash}.png"));
+        for path in [&result, &foreign, &longer, &nested] {
+            let file = std::fs::File::create(path).unwrap();
+            file.set_len(10).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH + DAY).unwrap();
+        }
+        let cache = b.app.results();
+        cache.set_limit(0);
+        cache.reconcile().unwrap();
+        assert_eq!(cache.trim().unwrap(), 10);
+        assert!(!result.exists());
+        assert!(foreign.is_file() && longer.is_file() && nested.is_file());
+        b.app.shutdown();
+    }
+
+    #[test]
+    fn an_unreadable_results_folder_does_not_stop_text_cache_trimming() {
+        let b = Bench::new(0);
+        let dir = tempfile::tempdir().unwrap();
+        b.run(b.app.move_results(Some(dir.path().to_owned())))
+            .unwrap();
+        let results = dir.path().join("Sumiya");
+        std::fs::remove_dir(&results).unwrap();
+        std::fs::write(&results, b"not a folder").unwrap();
         let folder = b.app.paths().cache().join("text");
         std::fs::create_dir_all(&folder).unwrap();
         let old = folder.join("old.json");

@@ -201,7 +201,7 @@ impl MyAnimeList {
     pub fn new(at: Endpoints) -> Result<Self> {
         endpoint(&at.api)?;
         Ok(Self {
-            http: Http::new(PER_MINUTE)?,
+            http: Http::new(PER_MINUTE, Default::default())?,
             at,
         })
     }

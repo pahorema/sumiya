@@ -363,6 +363,9 @@ impl App {
                             continue;
                         }
                     }
+                    // A button can add a chapter and take over the service in one turn.
+                    // Do not stop that service on an earlier snapshot of the empty queue.
+                    let mut batch = following.batch.lock().await;
                     let progress = tokio::select! {
                         () = stop.cancelled() => break,
                         progress = app.downloads().progress() => progress,
@@ -374,7 +377,6 @@ impl App {
                             continue;
                         }
                     };
-                    let mut batch = following.batch.lock().await;
                     if app.downloads_away()
                         || batch.waiting
                         || queue.hold == Some(sumiya_downloads::Hold::Away)

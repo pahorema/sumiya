@@ -164,7 +164,7 @@ impl Op {
     }
 }
 
-/// A cookie of a manual check, in memory only.
+/// A cookie handed to the extension after a manual check.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct WebCookie {
     pub name: String,

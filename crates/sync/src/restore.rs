@@ -49,6 +49,8 @@ pub struct RestoreReport {
     pub others: u32,
     /// Titles whose source is not installed. They open once it is.
     pub without_source: u32,
+    /// New library folders waiting for the reader to enable them.
+    pub folders: u32,
     pub covers: u32,
     pub saved_chapters: u32,
 }
@@ -84,24 +86,42 @@ pub(crate) fn restore(
             return Ok(());
         }
     }
-    let theirs: Values = record
+    let selected = |name: &str| {
+        if record.kind == Kind::Collection
+            && let Some(chosen) = &choice.titles
+            && let Some(item) = name.strip_prefix("item:")
+            && !chosen.contains(item)
+        {
+            return false;
+        }
+        name != crate::record::INFO && within(record.kind, name, &choice.sections)
+    };
+    let ours = tables.find_record(record.kind, &record.key, &record.fields)?;
+    let mut theirs: Values = record
         .fields
         .iter()
-        .filter(|(name, field)| {
-            if record.kind == Kind::Collection
-                && let Some(chosen) = &choice.titles
-                && let Some(item) = name.strip_prefix("item:")
-                && !chosen.contains(item)
-            {
-                return false;
-            }
-            name.as_str() != crate::record::INFO
-                && !field.value.is_null()
-                && within(record.kind, name, &choice.sections)
-        })
+        .filter(|(name, field)| !field.value.is_null() && selected(name))
         .map(|(name, field)| (name.clone(), field.value.clone()))
         .collect();
-    let ours = tables.find(record.kind, &record.key)?;
+    if let Some(row) = &ours
+        && choice.rule == Rule::Replace
+    {
+        // Native records omit default values. Mihon does not know all the
+        // fields of a title, so only reset things it can actually describe.
+        for name in row.fields.keys() {
+            if selected(name)
+                && !theirs.contains_key(name)
+                && (tables.scope.files
+                    || record.kind == Kind::Chapter
+                    || record.kind == Kind::Manga
+                        && (matches!(name.as_str(), "library" | "notes")
+                            || name.starts_with("cat:")
+                            || name.starts_with("hide:")))
+            {
+                theirs.insert(name.clone(), Value::Null);
+            }
+        }
+    }
     let values: Values = match (&ours, choice.rule) {
         (None, _) => theirs,
         (Some(_), Rule::KeepHere) => return Ok(()),

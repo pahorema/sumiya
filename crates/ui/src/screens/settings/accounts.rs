@@ -1,6 +1,6 @@
 //! Reading trackers: signing in, what waits to be sent, what the reader has to decide.
 use super::{SettingsScreen, heading, screen};
-use crate::{Ui, kit::*, screens::Ctx};
+use crate::{Ui, kit::*, screens::Ctx, state::SignIn};
 use rune::TextEdit;
 use std::{collections::HashMap, sync::Arc};
 use sumiya_core::{CancellationToken, Ctl, MangaId, NoticeLevel, Priority, ReadingState, Result};
@@ -21,9 +21,6 @@ struct Form {
     secret: TextEdit,
     /// What the reader copied from the browser.
     code: TextEdit,
-    /// Waiting for the browser; cancelling closes the door it would knock at.
-    waiting: Option<CancellationToken>,
-    pasting: bool,
     open: bool,
 }
 impl Form {
@@ -32,8 +29,6 @@ impl Form {
             client: TextEdit::new(client),
             secret: TextEdit::new(""),
             code: TextEdit::new(""),
-            waiting: None,
-            pasting: false,
             open: false,
         }
     }
@@ -105,11 +100,15 @@ fn form(ui: &mut Ui, service: Service, edit: impl FnOnce(&mut Form)) {
 }
 type Browser = dyn Fn(&str) -> Result<()> + Send + Sync;
 /// Shows an address in the browser from whichever thread asks.
-fn browser(ui: &Ui) -> Arc<Browser> {
+fn browser(ui: &Ui, stop: CancellationToken) -> Arc<Browser> {
     let desk = ui.desk();
     Arc::new(move |address: &str| {
         let address = address.to_owned();
+        let stop = stop.clone();
         desk.put(move |_, tx| {
+            if stop.is_cancelled() {
+                return;
+            }
             // The address carries the proof that the answer is meant for us.
             if let Err(e) = tx.open_url_redacted(&address) {
                 tracing::warn!("opening the browser: {e:?}");
@@ -150,42 +149,96 @@ fn keep(ui: &mut Ui, service: Service) -> Option<String> {
     }
     Some(secret)
 }
-fn sign_in(ui: &mut Ui, service: Service) {
+fn active(ui: &Ui, service: Service) -> Option<&SignIn> {
+    ui.window()
+        .sign_in
+        .as_ref()
+        .filter(|s| s.service == service)
+}
+fn cancel(ui: &mut Ui, service: Service) {
+    if active(ui, service).is_some() {
+        ui.window_mut().sign_in = None;
+    }
+}
+fn attempt(ui: &mut Ui, service: Service) -> CancellationToken {
+    // All windows use the same return address. Only starting another attempt,
+    // cancelling it or closing its window should interrupt the browser.
+    for window in ui.windows.values_mut() {
+        window.sign_in = None;
+    }
+    let stop = CancellationToken::new();
+    ui.window_mut().sign_in = Some(SignIn {
+        service,
+        page: ui.page().key,
+        stop: stop.clone(),
+        pasting: false,
+    });
+    stop
+}
+fn sign_in(ui: &mut Ui, service: Service, manual: bool) {
     let Some(secret) = keep(ui, service) else {
         return;
     };
-    let stop = CancellationToken::new();
-    form(ui, service, |f| {
-        (f.waiting, f.pasting) = (Some(stop.clone()), false)
-    });
-    let (app, open) = (ui.app.clone(), browser(ui));
+    let stop = attempt(ui, service);
+    let (app, open) = (ui.app.clone(), browser(ui, stop.clone()));
     let desk = ui.desk();
     ui.app.exec().spawn(async move {
-        let ctl = Ctl::new(Priority::Visible).cancel_with(stop);
+        let ctl = Ctl::new(Priority::Visible).cancel_with(stop.clone());
         let work = async {
             if !secret.is_empty() {
                 app.tracking()
                     .set_client_secret(service, Some(secret))
                     .await?;
             }
-            app.sign_in(service, open, &ctl).await
+            ctl.check()?;
+            if manual {
+                app.tracking().begin_paste(service, &*open).await?;
+                Ok(None)
+            } else {
+                app.sign_in(service, open, &ctl).await.map(Some)
+            }
         };
         let result = work.await;
-        desk.put(move |ui, _| signed(ui, service, result));
+        desk.put(move |ui, tx| signed(ui, tx, &stop, result, false));
     });
 }
-fn signed(ui: &mut Ui, service: Service, result: Result<Account>) {
-    form(ui, service, |f| {
-        f.waiting = None;
-        if result.is_ok() {
-            f.pasting = false;
-            f.open = false;
-            f.secret = TextEdit::new("");
-            f.code = TextEdit::new("");
-        }
-    });
+fn signed(
+    ui: &mut Ui,
+    tx: &mut Tx,
+    stop: &CancellationToken,
+    result: Result<Option<Account>>,
+    entered_code: bool,
+) {
+    if stop.is_cancelled() {
+        return;
+    }
+    let Some(sign_in) = ui.window_mut().sign_in.as_mut() else {
+        return;
+    };
+    let (page, service) = (sign_in.page, sign_in.service);
+    if matches!(result, Ok(None)) || (entered_code && result.is_err()) {
+        sign_in.pasting = true;
+    } else {
+        ui.window_mut().sign_in = None;
+    }
     match result {
-        Ok(account) => {
+        Ok(None) => {
+            if ui.page().key == page
+                && ui
+                    .screen::<SettingsScreen>()
+                    .is_some_and(|s| s.section == "tracking" && s.search.text.trim().is_empty())
+            {
+                tx.focus_when_shown(format!("code-{service}"), false);
+            }
+        }
+        Ok(Some(account)) => {
+            ui.with_page::<SettingsScreen, _>(page, |s, _| {
+                if let Some(f) = s.accounts.forms.get_mut(&service) {
+                    f.open = false;
+                    f.secret = TextEdit::new("");
+                    f.code = TextEdit::new("");
+                }
+            });
             ui.overlays().toast(
                 NoticeLevel::Success,
                 t_args("tracking-connected-as", &[("name", &account.name)]),
@@ -196,42 +249,72 @@ fn signed(ui: &mut Ui, service: Service, result: Result<Account>) {
     }
 }
 /// For browsers that cannot reach this computer: the reader copies the answer by hand.
-fn paste(ui: &mut Ui, service: Service) {
-    let Some(secret) = keep(ui, service) else {
-        return;
-    };
-    let (app, open) = (ui.app.clone(), browser(ui));
-    ui.act(
-        async move {
-            if !secret.is_empty() {
-                app.tracking()
-                    .set_client_secret(service, Some(secret))
-                    .await?;
-            }
-            app.tracking().begin_paste(service, &*open).await
-        },
-        move |ui, (), tx| {
-            form(ui, service, |f| f.pasting = true);
-            tx.focus_when_shown(format!("code-{service}"), false);
-        },
-    );
-}
 fn pasted(ui: &mut Ui, service: Service) {
-    let text = ui
+    if !active(ui, service).is_some_and(|s| s.pasting) {
+        return;
+    }
+    let Some(text) = ui
         .screen::<SettingsScreen>()
         .and_then(|s| s.accounts.forms.get(&service))
-        .map(|f| f.code.text.clone());
-    let Some(text) = text.filter(|x| !x.trim().is_empty()) else {
+        .filter(|f| !f.code.text.trim().is_empty())
+        .map(|f| f.code.text.clone())
+    else {
         return;
     };
+    let stop = attempt(ui, service);
     let app = ui.app.clone();
     let desk = ui.desk();
     ui.app.exec().spawn(async move {
-        let result = app
-            .tracking()
-            .finish_paste(service, &text, &Ctl::new(Priority::Visible))
-            .await;
-        desk.put(move |ui, _| signed(ui, service, result));
+        let ctl = Ctl::new(Priority::Visible).cancel_with(stop.clone());
+        let result = app.tracking().finish_paste(service, &text, &ctl).await;
+        desk.put(move |ui, tx| signed(ui, tx, &stop, result.map(Some), true));
+    });
+}
+
+#[test]
+fn an_old_browser_answer_cannot_reopen_or_clear_a_new_sign_in() {
+    crate::test_window(crate::Route::Settings(Some("tracking")), |window| {
+        let ui = &mut window.state;
+        let service = Service::AniList;
+        let old = attempt(ui, service);
+        let current = attempt(ui, service);
+        signed(ui, &mut Tx::default(), &old, Ok(None), false);
+        assert!(!active(ui, service).unwrap().pasting);
+        cancel(ui, service);
+        assert!(current.is_cancelled());
+    });
+}
+
+#[test]
+fn signing_in_survives_leaving_settings_and_shows_the_answer_on_return() {
+    use crate::{Route, screens::testing::until};
+
+    crate::test_window(Route::Settings(Some("tracking")), |window| {
+        let service = Service::AniList;
+        let ui = &mut window.state;
+        let stop = attempt(ui, service);
+        screen(ui, |s, ui| s.go(ui, "general"));
+        assert!(!stop.is_cancelled());
+        ui.replace(Route::Library);
+        assert!(!stop.is_cancelled());
+        ui.go(Route::Settings(Some("tracking")));
+        until(window, "waiting for the browser", |w| {
+            w.find(&format!("{service}-stop")).is_some()
+        });
+        window.state.go(Route::Home);
+        signed(
+            &mut window.state,
+            &mut Tx::default(),
+            &stop,
+            Ok(None),
+            false,
+        );
+        window.state.step(false);
+        until(window, "paste the browser answer", |w| {
+            w.find(&format!("code-{service}")).is_some()
+        });
+        window.click(&format!("{service}-close"));
+        assert!(stop.is_cancelled());
     });
 }
 
@@ -289,7 +372,7 @@ fn step(n: u32, text: Cow<'static, str>) -> El {
         )
 }
 
-fn service(s: &SettingsScreen, service: Service, width: f32) -> El {
+fn service(s: &SettingsScreen, ui: &Ui, service: Service, width: f32) -> El {
     let c = p();
     let account = s.accounts.list.iter().find(|a| a.service == service);
     let name = title(service);
@@ -330,7 +413,8 @@ fn service(s: &SettingsScreen, service: Service, width: f32) -> El {
             ),
     );
     let form_now = s.accounts.forms.get(&service);
-    let open = form_now.is_some_and(|f| f.open) || bad;
+    let attempt = active(ui, service);
+    let open = form_now.is_some_and(|f| f.open) || bad || attempt.is_some();
     match account {
         Some(a) if !a.expired => {
             head = head
@@ -341,14 +425,26 @@ fn service(s: &SettingsScreen, service: Service, width: f32) -> El {
                             let app = ui.app.clone();
                             let work = async move {
                                 let ctl = Ctl::new(Priority::Adjacent);
-                                let sent = app.tracking().flush(&ctl).await?;
+                                let report = app.tracking().flush_service(service, &ctl).await?;
                                 app.tracking().pull(service, &ctl).await?;
-                                Ok(sent)
+                                let waiting = app
+                                    .tracking()
+                                    .accounts()
+                                    .await?
+                                    .iter()
+                                    .find(|a| a.service == service)
+                                    .map_or(0, |a| a.waiting);
+                                Ok((waiting, report.failed))
                             };
-                            ui.act(work, |ui, _, _| {
+                            ui.act(work, |ui, (waiting, failed), _| {
+                                let level = if waiting > 0 || failed > 0 {
+                                    NoticeLevel::Warning
+                                } else {
+                                    NoticeLevel::Success
+                                };
                                 ui.overlays().toast(
-                                    NoticeLevel::Success,
-                                    t_args("tracking-queue", &[("count", "0")]),
+                                    level,
+                                    t_args("tracking-queue", &[("count", &waiting.to_string())]),
                                 );
                                 reload(ui);
                             });
@@ -396,7 +492,7 @@ fn service(s: &SettingsScreen, service: Service, width: f32) -> El {
     };
     let address = redirect_address(service);
     let copy = address.clone();
-    let waiting = f.waiting.is_some();
+    let waiting = attempt.is_some_and(|s| !s.pasting);
     let mut steps = col().w(width.min(620.)).pb(18.).gap(12.);
     steps = steps
         .child(step(
@@ -483,13 +579,7 @@ fn service(s: &SettingsScreen, service: Service, width: f32) -> El {
             .child(
                 button(format!("{service}-stop"), t("cancel"))
                     .quiet()
-                    .on(move |ui, _| {
-                        form(ui, service, |f| {
-                            if let Some(stop) = f.waiting.take() {
-                                stop.cancel();
-                            }
-                        });
-                    }),
+                    .on(move |ui, _| cancel(ui, service)),
             );
     } else {
         actions = actions
@@ -500,21 +590,24 @@ fn service(s: &SettingsScreen, service: Service, width: f32) -> El {
                 )
                 .primary()
                 .glyph(&icons::LINK)
-                .on(move |ui, _| sign_in(ui, service)),
+                .on(move |ui, _| sign_in(ui, service, false)),
             )
             .child(
                 button(format!("{service}-paste"), t("tracking-by-hand"))
                     .quiet()
-                    .on(move |ui, _| paste(ui, service)),
+                    .on(move |ui, _| sign_in(ui, service, true)),
             )
             .child(
                 button(format!("{service}-close"), t("cancel"))
                     .quiet()
-                    .on(move |ui, _| form(ui, service, |f| (f.open, f.pasting) = (false, false))),
+                    .on(move |ui, _| {
+                        cancel(ui, service);
+                        form(ui, service, |f| f.open = false);
+                    }),
             );
     }
     steps = steps.child(actions);
-    if f.pasting {
+    if attempt.is_some_and(|s| s.pasting) {
         steps = steps.child(step(4, t("tracking-step-code"))).child(
             row()
                 .pl(23.)
@@ -588,7 +681,7 @@ pub fn view(s: &SettingsScreen, ui: &Ui, width: f32) -> El {
         return block.child(skeleton());
     }
     for one in Service::ALL {
-        block = block.child(service(s, one, width));
+        block = block.child(service(s, ui, one, width));
     }
     block
 }
@@ -702,11 +795,7 @@ pub fn pending(s: &SettingsScreen) -> El {
         for (i, one) in a.unsent.iter().take(40).enumerate() {
             let mut detail = format!("{} · {}", title(one.service), told(&one.change));
             if let Some(e) = &one.error {
-                let known = !e.is_empty() && e.bytes().all(|b| b.is_ascii_lowercase() || b == b'-');
-                detail = format!(
-                    "{detail} · {}",
-                    if known { t(e).into_owned() } else { e.clone() }
-                );
+                detail = format!("{detail} · {}", crate::screens::downloads::why(Some(e)));
             }
             block = block.child(
                 row()

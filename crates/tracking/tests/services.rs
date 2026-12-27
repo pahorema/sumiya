@@ -107,8 +107,8 @@ impl World {
             Arc::new(Flip),
             Arc::new(move || Arc::new(shared.lock().unwrap().clone())),
             vec![
-                tracker(Service::AniList, at(&al_at, "/")).unwrap(),
-                tracker(Service::MyAnimeList, at(&mal_at, "/v2")).unwrap(),
+                tracker(Service::AniList, at(&al_at, "/"), Arc::default()).unwrap(),
+                tracker(Service::MyAnimeList, at(&mal_at, "/v2"), Arc::default()).unwrap(),
             ],
             port,
         );
@@ -253,6 +253,73 @@ fn signing_in_to_anilist_through_the_listener() {
 }
 
 #[test]
+fn starting_another_sign_in_releases_the_browser_port() {
+    let w = World::new();
+    w.run(async {
+        let opened = Arc::new(tokio::sync::Notify::new());
+        let signal = opened.clone();
+        let first = move |_: &str| {
+            signal.notify_one();
+            Ok(())
+        };
+        let request = ctl();
+        let stop = request.cancel.clone();
+        let second = move |_: &str| {
+            stop.cancel();
+            Ok(())
+        };
+        let next = async {
+            opened.notified().await;
+            w.tracking
+                .sign_in(Service::MyAnimeList, &second, &texts(), &request)
+                .await
+        };
+        let first_request = ctl();
+        let words = texts();
+        let (old, new) = tokio::join!(
+            w.tracking
+                .sign_in(Service::AniList, &first, &words, &first_request),
+            next
+        );
+        assert!(old.unwrap_err().is_cancelled());
+        assert!(new.unwrap_err().is_cancelled());
+    });
+}
+
+#[test]
+fn an_unopenable_token_expires_the_account_but_a_locked_vault_does_not() {
+    struct Closed(ErrorKind);
+    impl SecretStore for Closed {
+        fn seal(&self, _: &[u8]) -> Result<Vec<u8>> {
+            unreachable!()
+        }
+        fn open(&self, _: &[u8]) -> Result<Vec<u8>> {
+            Err(sumiya_core::Error::new(self.0, "locked"))
+        }
+    }
+    let w = World::new();
+    w.run(async {
+        w.anilist_in().await;
+        for kind in [ErrorKind::Busy, ErrorKind::Auth] {
+            let tracking = Tracking::new(
+                w.exec.clone(),
+                w.db.clone(),
+                Arc::new(Closed(kind)),
+                Arc::new(Default::default),
+                Arc::default(),
+            )
+            .unwrap();
+            let e = tracking.pull(Service::AniList, &ctl()).await.unwrap_err();
+            assert_eq!(e.kind(), kind);
+            assert_eq!(
+                tracking.accounts().await.unwrap()[0].expired,
+                kind == ErrorKind::Auth
+            );
+        }
+    });
+}
+
+#[test]
 fn signing_in_to_anilist_with_a_secret_and_a_pasted_code() {
     let w = World::new();
     w.run(async {
@@ -362,6 +429,37 @@ fn a_login_is_renewed_once_and_missed_when_it_cannot_be() {
 }
 
 #[test]
+fn closing_a_page_does_not_lose_a_renewed_login() {
+    let w = World::new();
+    w.run(async {
+        w.mal_in().await;
+        let (arrived, applied) = tokio::sync::oneshot::channel();
+        let (resume, wait) = tokio::sync::oneshot::channel();
+        {
+            let mut site = w.mal.lock().unwrap();
+            site.valid.clear();
+            site.hold_token = Some((arrived, wait));
+        }
+        let request = ctl();
+        let close = async {
+            applied.await.unwrap();
+            request.cancel.cancel();
+        };
+        let service = Service::MyAnimeList;
+        let (first, ()) = tokio::join!(w.tracking.pull(service, &request), close);
+        assert!(first.unwrap_err().is_cancelled());
+        resume.send(()).unwrap();
+        w.tracking.pull(service, &ctl()).await.unwrap();
+        let saved = sumiya_database::Secrets::new(w.db.clone(), Arc::new(Flip))
+            .get("track/myanimelist")
+            .unwrap()
+            .unwrap();
+        assert!(saved.contains("refresh-2"));
+        assert_eq!(w.mal.lock().unwrap().issued, 2);
+    });
+}
+
+#[test]
 fn another_account_does_not_inherit_the_previous_list_or_queue() {
     let w = World::new();
     w.run(async {
@@ -434,6 +532,134 @@ fn a_shorter_source_does_not_rewind_the_service() {
         w.tracking.changed(ONE).await.unwrap();
         w.tracking.flush(&ctl()).await.unwrap();
         assert_eq!(w.al.lock().unwrap().list[&30002]["progress"], 5);
+    });
+}
+
+#[test]
+fn correcting_progress_on_the_site_also_works_with_a_shorter_source() {
+    let w = World::new();
+    w.run(async {
+        w.mal_in().await;
+        let service = Service::MyAnimeList;
+        w.mal
+            .lock()
+            .unwrap()
+            .list
+            .insert(2, json!({"status":"reading","num_chapters_read":12}));
+        w.tracking.link(ONE, service, "2", &ctl()).await.unwrap();
+        w.mal.lock().unwrap().list.get_mut(&2).unwrap()["num_chapters_read"] = json!(5);
+        for _ in 0..2 {
+            w.tracking.pull(service, &ctl()).await.unwrap();
+            assert_eq!(w.mal.lock().unwrap().list[&2]["num_chapters_read"], 5);
+            assert_eq!(w.number("SELECT count(*) FROM chapter WHERE finished"), 10);
+        }
+    });
+}
+
+#[test]
+fn signing_out_does_not_wait_for_a_busy_queue_or_hold_up_the_other_service() {
+    let w = World::new();
+    w.run(async {
+        let (mal, al) = (Service::MyAnimeList, Service::AniList);
+        w.mal_in().await;
+        w.anilist_in().await;
+        w.tracking.link(ONE, mal, "2", &ctl()).await.unwrap();
+        w.tracking
+            .link(MangaId(2), mal, "13", &ctl())
+            .await
+            .unwrap();
+        w.tracking.link(ONE, al, "30002", &ctl()).await.unwrap();
+        w.read_to(5);
+        w.sql("UPDATE manga SET rating=90 WHERE id=2;");
+        w.tracking.changed(ONE).await.unwrap();
+        w.tracking.changed(MangaId(2)).await.unwrap();
+        let (arrived, applied) = tokio::sync::oneshot::channel();
+        let (resume, wait) = tokio::sync::oneshot::channel();
+        w.mal.lock().unwrap().hold_patch = Some((arrived, wait));
+        let request = Ctl::new(Priority::Background);
+        let other = async {
+            applied.await.unwrap();
+            let sent = w.tracking.flush_service(al, &ctl()).await.unwrap();
+            assert_eq!(sent.sent, 1);
+            assert_eq!(w.al.lock().unwrap().list[&30002]["progress"], 5);
+            w.tracking.sign_out(mal).await.unwrap();
+            let _ = resume.send(());
+        };
+        let (result, ()) = tokio::join!(w.tracking.flush_service(mal, &request), other);
+        assert!(result.unwrap_err().is_cancelled());
+        assert_eq!(w.number("SELECT count(*) FROM track_queue"), 0);
+        assert_eq!(w.tracking.accounts().await.unwrap()[0].service, al);
+        assert_eq!(
+            w.tracking.links(MangaId(2)).await.unwrap()[0].entry.score,
+            None
+        );
+    });
+}
+
+#[test]
+fn stopping_an_import_while_the_queue_is_busy_does_not_wait_for_the_service() {
+    let w = World::new();
+    w.run(async {
+        w.mal_in().await;
+        let service = Service::MyAnimeList;
+        w.tracking.link(ONE, service, "2", &ctl()).await.unwrap();
+        w.read_to(5);
+        w.tracking.changed(ONE).await.unwrap();
+        let (arrived, applied) = tokio::sync::oneshot::channel();
+        let (resume, wait) = tokio::sync::oneshot::channel();
+        w.mal.lock().unwrap().hold_patch = Some((arrived, wait));
+        let queue = Ctl::new(Priority::Background);
+        let stop =
+            async {
+                applied.await.unwrap();
+                let events = w.exec.bus().subscribe(None);
+                let request = Ctl::new(Priority::Background);
+                let import = w.tracking.import(service, &request);
+                tokio::pin!(import);
+                tokio::select! {
+                    biased;
+                    result = &mut import => panic!("unexpected import: {result:?}"),
+                    () = std::future::ready(()) => {}
+                }
+                assert!(events.drain().iter().any(
+                    |e| matches!(e, Event::Notice(n) if n.key == "tracking-waiting-for-queue")
+                ));
+                request.cancel.cancel();
+                assert!(import.await.unwrap_err().is_cancelled());
+                resume.send(()).unwrap();
+            };
+        let (sent, ()) = tokio::join!(w.tracking.flush_service(service, &queue), stop);
+        assert_eq!(sent.unwrap().sent, 1);
+        assert_eq!(w.tracking.import(service, &ctl()).await.unwrap().known, 1);
+    });
+}
+
+#[test]
+fn disconnect_does_not_wait_for_a_token_renewal() {
+    let w = World::new();
+    w.run(async {
+        w.mal_in().await;
+        let (arrived, applied) = tokio::sync::oneshot::channel();
+        let (resume, wait) = tokio::sync::oneshot::channel();
+        {
+            let mut site = w.mal.lock().unwrap();
+            site.valid.clear();
+            site.hold_token = Some((arrived, wait));
+        }
+        let service = Service::MyAnimeList;
+        let request = ctl();
+        let exit = async {
+            applied.await.unwrap();
+            w.tracking.sign_out(service).await.unwrap();
+            let _ = resume.send(());
+        };
+        let (result, ()) = tokio::join!(w.tracking.pull(service, &request), exit);
+        assert!(result.unwrap_err().is_cancelled());
+        assert!(w.tracking.accounts().await.unwrap().is_empty());
+        assert_eq!(
+            w.number("SELECT count(*) FROM secret WHERE name='track/myanimelist'"),
+            0
+        );
     });
 }
 
@@ -724,6 +950,29 @@ fn too_many_requests() {
 }
 
 #[test]
+fn a_correction_on_the_service_survives_until_more_is_read_here() {
+    let w = World::new();
+    w.run(async {
+        w.mal_in().await;
+        w.read_to(7);
+        let service = Service::MyAnimeList;
+        w.tracking.link(ONE, service, "2", &ctl()).await.unwrap();
+        w.mal.lock().unwrap().list.get_mut(&2).unwrap()["num_chapters_read"] = json!(3);
+        for _ in 0..2 {
+            w.tracking.pull(service, &ctl()).await.unwrap();
+            w.tracking.changed(ONE).await.unwrap();
+            assert_eq!(w.tracking.flush(&ctl()).await.unwrap().sent, 0);
+            assert_eq!(w.mal.lock().unwrap().list[&2]["num_chapters_read"], 3);
+            assert_eq!(w.number("SELECT count(*) FROM chapter WHERE finished"), 7);
+        }
+        w.read_to(8);
+        w.tracking.changed(ONE).await.unwrap();
+        assert_eq!(w.tracking.flush(&ctl()).await.unwrap().sent, 1);
+        assert_eq!(w.mal.lock().unwrap().list[&2]["num_chapters_read"], 8);
+    });
+}
+
+#[test]
 fn both_sides_changed() {
     let w = World::new();
     w.run(async {
@@ -778,6 +1027,99 @@ fn both_sides_changed() {
             (&json!("COMPLETED"), &json!(20))
         );
     });
+}
+
+#[test]
+fn two_editions_do_not_rewind_the_same_entry() {
+    let w = World::new();
+    w.run(async {
+        w.mal_in().await;
+        w.sql(
+            "INSERT INTO tracking(manga,service,remote,progress,synced) VALUES
+               (1,'myanimelist','2',5,1),(2,'myanimelist','2',5,1);
+               INSERT INTO chapter(manga,url,title,position,number,finished)
+               VALUES(2,'other','',0,6,1);",
+        );
+        w.read_to(8);
+        w.mal
+            .lock()
+            .unwrap()
+            .list
+            .insert(2, json!({"status":"reading","num_chapters_read":5}));
+        assert_eq!(
+            w.tracking.pull(Service::MyAnimeList, &ctl()).await.unwrap(),
+            2
+        );
+        assert_eq!(w.mal.lock().unwrap().list[&2]["num_chapters_read"], 8);
+    });
+}
+
+#[test]
+fn a_novel_does_not_take_over_the_manga_of_the_same_name() {
+    let w = World::new();
+    w.run(async {
+        w.anilist_in().await;
+        w.al.lock().unwrap().next.push(common::ok(json!({
+            "data":{"MediaListCollection":{"hasNextChunk":false,"lists":[{"entries":[{
+                "id":123,"mediaId":7,"status":"CURRENT","progress":6,
+                "media":{"id":7,"format":"NOVEL","title":{"romaji":"Berserk"}}
+            }]}]}}
+        })));
+        let report = w.tracking.import(Service::AniList, &ctl()).await.unwrap();
+        assert_eq!((report.created, report.linked), (1, 0));
+        assert_eq!(w.number("SELECT count(*) FROM chapter WHERE finished"), 0);
+        assert_eq!(
+            w.number("SELECT kind FROM manga WHERE title='Berserk'"),
+            sumiya_core::ContentKind::Novel.code()
+        );
+    });
+}
+
+#[test]
+fn a_partial_import_announces_committed_titles() {
+    let w = World::new();
+    w.run(async {
+        w.mal_in().await;
+        w.read_to(6);
+        w.mal.lock().unwrap().next.extend([
+            common::ok(json!({"data":[
+                {"node":{"id":13,"title":"One Piece"},"list_status":{"status":"reading"}},
+                {"node":{"id":2,"title":"Berserk"},"list_status":{"status":"reading"}}
+            ],"paging":{}})),
+            common::status(503, json!({"error":"unavailable"})),
+        ]);
+        let events = w.exec.bus().subscribe(None);
+        assert!(
+            w.tracking
+                .import(Service::MyAnimeList, &ctl())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            w.number("SELECT count(*) FROM manga WHERE title='One Piece'"),
+            1
+        );
+        assert!(events.drain().contains(&Event::Library));
+    });
+}
+
+#[test]
+fn importing_a_list_does_not_inherit_the_preferences_of_a_deleted_title() {
+    let w = World::new();
+    w.sql("INSERT INTO setting VALUES('book/2','{\"rtl\":true}'); DELETE FROM manga WHERE id=2;");
+    w.run(async {
+        w.mal_in().await;
+        w.mal
+            .lock()
+            .unwrap()
+            .list
+            .insert(13, json!({"status":"reading"}));
+        w.tracking
+            .import(Service::MyAnimeList, &ctl())
+            .await
+            .unwrap();
+    });
+    assert!(w.number("SELECT id FROM manga WHERE title='One Piece'") > 2);
 }
 
 #[test]
@@ -881,7 +1223,12 @@ fn the_queue_leaves_by_itself_and_survives_a_restart() {
 #[ignore = "needs the network"]
 fn the_real_anilist_understands_the_questions() {
     let exec = Exec::new(ExecConfig::default()).unwrap();
-    let al = tracker(Service::AniList, Endpoints::official(Service::AniList)).unwrap();
+    let al = tracker(
+        Service::AniList,
+        Endpoints::official(Service::AniList),
+        Arc::default(),
+    )
+    .unwrap();
     let client = sumiya_tracking::Client {
         id: String::new(),
         secret: None,

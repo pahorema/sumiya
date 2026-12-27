@@ -25,7 +25,10 @@ pub use service::{
     FlushReport, ImportReport, OpenBrowser, SettingsSource, Tracking, redirect_address,
 };
 
-use std::sync::Arc;
+use std::{
+    sync::{Arc, Mutex},
+    time::Instant,
+};
 use sumiya_core::{Ctl, Result};
 
 /// Addresses of a service. Tests point them at a server of their own.
@@ -87,9 +90,13 @@ pub trait Tracker: Send + Sync + 'static {
 }
 
 /// The client for a service at the given addresses.
-pub fn tracker(service: Service, at: Endpoints) -> Result<Arc<dyn Tracker>> {
+pub fn tracker(
+    service: Service,
+    at: Endpoints,
+    anilist: Arc<Mutex<Option<Instant>>>,
+) -> Result<Arc<dyn Tracker>> {
     Ok(match service {
-        Service::AniList => Arc::new(anilist::AniList::new(at)?),
+        Service::AniList => Arc::new(anilist::AniList::new(at, anilist)?),
         Service::MyAnimeList => Arc::new(myanimelist::MyAnimeList::new(at)?),
     })
 }

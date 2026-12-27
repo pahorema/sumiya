@@ -72,8 +72,22 @@ fn runtime(_: &Components) -> Option<JvmRuntime> {
 }
 
 impl Online {
-    pub fn open(exec: &Exec, db: &Database, paths: &Paths, library: &Library) -> Result<Self> {
+    pub fn open(
+        exec: &Exec,
+        db: &Database,
+        paths: &Paths,
+        library: &Library,
+        settings: &sumiya_tracking::SettingsSource,
+        anilist: &Arc<Mutex<Option<std::time::Instant>>>,
+    ) -> Result<Self> {
         let program = std::env::current_exe()?;
+        // A portable copy may have another name. After an aborted update on Linux,
+        // however, the running inode can already have been unlinked.
+        let program = if program.exists() {
+            program
+        } else {
+            crate::program()?
+        };
         let bundled = program
             .parent()
             .map(|folder: &std::path::Path| folder.join("runtime"));
@@ -84,12 +98,14 @@ impl Online {
                 .then(|| PackageSource::Url(PACKAGES.to_owned())),
             key,
         };
+        let current = settings.clone();
         let components = Components::new(
             exec.clone(),
             paths,
             bundled,
             trust,
             sumiya_ai::components()?,
+            sumiya_components::Fetcher::new()?.with_offline(move || current().network.offline),
         )?;
         let config = PoolConfig {
             program,
@@ -106,7 +122,7 @@ impl Online {
         let http = Http::new(exec, db)?;
         let extensions = Extensions::new(exec, db, paths, &pool, &http)?;
         let gateway: Arc<dyn SourceGateway> = Arc::new(extensions.clone());
-        let catalogue = AniList::new(db.clone(), exec.clone())?;
+        let catalogue = AniList::new(db.clone(), exec.clone(), settings.clone(), anilist.clone())?;
         #[cfg(feature = "fake-sources")]
         let (fake, gateway, catalogue) = match fake::Mood::wanted() {
             Some(mood) => {
@@ -116,7 +132,13 @@ impl Online {
                     .take(400)
                     .collect();
                 let fake = Arc::new(fake::Fake::new(extensions.clone(), own, mood));
-                let catalogue = AniList::at(&fake::catalogue(exec)?, db.clone(), exec.clone())?;
+                let catalogue = AniList::at(
+                    &fake::catalogue(exec)?,
+                    db.clone(),
+                    exec.clone(),
+                    settings.clone(),
+                    anilist.clone(),
+                )?;
                 (
                     Some(fake.clone()),
                     fake as Arc<dyn SourceGateway>,
@@ -179,6 +201,9 @@ impl App {
     }
     /// Install a part and whatever it needs. Progress comes as [`Event::Component`].
     pub async fn install_component(&self, id: &str) -> Result<()> {
+        if !self.components().local_package(id) {
+            self.components().fetcher().online()?;
+        }
         let ctl = Ctl::new(Priority::Visible).cancel_with(self.exec().stopping().child_token());
         // Shown from the press on: the first news comes only after a look at the disk.
         self.phase(id, Some(ComponentPhase::Downloading { bytes: 0, total: 0 }));
@@ -239,7 +264,9 @@ impl App {
     pub async fn remove_component(&self, id: &str) -> Result<()> {
         let ctl = Ctl::new(Priority::Visible);
         if JAVA_PARTS.contains(&id) {
-            self.extensions().pool().set_runtime(None).await;
+            if self.extensions().pool().set_runtime(None).await {
+                self.exec().emit(Event::Extensions);
+            }
         } else if let Some(gpu) = self.gpu() {
             // Networks and libraries that are open cannot be deleted.
             gpu.engine.release(&ctl).await?;
@@ -258,11 +285,11 @@ impl App {
                 Ok(runtime(&components))
             })
             .await;
-        self.extensions()
-            .pool()
-            .set_runtime(found.ok().flatten())
-            .await;
-        self.exec().emit(Event::Extensions);
+        if let Ok(runtime) = found
+            && self.extensions().pool().set_runtime(runtime).await
+        {
+            self.exec().emit(Event::Extensions);
+        }
     }
 
     pub(crate) fn start_online(&self) {
@@ -320,6 +347,7 @@ mod tests {
             Some(folder.clone()),
             Trust::default(),
             Vec::new(),
+            sumiya_components::Fetcher::new().unwrap(),
         )
         .unwrap();
         for id in JAVA_PARTS {

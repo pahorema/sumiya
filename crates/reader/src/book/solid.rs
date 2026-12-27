@@ -9,47 +9,79 @@ use std::{
     collections::{BTreeMap, HashMap},
     sync::{Condvar, Mutex, PoisonError, mpsc},
     thread,
+    time::Duration,
 };
 use sumiya_core::{Ctl, Error, ErrorKind, Result};
 
 /// Gives the wanted entries of one run in archive order, with their numbers.
 type WalkItem = Result<(u32, Vec<u8>)>;
-pub(super) type Walk = Box<dyn Iterator<Item = WalkItem> + Send>;
+/// A cancelled wait can be resumed. An error from the decoder ends the walk.
+pub(super) type Walk = Box<dyn FnMut(&Ctl) -> Result<Option<WalkItem>> + Send>;
+
+pub(super) enum Delivery {
+    Member(WalkItem),
+    /// Start or end of discarding an oversized member.
+    Skipping(bool),
+}
+
+const POLL: Duration = Duration::from_millis(50);
 
 /// A decoder that borrows its input or writes through callbacks lives on a
 /// producer thread. A rendezvous leaves at most one page being decoded ahead.
 pub(super) fn threaded(
     name: &str,
-    run: impl FnOnce(&mpsc::SyncSender<WalkItem>) -> Result<()> + Send + 'static,
+    run: impl FnOnce(&mpsc::SyncSender<Delivery>, &rars::ReadCancellation) -> Result<()>
+    + Send
+    + 'static,
 ) -> Result<Walk> {
     let (send, receive) = mpsc::sync_channel(0);
+    let cancel = rars::ReadCancellation::new();
+    let stop = cancel.clone();
     let worker = thread::Builder::new()
         .name(name.to_owned())
         .spawn(move || {
-            if let Err(e) = run(&send) {
-                let _ = send.send(Err(e));
+            if let Err(e) = run(&send, &stop) {
+                let _ = send.send(Delivery::Member(Err(e)));
             }
         })?;
-    Ok(Box::new(Producer {
+    let producer = Producer {
         receive: Some(receive),
         worker: Some(worker),
-    }))
+        cancel,
+    };
+    Ok(Box::new(move |ctl| producer.next(ctl)))
 }
 
 struct Producer {
-    receive: Option<mpsc::Receiver<WalkItem>>,
+    receive: Option<mpsc::Receiver<Delivery>>,
     worker: Option<thread::JoinHandle<()>>,
+    cancel: rars::ReadCancellation,
 }
-impl Iterator for Producer {
-    type Item = WalkItem;
-    fn next(&mut self) -> Option<WalkItem> {
-        self.receive.as_ref()?.recv().ok()
+impl Producer {
+    fn next(&self, ctl: &Ctl) -> Result<Option<WalkItem>> {
+        let mut skipping = false;
+        let receive = self.receive.as_ref().expect("the walk is open");
+        loop {
+            match receive.recv_timeout(POLL) {
+                Ok(Delivery::Member(item)) => return Ok(Some(item)),
+                Ok(Delivery::Skipping(active)) => skipping = active,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let Err(e) = ctl.check() {
+                        // An ordinary page can finish into the rendezvous. A
+                        // long discard must stop even if nobody asks again.
+                        return if skipping { Ok(Some(Err(e))) } else { Err(e) };
+                    }
+                }
+            }
+        }
     }
 }
 impl Drop for Producer {
     fn drop(&mut self) {
         // Wake a blocked sender, then release its dictionary before a jump can
         // start another decoder.
+        self.cancel.cancel();
         self.receive = None;
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -133,7 +165,7 @@ impl Solid {
             if state.walking && !wish.driving {
                 drop(
                     self.ready
-                        .wait(state)
+                        .wait_timeout(state, POLL)
                         .unwrap_or_else(PoisonError::into_inner),
                 );
                 continue;
@@ -154,7 +186,13 @@ impl Solid {
                     }
                 }
             };
-            let (n, data) = position.walk.next().ok_or_else(|| gone(entry))??;
+            let (n, data) = match (position.walk)(ctl) {
+                Ok(item) => item.ok_or_else(|| gone(entry))??,
+                Err(e) => {
+                    lock(&self.state).position = Some(position);
+                    return Err(e);
+                }
+            };
             position.next = n + 1;
             let mut state = lock(&self.state);
             state.position = Some(position);
@@ -245,10 +283,11 @@ mod tests {
             self.solid.read(n, 0, &Ctl::new(Priority::Visible), || {
                 self.starts.fetch_add(1, Ordering::SeqCst);
                 let (steps, size) = (self.steps.clone(), self.size);
-                Ok(Box::new((0..self.entries).map(move |i| {
+                let mut entries = (0..self.entries).map(move |i| {
                     steps.fetch_add(1, Ordering::SeqCst);
                     Ok((i, vec![i as u8; size]))
-                })))
+                });
+                Ok(Box::new(move |_| Ok(entries.next())))
             })
         }
         fn work(&self) -> (usize, usize) {
@@ -324,6 +363,57 @@ mod tests {
         assert!(solid.kept().1 <= SOLID_KEEP);
     }
     #[test]
+    fn cancelling_a_read_stops_an_oversized_skip_before_the_next_member() {
+        let solid = Solid::default();
+        let ctl = Ctl::new(Priority::Visible);
+        let cancel = ctl.cancel.clone();
+        let e = solid
+            .read(1, 0, &ctl, || {
+                let cancel = cancel.clone();
+                threaded("cancel", move |send, stop| {
+                    send.send(Delivery::Skipping(true)).unwrap();
+                    cancel.cancel();
+                    let until = std::time::Instant::now() + Duration::from_secs(3);
+                    while !stop.is_cancelled() && std::time::Instant::now() < until {
+                        thread::park_timeout(POLL);
+                    }
+                    Ok(())
+                })
+            })
+            .unwrap_err();
+        assert!(e.is_cancelled());
+        assert!(!lock(&solid.state).walking);
+        assert!(lock(&solid.state).position.is_none());
+    }
+
+    #[test]
+    fn cancelling_while_a_page_is_decoding_leaves_it_for_the_next_reader() {
+        let solid = Solid::default();
+        let preload = Ctl::new(Priority::Prefetch);
+        let (resume, wait) = mpsc::channel();
+        let wait = Mutex::new(Some(wait));
+        let error = solid
+            .read(0, 0, &preload, || {
+                let cancel = preload.cancel.clone();
+                let wait = lock(&wait).take().unwrap();
+                threaded("pause", move |send, _| {
+                    cancel.cancel();
+                    if wait.recv_timeout(Duration::from_secs(3)).is_ok() {
+                        let _ = send.send(Delivery::Member(Ok((0, vec![42]))));
+                    }
+                    Ok(())
+                })
+            })
+            .unwrap_err();
+        assert!(error.is_cancelled());
+        resume.send(()).unwrap();
+        let page = solid
+            .read(0, 0, &Ctl::new(Priority::Visible), || unreachable!())
+            .unwrap();
+        assert_eq!(page.as_ref(), [42]);
+    }
+
+    #[test]
     fn stops_when_cancelled_and_recovers_from_errors() {
         let ctl = Ctl::new(Priority::Prefetch);
         ctl.cancel.cancel();
@@ -332,13 +422,15 @@ mod tests {
         assert!(e.is_cancelled());
         let ctl = Ctl::new(Priority::Visible);
         let failing = || -> Result<Walk> {
-            Ok(Box::new(std::iter::once(Err(Error::new(
-                ErrorKind::Corrupt,
-                "x",
-            )))))
+            Ok(Box::new(|_| {
+                Ok(Some(Err(Error::new(ErrorKind::Corrupt, "x"))))
+            }))
         };
         assert!(solid.read(1, 0, &ctl, failing).is_err());
-        let good = || -> Result<Walk> { Ok(Box::new((0..3).map(|i| Ok((i, vec![1]))))) };
+        let good = || -> Result<Walk> {
+            let mut entries = (0..3).map(|i| Ok((i, vec![1])));
+            Ok(Box::new(move |_| Ok(entries.next())))
+        };
         assert_eq!(solid.read(1, 0, &ctl, good).unwrap().len(), 1);
     }
 }

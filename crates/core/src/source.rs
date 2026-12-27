@@ -81,7 +81,40 @@ pub struct Ctl {
     pub cancel: CancellationToken,
     pub timeout: Option<Duration>,
 }
+#[cfg(any(target_os = "android", test))]
+thread_local! {
+    static CURRENT: std::cell::RefCell<Option<CancellationToken>> = const { std::cell::RefCell::new(None) };
+}
+
 impl Ctl {
+    /// Android document providers can block inside an ordinary file operation. Let them
+    /// check the cancellation of the job that made the call, on that job's own thread.
+    #[inline]
+    pub fn in_job<T>(cancel: CancellationToken, work: impl FnOnce() -> T) -> T {
+        #[cfg(any(target_os = "android", test))]
+        let _scope = {
+            struct Scope(Option<CancellationToken>);
+            impl Drop for Scope {
+                fn drop(&mut self) {
+                    CURRENT.set(self.0.take());
+                }
+            }
+            Scope(CURRENT.replace(Some(cancel)))
+        };
+        #[cfg(not(any(target_os = "android", test)))]
+        drop(cancel);
+        work()
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    pub fn job_cancelled() -> bool {
+        CURRENT.with_borrow(|current| {
+            current
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+        })
+    }
+
     pub fn new(priority: Priority) -> Self {
         Self {
             urgency: Urgency::new(priority),
@@ -110,6 +143,24 @@ impl Ctl {
             Ok(())
         }
     }
+}
+
+#[test]
+fn a_panicking_job_cannot_cancel_the_next_document_open() {
+    let cancel = CancellationToken::new();
+    let nested = cancel.clone();
+    Ctl::in_job(CancellationToken::new(), || {
+        let seen = std::sync::atomic::AtomicBool::new(false);
+        let result = std::panic::catch_unwind(|| {
+            Ctl::in_job(nested, || {
+                cancel.cancel();
+                seen.store(Ctl::job_cancelled(), Ordering::Relaxed);
+                panic!("worker failed");
+            });
+        });
+        assert!(result.is_err() && seen.load(Ordering::Relaxed));
+        assert!(!Ctl::job_cancelled());
+    });
 }
 
 /// Maximum stored length of a source's title, cover or chapter address.

@@ -6,6 +6,7 @@ import eu.kanade.tachiyomi.network.interceptor.UncaughtExceptionInterceptor;
 import eu.kanade.tachiyomi.network.interceptor.UserAgentInterceptor;
 import java.util.concurrent.TimeUnit;
 import okhttp3.OkHttpClient;
+import sumiya.CheckedCookies;
 import sumiya.Client;
 
 /**
@@ -19,7 +20,7 @@ public final class NetworkHelper {
     public NetworkHelper(Context context) {
         cookieStore = new PersistentCookieStore(context);
         client = Client.reach(new OkHttpClient.Builder())
-            .cookieJar(new PersistentCookieJar(cookieStore))
+            .cookieJar(new CheckedCookies(new PersistentCookieJar(cookieStore), cookieStore))
             .connectTimeout(30, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .callTimeout(2, TimeUnit.MINUTES)

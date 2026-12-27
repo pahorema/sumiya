@@ -3,6 +3,7 @@
 use reqwest::{Client, StatusCode, Url, header, redirect::Policy};
 use std::{
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 use sumiya_core::{ContentHash, Context, Ctl, Error, ErrorKind, Result, bail, ensure};
@@ -17,6 +18,7 @@ const ATTEMPTS: u32 = 4;
 #[derive(Clone)]
 pub struct Fetcher {
     client: Client,
+    offline: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     /// Tests run their own server on this computer, without certificates.
     loopback: bool,
 }
@@ -37,7 +39,27 @@ impl Fetcher {
             .read_timeout(SILENCE)
             .build()
             .or_kind(ErrorKind::Internal, "HTTP client")?;
-        Ok(Self { client, loopback })
+        Ok(Self {
+            client,
+            loopback,
+            offline: None,
+        })
+    }
+
+    /// Check the live setting before every request, including retries.
+    #[must_use]
+    pub fn with_offline(mut self, offline: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        self.offline = Some(Arc::new(offline));
+        self
+    }
+
+    pub fn online(&self) -> Result<()> {
+        ensure!(
+            !self.offline.as_ref().is_some_and(|offline| offline()),
+            Offline,
+            "offline mode is on"
+        );
+        Ok(())
     }
     fn url(&self, text: &str) -> Result<Url> {
         let url = Url::parse(text).or_kind(ErrorKind::Invalid, "address of a download")?;
@@ -54,10 +76,12 @@ impl Fetcher {
     pub async fn document(&self, address: &str, limit: usize, ctl: &Ctl) -> Result<Vec<u8>> {
         let url = self.url(address)?;
         let work = async {
+            self.online()?;
             let mut response = self.client.get(url).send().await.map_err(network)?;
             status(response.status())?;
             let mut out = Vec::new();
             while let Some(piece) = response.chunk().await.map_err(network)? {
+                self.online()?;
                 ensure!(
                     out.len() + piece.len() <= limit,
                     Corrupt,
@@ -134,7 +158,11 @@ impl Fetcher {
                         return Err(e.key("error-download-damaged"));
                     }
                 }
-                Err(e) if e.kind().is_transient() && attempt < ATTEMPTS => {
+                Err(e)
+                    if e.kind() != ErrorKind::Offline
+                        && e.kind().is_transient()
+                        && attempt < ATTEMPTS =>
+                {
                     tracing::debug!("download interrupted, trying again: {e:#}");
                     let pause = Duration::from_millis(400 << attempt);
                     tokio::select! {
@@ -183,6 +211,7 @@ impl Fetcher {
         if have > 0 {
             request = request.header(header::RANGE, format!("bytes={have}-"));
         }
+        self.online()?;
         let mut response = request.send().await.map_err(network)?;
         status(response.status())?;
         let continues = response.status() == StatusCode::PARTIAL_CONTENT
@@ -203,6 +232,7 @@ impl Fetcher {
         let mut file = tokio::io::BufWriter::with_capacity(1 << 20, options.open(part).await?);
         let result = async {
             while let Some(piece) = response.chunk().await.map_err(network)? {
+                self.online()?;
                 have += piece.len() as u64;
                 ensure!(have <= size, Integrity, "longer than it should be");
                 file.write_all(&piece).await?;

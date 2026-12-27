@@ -61,7 +61,7 @@ const NEIGHBOUR_WAIT: Duration = Duration::from_secs(30);
 struct Shared {
     exec: Exec,
     loader: Loader,
-    profiles: Profiles,
+    profiles: Arc<Profiles>,
     /// One thread runs tiles. The most urgent page gets the next turn, so a page on
     /// screen interrupts one prepared ahead after at most one tile.
     turns: Arc<Pool>,
@@ -71,6 +71,8 @@ struct Shared {
     residents: Mutex<HashMap<SessionSpec, Arc<Resident>>>,
     /// Shared by openings on TensorRT-RTX, exclusive for DirectML. See `part_ways`.
     neighbours: RwLock<()>,
+    /// Trials are not cached, but TensorRT-RTX must still wait for DirectML.
+    trials: Mutex<Vec<std::sync::Weak<Resident>>>,
     flights: Flights<SessionSpec, Arc<Resident>>,
     /// Memory each session needed when it was opened last.
     sizes: Mutex<HashMap<SessionSpec, u64>>,
@@ -114,11 +116,12 @@ impl Engine {
     pub fn new(exec: Exec, db: Database, paths: &Paths, runtime: OrtRuntime) -> Result<Self> {
         Ok(Self(Arc::new(Shared {
             loader: Loader::new(db.clone(), paths, runtime, Gpu::discover()?),
-            profiles: Profiles::new(db),
+            profiles: Arc::new(Profiles::new(db)),
             turns: Arc::new(Pool::new("gpu", 1)?),
             opening: Arc::new(Pool::new("gpu-open", 2)?),
             residents: Mutex::default(),
             neighbours: RwLock::new(()),
+            trials: Mutex::default(),
             flights: exec.flights(),
             sizes: Mutex::default(),
             clock: AtomicU64::new(0),
@@ -131,7 +134,7 @@ impl Engine {
     pub(crate) fn loader(&self) -> &Loader {
         &self.0.loader
     }
-    pub(crate) fn profiles(&self) -> &Profiles {
+    pub(crate) fn profiles(&self) -> &Arc<Profiles> {
         &self.0.profiles
     }
     /// Tell the engine about libraries installed or removed since it was made. A
@@ -204,8 +207,14 @@ impl Engine {
         }
     }
     /// Remember that a provider cannot run a network.
-    pub(crate) fn remember_failure(&self, provider: Provider, model: &str, error: &Error) {
-        if let Some(row) = self.0.profiles.fail(provider, model, error) {
+    pub(crate) fn remember_failure(
+        &self,
+        provider: Provider,
+        model: &str,
+        tile: u32,
+        error: &Error,
+    ) {
+        if let Some(row) = self.0.profiles.fail(provider, model, tile, error) {
             self.save_profiles(vec![row]);
         }
     }
@@ -237,17 +246,55 @@ impl Engine {
             Counter::SessionReused.add(1);
             return Ok(found.clone());
         }
-        let (shared, wanted) = (self.0.clone(), spec.clone());
+        let (engine, wanted) = (self.clone(), spec.clone());
         self.0
             .flights
             .run(spec.clone(), ctl, move |inner| async move {
-                let (worker, ctl) = (shared.clone(), inner.clone());
-                shared
-                    .opening
-                    .run(&inner, move || worker.open(wanted, &ctl))
-                    .await?
+                let open = || {
+                    let (worker, ctl, spec) = (engine.0.clone(), inner.clone(), wanted.clone());
+                    engine
+                        .0
+                        .opening
+                        .run(&inner, move || worker.open(spec, &ctl, true))
+                };
+                match open().await? {
+                    // A removed device can stay alive through other sessions.
+                    // Release them once per shared opening, even for explicit providers.
+                    Err(e) if device_lost(&e) => {
+                        engine.release(&inner).await?;
+                        open().await?
+                    }
+                    result => result,
+                }
             })
             .await
+    }
+    /// Opening includes a first run. A single driver failure is not a verdict
+    /// on the network. For tiles a refusal concerns only this size.
+    pub(crate) async fn checked_session(
+        &self,
+        spec: &SessionSpec,
+        model: &str,
+        tile: u32,
+        ctl: &Ctl,
+    ) -> Result<Arc<Resident>> {
+        match self.session(spec, ctl).await {
+            Err(e) if e.kind() == ErrorKind::Gpu && !is_memory(&e) && !device_lost(&e) => {
+                ctl.check()?;
+                self.session(spec, ctl).await.inspect_err(|error| {
+                    self.remember_failure(spec.provider, model, tile, error);
+                })
+            }
+            result => result,
+        }
+    }
+    /// The trial uses a temporary file. No later request can reuse its session.
+    pub(crate) async fn trial(&self, spec: SessionSpec, ctl: &Ctl) -> Result<Arc<Resident>> {
+        let (worker, inner) = (self.0.clone(), ctl.clone());
+        self.0
+            .opening
+            .run(ctl, move || worker.open(spec, &inner, false))
+            .await?
     }
     /// Run something on the card when it is this request's turn.
     pub(crate) async fn turn<T: Send + 'static>(
@@ -391,7 +438,11 @@ impl Shared {
             };
             Gauge::SessionsOpen.add(-(gone.len() as i64));
             drop(gone);
-            if !busy {
+            if !busy
+                && !lock(&self.trials)
+                    .iter()
+                    .any(|trial| trial.strong_count() > 0)
+            {
                 return Ok(());
             }
             // A page is being made on DirectML. It ends soon.
@@ -404,7 +455,7 @@ impl Shared {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
-    fn open(&self, spec: SessionSpec, ctl: &Ctl) -> Result<Arc<Resident>> {
+    fn open(&self, spec: SessionSpec, ctl: &Ctl, keep: bool) -> Result<Arc<Resident>> {
         // Someone else may have finished the same work while this waited.
         if let Some(found) = lock(&self.residents).get(&spec) {
             return Ok(found.clone());
@@ -434,7 +485,6 @@ impl Shared {
             let mut session = self.loader.open(&spec)?;
             // The first run compiles kernels and reserves memory. Better here than
             // while a page waits for its first tile.
-            ctl.check()?;
             warm(&mut session, &spec)?;
             drop(timer);
             let vram = self.loader.gpu.used().saturating_sub(before);
@@ -478,19 +528,57 @@ impl Shared {
             vram,
             used: AtomicU64::new(self.tick()),
             opening,
-            spec: spec.clone(),
+            spec,
         });
-        {
-            // A cancelled flight can still be in the driver when a new one starts
-            // for the same network. Never replace its session with the abandoned one.
-            let mut residents = lock(&self.residents);
-            ctl.check()?;
-            residents.insert(spec.clone(), resident.clone());
+        if keep {
+            return self.keep(resident, ctl);
         }
-        lock(&self.sizes).insert(spec, vram);
-        Gauge::SessionsOpen.add(1);
+        if resident.spec.provider == Provider::Directml {
+            let mut trials = lock(&self.trials);
+            trials.retain(|trial| trial.strong_count() > 0);
+            trials.push(Arc::downgrade(&resident));
+        }
+        ctl.check()?;
         Ok(resident)
     }
+    fn keep(&self, resident: Arc<Resident>, ctl: &Ctl) -> Result<Arc<Resident>> {
+        // The page can turn while the driver works. Keep the session for
+        // the next page unless another opening has already finished.
+        let mut residents = lock(&self.residents);
+        if let Some(found) = residents.get(&resident.spec) {
+            ctl.check()?;
+            return Ok(found.clone());
+        }
+        residents.insert(resident.spec.clone(), resident.clone());
+        drop(residents);
+        lock(&self.sizes).insert(resident.spec.clone(), resident.vram);
+        Gauge::SessionsOpen.add(1);
+        ctl.check()?;
+        Ok(resident)
+    }
+}
+
+/// The driver stopped accepting work, independently of the network or tile.
+pub(crate) fn device_lost(e: &Error) -> bool {
+    if e.kind() != ErrorKind::Gpu {
+        return false;
+    }
+    let text = e.detail().to_ascii_lowercase();
+    [
+        "device_lost",
+        "device lost",
+        "device is lost",
+        "[device] is lost",
+        "device_removed",
+        "device_reset",
+        "device_hung",
+        "887a0005",
+        "887a0006",
+        "887a0007",
+        "887a0020",
+    ]
+    .iter()
+    .any(|m| text.contains(m))
 }
 
 /// The card refused an allocation.
@@ -575,6 +663,31 @@ mod tests {
             ErrorKind::Gpu,
             "VK_ERROR_DEVICE_LOST"
         )));
+    }
+
+    #[test]
+    #[ignore = "needs a GPU, the runtime and the official networks"]
+    fn a_page_turn_during_opening_leaves_the_session_for_the_next_page() {
+        let bench = crate::gpu_tests::setup();
+        let engine = bench.upscaler.engine();
+        let ctl = Ctl::new(sumiya_core::Priority::Visible);
+        let spec = bench
+            .network(crate::gpu_tests::model("detail_SPAN"))
+            .spec(crate::gpu_tests::provider(), 256);
+        bench.exec.block_on(async {
+            engine.prepare(&ctl).await.unwrap();
+            let first = engine.trial(spec.clone(), &ctl).await.unwrap();
+            let abandoned = Ctl::new(sumiya_core::Priority::Prefetch);
+            abandoned.cancel.cancel();
+            assert!(
+                engine
+                    .0
+                    .keep(first.clone(), &abandoned)
+                    .is_err_and(|e| e.is_cancelled())
+            );
+            let next = engine.session(&spec, &ctl).await.unwrap();
+            assert!(Arc::ptr_eq(&first, &next));
+        });
     }
 
     #[test]

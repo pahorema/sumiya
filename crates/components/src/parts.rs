@@ -23,6 +23,8 @@ use sumiya_exec::Exec;
 
 /// Written last. A part without it does not exist, whatever else is in its folder.
 const ACTIVE: &str = "active.json";
+/// Missing on the bridges bundled before 0.4.
+pub const BRIDGE_VERSION: &str = "shim/version";
 const STAGING: &str = ".staging-";
 const MAX_ACTIVE: usize = 64 << 20;
 /// Free space to leave on the disk after an installation.
@@ -158,6 +160,7 @@ impl Components {
         bundled: Option<PathBuf>,
         trust: Trust,
         more: Vec<Part>,
+        fetcher: Fetcher,
     ) -> Result<Self> {
         let mut catalogue = Catalogue::built_in()?;
         catalogue.extend(more)?;
@@ -165,7 +168,7 @@ impl Components {
         if cfg!(debug_assertions) {
             folders.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime"));
         }
-        Self::with(exec, paths, folders, trust, catalogue, Fetcher::new()?)
+        Self::with(exec, paths, folders, trust, catalogue, fetcher)
     }
     /// With another catalogue, and only the given folders of bundled parts, best first.
     pub fn with(
@@ -198,6 +201,14 @@ impl Components {
     pub fn catalogue(&self) -> &Catalogue {
         &self.0.catalogue
     }
+    /// Updates use the same network settings as parts.
+    pub fn fetcher(&self) -> &Fetcher {
+        &self.0.fetcher
+    }
+    pub fn local_package(&self, id: &str) -> bool {
+        matches!(self.0.trust.packages, Some(PackageSource::Folder(_)))
+            && self.0.catalogue.part(id).is_some_and(|part| part.package)
+    }
     /// Say what this computer has. Until then nothing counts as incompatible and only
     /// parts that run anywhere are recommended.
     pub fn set_hardware(&self, hardware: Hardware) {
@@ -218,7 +229,8 @@ impl Components {
                 let state = match (&active, &bundled, unmet) {
                     (_, _, Some(reason)) => PartState::Incompatible(reason),
                     (Some(a), _, _) if a.version == part.version => PartState::Installed,
-                    (_, Some(_), _) => PartState::Bundled,
+                    (_, Some(folder), _) if current_bundle(part, folder) => PartState::Bundled,
+                    (_, Some(_), _) => PartState::Outdated,
                     (Some(_), _, _) => PartState::Outdated,
                     _ => PartState::Missing,
                 };
@@ -295,10 +307,26 @@ impl Components {
         let (download, installed) = package
             .as_ref()
             .map_or((part.download(), part.size), |p| (p.size, p.installed));
-        let (worker, needed) = (shared.clone(), download + installed);
-        shared
+        let local = self.local_package(&part.id);
+        let files: Vec<_> = part
+            .files
+            .iter()
+            .map(|f| (f.sha256, f.size))
+            .chain(
+                package
+                    .iter()
+                    .filter(|_| !local)
+                    .map(|p| (p.sha256, p.size)),
+            )
+            .collect();
+        let worker = shared.clone();
+        let downloads = shared
             .exec
-            .disk(ctl, move || worker.check_space(needed))
+            .disk(ctl, move || {
+                let downloads = worker.root.join("downloads");
+                check_space(worker.free()?, installed, &downloads, &files)?;
+                Ok(downloads)
+            })
             .await?;
 
         // Bytes of the files before the current one.
@@ -318,9 +346,6 @@ impl Components {
                 );
             }
         };
-        let downloads = shared.root.join("downloads");
-        let local =
-            package.is_some() && matches!(shared.trust.packages, Some(PackageSource::Folder(_)));
         let mut archives: Vec<(PathBuf, crate::Archive, Vec<Take>)> = Vec::new();
         if let Some(package) = &package {
             let source = shared
@@ -390,9 +415,7 @@ impl Components {
             .as_ref()
             .ok_or_else(|| unavailable("this build has no key to check packages with"))?;
         let list = source.list(&self.0.exec, &self.0.fetcher, key, ctl).await?;
-        list.packages
-            .into_iter()
-            .find(|p| p.id == part.id && p.version == part.version)
+        list.into_package(&part.id, &part.version)
             .ok_or_else(|| unavailable("the package list does not have this version"))
     }
 
@@ -600,6 +623,12 @@ impl Components {
     }
 }
 
+fn current_bundle(part: &Part, folder: &Path) -> bool {
+    part.id != "bridge"
+        || document(&folder.join(BRIDGE_VERSION), 128)
+            .is_ok_and(|version| version == part.version.as_bytes())
+}
+
 impl Shared {
     fn announce(&self, id: &str, phase: ComponentPhase) {
         self.exec.emit(Event::Component {
@@ -661,6 +690,13 @@ impl Shared {
             return Some(forced.clone());
         }
         if let Some(active) = self.active(id) {
+            if id == "bridge"
+                && active.version != part.version
+                && let Some(bundled) = self.bundled(part)
+                && current_bundle(part, &bundled)
+            {
+                return Some(bundled);
+            }
             let folder = self.folder(id, active.directory());
             // An older version still serves if it has the files this one looks for.
             if Self::complete(part, &folder) {
@@ -715,19 +751,6 @@ impl Shared {
             .find(|p| p.is_dir())
             .or_kind(ErrorKind::Storage, "the disk of the profile is gone")?;
         Ok(fs4::available_space(folder)?)
-    }
-    fn check_space(&self, needed: u64) -> Result<()> {
-        let free = self.free()?;
-        if free < needed + SPARE {
-            return Err(Error::new(
-                ErrorKind::Storage,
-                format!("{needed} bytes needed, {free} free"),
-            )
-            .key("error-disk-space")
-            .arg("needed", (needed + SPARE).to_string())
-            .arg("free", free.to_string()));
-        }
-        Ok(())
     }
 
     /// Publish the new directory by replacing the receipt, never the active directory.
@@ -833,6 +856,42 @@ impl Shared {
         }
     }
 }
+/// Partial and complete files count against free space already. A local package
+/// needs room only for its installed files.
+fn check_space(
+    free: u64,
+    installed: u64,
+    downloads: &Path,
+    files: &[(sumiya_core::ContentHash, u64)],
+) -> Result<()> {
+    let mut needed = installed.saturating_add(SPARE);
+    for &(digest, size) in files {
+        let path = downloads.join(digest.to_string());
+        let present = |path: &Path| {
+            path.symlink_metadata()
+                .ok()
+                .filter(|m| m.is_file())
+                .map_or(0, |m| m.len())
+        };
+        let have = if present(&path) == size {
+            size
+        } else {
+            present(&path.with_extension("part")).min(size)
+        };
+        needed = needed.saturating_add(size - have);
+    }
+    if free < needed {
+        return Err(Error::new(
+            ErrorKind::Storage,
+            format!("{needed} bytes needed, {free} free"),
+        )
+        .key("error-disk-space")
+        .arg("needed", needed)
+        .arg("free", free));
+    }
+    Ok(())
+}
+
 fn discard(folder: &Path) {
     if let Err(e) = fs::remove_dir_all(folder) {
         tracing::debug!(path = %folder.display(), "still in use: {e}");
@@ -857,4 +916,78 @@ fn whole(archive: &Path) -> Result<Vec<Take>> {
         }
     }
     Ok(takes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sumiya_core::ContentHash;
+
+    #[test]
+    fn an_old_bundled_bridge_can_be_updated_and_a_new_one_beats_an_old_install() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bundled = tmp.path().join("runtime");
+        let paths = Paths::single(tmp.path());
+        let installed = paths.components().join("bridge");
+        let mut parts = Components::with(
+            Exec::new(Default::default()).unwrap(),
+            &paths,
+            vec![bundled.clone()],
+            Trust::default(),
+            Catalogue::built_in().unwrap(),
+            Fetcher::new().unwrap(),
+        )
+        .unwrap();
+        Arc::get_mut(&mut parts.0).unwrap().forced = None;
+        let part = parts.catalogue().part("bridge").unwrap();
+        let status = || {
+            parts
+                .status()
+                .into_iter()
+                .find(|s| s.id == "bridge")
+                .unwrap()
+                .state
+        };
+        for folder in [&bundled, &installed.join("0.3.0")] {
+            for file in part.proof() {
+                let path = folder.join(file);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, "class").unwrap();
+            }
+        }
+        assert_eq!(status(), PartState::Outdated);
+        assert_eq!(parts.location("bridge"), Some(bundled.clone()));
+        fs::write(bundled.join(BRIDGE_VERSION), "0.3.0").unwrap();
+        assert_eq!(status(), PartState::Outdated);
+        fs::write(
+            installed.join(ACTIVE),
+            r#"{"version":"0.3.0","installed":1,"files":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(parts.location("bridge"), Some(installed.join("0.3.0")));
+        fs::write(bundled.join(BRIDGE_VERSION), &part.version).unwrap();
+        assert_eq!(status(), PartState::Bundled);
+        assert_eq!(parts.location("bridge"), Some(bundled));
+    }
+
+    #[test]
+    fn resuming_needs_room_only_for_the_remaining_bytes_and_the_installation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path();
+        let files = [(ContentHash::of(b"a"), 100), (ContentHash::of(b"b"), 20)];
+        fs::write(
+            folder.join(files[0].0.to_string()).with_extension("part"),
+            [1; 90],
+        )
+        .unwrap();
+        fs::write(folder.join(files[1].0.to_string()), [2; 20]).unwrap();
+        let room = SPARE + 150 + 10;
+        check_space(room, 150, folder, &files).unwrap();
+        assert_eq!(
+            check_space(room - 1, 150, folder, &files)
+                .unwrap_err()
+                .message_key(),
+            "error-disk-space"
+        );
+    }
 }

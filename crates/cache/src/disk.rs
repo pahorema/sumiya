@@ -5,7 +5,7 @@ use std::{
     io::{ErrorKind as Io, Read, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, PoisonError, RwLock, RwLockReadGuard,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -45,8 +45,9 @@ pub struct Usage {
 pub struct DiskCache {
     db: Database,
     kind: &'static str,
-    dir: PathBuf,
+    dir: Arc<RwLock<PathBuf>>,
     extension: &'static str,
+    recognize: fn(&str) -> bool,
     limit: Arc<AtomicU64>,
 }
 
@@ -61,36 +62,57 @@ impl DiskCache {
         Self {
             db,
             kind,
-            dir,
+            dir: Arc::new(RwLock::new(dir)),
             extension,
+            recognize: valid_key,
             limit: Arc::new(AtomicU64::new(limit)),
         }
     }
-    pub fn dir(&self) -> &Path {
-        &self.dir
+    /// In a shared folder adopt only files whose names this cache makes.
+    pub fn recognize(mut self, owns: fn(&str) -> bool) -> Self {
+        self.recognize = owns;
+        self
+    }
+    pub fn dir(&self) -> RwLockReadGuard<'_, PathBuf> {
+        self.dir.read().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// Finish writes already in flight and switch all users to a new folder.
+    pub fn relocate(&self, next: PathBuf) -> Result<()> {
+        let mut dir = self.dir.write().unwrap_or_else(PoisonError::into_inner);
+        if *dir != next {
+            self.reconcile_dir(&dir)?;
+            self.shrink(&dir, None)?;
+            ensure!(self.usage()?.files == 0, Busy, "cache files still in use");
+            *dir = next;
+        }
+        Ok(())
     }
     pub fn set_limit(&self, bytes: u64) {
         self.limit.store(bytes, Ordering::Relaxed);
     }
-    fn path(&self, key: &str) -> Result<PathBuf> {
+    fn path(&self, dir: &Path, key: &str) -> Result<PathBuf> {
         ensure!(valid_key(key), Invalid, "cache key {key:?}");
-        Ok(self.dir.join(format!("{key}.{}", self.extension)))
+        Ok(dir.join(format!("{key}.{}", self.extension)))
     }
 
     /// The file for `key`, if there is one. Marks it as used.
     pub fn get(&self, key: &str) -> Result<Option<PathBuf>> {
-        let path = self.path(key)?;
+        self.lookup(key, 0)
+    }
+    fn lookup(&self, key: &str, age: i64) -> Result<Option<PathBuf>> {
+        let dir = self.dir();
+        let path = self.path(&dir, key)?;
         let Some(meta) = metadata(&path)? else {
             Counter::DiskMiss.add(1);
             return Ok(None);
         };
-        // Coalesce hits within a timestamp, not across the grace period of trim().
+        let now = Timestamp::now().0;
         let current: bool = self.db.read(|db| {
             Ok(db
                 .prepare_cached(
-                    "SELECT EXISTS(SELECT 1 FROM cache_entry WHERE kind=? AND key=? AND bytes=? AND used=?)",
+                    "SELECT EXISTS(SELECT 1 FROM cache_entry WHERE kind=? AND key=? AND bytes=? AND used BETWEEN ? AND ?)",
                 )?
-                .query_row(params![self.kind, key, i64::try_from(meta.len())?, Timestamp::now().0], |r| r.get(0))?)
+                .query_row(params![self.kind, key, i64::try_from(meta.len())?, now-age, now], |r| r.get(0))?)
         })?;
         if !current
             && !self.db.write(|tx| {
@@ -110,7 +132,8 @@ impl DiskCache {
     }
     /// Read a small file into memory. For files over 256 MiB, use `get` instead.
     pub fn read(&self, key: &str) -> Result<Option<Vec<u8>>> {
-        let Some(path) = self.get(key)? else {
+        // No path escapes to the caller, so we need no grace period against trim.
+        let Some(path) = self.lookup(key, 3600)? else {
             return Ok(None);
         };
         let file = match fs::File::open(path) {
@@ -139,10 +162,11 @@ impl DiskCache {
         key: &str,
         write: impl FnOnce(&mut fs::File) -> Result<()>,
     ) -> Result<PathBuf> {
-        let path = self.path(key)?;
-        fs::create_dir_all(&self.dir)?;
+        let folder = self.dir();
+        let path = self.path(&folder, key)?;
+        fs::create_dir_all(&*folder)?;
         // Long paths need the same verbatim form for both names of the rename.
-        let dir = self.dir.canonicalize()?;
+        let dir = folder.canonicalize()?;
         let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
         write(temp.as_file_mut())?;
         let bytes = temp.as_file().metadata()?.len();
@@ -194,12 +218,12 @@ impl DiskCache {
         if usage.bytes <= usage.limit {
             return Ok(0);
         }
-        self.shrink(Some(Timestamp::now().0 - 61))
+        self.shrink(&self.dir(), Some(Timestamp::now().0 - 61))
     }
     pub fn clear(&self) -> Result<u64> {
-        self.shrink(None)
+        self.shrink(&self.dir(), None)
     }
-    fn shrink(&self, through: Option<i64>) -> Result<u64> {
+    fn shrink(&self, dir: &Path, through: Option<i64>) -> Result<u64> {
         let mut after = (i64::MIN, String::new());
         let mut freed = 0;
         // Yield the writer between batches. Select and unlink under the very same
@@ -239,7 +263,7 @@ impl DiskCache {
                     // Advance past busy files too, even a whole batch of them.
                     after = (used, key);
                     let key = &after.1;
-                    match fs::remove_file(self.path(key)?) {
+                    match fs::remove_file(self.path(dir, key)?) {
                         Ok(()) => freed += bytes,
                         Err(e) if e.kind() == Io::NotFound => {}
                         Err(e) => {
@@ -264,20 +288,24 @@ impl DiskCache {
     /// Bring the accounts in line with the folder: files left by version 0.2 or by a
     /// crash are adopted, entries without a file forgotten.
     pub fn reconcile(&self) -> Result<()> {
+        self.reconcile_dir(&self.dir())
+    }
+    fn reconcile_dir(&self, dir: &Path) -> Result<()> {
         let mut known: HashMap<String, u64> = self.db.read(|db| {
             Ok(db
                 .prepare("SELECT key,bytes FROM cache_entry WHERE kind=?")?
                 .query_map([self.kind], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64)))?
                 .collect::<Result<_, _>>()?)
         })?;
-        let entries = match fs::read_dir(&self.dir) {
+        let entries = match fs::read_dir(dir) {
             Ok(entries) => Some(entries),
             Err(e) if e.kind() == Io::NotFound => None,
             Err(e) => return Err(e.into()),
         };
         let mut changed = Vec::new();
         for entry in entries.into_iter().flatten() {
-            let path = entry?.path();
+            let entry = entry?;
+            let path = entry.path();
             let Some(key) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
@@ -289,7 +317,7 @@ impl DiskCache {
                 if metadata(&path)?.is_some_and(|meta| meta.len() == size) {
                     known.remove(key);
                 }
-            } else {
+            } else if (self.recognize)(key) && entry.file_type()?.is_file() {
                 changed.push(key.to_owned());
             }
         }
@@ -304,7 +332,7 @@ impl DiskCache {
                      ON CONFLICT(kind,key) DO UPDATE SET bytes=excluded.bytes,used=max(used,excluded.used)",
                 )?;
                 for key in batch {
-                    let Some(meta) = metadata(&self.path(key)?)? else {
+                    let Some(meta) = metadata(&self.path(dir, key)?)? else {
                         forget.execute(params![self.kind, key])?;
                         continue;
                     };
@@ -360,6 +388,39 @@ mod tests {
     }
 
     #[test]
+    fn reading_recent_bytes_needs_no_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = cache(&dir, 10);
+        cache.put("cover", b"picture").unwrap();
+        cache
+            .database()
+            .write(|tx| {
+                tx.execute_batch(
+                    "UPDATE cache_entry SET used=unixepoch()-120;
+                 CREATE TRIGGER reject_update BEFORE UPDATE ON cache_entry
+                 BEGIN SELECT RAISE(ABORT,'writer unavailable'); END;",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(cache.read("cover").unwrap().unwrap(), b"picture");
+    }
+
+    #[test]
+    fn running_workers_write_to_the_new_cache_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = cache(&dir, 10);
+        let worker = cache.clone();
+        let old = worker.put("page", b"old").unwrap();
+        let next = dir.path().join("elsewhere");
+        cache.relocate(next.clone()).unwrap();
+        let page = worker.put("page", b"new").unwrap();
+        assert!(!old.exists());
+        assert_eq!(page, next.join("page.png"));
+        assert_eq!(cache.read("page").unwrap().unwrap(), b"new");
+    }
+
+    #[test]
     fn failed_accounting_does_not_publish_a_replacement() {
         let dir = tempfile::tempdir().unwrap();
         let cache = cache(&dir, 10);
@@ -393,7 +454,7 @@ mod tests {
                 for i in 0..BATCH {
                     let key = i.to_string();
                     // A directory cannot be unlinked as a file, even as root.
-                    fs::create_dir(cache.path(&key)?)?;
+                    fs::create_dir(cache.path(&cache.dir(), &key)?)?;
                     add.execute(params![cache.kind, key])?;
                 }
                 Ok(())

@@ -234,7 +234,11 @@ pub struct Split {
 impl Split {
     pub fn of(max: f32, panel: f32, open: bool) -> Self {
         let left = gutter(max);
-        let panel = panel.min(room());
+        let panel = if frame().phone() {
+            room()
+        } else {
+            panel.min(room())
+        };
         let docked = open && room() >= 1000.;
         // Next to the edge of the window the panel goes all the way.
         let outer = if left > 60. { left } else { 0. };

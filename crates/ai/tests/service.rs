@@ -179,10 +179,27 @@ fn a_chapter_is_read_and_found() {
     let reader = service.text_reader().unwrap();
     let words = app
         .exec()
-        .block_on(reader.read(page, &picture, true, &ctl))
+        .block_on(reader.read(page, &picture, true, false, false, &ctl))
         .unwrap();
     assert!(words.sheet.is_some());
     assert_eq!(words.regions[0].translation.as_deref(), Some("Liar!"));
+    let cropped = app
+        .exec()
+        .block_on(reader.read(page, &picture, true, true, false, &ctl))
+        .unwrap();
+    assert_eq!(cropped.regions.len(), words.regions.len());
+    assert_eq!(cropped.regions[0].id, words.regions[0].id);
+    assert_eq!(cropped.regions[0].translation.as_deref(), Some("Liar!"));
+    let original = words.sheet.unwrap();
+    let cropped = cropped.sheet.unwrap();
+    let dx = original.letterings[0].lines[0].x - cropped.letterings[0].lines[0].x;
+    assert!(
+        (original.patches[0].0.x * original.size.0 as f32
+            - cropped.patches[0].0.x * cropped.size.0 as f32
+            - dx)
+            .abs()
+            < 0.01
+    );
     assert_eq!(app.library().search("liar", 10).unwrap().pages.len(), 1);
     let finder = service.panel_finder().unwrap();
     assert!(

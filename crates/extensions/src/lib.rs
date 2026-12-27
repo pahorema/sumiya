@@ -29,8 +29,8 @@ use std::{
 };
 use sumiya_cache::RamCache;
 use sumiya_core::{
-    CancellationToken, ContentHash, Context, Ctl, ErrorKind, Event, Field, PackageName, Paths,
-    Priority, Result, Settings, SourceDetails, SourceId, SourcePage, Timestamp,
+    ContentHash, Context, Ctl, ErrorKind, Event, Field, PackageName, Paths, Priority, Result,
+    Settings, SourceDetails, SourceId, SourcePage, Timestamp,
 };
 use sumiya_database::Database;
 use sumiya_exec::{Exec, Flights};
@@ -50,8 +50,8 @@ struct Inner {
     /// The download queue can keep asking for pages while all other requests wait.
     downloads: AtomicBool,
     settings: Mutex<Settings>,
-    /// Shown to the reader and waiting for their consent, by address.
-    previews: Mutex<HashMap<String, Store>>,
+    /// The last catalogue shown to the reader, waiting for their consent.
+    preview: Mutex<Option<(String, Store)>>,
     catalog: Mutex<Option<repos::Snapshot>>,
     /// Shared by requests, taken alone while a version replaces another.
     doors: Mutex<HashMap<PackageName, Arc<tokio::sync::RwLock<()>>>>,
@@ -109,7 +109,7 @@ impl Extensions {
             http: http.clone(),
             downloads: AtomicBool::default(),
             settings: Mutex::default(),
-            previews: Mutex::default(),
+            preview: Mutex::default(),
             catalog: Mutex::default(),
             doors: Mutex::default(),
             installing: tokio::sync::Mutex::default(),
@@ -158,41 +158,17 @@ impl Extensions {
         *lock(&self.0.browser) = Some((program, args));
     }
 
-    /// Work that goes on for as long as the application runs: looking for new versions,
-    /// installing them if the reader wants that, and having the source used last ready.
+    /// Have the source used last ready, once the application has started.
     pub fn start(&self) {
         let this = self.clone();
-        self.0.exec.service("extensions", move |stop| async move {
-            this.look_after(stop).await;
-        });
-    }
-    async fn look_after(&self, stop: CancellationToken) {
-        let mut ctl = Ctl::new(Priority::Background);
-        ctl.cancel = stop.clone();
-        let mut wait = Duration::from_secs(4);
-        let mut first = true;
-        loop {
-            tokio::select! {
-                () = stop.cancelled() => return,
-                () = tokio::time::sleep(wait) => {}
-            }
-            wait = Duration::from_secs(1800);
-            if first {
-                first = false;
-                wait = Duration::from_secs(60);
-                self.warm_likely().await;
-                continue;
-            }
-            let settings = lock(&self.0.settings).clone();
-            if !settings.updates.extensions || settings.network.offline {
-                continue;
-            }
-            if let Err(e) = self.update_automatically(&ctl).await
-                && !e.is_cancelled()
-            {
-                tracing::warn!("extensions were not updated: {e:#}");
-            }
-        }
+        self.0
+            .exec
+            .service("warm extension", move |stop| async move {
+                tokio::select! {
+                    () = stop.cancelled() => {}
+                    () = tokio::time::sleep(Duration::from_secs(4)) => this.warm_likely().await,
+                }
+            });
     }
     /// Start the extension read from most recently, if that was in the last few days.
     async fn warm_likely(&self) {

@@ -31,12 +31,15 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import android.security.keystore.KeyPermanentlyInvalidatedException
+import android.util.AtomicFile
 import android.view.Display
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.lang.ref.WeakReference
 import java.nio.ByteBuffer
 import java.security.KeyStore
+import java.security.UnrecoverableKeyException
 import java.util.UUID
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -68,8 +71,14 @@ object Host {
     private val main = Handler(Looper.getMainLooper())
     private var window = WeakReference<MainActivity>(null)
 
-    /** For copies of documents: they may come from a server. */
+    /** A slow sender must not hold up an export or a system question. */
     val work: ExecutorService = Executors.newSingleThreadExecutor()
+    val arrivals: ExecutorService = Executors.newSingleThreadExecutor()
+    private val services = Executors.newSingleThreadExecutor()
+    private val start = WindowStart()
+    private var visible = false
+    private var resumed = false
+    val waiting get() = start.waiting
 
     /** What the window was last told, for the next one. */
     var bare = false
@@ -88,6 +97,18 @@ object Host {
 
     @JvmStatic
     private external fun answer(request: Long, chosen: ByteArray?)
+
+    @JvmStatic
+    private external fun prepare(): Boolean
+
+    @JvmStatic
+    external fun cancelled(): Boolean
+
+    @JvmStatic
+    private external fun enter()
+
+    @JvmStatic
+    private external fun act(link: ByteArray): Boolean
 
     // ── Towards Rust ─────────────────────────────────────────────────────────────────
     fun open(application: Context) {
@@ -108,21 +129,68 @@ object Host {
         Link.sample()
     }
 
-    /** Another window starts afresh, whatever the one before was showing. */
-    fun made(activity: MainActivity) {
+    fun made(activity: MainActivity, retained: Boolean) {
         window = WeakReference(activity)
-        bare = false
-        awake = false
+        // Start while Rune is preparing its host, not after the first frame.
+        start.made(retained, ::openServices)
+        if (!retained) {
+            bare = false
+            awake = false
+        }
+    }
+
+    private fun openServices() {
+        services.execute {
+            val success = prepare()
+            main.post {
+                start.prepared(success)
+                if (waiting && success) {
+                    enterWhenReady()
+                    signal(if (visible) SHOWN else HIDDEN)
+                }
+            }
+        }
+    }
+
+    /** Rune needs its window on this thread. Opening a database belongs on another. */
+    @JvmStatic
+    fun waitForServices(): Long {
+        start.requested()
+        return 0
+    }
+
+    private fun enterWhenReady() {
+        start.enter(window.get()?.takeUnless { it.isDestroyed }) { activity ->
+            activity.restorePlace()
+            enter()
+            activity.started()
+        }
     }
 
     fun shown() {
+        visible = true
         touch()
         Link.sample()
-        signal(SHOWN)
+        // The user may have freed space and returned to the same activity.
+        if (waiting) start.made(true, ::openServices)
+        enterWhenReady()
+        if (!waiting) signal(SHOWN)
     }
 
     fun hidden(activity: MainActivity) {
-        if (window.get() === activity) signal(HIDDEN)
+        if (window.get() === activity) {
+            visible = false
+            signal(HIDDEN)
+        }
+    }
+
+    fun resumed(on: Boolean) {
+        resumed = on
+        if (on) askToInstall()
+    }
+
+    fun askToInstall() {
+        if (resumed) window.get()?.let(Installer::ask)
     }
 
     fun downloadsStopped() = signal(DOWNLOADS_STOPPED)
@@ -223,7 +291,12 @@ object Host {
         pack(listOfNotNull(SafDocuments.guess(address, path)))
 
     @JvmStatic
-    fun open(address: String, number: String): Long = SafDocuments.open(context, address, number)
+    fun containsTree(parent: String, child: String): Long =
+        if (SafDocuments.containsTree(parent, child)) 1 else 0
+
+    @JvmStatic
+    fun open(address: String, number: String, size: Long, modified: Long): Long =
+        SafDocuments.open(context, address, number, size, modified)
 
     @JvmStatic
     fun release(address: String): Long {
@@ -328,9 +401,23 @@ object Host {
     @JvmStatic
     @Synchronized
     fun installation(): ByteArray {
-        val file = File(context.noBackupFilesDir, "installation")
-        if (!file.isFile) file.writeText(UUID.randomUUID().toString().replace("-", ""))
-        return file.readBytes()
+        val file = AtomicFile(File(context.noBackupFilesDir, "installation"))
+        if (file.baseFile.isFile) {
+            val existing = file.readFully()
+            if (existing.size == 32 && existing.all { it.toInt().toChar() in "0123456789abcdef" }) {
+                return existing
+            }
+        }
+        val id = UUID.randomUUID().toString().replace("-", "").toByteArray()
+        val out = file.startWrite()
+        try {
+            out.write(id)
+            file.finishWrite(out)
+        } catch (e: Exception) {
+            file.failWrite(out)
+            throw e
+        }
+        return id
     }
 
     @JvmStatic
@@ -400,8 +487,9 @@ object Host {
 
         private fun publish(now: NetworkCapabilities?) {
             state = if (now == null) 0L else {
+                // A network may block Android's test page. Only a sign-in page must wait.
                 val online = now.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                    now.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                    !now.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)
                 val metered = !now.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
                 (if (online) 1L else 0L) + (if (metered) 2L else 0L)
             }
@@ -452,10 +540,10 @@ object Host {
     fun idle(): Long = SystemClock.uptimeMillis() - touched
 
     // ── Secrets ──────────────────────────────────────────────────────────────────────
-    @Synchronized
-    private fun key(): SecretKey {
-        val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (store.getKey(KEY, null) as? SecretKey)?.let { return it }
+    private fun key(): SecretKey? = KeyStore.getInstance("AndroidKeyStore")
+        .apply { load(null) }.getKey(KEY, null) as? SecretKey
+
+    private fun newKey(): SecretKey {
         val purposes = KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
         val spec = KeyGenParameterSpec.Builder(KEY, purposes)
             .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
@@ -467,10 +555,31 @@ object Host {
             .generateKey()
     }
 
+    /** Reading old secrets must never replace a key. Only a new save can do so. */
+    @Synchronized
+    private fun writer(): Cipher {
+        val cipher = Cipher.getInstance(SEAL)
+        try {
+            val existing = key()
+            if (existing != null) {
+                cipher.init(Cipher.ENCRYPT_MODE, existing)
+                return cipher
+            }
+        } catch (e: UnrecoverableKeyException) {
+            if (!context.getSystemService(android.os.UserManager::class.java).isUserUnlocked) throw e
+            val cause = e.cause
+            if (Build.VERSION.SDK_INT >= 33 && cause is android.security.KeyStoreException &&
+                cause.isTransientFailure
+            ) throw e
+        } catch (_: KeyPermanentlyInvalidatedException) {
+            // The system can still return a handle to an invalid key.
+        }
+        return Cipher.getInstance(SEAL).apply { init(Cipher.ENCRYPT_MODE, newKey()) }
+    }
+
     @JvmStatic
     fun seal(data: ByteArray, about: ByteArray): ByteArray {
-        val cipher = Cipher.getInstance(SEAL)
-        cipher.init(Cipher.ENCRYPT_MODE, key())
+        val cipher = writer()
         cipher.updateAAD(about)
         return cipher.iv + cipher.doFinal(data)
     }
@@ -478,15 +587,16 @@ object Host {
     @JvmStatic
     fun unseal(data: ByteArray, about: ByteArray): ByteArray {
         val cipher = Cipher.getInstance(SEAL)
-        cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, data, 0, NONCE))
+        val existing = key() ?: throw UnrecoverableKeyException()
+        cipher.init(Cipher.DECRYPT_MODE, existing, GCMParameterSpec(128, data, 0, NONCE))
         cipher.updateAAD(about)
         return cipher.doFinal(data, NONCE, data.size - NONCE)
     }
 
     // ── Pictures ─────────────────────────────────────────────────────────────────────
-    /** Width and height, then red, green, blue and alpha of every pixel. */
+    /** Rust copies the pixels into a direct buffer, then recycles the bitmap. */
     @JvmStatic
-    fun decode(bytes: ByteArray, most: Long): ByteArray {
+    fun decode(bytes: ByteArray, most: Long): Bitmap {
         val source = ImageDecoder.createSource(ByteBuffer.wrap(bytes))
         val made = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
             val (width, height) = info.size.width to info.size.height
@@ -495,23 +605,12 @@ object Host {
             decoder.isUnpremultipliedRequired = true
             decoder.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB))
         }
-        val picture = if (made.config == Bitmap.Config.ARGB_8888) {
-            made
-        } else {
-            made.copy(Bitmap.Config.ARGB_8888, false).also { made.recycle() }
+        if (made.config == Bitmap.Config.ARGB_8888) return made
+        return try {
+            made.copy(Bitmap.Config.ARGB_8888, false) ?: throw OutOfMemoryError()
+        } finally {
+            made.recycle()
         }
-        val (width, height) = picture.width to picture.height
-        val out = ByteBuffer.allocate(8 + width * height * 4)
-        out.putInt(width).putInt(height)
-        if (picture.rowBytes == width * 4) {
-            picture.copyPixelsToBuffer(out)
-        } else {
-            val padded = ByteBuffer.allocate(picture.rowBytes * height)
-            picture.copyPixelsToBuffer(padded)
-            for (y in 0 until height) out.put(padded.array(), y * picture.rowBytes, width * 4)
-        }
-        picture.recycle()
-        return out.array()
     }
 
     // ── The launcher and the settings of the system ──────────────────────────────────
@@ -570,19 +669,24 @@ object Host {
         expires: Long,
         service: Boolean,
     ): Notification {
-        val (group, _, heading, title, body) = fields
+        val (group, tag, heading, title, body) = fields
         val (under, picture, link) = fields.drop(5)
+        val audible = sound && bar == -2L && !service
+        // Android remembers the importance of an existing channel. Keep the person's choices.
+        val id = if (audible || service || bar != -2L) group else {
+            val prior = notices().getNotificationChannel(group)
+            if (prior != null && (prior.hasUserSetImportance() ||
+                    prior.importance < NotificationManager.IMPORTANCE_DEFAULT)
+            ) group else "$group.silent"
+        }
         val channel = NotificationChannel(
-            group,
+            id,
             heading.ifEmpty { context.getString(R.string.app_name) },
-            if (bar == -2L && !service) {
-                NotificationManager.IMPORTANCE_DEFAULT
-            } else {
-                NotificationManager.IMPORTANCE_LOW
-            },
+            if (audible) NotificationManager.IMPORTANCE_DEFAULT else NotificationManager.IMPORTANCE_LOW,
         )
+        if (!audible) channel.setSound(null, null)
         notices().createNotificationChannel(channel)
-        val notice = Notification.Builder(context, group)
+        val notice = Notification.Builder(context, id)
             .setSmallIcon(R.drawable.ic_notice)
             .setColor(context.getColor(R.color.accent))
             .setContentTitle(title)
@@ -608,7 +712,12 @@ object Host {
         }
         for (button in fields.drop(8).chunked(2)) {
             if (button.size < 2 || button[1].isEmpty()) continue
-            val target = if (service) DownloadService.action(context, button[1]) else pending(button[1])
+            val target = if (service) {
+                DownloadService.action(context, button[1])
+            } else when (Uri.parse(button[1]).host) {
+                "save", "read" -> NoticeAction.pending(context, button[1], "$group/$tag")
+                else -> pending(button[1])
+            }
             notice.addAction(Notification.Action.Builder(null as Icon?, button[0], target).build())
         }
         return notice.build()
@@ -649,9 +758,45 @@ object Host {
     }
 
     @JvmStatic
+    fun adoptDownloads(): Long {
+        DownloadService.adopt()
+        return 0
+    }
+
+    @JvmStatic
     fun endDownloads(): Long {
         DownloadService.end()
         return 0
+    }
+
+    /** Also works when Android has ended the process since the notice was posted. */
+    fun button(link: String, tag: String, done: () -> Unit) {
+        services.execute {
+            try {
+                if (prepare()) {
+                    main.post { if (!visible) signal(HIDDEN) }
+                    if (act(link.toByteArray())) {
+                        notices().cancel(tag, 0)
+                        return@execute
+                    }
+                }
+                if (Uri.parse(link).host == "save") refusedDownload(tag)
+            } finally {
+                done()
+            }
+        }
+    }
+
+    /** Keep the title and its buttons so the reader can try again. */
+    fun refusedDownload(tag: String) {
+        val existing = notices().activeNotifications.firstOrNull { it.tag == tag } ?: return
+        val reason = context.getString(R.string.download_refused)
+        val notice = Notification.Builder.recoverBuilder(context, existing.notification)
+            .setContentText(reason)
+            .setStyle(Notification.BigTextStyle().bigText(reason))
+            .setOnlyAlertOnce(true)
+            .build()
+        notices().notify(tag, existing.id, notice)
     }
 
     private fun pending(link: String): PendingIntent = PendingIntent.getActivity(

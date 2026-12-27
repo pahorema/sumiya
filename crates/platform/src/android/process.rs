@@ -7,6 +7,7 @@ use sumiya_core::Result;
 pub fn identify(_: &str) -> Result<()> {
     Ok(())
 }
+pub fn refresh_time_zone() {}
 pub fn alert(text: &str) {
     if let Err(e) = java::number("alert", &[Arg::Text(text)]) {
         tracing::warn!("no way to show a message: {e}");

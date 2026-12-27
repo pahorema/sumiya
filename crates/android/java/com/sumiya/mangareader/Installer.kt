@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInstaller
 import android.os.Build
+import android.util.Log
 import java.io.File
 
 /** Puts a newer version in the place of this one, one at a time. */
@@ -15,6 +16,7 @@ object Installer {
     /** The session the system is asked about, and who waits for it. */
     private var session = NONE
     private var request = 0L
+    private var question: Intent? = null
 
     /** Write the package where the system wants it. From then on it asks the person. */
     fun start(context: Context, asked: Long, file: File) {
@@ -45,7 +47,11 @@ object Installer {
                 Host.answered(asked, listOf(e.toString()))
             } else {
                 settle(listOf(e.toString()))
-                runCatching { installer.abandonSession(id) }
+                try {
+                    installer.abandonSession(id)
+                } catch (failure: RuntimeException) {
+                    Log.w("Sumiya", "abandoning installation", failure)
+                }
             }
         }
     }
@@ -62,17 +68,18 @@ object Installer {
     }
 
     /** What the system says about it: that somebody has to agree, or how it ended. */
+    @Synchronized
     fun heard(said: Intent) {
         if (said.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, NONE) != session) return
         when (said.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)) {
             PackageInstaller.STATUS_PENDING_USER_ACTION -> {
-                val question = if (Build.VERSION.SDK_INT >= 33) {
+                question = if (Build.VERSION.SDK_INT >= 33) {
                     said.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
                 } else {
                     @Suppress("DEPRECATION")
                     said.getParcelableExtra(Intent.EXTRA_INTENT)
                 }
-                Host.onWindow { it.startActivity(question) }
+                if (question == null) settle(null) else Host.askToInstall()
             }
             PackageInstaller.STATUS_SUCCESS, PackageInstaller.STATUS_FAILURE_ABORTED ->
                 settle(null)
@@ -82,11 +89,24 @@ object Installer {
         }
     }
 
+    /** Android refuses to show a question while the window is away. Keep it until resume. */
+    @Synchronized
+    fun ask(activity: MainActivity) {
+        val intent = question ?: return
+        question = null
+        try {
+            activity.startActivity(intent)
+        } catch (e: RuntimeException) {
+            settle(listOf(e.toString()))
+        }
+    }
+
     /** Answer whoever waits, once. */
     private fun settle(refused: List<String>?) {
         val waiting = synchronized(this) {
             if (session == NONE) return
             session = NONE
+            question = null
             request
         }
         Host.answered(waiting, refused)

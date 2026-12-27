@@ -31,31 +31,62 @@ pub fn open(ui: &mut Ui, tx: &mut Tx, folder: bool) {
 /// Read a book from the disk. It joins the history, not the library.
 pub fn open_path(ui: &mut Ui, path: PathBuf) {
     let app = ui.app.clone();
+    #[cfg(target_os = "android")]
+    {
+        let ctl = sumiya_core::Ctl::new(sumiya_core::Priority::Visible);
+        let token = ctl.cancel.clone();
+        if let Some(previous) = ui.window_mut().opening_file.replace(token.clone()) {
+            previous.cancel();
+        }
+        ui.work(
+            &token.clone(),
+            async move { app.open_path_with(path, &ctl).await },
+            move |ui, result, _| {
+                if !token.is_cancelled() {
+                    ui.window_mut().opening_file = None;
+                    match result {
+                        Ok(opened) => ui.go(crate::Route::Read(opened.into())),
+                        Err(e) => ui.report(&e),
+                    }
+                }
+            },
+        );
+    }
+    #[cfg(not(target_os = "android"))]
     ui.act(
         async move { app.open_path(path).await },
         |ui, reading, _| ui.go(crate::Route::Read(reading.into())),
     );
 }
 pub fn drop(ui: &mut Ui, files: &[PathBuf]) {
+    enum Dropped {
+        Book(sumiya_services::Opened),
+        Folder(sumiya_services::FolderScan),
+    }
     ui.window_mut().dropping = false;
+    let page = ui.page().key;
     match files {
         [one] => {
             let (app, path) = (ui.app.clone(), one.clone());
             ui.act(
                 async move {
                     if app.is_library_folder(&path).await? {
-                        Ok((None, app.follow_folder(path).await?.added))
+                        app.follow_folder(path).await.map(Dropped::Folder)
                     } else {
-                        Ok((Some(app.open_path(path).await?), 0))
+                        app.open_path(path).await.map(Dropped::Book)
                     }
                 },
-                |ui, (opened, added), _| match opened {
-                    Some(reading) => ui.go(crate::Route::Read(reading.into())),
-                    None => {
-                        let text =
-                            sumiya_i18n::t_args("imported-books", &[("count", &added.to_string())]);
-                        ui.overlays().toast(sumiya_core::NoticeLevel::Success, text);
-                        ui.go(crate::Route::Library);
+                move |ui, opened, _| {
+                    let here = ui.page().key == page && !ui.window().overlays.busy();
+                    match opened {
+                        Dropped::Book(reading) if here => ui.go(crate::Route::Read(reading.into())),
+                        Dropped::Book(_) => {}
+                        Dropped::Folder(scan) => {
+                            imported(ui, scan);
+                            if here {
+                                ui.go(crate::Route::Library);
+                            }
+                        }
                     }
                 },
             );
@@ -66,12 +97,14 @@ pub fn drop(ui: &mut Ui, files: &[PathBuf]) {
             let many = many.to_vec();
             ui.act(
                 async move { app.import_paths(many).await },
-                |ui, count, _| {
+                move |ui, count, _| {
                     ui.overlays().toast(
                         sumiya_core::NoticeLevel::Success,
                         sumiya_i18n::t_args("imported-titles", &[("count", &count.to_string())]),
                     );
-                    ui.go(crate::Route::Library);
+                    if ui.page().key == page && !ui.window().overlays.busy() {
+                        ui.go(crate::Route::Library);
+                    }
                 },
             );
         }
@@ -85,20 +118,22 @@ pub fn follow(ui: &mut Ui, tx: &mut Tx) {
         let app = ui.app.clone();
         ui.act(
             async move { app.follow_folder(path).await },
-            |ui, scan, _| {
-                let count = scan.added.to_string();
-                ui.overlays().toast(
-                    sumiya_core::NoticeLevel::Success,
-                    sumiya_i18n::t_args("imported-books", &[("count", &count)]),
-                );
-                if !scan.failed.is_empty() {
-                    let count = scan.failed.len().to_string();
-                    ui.overlays().toast(
-                        sumiya_core::NoticeLevel::Warning,
-                        sumiya_i18n::t_args("imported-books-failed", &[("count", &count)]),
-                    );
-                }
-            },
+            |ui, scan, _| imported(ui, scan),
         );
     });
+}
+
+fn imported(ui: &mut Ui, scan: sumiya_services::FolderScan) {
+    let count = scan.added.to_string();
+    ui.overlays().toast(
+        sumiya_core::NoticeLevel::Success,
+        sumiya_i18n::t_args("imported-books", &[("count", &count)]),
+    );
+    if !scan.failed.is_empty() {
+        let count = scan.failed.len().to_string();
+        ui.overlays().toast(
+            sumiya_core::NoticeLevel::Warning,
+            sumiya_i18n::t_args("imported-books-failed", &[("count", &count)]),
+        );
+    }
 }

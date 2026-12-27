@@ -123,7 +123,11 @@ impl Reader {
     /// The other chapters of the title.
     pub(super) fn chapters_panel(&self) -> El {
         let c = p();
-        let width = 400f32.min(frame().w - 20.);
+        let width = if frame().mobile {
+            super::options::panel_width()
+        } else {
+            400f32.min(frame().w - 20.)
+        };
         let mut panel = side_panel("chapters", t("reader-chapters"), false, width);
         let count = self.list.as_ref().map_or(0, Vec::len);
         panel = panel.child(
@@ -310,7 +314,7 @@ fn page_cell(ui: &Ui, page: u32, width: f32, height: f32) -> El {
                         .fill(if here || picked { c.accent } else { c.line })
                         .child(picture.radius(2.)),
                 )
-                .child(
+                .children((!frame().mobile).then(|| {
                     el().absolute((width - w) / 2. + 4., (height - h) / 2. + 4.)
                         .group_opacity(if picked { 1. } else { 0. }, 1.)
                         .child(tick(
@@ -320,12 +324,12 @@ fn page_cell(ui: &Ui, page: u32, width: f32, height: f32) -> El {
                             move |ui, on| {
                                 act(ui, |r, _| r.pick(page, on));
                             },
-                        )),
-                ),
+                        ))
+                })),
         )
         .child(caption)
         .on_press(move |ui: &mut Ui, tx: &mut Tx| {
-            let choose = tx.mods().cmd;
+            let choose = tx.mods().cmd && !frame().mobile;
             act(ui, |r, ui| {
                 if choose {
                     let on = !r.picked.contains(&page);

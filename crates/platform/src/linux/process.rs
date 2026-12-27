@@ -1,4 +1,4 @@
-pub use super::sys::start::prepare;
+pub use super::sys::{refresh_time_zone, start::prepare};
 use super::{bus::Bus, recent};
 pub use crate::kernel::age;
 use rune_dbus::{Value, VarDict};

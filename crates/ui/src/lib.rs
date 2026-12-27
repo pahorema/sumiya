@@ -80,6 +80,9 @@ fn poll(ui: &mut Ui, _now: f64, tx: &mut Tx) -> bool {
 fn focus(ui: &mut Ui, on: bool, tx: &mut Tx) {
     ui.enter(tx.window_key());
     ui.window_mut().focused = on;
+    if on {
+        ui.app.refresh_time_zone();
+    }
     ui.with_current(|screen, ui| screen.focus(ui, on));
 }
 

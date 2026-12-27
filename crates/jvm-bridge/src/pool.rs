@@ -251,6 +251,7 @@ impl Live {
         // process after the reader revoked access to this computer.
         !self.worker.gone().is_cancelled()
             && !self.worker.spoiled()
+            && self.served.load(Ordering::Relaxed) < SERVICE_LIFE
             && lock(&self.ending).is_none()
             && self.purpose == *purpose
             && self.configured == configured
@@ -267,18 +268,49 @@ impl Live {
     }
 }
 
+/// Per runtime. A second failure leaves the workers starting without an archive.
+#[derive(Debug, Default)]
+pub(crate) struct Archiving(std::sync::atomic::AtomicU8);
+
+impl Archiving {
+    fn start(&self) -> Option<u8> {
+        let failures = self.0.load(Ordering::Relaxed);
+        if failures >= 2 {
+            return None;
+        }
+        self.0
+            .compare_exchange(failures, 2, Ordering::Relaxed, Ordering::Relaxed)
+            .ok()
+    }
+
+    fn failed(&self, before: u8) {
+        self.0.store(before + 1, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn the_archive_may_retry_one_failure_but_never_run_twice_at_once() {
+    let archive = Archiving::default();
+    let first = archive.start().unwrap();
+    assert!(archive.start().is_none());
+    archive.failed(first);
+    let next = archive.start().unwrap();
+    archive.failed(next);
+    assert!(archive.start().is_none());
+}
+
 struct Inner {
     exec: Exec,
     config: PoolConfig,
     limits: Mutex<Limits>,
     runtime: Mutex<Option<JvmRuntime>>,
+    available: AtomicBool,
     prepared: tokio::sync::Mutex<Option<Arc<Prepared>>>,
     ready: Mutex<Option<Arc<Prepared>>>,
     /// Lowered when a confinement turns out not to work.
     isolation: Mutex<Isolation>,
     seats: Mutex<HashMap<String, Arc<Seat>>>,
     alive: Arc<Rooms>,
-    archiving: AtomicBool,
     /// Someone should look after the workers.
     awake: Notify,
 }
@@ -307,12 +339,12 @@ impl Pool {
             limits: Mutex::new(config.limits),
             isolation: Mutex::new(config.limits.isolation),
             config,
+            available: AtomicBool::new(runtime.as_ref().is_some_and(JvmRuntime::is_present)),
             runtime: Mutex::new(runtime),
             prepared: tokio::sync::Mutex::default(),
             ready: Mutex::default(),
             seats: Mutex::default(),
             alive: Arc::default(),
-            archiving: AtomicBool::new(false),
             awake: Notify::new(),
         }));
         let keeper = pool.clone();
@@ -330,19 +362,29 @@ impl Pool {
         }
         self.0.awake.notify_one();
     }
-    /// The runtime was installed, updated or removed.
-    pub async fn set_runtime(&self, runtime: Option<JvmRuntime>) {
+    /// Return whether the runtime changed. Even a repair installs to a new folder;
+    /// verifying the same files leaves running requests alone.
+    pub async fn set_runtime(&self, runtime: Option<JvmRuntime>) -> bool {
+        let available = runtime.as_ref().is_some_and(JvmRuntime::is_present);
         let mut prepared = self.0.prepared.lock().await;
+        if self.is_available() == available && *lock(&self.0.runtime) == runtime {
+            return false;
+        }
         *prepared = None;
         *lock(&self.0.ready) = None;
         *lock(&self.0.runtime) = runtime;
+        self.0.available.store(available, Ordering::Relaxed);
         drop(prepared);
         self.retire_all().await;
+        true
     }
     pub fn is_available(&self) -> bool {
-        lock(&self.0.runtime)
-            .as_ref()
-            .is_some_and(JvmRuntime::is_present)
+        self.0.available.load(Ordering::Relaxed)
+    }
+
+    /// The strongest confinement found, without inspecting the workers.
+    pub fn isolation(&self) -> Isolation {
+        *lock(&self.0.isolation)
     }
 
     // ── Requests ──
@@ -689,6 +731,7 @@ impl Pool {
             let start = Instant::now();
             while Arc::strong_count(&old) > 1
                 && !old.worker.gone().is_cancelled()
+                && !ctl.cancel.is_cancelled()
                 && start.elapsed() < Duration::from_secs(10)
             {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -855,7 +898,8 @@ impl Pool {
                     }
                     return Ok((worker, isolation));
                 }
-                Err(e) if e.is_cancelled() => return Err(e),
+                // A slow start says nothing about whether the confinement works.
+                Err(e) if e.is_cancelled() || e.kind() == ErrorKind::Timeout => return Err(e),
                 Err(e) => {
                     tracing::warn!(?isolation, "extension process did not start: {e:#}");
                     last = e.with_kind(ErrorKind::Worker);
@@ -892,9 +936,12 @@ impl Pool {
         let Some(ready) = lock(&self.0.ready).clone() else {
             return;
         };
-        if ready.is_archived() || self.0.archiving.swap(true, Ordering::Relaxed) {
+        if ready.is_archived() {
             return;
         }
+        let Some(before) = ready.archiving.start() else {
+            return;
+        };
         let pool = self.clone();
         self.0.exec.spawn(async move {
             // The request that started all this comes first.
@@ -905,11 +952,12 @@ impl Pool {
             let config = pool.0.config.clone();
             let start = Instant::now();
             let ctl = Ctl::new(Priority::Background);
+            let archive = ready.clone();
             let done = pool
                 .0
                 .exec
                 .disk(&ctl, move || {
-                    ready.archive_classes(&config.program, &config.args)
+                    archive.archive_classes(&config.program, &config.args)
                 })
                 .await;
             match done {
@@ -917,14 +965,16 @@ impl Pool {
                     ms = start.elapsed().as_millis() as u64,
                     "classes of the extension host prepared"
                 ),
-                Err(e) => tracing::warn!("extension processes will start slowly: {e:#}"),
+                Err(e) => {
+                    ready.archiving.failed(before);
+                    tracing::warn!("extension processes will start slowly: {e:#}");
+                }
             }
         });
     }
     /// Wait until the classes are prepared; for the installer and for measurements.
     pub async fn archive_now(&self) -> Result<()> {
         let ready = self.prepared().await?;
-        self.0.archiving.store(true, Ordering::Relaxed);
         let config = self.0.config.clone();
         self.0
             .exec
@@ -1070,13 +1120,17 @@ impl Pool {
     }
     async fn dismiss(&self, seat: &Seat) {
         let _door = seat.door.lock().await;
-        Self::dismiss_locked(seat).await;
+        self.dismiss_locked(seat).await;
     }
-    async fn dismiss_locked(seat: &Seat) {
+    async fn dismiss_locked(&self, seat: &Seat) {
         let live = lock(&seat.live).take();
         if let Some(live) = live {
             let start = Instant::now();
-            while Arc::strong_count(&live) > 1 && start.elapsed() < PATIENCE {
+            // At shutdown Quit cancels outstanding requests and flushes preferences.
+            while Arc::strong_count(&live) > 1
+                && !self.0.exec.stopping().is_cancelled()
+                && start.elapsed() < PATIENCE
+            {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             live.close().await;
@@ -1094,7 +1148,7 @@ impl Pool {
     pub async fn forget(&self, package: &PackageName) -> Result<()> {
         let seat = self.seat(package.as_str());
         let door = seat.door.clone().lock_owned().await;
-        Self::dismiss_locked(&seat).await;
+        self.dismiss_locked(&seat).await;
         let home = self.home(package.as_str());
         if !home.try_exists()? {
             return Ok(());
@@ -1119,6 +1173,9 @@ impl Pool {
     /// package. For removing the application; the next start makes them again.
     pub async fn forget_containers(&self) -> Result<()> {
         self.retire_all().await;
+        if !cfg!(windows) {
+            return Ok(());
+        }
         let homes = self.0.config.homes.clone();
         self.0
             .exec
@@ -1265,7 +1322,7 @@ impl Pool {
             .collect();
         PoolStatus {
             available: self.is_available(),
-            isolation: *lock(&self.0.isolation),
+            isolation: self.isolation(),
             archived: lock(&self.0.ready)
                 .as_ref()
                 .is_some_and(|p| p.is_archived()),
@@ -1288,6 +1345,10 @@ fn container(home: &Path) -> String {
 }
 /// Changing an access list walks through everything below: not at every start.
 fn hand_over_once(home: &Path, container: &str, isolation: Isolation) -> Result<()> {
+    // Only Windows needs an access list. Elsewhere the worker could leave a link here.
+    if !cfg!(windows) {
+        return Ok(());
+    }
     let note = home.join(match isolation {
         Isolation::Job => return Ok(()),
         Isolation::LowIntegrity => "access.low",

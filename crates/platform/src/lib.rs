@@ -34,6 +34,16 @@ mod os;
 #[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
 compile_error!("Sumiya runs on Windows, on Linux and on Android");
 
+// Android code that needs no framework is tested on a computer too.
+#[cfg(all(test, not(target_os = "android")))]
+#[path = "android"]
+mod android {
+    mod failure;
+    #[path = "documents/numbers.rs"]
+    mod numbers;
+    mod pixels;
+}
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use kernel::vulkan;
 
@@ -43,6 +53,7 @@ pub use machine::{
     system_memory,
 };
 pub use network::{Connection, NetworkWatch, connection};
+pub use os::process::refresh_time_zone;
 pub use os::shell::Shell;
 #[cfg(windows)]
 pub use os::shell::THUMBNAIL_CLASS;

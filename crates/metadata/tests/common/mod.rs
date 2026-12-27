@@ -79,6 +79,8 @@ pub struct Profile {
     pub exec: Exec,
     pub db: Database,
     pub lib: Library,
+    pub current: Arc<Mutex<Arc<Settings>>>,
+    pub closed: Arc<Mutex<Option<std::time::Instant>>>,
     _dir: tempfile::TempDir,
 }
 impl Profile {
@@ -94,18 +96,26 @@ impl Profile {
         .unwrap();
         Self {
             lib: Library::new(db.clone(), exec.clone(), paths),
+            current: Arc::default(),
+            closed: Arc::default(),
             db,
             exec,
             _dir: dir,
         }
     }
     pub fn catalogue(&self, server: &Server) -> AniList {
-        AniList::at(&server.address, self.db.clone(), self.exec.clone()).unwrap()
+        let current = self.current.clone();
+        AniList::at(
+            &server.address,
+            self.db.clone(),
+            self.exec.clone(),
+            Arc::new(move || current.lock().unwrap().clone()),
+            self.closed.clone(),
+        )
+        .unwrap()
     }
     pub fn settings(&self, change: impl FnOnce(&mut Settings)) {
-        let mut s = self.db.settings().unwrap();
-        change(&mut s);
-        self.db.save_settings(&s).unwrap();
+        change(Arc::make_mut(&mut self.current.lock().unwrap()));
     }
     pub fn title(&self, source: i64, title: &str, author: Option<&str>) -> MangaId {
         let info = source_info(source, "en");

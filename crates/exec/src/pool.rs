@@ -156,11 +156,18 @@ impl Pool {
             }
         };
         let (tx, mut rx) = oneshot::channel();
+        let name = self.shared.name;
         let serial = self.push(
             ctl,
             Box::new(move || {
                 let _permit = permit;
-                let _ = tx.send(f());
+                // A dropped sender means the queue discarded the job, not that it ran.
+                let result =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|panic| {
+                        log_panic(name, &*panic);
+                        Error::new(ErrorKind::Internal, "pool job panicked")
+                    });
+                let _ = tx.send(result);
             }),
         )?;
         let mut pending = Pending {
@@ -172,7 +179,7 @@ impl Pool {
                 biased;
                 value = &mut rx => {
                     pending.serial = None;
-                    return value.map_err(|_| Error::cancelled());
+                    return value.unwrap_or_else(|_| Err(Error::cancelled()));
                 }
                 () = ctl.cancel.cancelled() => return Err(Error::cancelled()),
                 next = ctl.urgency.raised(priority), if relaxed(priority) => {
@@ -303,6 +310,15 @@ fn closed() -> Error {
     Error::cancelled().context("shutting down")
 }
 
+fn log_panic(pool: &str, panic: &dyn std::any::Any) {
+    let message = panic
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("non-string payload");
+    tracing::error!(pool, "a job panicked: {message}");
+}
+
 fn work(shared: &Shared) {
     loop {
         let (job, easy) = {
@@ -340,10 +356,12 @@ fn work(shared: &Shared) {
             Metric::PoolWait.record(job.queued.elapsed());
             Gauge::JobsRunning.add(1);
             // A decoder that panics on a hostile file costs one page, not a thread.
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job.work));
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                Ctl::in_job(job.cancel, job.work);
+            }));
             Gauge::JobsRunning.add(-1);
-            if outcome.is_err() {
-                tracing::error!(pool = shared.name, "a job panicked");
+            if let Err(panic) = outcome {
+                log_panic(shared.name, &*panic);
             }
             Counter::JobsDone.add(1);
         }
@@ -461,15 +479,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelled_and_panicking_jobs() {
+    async fn a_panicking_job_reports_failure_without_losing_the_worker() {
         let pool = Pool::new("test", 1).unwrap();
         let ctl = Ctl::new(Priority::Visible);
         ctl.cancel.cancel();
         assert!(pool.run(&ctl, || 1).await.unwrap_err().is_cancelled());
-        let failed = pool
-            .run(&Ctl::new(Priority::Visible), || panic!("bad file"))
-            .await;
-        assert!(failed.is_err());
+        let ctl = Ctl::new(Priority::Visible);
+        let failed = tokio::time::timeout(
+            Duration::from_secs(2),
+            pool.run(&ctl, || panic!("bad file")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(failed.unwrap_err().kind(), ErrorKind::Internal);
         assert_eq!(
             pool.run(&Ctl::new(Priority::Visible), || 2).await.unwrap(),
             2

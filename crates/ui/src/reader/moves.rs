@@ -44,6 +44,9 @@ impl Reader {
     // ── Goals ────────────────────────────────────────────────────────────────────────
     /// Go somewhere as soon as there is something to show there; at once if there is.
     pub(super) fn go(&mut self, ui: &mut Ui, tx: &mut Tx, chapter: ChapterId, aim: Aim) {
+        // A failed prefetch must not rule out an explicit request.
+        self.broken.remove(&chapter);
+        self.deferred.remove(&chapter);
         self.goal = Some(Goal {
             chapter,
             aim,
@@ -134,17 +137,12 @@ impl Reader {
                     spot(last, if end { 1. } else { 0. }),
                 ))
             }
-            Aim::Leaf { leaf, end } => {
-                let page = match leaf {
-                    Leaf::Unit(u) => book.plan.get(u)?.first(),
-                    Leaf::End => last,
-                };
-                Some((
-                    leaf,
-                    if end { Keep::End } else { Keep::Start },
-                    spot(page, 0.),
-                ))
-            }
+            Aim::Unit { unit, end } => Some((
+                Leaf::Unit(book.plan.find(unit)),
+                if end { Keep::End } else { Keep::Start },
+                spot(unit.first(), 0.),
+            )),
+            Aim::End => Some((Leaf::End, Keep::Start, spot(last, 1.))),
         }
     }
     /// The pages the goal has to have before it can be shown.
@@ -202,11 +200,15 @@ impl Reader {
         target: Option<(u32, u32)>,
     ) -> Option<(u32, u32)> {
         let (_, h) = target?;
-        let (_, _, spot) = self.resolve(self.goal?)?;
-        let at = if page == PageId::new(spot.chapter, spot.page) {
-            f64::from(spot.offset) * f64::from(h)
-        } else {
-            0.
+        let (_, keep, spot) = self.resolve(self.goal?)?;
+        let at = match keep {
+            Keep::End => f64::from(h),
+            Keep::At(fraction)
+                if !self.is_strip() || page == PageId::new(spot.chapter, spot.page) =>
+            {
+                fraction * f64::from(h)
+            }
+            _ => 0.,
         };
         let view = stage.room.area[1];
         Some(((at - view).max(0.) as u32, ((at + 2. * view) as u32).min(h)))
@@ -232,7 +234,7 @@ impl Reader {
             self.fetch(ui, goal.chapter, Priority::Visible);
             return false;
         }
-        let Some((leaf, keep, spot)) = self.resolve(goal) else {
+        let Some(destination) = self.resolve(goal) else {
             // A chapter without pages.
             self.goal = None;
             self.broken.insert(
@@ -252,11 +254,36 @@ impl Reader {
             return self.arrive(ui, tx);
         }
         let waited = self.clock - goal.since;
+        let ready = |&page: &PageId| {
+            let stage = self.stage.borrow();
+            let target = self.target_of(&stage, page);
+            // Extra rows are for scrolling after the turn, not for landing.
+            let rows = target.map(|(_, h)| {
+                let view = stage.room.area[1] as u32;
+                let end = h.saturating_sub(view);
+                let (_, keep, spot) = destination;
+                let from = match keep {
+                    Keep::End => end,
+                    Keep::At(_) if self.is_strip() && spot.offset >= 1. => end,
+                    Keep::At(fraction) => {
+                        let line = if self.is_strip() {
+                            f64::from(view) * LINE
+                        } else {
+                            0.
+                        };
+                        ((fraction * f64::from(h) - line).round() as u32).min(end)
+                    }
+                    _ => 0,
+                };
+                (from, from.saturating_add(view).min(h))
+            });
+            self.engine.ready(page, target, rows)
+        };
         let ready = if self.is_strip() {
             // The first page is enough: the others have their places already.
-            pages.first().is_none_or(|p| self.is_ready(*p)) || waited > PATIENCE
+            waited > PATIENCE || pages.first().is_none_or(ready)
         } else {
-            pages.iter().all(|p| self.is_ready(*p))
+            pages.iter().all(ready)
         };
         if !ready {
             // Say that something is being waited for, once it takes noticeable time.
@@ -264,32 +291,28 @@ impl Reader {
             return waited > 0.15 && waited < 0.35;
         }
         self.goal = None;
-        self.land(ui, tx, goal.chapter, leaf, keep, spot);
+        self.land(ui, tx, goal, destination);
         true
     }
     /// Everything is here: change what is on screen, in one go.
-    fn land(
-        &mut self,
-        ui: &mut Ui,
-        tx: &mut Tx,
-        chapter: ChapterId,
-        leaf: Leaf,
-        keep: Keep,
-        spot: Spot,
-    ) {
+    fn land(&mut self, ui: &mut Ui, tx: &mut Tx, goal: Goal, destination: (Leaf, Keep, Spot)) {
+        let chapter = goal.chapter;
         let first = self.stage.borrow().sheet.pages.is_empty();
         let from = (self.chapter, self.leaf);
-        let forward = if chapter == from.0 {
-            matches!((from.1, leaf), (Leaf::Unit(a), Leaf::Unit(b)) if b >= a) || leaf == Leaf::End
-        } else {
-            self.book()
-                .is_none_or(|b| b.open.previous.as_ref().is_none_or(|c| c.id != chapter))
-        };
-        if chapter != from.0 {
+        let (leaf, keep, spot) = if chapter != from.0 {
             self.leave_chapter(chapter);
             self.show_chapter(ui, chapter);
             self.adopt_preferences();
-        }
+            // The chapter's own layout can have different pairings.
+            self.resolve(goal).expect("landing in a non-empty chapter")
+        } else {
+            destination
+        };
+        let forward = if chapter == from.0 {
+            matches!((from.1, leaf), (Leaf::Unit(a), Leaf::Unit(b)) if b >= a) || leaf == Leaf::End
+        } else {
+            self.sides().next != Some(from.0)
+        };
         if let (true, Leaf::Unit(a), Leaf::Unit(b)) = (chapter == from.0, from.1, leaf) {
             self.movement.turned(self.clock, i64::from(a), i64::from(b));
         }
@@ -308,7 +331,9 @@ impl Reader {
         let zoom = if self.prefs.guided {
             1.
         } else {
-            self.stage.borrow().camera.zoom()
+            self.hand
+                .peek
+                .unwrap_or_else(|| self.stage.borrow().camera.zoom())
         };
         let mut stage = self.stage.borrow_mut();
         stage.camera.stop();
@@ -353,10 +378,10 @@ impl Reader {
         drop(stage);
         self.settle = None;
         self.hand.release();
+        self.pushed.set([0.; 2]);
         // Not whether the sheet was empty: it can be laid out before its pages are here.
         if self.announced != Some(chapter) {
             self.entered(ui);
-            self.load_marks(ui);
         }
         self.guided_landed(forward);
         self.note();
@@ -443,13 +468,19 @@ impl Reader {
     }
 
     // ── Reading on ───────────────────────────────────────────────────────────────────
-    /// The next page, the next panel, or the next part of a strip.
-    pub(super) fn turn_page(&mut self, ui: &mut Ui, tx: &mut Tx, forward: bool) {
-        self.touch();
+    fn turn_comparison(&mut self, forward: bool) -> bool {
         if let Some(compare) = &mut self.compare
             && compare.turn(&self.books, forward)
         {
             self.stale = true;
+            return true;
+        }
+        false
+    }
+    /// The next page, the next panel, or the next part of a strip.
+    pub(super) fn turn_page(&mut self, ui: &mut Ui, tx: &mut Tx, forward: bool) {
+        self.touch();
+        if self.turn_comparison(forward) {
             return;
         }
         if self.is_strip() {
@@ -478,15 +509,25 @@ impl Reader {
             continuous: self.prefs.continuous,
         };
         match nav::step(&book.plan, leaf, forward, sides) {
-            Step::Leaf(leaf) => self.go(
-                ui,
-                tx,
-                chapter,
-                Aim::Leaf {
-                    leaf,
-                    end: end && !forward,
-                },
-            ),
+            Step::Leaf(Leaf::End) => self.go(ui, tx, chapter, Aim::End),
+            Step::Leaf(Leaf::Unit(at)) => {
+                let unit = book.plan.units()[at as usize];
+                // Going back, enter a pair or a newly split page from its last side.
+                let unit = if !forward && !matches!(unit, Unit::Half(..)) {
+                    Unit::Half(unit.last(), Half::Second)
+                } else {
+                    unit
+                };
+                self.go(
+                    ui,
+                    tx,
+                    chapter,
+                    Aim::Unit {
+                        unit,
+                        end: end && !forward,
+                    },
+                );
+            }
             Step::Chapter(id) => {
                 let aim = if forward {
                     Aim::First
@@ -505,6 +546,9 @@ impl Reader {
     /// A whole window of the page, and then the next page.
     pub(super) fn screenful(&mut self, ui: &mut Ui, tx: &mut Tx, forward: bool) {
         self.touch();
+        if self.turn_comparison(forward) {
+            return;
+        }
         let smooth = self.smoothness(ui);
         let camera = &mut self.stage.get_mut().camera;
         let left = camera.room(1, forward);
@@ -535,6 +579,9 @@ impl Reader {
     /// The arrow keys: along the page while there is some of it left, then on.
     pub(super) fn arrow(&mut self, ui: &mut Ui, tx: &mut Tx, axis: usize, forward: bool) {
         self.touch();
+        if self.turn_comparison(forward != (axis == 0 && self.prefs.rtl)) {
+            return;
+        }
         let smooth = self.smoothness(ui);
         let camera = &mut self.stage.get_mut().camera;
         let left = camera.room(axis, forward);
@@ -623,18 +670,8 @@ impl Reader {
         if next == self.prefs {
             return;
         }
-        self.apply(ui, next.clone());
-        let scope = self.scope;
-        self.prefs_from = Some(scope);
-        for book in self.books.values_mut() {
-            if rank(book.open.preferences_from) <= rank(Some(scope))
-                || book.open.chapter.id == self.chapter
-            {
-                book.open.preferences = next.clone();
-                book.open.preferences_from = Some(scope);
-            }
-        }
-        ui.act(self.app.save_preferences(scope, next), |_, (), _| {});
+        self.apply(ui, next);
+        self.set_scope(ui, self.scope);
     }
     /// Other preferences for a while, without saving them.
     pub(super) fn measured(&mut self, ui: &mut Ui, prefs: Preferences) {
@@ -642,6 +679,11 @@ impl Reader {
     }
     pub(super) fn swap_preferences(&mut self, next: Preferences) -> Preferences {
         let before = std::mem::replace(&mut self.prefs, next);
+        if before.layout != self.prefs.layout
+            && let Some(advance) = &mut self.advance
+        {
+            advance.restart();
+        }
         if before.rtl != self.prefs.rtl || before.style.crop != self.prefs.style.crop {
             self.guided_again();
         }
@@ -672,7 +714,8 @@ impl Reader {
             before.continuous,
         ) != (now.gap, now.margin, now.separator, now.continuous);
         let guided = before.guided != now.guided;
-        if before.layout != now.layout || before.fit != now.fit || guided {
+        let new_layout = before.layout != now.layout;
+        if new_layout || before.fit != now.fit || guided {
             self.stage.get_mut().camera.set_zoom(1.);
         }
         if arranged || guided {
@@ -680,16 +723,16 @@ impl Reader {
                 book.replan(now);
             }
             self.turn = None;
-            self.place(spot, before.layout != now.layout);
+            self.place(spot, new_layout);
         }
-        if guided {
+        if new_layout || guided {
             self.guided_landed(true);
         }
         self.stale = true;
         self.load_neighbours(ui);
     }
     /// Lay out from scratch around a place.
-    fn place(&mut self, spot: Option<Spot>, fresh: bool) {
+    pub(super) fn place(&mut self, spot: Option<Spot>, fresh: bool) {
         let Some(spot) = spot else {
             return self.lay(None);
         };
@@ -745,7 +788,7 @@ impl Reader {
         }
     }
     /// A chapter may have preferences of its own.
-    fn adopt_preferences(&mut self) {
+    pub(super) fn adopt_preferences(&mut self) {
         let Some(book) = self.books.get(&self.chapter) else {
             return;
         };
@@ -761,7 +804,16 @@ impl Reader {
         self.scope = self
             .prefs_from
             .unwrap_or(PreferenceScope::Manga(book.open.manga.id));
-        self.swap_preferences(book.open.preferences.clone());
+        if self.prefs == book.open.preferences {
+            return;
+        }
+        let before = self.swap_preferences(book.open.preferences.clone());
+        if before.layout != self.prefs.layout
+            || before.fit != self.prefs.fit
+            || before.guided != self.prefs.guided
+        {
+            self.stage.get_mut().camera.set_zoom(1.);
+        }
         for book in self.books.values_mut() {
             book.replan(&self.prefs);
         }
@@ -770,6 +822,21 @@ impl Reader {
     pub(super) fn set_scope(&mut self, ui: &mut Ui, scope: PreferenceScope) {
         self.scope = scope;
         self.prefs_from = Some(scope);
+        for book in self.books.values_mut() {
+            let applies = match scope {
+                PreferenceScope::Global => true,
+                PreferenceScope::Source(id) => book.open.manga.source == id,
+                PreferenceScope::Manga(id) => book.open.manga.id == id,
+                PreferenceScope::Chapter(id) => book.open.chapter.id == id,
+            };
+            if applies
+                && (book.open.chapter.id == self.chapter
+                    || rank(book.open.preferences_from) <= rank(Some(scope)))
+            {
+                book.open.preferences.clone_from(&self.prefs);
+                book.open.preferences_from = Some(scope);
+            }
+        }
         ui.act(
             self.app.save_preferences(scope, self.prefs.clone()),
             |_, (), _| {},
@@ -790,14 +857,21 @@ impl Reader {
             },
             move |ui, open, _| {
                 ui.with_page::<Self, _>(page, |r, ui| {
+                    for book in r
+                        .books
+                        .values_mut()
+                        .filter(|b| b.open.preferences_from == Some(from))
+                    {
+                        book.open.preferences = open.preferences.clone();
+                        book.open.preferences_from = open.preferences_from;
+                    }
+                    if r.prefs_from != Some(from) {
+                        return;
+                    }
                     r.prefs_from = open.preferences_from;
                     r.scope = open
                         .preferences_from
                         .unwrap_or(PreferenceScope::Manga(open.manga.id));
-                    for book in r.books.values_mut() {
-                        book.open.preferences = open.preferences.clone();
-                        book.open.preferences_from = open.preferences_from;
-                    }
                     if open.preferences != r.prefs {
                         r.apply(ui, open.preferences.clone());
                     }

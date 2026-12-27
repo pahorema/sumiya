@@ -1,6 +1,6 @@
 //! Books opened lately, and the memory of every book ever opened.
 use crate::{
-    book::{Book, BookIndex, INDEX_VERSION},
+    book::{Book, BookFormat, BookIndex, INDEX_VERSION},
     naming::path_key,
     source::{Stamp, lock},
 };
@@ -17,6 +17,8 @@ use sumiya_database::{Database, OptionalExtension, params};
 
 /// A book is looked at again on disk only this often.
 const TRUST: Duration = Duration::from_secs(3);
+/// Checking a folder means listing every page, often through another program.
+const TRUST_FOLDER: Duration = Duration::from_secs(60);
 /// Saved indexes kept: far more books than anybody opens, still a small table.
 pub const KEEP_INDEXES: u32 = 20_000;
 
@@ -52,12 +54,19 @@ impl Shelf {
         let mut held = lock(&slot.book);
         ctl.check()?;
         if let Some((book, checked)) = &mut *held {
-            if checked.elapsed() < TRUST {
-                return Ok(book.clone());
-            }
-            if current(path, ctl)? == book.stamp() {
-                *checked = Instant::now();
-                return Ok(book.clone());
+            let trust = if book.format() == BookFormat::Folder {
+                TRUST_FOLDER
+            } else {
+                TRUST
+            };
+            if !book.stale() {
+                if checked.elapsed() < trust {
+                    return Ok(book.clone());
+                }
+                if current(path, ctl)? == book.stamp() && book.volumes_current() {
+                    *checked = Instant::now();
+                    return Ok(book.clone());
+                }
             }
             *held = None;
         }
@@ -74,7 +83,7 @@ impl Shelf {
             None => Book::open_with(path, ctl)?,
         };
         let book = Arc::new(book);
-        if known != Some((book.stamp(), book.format())) {
+        if known != Some((book.stamp(), book.format())) || book.take_learned() {
             self.save(&book);
         } else if stale_use {
             self.touch(path);
@@ -254,5 +263,29 @@ pub(crate) fn current(path: &Path, ctl: &Ctl) -> Result<Stamp> {
                 .key("error-book-format")
                 .arg("name", path.display()),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sumiya_core::Priority;
+
+    #[test]
+    fn a_folder_is_trusted_between_turns_but_not_after_a_missing_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        std::fs::write(path.join("one.png"), b"one").unwrap();
+        let ctl = Ctl::new(Priority::Visible);
+        let shelf = Shelf::new(None, 1);
+        let book = shelf.open(path, &ctl).unwrap();
+        lock(&shelf.slot(path).book).as_mut().unwrap().1 -= Duration::from_secs(10);
+        std::fs::rename(path.join("one.png"), path.join("two.png")).unwrap();
+        let same = shelf.open(path, &ctl).unwrap();
+        assert!(Arc::ptr_eq(&book, &same));
+        assert_eq!(same.page(0, &ctl).unwrap_err().kind(), ErrorKind::NotFound);
+        let updated = shelf.open(path, &ctl).unwrap();
+        assert_eq!(updated.pages()[0].name, "two.png");
+        assert_eq!(updated.page(0, &ctl).unwrap(), &b"one"[..]);
     }
 }

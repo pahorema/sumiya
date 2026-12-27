@@ -118,7 +118,7 @@ fn watch(listener: &Arc<OwnedFd>, id: u32, process: &Arc<OwnedFd>) {
         if got < 0 {
             match Errno::from_io_error(&std::io::Error::last_os_error()) {
                 // Its thread was ended while it waited.
-                Some(Errno::INTR | Errno::NOENT) if !is_over(listener) => continue,
+                Some(Errno::INTR | Errno::NOENT) => continue,
                 _ => return,
             }
         }
@@ -149,13 +149,6 @@ fn watch(listener: &Arc<OwnedFd>, id: u32, process: &Arc<OwnedFd>) {
             Err(e) => reply(listener, asked.id, Err(e)),
         }
     }
-}
-/// The last process behind the filter has ended.
-fn is_over(listener: &OwnedFd) -> bool {
-    use rustix::event::{PollFd, PollFlags, Timespec, poll};
-    let mut fds = [PollFd::new(listener, PollFlags::IN)];
-    let _ = poll(&mut fds, Some(&Timespec::default()));
-    fds[0].revents().contains(PollFlags::HUP)
 }
 fn reply(listener: &OwnedFd, id: u64, result: rustix::io::Result<()>) {
     let answer = libc::seccomp_notif_resp {

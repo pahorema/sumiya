@@ -197,16 +197,13 @@ fn system_settings(ui: &mut Ui, tx: &mut Tx, page: SettingsPage) {
 // ── Energy ───────────────────────────────────────────────────────────────────────────
 pub fn power(ui: &Ui) -> El {
     let now = ui.app.conditions().power;
-    let mut parts = vec![if now.on_battery {
-        t_args(
+    let mut parts = vec![match now.battery {
+        _ if !now.on_battery => t("diagnostics-power-mains").into_owned(),
+        Some(charge) => t_args(
             "diagnostics-power-battery",
-            &[(
-                "charge",
-                &percent(f32::from(now.battery.unwrap_or(0)) / 100.),
-            )],
-        )
-    } else {
-        t("diagnostics-power-mains").into_owned()
+            &[("charge", &percent(f32::from(charge) / 100.))],
+        ),
+        None => t("diagnostics-power-battery-unknown").into_owned(),
     }];
     if now.saver {
         parts.push(t("diagnostics-power-saver").into_owned());
@@ -401,6 +398,9 @@ pub fn caches(s: &SettingsScreen) -> El {
     let mut block = block.child(head);
     for x in list {
         let kind = x.kind;
+        if frame().mobile && kind == CacheKind::Results && x.bytes == 0 {
+            continue;
+        }
         let name = t(cache_key(kind));
         let told = match x.limit {
             Some(limit) => t_args(
@@ -424,7 +424,17 @@ pub fn caches(s: &SettingsScreen) -> El {
                         .shrink()
                         .min_w(0.)
                         .gap(6.)
-                        .child(
+                        .child(if frame().phone() {
+                            col()
+                                .w_full()
+                                .gap(4.)
+                                .child(label(name, body(14., 560.), c.ink).w_full().wrap())
+                                .child(
+                                    label(format!("{files} · {told}"), body(12., 470.), c.ink2)
+                                        .w_full()
+                                        .wrap(),
+                                )
+                        } else {
                             row()
                                 .w_full()
                                 .gap(8.)
@@ -436,8 +446,8 @@ pub fn caches(s: &SettingsScreen) -> El {
                                 )
                                 .child(label(files, body(12., 450.), c.ink3).nowrap())
                                 .child(el().grow(1.))
-                                .child(label(told, figures(14., 520.), c.ink2).nowrap()),
-                        )
+                                .child(label(told, figures(14., 520.), c.ink2).nowrap())
+                        })
                         .child(if x.limit.is_some() {
                             meter_with(part, 4., c.ink3)
                         } else {
@@ -522,7 +532,7 @@ pub fn erase() -> El {
         ));
     block
 }
-/// Where results that can be made again are kept. It moves at the next start.
+/// Where results that can be made again are kept.
 pub fn cache_folder(ui: &Ui) -> El {
     let own = ui.settings().cache.folder.clone();
     let shown = own
@@ -532,13 +542,7 @@ pub fn cache_folder(ui: &Ui) -> El {
         .to_string();
     fn choose(ui: &mut Ui, folder: Option<std::path::PathBuf>) {
         let app = ui.app.clone();
-        ui.act(
-            async move { app.move_results(folder).await },
-            |ui, (), _| {
-                ui.overlays()
-                    .toast(sumiya_core::NoticeLevel::Info, t("settings-restart"));
-            },
-        );
+        ui.act(async move { app.move_results(folder).await }, |_, (), _| {});
     }
     super::line(
         "cache.folder",

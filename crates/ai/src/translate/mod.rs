@@ -171,42 +171,60 @@ impl Translator {
         to: Language,
         ctl: &Ctl,
     ) -> Result<Vec<String>> {
-        ctl.check()?;
-        let voice = self.voice(from, to)?;
-        if voice == Voice::Manga && to != Language::English {
-            // Its Japanese was learnt against English. Going through it loses less than
-            // the direct way: tenses and who speaks survive more often.
-            let english = self
-                .pair(voice, lines, from, Language::English, ctl)
-                .await?;
-            return self
-                .pair(self.second(), &english, Language::English, to, ctl)
-                .await;
-        }
-        if matches!(from, Language::English | Language::Italian) {
-            let calm: Vec<String> = lines.iter().map(|l| calm(l)).collect();
-            return self.pair(voice, &calm, from, to, ctl).await;
-        }
-        self.pair(voice, lines, from, to, ctl).await
+        self.translate_some(lines, None, from, to, ctl).await
     }
-    async fn pair(
+    /// Keep the entire dialogue as context even when only one answer is missing.
+    pub async fn translate_some(
         &self,
-        voice: Voice,
         lines: &[String],
+        jobs: Option<&[bool]>,
         from: Language,
         to: Language,
         ctl: &Ctl,
     ) -> Result<Vec<String>> {
         ctl.check()?;
-        let mut out: Vec<Option<String>> = lines.iter().map(|l| marks_only(l, to)).collect();
+        let voice = self.voice(from, to)?;
+        if voice == Voice::Manga && to != Language::English {
+            // Its Japanese was learnt against English. Going through it loses less than
+            // the direct way: tenses and who speaks survive more often.
+            let mut english = self
+                .pair(voice, lines, jobs, from, Language::English, ctl)
+                .await?;
+            if let Some(jobs) = jobs {
+                for (i, &needed) in jobs.iter().enumerate() {
+                    if !needed {
+                        english[i].clone_from(&lines[i]);
+                    }
+                }
+            }
+            return self
+                .pair(self.second(), &english, jobs, Language::English, to, ctl)
+                .await;
+        }
+        if matches!(from, Language::English | Language::Italian) {
+            let calm: Vec<String> = lines.iter().map(|l| calm(l)).collect();
+            return self.pair(voice, &calm, jobs, from, to, ctl).await;
+        }
+        self.pair(voice, lines, jobs, from, to, ctl).await
+    }
+    async fn pair(
+        &self,
+        voice: Voice,
+        lines: &[String],
+        jobs: Option<&[bool]>,
+        from: Language,
+        to: Language,
+        ctl: &Ctl,
+    ) -> Result<Vec<String>> {
+        ctl.check()?;
+        let mut out = answers(lines, jobs, to);
         if out.iter().all(Option::is_some) {
             return Ok(out.into_iter().flatten().collect());
         }
         let network = self.network(voice, ctl).await?;
         let tokens = network.tokens();
         let answer = tokens.mark(ANSWER)?;
-        // At CONTEXT tokens even this line and its separator are too long to
-        // share, and we already have more than LONGEST tokens for the prompt.
+        // A prefix is enough to tell whether this line fits the shared context.
         let mut prompts = (0..lines.len())
             .map(|i| tokens.prefix(&lines[i], CONTEXT))
             .peekable();
@@ -222,11 +240,8 @@ impl Translator {
                     prompts.next_if(|p| end == from_line || size + p.len() < CONTEXT)
             {
                 ctl.check()?;
-                // Count the whole line plus its separator for the shared context,
-                // but cap the individual prompt. Reuse it if we need a second try.
                 size += prompt.len() + 1;
-                if out[end].is_none() {
-                    tokens.truncate(&mut prompt, LONGEST);
+                if out[end].is_none() && prompt.len() <= LONGEST {
                     let limit = (prompt.len() * 3 + 16).clamp(24, LONGEST);
                     prompt.push(answer);
                     jobs.push(Job {
@@ -244,7 +259,8 @@ impl Translator {
                 .round(network, voice, context, &jobs, from, to, ctl)
                 .await?
             {
-                if context.is_some() && is_astray(&lines[i], &text) {
+                let Some(text) = text else { continue };
+                if text.is_empty() || context.is_some() && is_astray(&lines[i], &text) {
                     continue;
                 }
                 if context.is_some() && left_over(&lines[i], &text, from, to) > 0 {
@@ -256,16 +272,48 @@ impl Translator {
             // Now and then the page itself comes back instead of the line, or a word
             // stays as it was. Alone, the line leaves nothing else to translate.
             jobs.retain(|job| out[job.line].is_none());
+            for job in &mut jobs {
+                job.limit = LONGEST;
+            }
             for (i, text) in self
                 .round(network, voice, None, &jobs, from, to, ctl)
                 .await?
             {
-                let text = text.lines().next().unwrap_or_default().to_owned();
                 let rest = |t: &str| left_over(&lines[i], t, from, to);
-                out[i] = Some(match halves.remove(&i) {
-                    Some(first) if text.is_empty() || rest(&first) <= rest(&text) => first,
-                    _ => text,
-                });
+                out[i] = match (halves.remove(&i), text) {
+                    (Some(first), Some(t)) if !t.is_empty() && rest(&t) < rest(&first) => Some(t),
+                    (Some(first), _) => Some(first),
+                    (None, text) => text,
+                };
+            }
+            // Either the prompt or the answer was too long. Never save a prefix
+            // as the translation of the whole balloon.
+            for i in from_line..end {
+                if out[i].is_none() {
+                    out[i] = Some(
+                        in_parts(&lines[i], to, |part| async move {
+                            ctl.check()?;
+                            if let Some(marks) = marks_only(part, to) {
+                                return Ok(Some(marks));
+                            }
+                            let mut prompt = tokens.prefix(part, LONGEST + 1);
+                            if prompt.len() > LONGEST {
+                                return Ok(None);
+                            }
+                            prompt.push(answer);
+                            let job = Job {
+                                line: i,
+                                prompt,
+                                limit: LONGEST,
+                            };
+                            let mut result = self
+                                .round(network, voice, None, &[job], from, to, ctl)
+                                .await?;
+                            Ok(result.pop().and_then(|(_, text)| text))
+                        })
+                        .await?,
+                    );
+                }
             }
             from_line = end;
         }
@@ -280,7 +328,7 @@ impl Translator {
         from: Language,
         to: Language,
         ctl: &Ctl,
-    ) -> Result<Vec<(usize, String)>> {
+    ) -> Result<Vec<(usize, Option<String>)>> {
         if jobs.is_empty() {
             return Ok(Vec::new());
         }
@@ -290,11 +338,70 @@ impl Translator {
         let mut out = Vec::with_capacity(jobs.len());
         network
             .write(&shared, jobs, ctl, |job, text| {
-                out.push((jobs[job].line, tidy(&text)))
+                out.push((jobs[job].line, text.map(|s| tidy(&s))))
             })
             .await?;
         Ok(out)
     }
+}
+
+/// Prefer the sentence break nearest the middle, then a word boundary. CJK text
+/// without punctuation can still be divided between two complete characters.
+fn split(text: &str) -> Option<(&str, &str)> {
+    let middle = text.len() / 2;
+    let at = text
+        .char_indices()
+        .skip(1)
+        .min_by_key(|(i, c)| {
+            let before = &text[..*i];
+            let rank = if before.ends_with(['。', '！', '？', '.', '!', '?', '\n']) {
+                0
+            } else if c.is_whitespace() || before.ends_with(['、', '，', ',', ';', ':']) {
+                1
+            } else {
+                2
+            };
+            (rank, i.abs_diff(middle))
+        })?
+        .0;
+    let (a, b) = text.split_at(at);
+    Some((a.trim_end(), b.trim_start()))
+}
+
+/// `None` asks for a shorter prompt. If the network cannot finish even that,
+/// leave the original balloon visible rather than replacing just part of it.
+async fn in_parts<'a, F>(
+    text: &'a str,
+    to: Language,
+    mut translate: impl FnMut(&'a str) -> F + Send,
+) -> Result<String>
+where
+    F: Future<Output = Result<Option<String>>> + Send,
+{
+    let mut stack = vec![text.trim()];
+    let mut out = String::new();
+    let mut splits = 0;
+    while let Some(part) = stack.pop() {
+        if splits > 0
+            && let Some(answer) = translate(part).await?
+        {
+            if answer.trim().is_empty() {
+                return Ok(String::new());
+            }
+            if !out.is_empty() && !to.is_dense() {
+                out.push(' ');
+            }
+            out.push_str(answer.trim());
+            continue;
+        }
+        // Bound retries even when every answer runs into the limit.
+        let Some((a, b)) = split(part).filter(|_| splits < 64) else {
+            return Ok(String::new());
+        };
+        splits += 1;
+        stack.extend([b, a]);
+    }
+    Ok(out)
 }
 
 /// The wording each network was trained with. What follows is the text itself.
@@ -336,6 +443,21 @@ const fn chinese_name(language: Language) -> &'static str {
         Language::English => "英语",
         Language::Italian => "意大利语",
     }
+}
+
+/// Only `None` needs a job; the other lines still participate in the prompt.
+fn answers(lines: &[String], jobs: Option<&[bool]>, to: Language) -> Vec<Option<String>> {
+    lines
+        .iter()
+        .enumerate()
+        .map(|(i, line)| {
+            if jobs.is_some_and(|j| !j[i]) {
+                Some(String::new())
+            } else {
+                marks_only(line, to)
+            }
+        })
+        .collect()
 }
 
 /// Exclamations need no network.
@@ -443,6 +565,39 @@ fn tidy(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn long_prompts_and_unfinished_answers_are_translated_in_order() {
+        let text = "一。二。三。四。";
+        let result = in_parts(text, Language::English, |part| async move {
+            Ok(match part {
+                "一。二。" => None,
+                "一。" => Some("One.".into()),
+                "二。" => Some("Two.".into()),
+                "三。四。" => Some("Three. Four.".into()),
+                _ => panic!("unexpected part: {part}"),
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, "One. Two. Three. Four.");
+        let long = "平仮名".repeat(90);
+        let back = in_parts(&long, Language::Japanese, |part| async move {
+            Ok((part.len() < LONGEST).then(|| part.to_owned()))
+        })
+        .await
+        .unwrap();
+        assert_eq!(back, long);
+        let missing = in_parts("A. B.", Language::Italian, |part| async move {
+            Ok(Some(if part == "A." {
+                "A.".to_owned()
+            } else {
+                String::new()
+            }))
+        })
+        .await
+        .unwrap();
+        assert!(missing.is_empty());
+    }
     #[test]
     fn marks_and_quotes() {
         assert_eq!(marks_only("！？", Language::Italian).as_deref(), Some("!?"));
@@ -489,6 +644,19 @@ mod tests {
             left_over("違う", "違う", Language::Japanese, Language::Italian),
             0
         );
+    }
+    #[test]
+    fn a_corrected_line_keeps_its_neighbours_in_the_prompt_but_not_in_the_jobs() {
+        let page = ["before".into(), "corrected".into(), "after".into()];
+        let out = answers(&page, Some(&[false, true, false]), Language::Italian);
+        assert_eq!(out, [Some(String::new()), None, Some(String::new())]);
+        let prompt = instructions(
+            Voice::General,
+            Some(&page),
+            Language::English,
+            Language::Italian,
+        );
+        assert!(prompt.contains("before\ncorrected\nafter"));
     }
     #[test]
     fn context_comes_first() {

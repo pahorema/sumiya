@@ -1,12 +1,12 @@
 //! Looking for new chapters, and telling about them.
 use crate::App;
 use std::{
-    sync::{Mutex, PoisonError},
+    sync::{Mutex, OnceLock, PoisonError},
     time::Duration,
 };
 use sumiya_core::{
-    CancellationToken, Ctl, Error, ErrorKind, MangaId, NotificationSettings, Priority, Result,
-    SourceManga,
+    CancellationToken, ChapterId, Ctl, Error, ErrorKind, MangaId, NotificationSettings, Priority,
+    Result, SourceManga,
 };
 use sumiya_i18n::{t, t_args};
 use sumiya_library::{UpdatePace, UpdateReport, UpdateScope};
@@ -68,9 +68,28 @@ impl App {
         let updating = Updating::claim(&self.0.updating, &inner.cancel)?;
         // Let the library finish a partial report on cancellation rather than
         // dropping it mid-request with its progress bar still visible.
+        let queue_error = OnceLock::new();
         let checked = self
             .library()
-            .run_update(self.gateway().clone(), scope, UpdatePace::default(), &inner)
+            .run_update(
+                self.gateway().clone(),
+                scope,
+                UpdatePace::default(),
+                &inner,
+                || self.resume_update(by_itself),
+                |manga, chapters| {
+                    let wanted = self.settings().downloads.new_chapters;
+                    self.queue_release(
+                        manga,
+                        if wanted {
+                            chapters.to_vec()
+                        } else {
+                            Vec::new()
+                        },
+                        &queue_error,
+                    )
+                },
+            )
             .await;
         if update_warning(&self.settings().notifications, by_itself, &checked) {
             let mut toast = Toast::new(
@@ -100,24 +119,41 @@ impl App {
         if by_itself {
             self.tell_releases(&report);
         }
-        self.queue_releases(&report).await?;
+        if let Some(e) = queue_error.into_inner() {
+            return Err(e);
+        }
         ctl.check()?;
         Ok(report)
     }
 
-    async fn queue_releases(&self, report: &UpdateReport) -> Result<()> {
-        let mut failure = None;
-        for new in &report.new {
-            if let Err(e) = self
-                .downloads()
-                .after_update(new.manga, new.chapters.clone())
-                .await
-            {
-                tracing::warn!(manga = new.manga.0, "queueing new chapters: {e:#}");
-                failure.get_or_insert(e);
+    async fn resume_update(&self, automatic: bool) -> bool {
+        if automatic {
+            return false;
+        }
+        let mut waited = false;
+        loop {
+            let changed = self.0.changed.notified();
+            if !self.is_away() {
+                return waited && !self.is_offline();
+            }
+            waited = true;
+            tokio::select! {
+                () = self.exec().stopping().cancelled() => return false,
+                () = changed => {}
             }
         }
-        failure.map_or(Ok(()), Err)
+    }
+
+    async fn queue_release(
+        &self,
+        manga: MangaId,
+        chapters: Vec<ChapterId>,
+        failure: &OnceLock<Error>,
+    ) {
+        if let Err(e) = self.downloads().after_update(manga, chapters).await {
+            tracing::warn!(%manga, "queueing new chapters: {e:#}");
+            let _ = failure.set(e);
+        }
     }
     /// Stop the update that is running, if there is one. What it found stays.
     pub fn stop_update(&self) {
@@ -299,11 +335,39 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        assert!(b.run(b.app.queue_releases(&report)).is_err());
+        let failure = OnceLock::new();
+        for new in &report.new {
+            b.app.exec().block_on(
+                b.app
+                    .queue_release(new.manga, new.chapters.clone(), &failure),
+            );
+        }
+        assert!(failure.get().is_some());
         let jobs = b.run(b.app.downloads().list()).unwrap();
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].chapter, report.new[1].chapters[0]);
         b.app.shutdown();
+    }
+
+    #[test]
+    fn only_a_manual_update_waits_for_the_window_to_return() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::open_quietly(Paths::single(dir.path())).unwrap();
+        app.set_away(true);
+        app.exec().block_on(async {
+            assert!(!app.resume_update(true).await);
+            let manual = app.resume_update(false);
+            tokio::pin!(manual);
+            tokio::select! {
+                biased;
+                _ = &mut manual => panic!("the window is still hidden"),
+                () = std::future::ready(()) => {}
+            }
+            app.set_away(false);
+            assert!(manual.await);
+            assert!(!app.resume_update(false).await);
+        });
+        app.shutdown();
     }
 
     #[test]

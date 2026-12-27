@@ -19,7 +19,7 @@ use sumiya_i18n::{Named, date_short, number, relative, t, t_args};
 use sumiya_library::Mark;
 
 fn tools_height() -> f32 {
-    54_f32.max((34. * frame().text).round() + 12.)
+    54_f32.max((touch(34., 44.) * frame().text).round() + 12.)
 }
 fn volume_height() -> f32 {
     40_f32.max((28. * frame().text).round() + 8.)
@@ -213,6 +213,47 @@ impl TitleScreen {
                 .max_w(if narrow { 4000. } else { 260. })
                 .min_w(110.),
             );
+        if frame().mobile {
+            let filtered = self.look.show != Show::All || self.look.group.is_some();
+            return bar
+                .child(tool_state(
+                    "chapter-filter",
+                    &icons::FILTER,
+                    t("filters"),
+                    filtered,
+                    move |ui, _| {
+                        let Some(s) = ui.screen::<Self>() else { return };
+                        let mut items: Vec<_> = Show::ALL
+                            .iter()
+                            .enumerate()
+                            .map(|(i, value)| {
+                                let name = names[i].clone();
+                                Item::new(format!("chapter-show-{i}"), name, move |ui, _| {
+                                    show(ui, i)
+                                })
+                                .checked(*value == s.look.show)
+                            })
+                            .collect();
+                        items.push(Item::rule());
+                        for (oldest, key) in [
+                            (true, "chapter-oldest-first"),
+                            (false, "chapter-newest-first"),
+                        ] {
+                            items.push(
+                                Item::new(key, t(key), move |ui, _| {
+                                    rearrange(ui, move |s| s.look.oldest_first = oldest);
+                                })
+                                .checked(oldest == s.look.oldest_first),
+                            );
+                        }
+                        ui.overlays().context_menu(0., 0., items);
+                    },
+                ))
+                .child(tool("chapter-more", &icons::MORE, t("more"), |ui, _| {
+                    let items = ui.screen::<Self>().map(Self::list_menu).unwrap_or_default();
+                    ui.overlays().context_menu(0., 0., items);
+                }));
+        }
         bar = bar.child(if narrow {
             select(
                 ui,
@@ -318,7 +359,12 @@ impl TitleScreen {
                 Item::new("group-any", t("chapter-all-groups"), set(None))
                     .checked(self.look.group.is_none()),
             ];
-            list.extend(self.groups.iter().take(16).enumerate().map(|(i, name)| {
+            let limit = if frame().mobile {
+                self.groups.len()
+            } else {
+                16
+            };
+            list.extend(self.groups.iter().take(limit).enumerate().map(|(i, name)| {
                 Item::new(format!("group-{i}"), name.clone(), set(Some(name.clone())))
                     .checked(self.look.group.as_ref() == Some(name))
             }));
@@ -899,6 +945,23 @@ impl TitleScreen {
         let c = p();
         let n = self.selection.len();
         let local = self.seed.as_ref().is_some_and(|m| m.source.is_local());
+        if frame().mobile {
+            return selection_bar(
+                n,
+                |ui| screen(ui, |s, _| s.selection.clear()),
+                |ui| screen(ui, |s, _| s.selection.all(s.listing.order.iter().copied())),
+                |ui, _| {
+                    screen(ui, |s, ui| {
+                        if let Some(&first) =
+                            s.listing.order.iter().find(|id| s.selection.has(**id))
+                        {
+                            let items = s.chapter_menu(ui, first);
+                            ui.overlays().context_menu(0., 0., items);
+                        }
+                    });
+                },
+            );
+        }
         let slim = room() < (if local { 760. } else { 1000. }) * frame().text.max(1.);
         let entry = |key: &'static str,
                      glyph: &'static Icon,

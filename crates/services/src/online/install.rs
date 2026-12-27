@@ -137,13 +137,7 @@ impl App {
             let extensions = self.extensions().clone();
             let package = package.clone();
             return self
-                .query(move |_| {
-                    extensions
-                        .installed()?
-                        .into_iter()
-                        .find(|i| i.package == package)
-                        .ok_or_else(|| Error::new(ErrorKind::NotFound, "made up"))
-                })
+                .query(move |_| extensions.installed_one(&package))
                 .await;
         }
         match intent {
@@ -182,7 +176,7 @@ impl App {
             .exec()
             .disk(&ctl, move || {
                 Ok(extensions
-                    .installed()?
+                    .installed_brief()?
                     .into_iter()
                     .filter(|i| i.repo == repo)
                     .map(|i| (i.package, i.name))

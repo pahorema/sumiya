@@ -3,10 +3,10 @@ use reqwest::{Method, RequestBuilder, Response, StatusCode, Url, header::HeaderM
 use serde::de::DeserializeOwned;
 use std::{
     collections::VecDeque,
-    sync::{Mutex, PoisonError},
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
-use sumiya_core::{Ctl, Error, ErrorKind, Result, bail, ensure};
+use sumiya_core::{Ctl, Error, ErrorKind, Priority, Result, bail, ensure};
 use sumiya_diagnostics::Metric;
 
 const MAX_BODY: usize = 32 << 20;
@@ -20,15 +20,15 @@ struct Pace {
     ceiling: u32,
     limit: u32,
     sent: VecDeque<Instant>,
-    closed: Option<Instant>,
+    closed: Arc<Mutex<Option<Instant>>>,
 }
 impl Pace {
-    fn new(per_minute: u32) -> Self {
+    fn new(per_minute: u32, closed: Arc<Mutex<Option<Instant>>>) -> Self {
         Self {
             ceiling: per_minute,
             limit: per_minute,
             sent: VecDeque::new(),
-            closed: None,
+            closed,
         }
     }
     fn learn(&mut self, limit: u32) {
@@ -37,11 +37,13 @@ impl Pace {
     }
     /// How long until another request may leave. Books it when that is now.
     fn book(&mut self, now: Instant) -> Duration {
-        if let Some(until) = self.closed {
-            if until > now {
-                return until - now;
-            }
-            self.closed = None;
+        if let Some(until) = self
+            .closed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .filter(|u| *u > now)
+        {
+            return until - now;
         }
         while self.sent.front().is_some_and(|t| now - *t >= MINUTE) {
             self.sent.pop_front();
@@ -82,7 +84,7 @@ pub(crate) fn form<'a>(fields: impl IntoIterator<Item = (&'a str, String)>) -> S
 }
 
 impl Http {
-    pub fn new(per_minute: u32) -> Result<Self> {
+    pub fn new(per_minute: u32, closed: Arc<Mutex<Option<Instant>>>) -> Result<Self> {
         let client = reqwest::Client::builder()
             .user_agent(concat!("Sumiya/", env!("CARGO_PKG_VERSION")))
             .redirect(reqwest::redirect::Policy::none())
@@ -92,7 +94,7 @@ impl Http {
             .map_err(|e| Error::from_cause(ErrorKind::Internal, e))?;
         Ok(Self {
             client,
-            pace: Mutex::new(Pace::new(per_minute)),
+            pace: Mutex::new(Pace::new(per_minute, closed)),
         })
     }
     pub fn request(&self, method: Method, url: Url) -> RequestBuilder {
@@ -108,7 +110,9 @@ impl Http {
             if wait.is_zero() {
                 return Ok(());
             }
-            if wait > PATIENCE {
+            // List imports and the queue can span several minutes. Only an
+            // interactive request needs a quick answer.
+            if wait > MINUTE || wait > PATIENCE && ctl.priority() == Priority::Visible {
                 return Err(limited(wait));
             }
             tokio::select! {
@@ -155,7 +159,10 @@ impl Http {
         }
     }
     pub fn close_for(&self, wait: Duration) {
-        self.pace(|p| p.closed = Some(Instant::now() + wait));
+        self.pace(|p| {
+            let mut closed = p.closed.lock().unwrap_or_else(PoisonError::into_inner);
+            *closed = (*closed).max(Some(Instant::now() + wait));
+        });
     }
 }
 
@@ -206,20 +213,20 @@ mod tests {
     #[test]
     fn pacing() {
         let start = Instant::now();
-        let mut pace = Pace::new(2);
+        let mut pace = Pace::new(2, Arc::default());
         assert!(pace.book(start).is_zero() && pace.book(start).is_zero());
         assert_eq!(
             pace.book(start + Duration::from_secs(20)),
             Duration::from_secs(40)
         );
         assert!(pace.book(start + MINUTE).is_zero());
-        pace.closed = Some(start + MINUTE * 3);
+        *pace.closed.lock().unwrap() = Some(start + MINUTE * 3);
         assert_eq!(pace.book(start + MINUTE * 2), MINUTE);
         assert!(pace.book(start + MINUTE * 3).is_zero());
     }
     #[test]
     fn a_higher_limit_restores_only_our_share_of_the_minute() {
-        let mut pace = Pace::new(12);
+        let mut pace = Pace::new(12, Arc::default());
         let mut now = Instant::now();
         for (limit, allowed) in [(90, 12), (30, 12), (10, 9), (90, 12)] {
             pace.learn(limit);
@@ -229,6 +236,37 @@ mod tests {
             assert_eq!(pace.book(now), MINUTE);
             now += MINUTE;
         }
+    }
+    #[test]
+    fn a_list_import_waits_for_the_next_minute_and_can_be_cancelled() {
+        let http = Http::new(1, Arc::default()).unwrap();
+        let ctl = Ctl::new(Priority::Background);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            http.turn(&ctl).await.unwrap();
+            let wait = http.turn(&ctl);
+            tokio::pin!(wait);
+            tokio::select! {
+                biased;
+                result = &mut wait => panic!("list stopped: {result:?}"),
+                () = std::future::ready(()) => ctl.cancel.cancel(),
+            }
+            assert!(wait.await.unwrap_err().is_cancelled());
+        });
+    }
+    #[test]
+    fn both_anilist_clients_observe_the_longest_pause() {
+        let closed = Arc::default();
+        let http = Http::new(12, Arc::clone(&closed)).unwrap();
+        let start = Instant::now();
+        *closed.lock().unwrap() = Some(start + MINUTE);
+        http.close_for(Duration::from_secs(10));
+        assert_eq!(http.pace(|p| p.book(start)), MINUTE);
+        http.close_for(2 * MINUTE);
+        assert!(closed.lock().unwrap().unwrap() >= start + 2 * MINUTE);
     }
     #[test]
     fn addresses_and_forms() {

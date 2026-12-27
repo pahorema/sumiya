@@ -93,6 +93,10 @@ pub trait Screen: Any {
     fn view(&self, ui: &Ui, cx: &mut Cx<Ui>) -> El;
     /// Something happened somewhere. Ask for fresh data if it concerns this screen.
     fn event(&mut self, ui: &mut Ui, event: &Event) {}
+    /// Back must first leave a local mode even if this is the root page.
+    fn takes_back(&self) -> bool {
+        false
+    }
     /// Keys nobody else took. True when used.
     fn key(&mut self, ui: &mut Ui, key: &KeyEvent, tx: &mut Tx) -> bool {
         false
@@ -121,6 +125,8 @@ pub trait Screen: Any {
     fn shown(&mut self, ui: &mut Ui) {}
     /// The page is about to close or to be covered.
     fn hidden(&mut self, ui: &mut Ui) {}
+    #[cfg(target_os = "android")]
+    fn spare_memory(&mut self) {}
     /// The window has received the focus, or lost it. Said at once: a window that is not
     /// drawn any more has no ticks.
     fn focus(&mut self, ui: &mut Ui, on: bool) {}
@@ -129,6 +135,10 @@ pub trait Screen: Any {
     /// What it shows has arrived: the first frame after this is the end of the start.
     fn is_loaded(&self) -> bool {
         true
+    }
+    /// The cover for the dynamic accent, before the first frame is drawn.
+    fn cover_tint(&self) -> Option<u32> {
+        None
     }
     /// Covers the whole window, sidebar and tabs included.
     fn immersive(&self) -> bool {
@@ -151,15 +161,34 @@ pub struct Tab {
     pub page: Page,
     pub forward: Vec<Page>,
 }
+/// The browser can still be open when the reader visits a different page.
+pub(crate) struct SignIn {
+    pub service: sumiya_tracking::Service,
+    pub page: PageKey,
+    pub stop: CancellationToken,
+    pub pasting: bool,
+}
+impl Drop for SignIn {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
 pub struct Window {
     /// The allocation belongs to one opening, even when a later window reuses its name.
     key: Arc<str>,
     pending: VecDeque<Reply>,
     /// A closed main window is kept for later. Quit and close can arrive in either order.
     pub(crate) open: bool,
+    #[cfg(target_os = "android")]
+    pub(crate) opening_file: Option<CancellationToken>,
     pub tabs: Vec<Tab>,
     pub active: usize,
     pub overlays: Overlays,
+    /// The mobile heading steps aside on a long scroll, until the reader scrolls back.
+    pub header_hidden: bool,
+    pub scroll_peak: f32,
+    pub(crate) sign_in: Option<SignIn>,
     /// The display is being kept on for this window.
     awake: bool,
     /// The bars of the system are away.
@@ -194,11 +223,13 @@ pub struct Ui {
     waker: Arc<OnceLock<Waker>>,
     events: Subscription,
     pub covers: Covers,
+    /// Navigating from a handler lends the page to that handler until it returns.
+    pending_hidden: Vec<PageKey>,
+    online: bool,
+    pub(crate) picture_epoch: u64,
     /// Titles looked at, and in all, while the library is being updated.
     pub updating: Option<(u32, u32)>,
     brand: Brand,
-    /// Colour of the cover the current page is about, for the dynamic accent.
-    tint: Cell<Option<u32>>,
     /// What the system was told of the colours, for what it draws around the window.
     scheme: rune::ColorScheme,
     /// The title opened last, as the shelf showed it: its page starts from here, and its
@@ -229,6 +260,9 @@ impl Ui {
         let mut ui = Self {
             settings: app.settings(),
             covers: Covers::new(&app, ring),
+            pending_hidden: Vec::new(),
+            online: app.conditions().connection.online && !app.settings().network.offline,
+            picture_epoch: 0,
             updating: None,
             brand: Brand::default(),
             app,
@@ -238,7 +272,6 @@ impl Ui {
             replies: mpsc::channel(),
             waker,
             events,
-            tint: Cell::new(None),
             scheme: rune::ColorScheme::System,
             opening: None,
             headless,
@@ -260,6 +293,18 @@ impl Ui {
     #[cfg(target_os = "android")]
     pub fn spare_memory(&mut self) {
         self.covers.clear();
+        for tab in self.windows.values_mut().flat_map(|w| &mut w.tabs) {
+            for page in tab
+                .back
+                .iter_mut()
+                .chain([&mut tab.page])
+                .chain(&mut tab.forward)
+            {
+                if let Some(screen) = &mut page.screen {
+                    screen.spare_memory();
+                }
+            }
+        }
         if !self.immersive() {
             self.app.close_books();
         }
@@ -297,11 +342,7 @@ impl Ui {
         self.brand.draw(&self.covers, size)
     }
     pub fn cover_tint(&self) -> Option<u32> {
-        self.tint.get()
-    }
-    /// Called while a page builds, by pages that are about one title.
-    pub fn use_tint(&self, tint: Option<u32>) {
-        self.tint.set(tint);
+        self.page().screen.as_deref().and_then(Screen::cover_tint)
     }
 
     // ── Windows ──────────────────────────────────────────────────────────────────────
@@ -322,9 +363,14 @@ impl Ui {
                 key: key.into(),
                 pending: VecDeque::new(),
                 open: true,
+                #[cfg(target_os = "android")]
+                opening_file: None,
                 tabs: Vec::new(),
                 active: 0,
                 overlays: Overlays::default(),
+                header_hidden: false,
+                scroll_peak: 0.,
+                sign_in: None,
                 awake: false,
                 bare: false,
                 dropping: false,
@@ -339,7 +385,7 @@ impl Ui {
     }
     pub(crate) fn hide_window(&mut self) {
         if std::mem::take(&mut self.window_mut().open) {
-            self.with_current(|screen, ui| screen.hidden(ui));
+            self.hide_current();
         }
     }
     pub(crate) fn quitting(&mut self) {
@@ -494,8 +540,8 @@ impl Ui {
         self.arrived();
     }
     pub fn open_tab(&mut self, route: Route, front: bool) {
-        // A phone has no room to show them.
-        if crate::theme::frame().phone() {
+        // Navigation on Android stays in a single stack, even after rotation.
+        if crate::theme::is_mobile() {
             return self.go(route);
         }
         let tab = self.make_tab(route);
@@ -554,9 +600,25 @@ impl Ui {
             .unwrap_or(0);
     }
     fn leaving(&mut self) {
-        self.overlays().dismiss_all();
-        self.with_current(|screen, ui| screen.hidden(ui));
-        self.tint.set(None);
+        let window = self.window_mut();
+        window.header_hidden = false;
+        window.scroll_peak = 0.;
+        window.overlays.dismiss_all();
+        self.hide_current();
+    }
+    fn hide_current(&mut self) {
+        #[cfg(target_os = "android")]
+        if let Some(cancel) = self.window_mut().opening_file.take() {
+            cancel.cancel();
+        }
+        let key = self.page().key;
+        if self
+            .with_screen(key, |screen, ui| screen.hidden(ui))
+            .is_none()
+            && !self.pending_hidden.contains(&key)
+        {
+            self.pending_hidden.push(key);
+        }
     }
     fn arrived(&mut self) {
         self.with_current(|screen, ui| screen.shown(ui));
@@ -589,6 +651,10 @@ impl Ui {
     ) -> Option<R> {
         let mut screen = self.find(key)?.screen.take()?;
         let result = f(screen.as_mut(), self);
+        if let Some(i) = self.pending_hidden.iter().position(|k| *k == key) {
+            self.pending_hidden.swap_remove(i);
+            screen.hidden(self);
+        }
         // The page may have been closed by its own code.
         if let Some(page) = self.find(key) {
             page.screen = Some(screen);
@@ -648,6 +714,12 @@ impl Ui {
             .as_deref()
             .map(|s| s.title(self))
             .unwrap_or_default()
+    }
+    pub fn takes_back(&self) -> bool {
+        self.page()
+            .screen
+            .as_deref()
+            .is_some_and(Screen::takes_back)
     }
     pub fn immersive(&self) -> bool {
         self.page().screen.as_deref().is_some_and(Screen::immersive)
@@ -779,7 +851,7 @@ impl Ui {
         if dirty {
             tx.request_poll();
         }
-        dirty |= self.covers.poll();
+        dirty |= self.covers.poll(self.windows.len() > 1);
         dirty |= self.overlays().tick(tx);
         dirty |= self
             .with_current(|screen, ui| screen.tick(ui, tx))
@@ -819,6 +891,12 @@ impl Ui {
             }
             self.desktop_event(event);
         }
+        let online = !self.settings.network.offline && self.app.conditions().connection.online;
+        if (online && !self.online) || events.contains(&Event::Library) {
+            self.covers.retry_missing();
+            self.picture_epoch += 1;
+        }
+        self.online = online;
         let previous = self.window().key.clone();
         let keys: Vec<_> = self
             .windows
@@ -1042,6 +1120,16 @@ mod tests {
             ui.enter(Some(MAIN));
             ui.close_window("other");
             ui.closed(&mut Tx::default());
+        });
+    }
+
+    #[test]
+    fn a_note_survives_navigation_inside_the_title_handler() {
+        two_notes(|ui| {
+            ui.with_current(|_, ui| ui.go(Route::Library));
+            ui.enter(Some(MAIN));
+            ui.with_current(|_, ui| ui.replace(Route::Library));
+            ui.quitting();
         });
     }
 

@@ -8,7 +8,7 @@ use crate::{
 };
 use rune::TextEdit;
 use std::path::PathBuf;
-use sumiya_core::{NoticeLevel, Result};
+use sumiya_core::{Ctl, NoticeLevel, Priority, Result};
 use sumiya_i18n::{bytes, date_time, number, relative, t, t_args};
 use sumiya_services::{
     AutomaticBackup, BackupContents, BackupOptions, Choice, LogEntry, MihonContents, Profile, Rule,
@@ -249,7 +249,7 @@ impl Dialog for Restore {
                         } else {
                             "backup-merge-hint"
                         }),
-                        body(12.5, 450.).lh(18.),
+                        body(12.5, 450.).lh((18. * frame().text).round()),
                         c.ink3,
                     )
                     .w_full()
@@ -279,7 +279,12 @@ impl Dialog for Restore {
                         ui.act(
                             async move { app.restore(path, choice).await },
                             |ui, r, _| {
-                                restored(ui, r.titles_added + r.titles_changed, r.without_source);
+                                restored(
+                                    ui,
+                                    r.titles_added + r.titles_changed,
+                                    r.without_source,
+                                    r.folders,
+                                );
                             },
                         );
                     }),
@@ -287,12 +292,18 @@ impl Dialog for Restore {
         )
     }
 }
-fn restored(ui: &mut Ui, titles: u32, without: u32) {
+fn restored(ui: &mut Ui, titles: u32, without: u32, folders: u32) {
     let mut text = t_args("backup-restored", &[("count", &titles.to_string())]);
     if without > 0 {
         text = format!(
             "{text}. {}",
             t_args("backup-without-source", &[("count", &without.to_string())])
+        );
+    }
+    if folders > 0 {
+        text = format!(
+            "{text}. {}",
+            t_args("backup-enable-folders", &[("count", &folders.to_string())])
         );
     }
     done(ui, text);
@@ -455,7 +466,7 @@ impl Dialog for Mihon {
                             .collect::<Vec<_>>()
                             .join(", ")
                     ),
-                    body(12.5, 450.).lh(18.),
+                    body(12.5, 450.).lh((18. * frame().text).round()),
                     c.ink3,
                 )
                 .w_full()
@@ -481,7 +492,12 @@ impl Dialog for Mihon {
                     ui.act(
                         async move { app.import_mihon(path, Choice::default()).await },
                         |ui, r, _| {
-                            restored(ui, r.titles_added + r.titles_changed, r.without_source);
+                            restored(
+                                ui,
+                                r.titles_added + r.titles_changed,
+                                r.without_source,
+                                r.folders,
+                            );
                         },
                     );
                 }),
@@ -824,6 +840,54 @@ pub fn meeting(s: &SettingsScreen, ui: &Ui) -> El {
         ),
     )
 }
+
+fn forget_device(ui: &mut Ui, id: String) {
+    let (app, page) = (ui.app.clone(), ui.page().key);
+    let target = app.settings().backup.sync_target.clone();
+    let reload = move |ui: &mut Ui, (), _: &mut Tx| {
+        ui.with_page::<SettingsScreen, _>(page, |s, ui| s.data.load_sync(ui, &s.ctx));
+    };
+    ui.act(
+        async move {
+            let ctl = Ctl::new(Priority::Visible);
+            match app.sync().forget(&id, &ctl).await {
+                Ok(()) => Ok(None),
+                Err(e) if e.message_key() == "error-sync-incomplete" => Ok(Some(id)),
+                Err(e) => Err(e),
+            }
+        },
+        move |ui, incomplete, tx| {
+            let Some(id) = incomplete else {
+                return reload(ui, (), tx);
+            };
+            if ui.page().key != page || ui.app.settings().backup.sync_target != target {
+                return;
+            }
+            ui.confirm(
+                Question::new(
+                    t("sync-device-forget"),
+                    t("error-sync-incomplete"),
+                    t("sync-device-forget"),
+                    move |ui, _| {
+                        if ui.app.settings().backup.sync_target != target {
+                            return;
+                        }
+                        let app = ui.app.clone();
+                        ui.act(
+                            async move {
+                                let ctl = Ctl::new(Priority::Visible);
+                                app.sync().forget_incomplete(&id, &ctl).await
+                            },
+                            reload,
+                        );
+                    },
+                )
+                .danger(),
+            );
+        },
+    );
+}
+
 /// The other computers, and what was decided when two changes met.
 pub fn devices(s: &SettingsScreen) -> El {
     let c = p();
@@ -868,26 +932,21 @@ pub fn devices(s: &SettingsScreen) -> El {
                         format!("device-{id}-forget"),
                         &icons::CLOSE,
                         t("sync-device-forget"),
-                        move |ui, _| {
-                            let (app, id) = (ui.app.clone(), id.clone());
-                            ui.act(
-                                async move {
-                                    let ctl = sumiya_core::Ctl::new(sumiya_core::Priority::Visible);
-                                    app.sync().forget(&id, &ctl).await
-                                },
-                                |ui, (), _| screen(ui, |s, ui| s.data.load_sync(ui, &s.ctx)),
-                            );
-                        },
+                        move |ui, _| forget_device(ui, id.clone()),
                     )),
             );
         }
     }
     if !d.log.is_empty() {
         block = block.child(heading(t("sync-met"), None)).child(
-            label(t("sync-met-hint"), body(12.5, 450.).lh(18.), c.ink3)
-                .w_full()
-                .wrap()
-                .py(8.),
+            label(
+                t("sync-met-hint"),
+                body(12.5, 450.).lh((18. * frame().text).round()),
+                c.ink3,
+            )
+            .w_full()
+            .wrap()
+            .py(8.),
         );
         for e in d.log.iter().take(30) {
             let kept = t_args(
@@ -1130,6 +1189,35 @@ pub fn profiles(s: &SettingsScreen) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn forgetting_a_damaged_device_waits_for_the_readers_confirmation() {
+        use crate::{Route, screens::testing::until};
+
+        crate::test_window(Route::Home, |window| {
+            let folder = tempfile::tempdir().unwrap();
+            let inside = folder.path().join("sumiya-sync");
+            std::fs::create_dir(&inside).unwrap();
+            let id = "0123456789abcdef";
+            let head = inside.join(format!("{id}.head"));
+            std::fs::write(&head, b"broken").unwrap();
+            window.state.change(|s| {
+                s.backup.sync_target = Some(folder.path().to_string_lossy().into_owned())
+            });
+            let app = window.state.app.clone();
+            app.exec()
+                .block_on(app.sync().run(&Ctl::new(Priority::Visible)))
+                .unwrap();
+            window.state.replace(Route::Settings(Some("backup")));
+            forget_device(&mut window.state, id.into());
+            until(window, "confirmation", |w| w.find("confirm").is_some());
+            window.click("dismiss");
+            assert!(head.exists());
+            forget_device(&mut window.state, id.into());
+            until(window, "confirmation", |w| w.find("confirm").is_some());
+            window.click("confirm");
+            until(window, "retired", |_| !head.exists());
+        });
+    }
     #[test]
     fn folders_and_addresses() {
         assert!(is_address(" HTTPS://cloud.example/dav "));

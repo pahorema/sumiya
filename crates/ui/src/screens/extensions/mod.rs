@@ -74,6 +74,7 @@ pub struct ExtensionsScreen {
     asked: u64,
     /// The extension whose details are open.
     open: Option<Open>,
+    measured: bool,
     stale: bool,
     busy: bool,
     /// Repositories being asked for news.
@@ -94,6 +95,7 @@ pub fn show(ui: &mut Ui, package: PackageName) {
                 s.narrow(ui);
             }
             s.open = Some(Open::Installed(package));
+            s.measure(ui);
         });
         return;
     }
@@ -127,6 +129,7 @@ impl ExtensionsScreen {
                 .unwrap_or_else(PoisonError::into_inner)
                 .take()
                 .map(Open::Installed),
+            measured: false,
             stale: false,
             busy: false,
             refreshing: false,
@@ -173,6 +176,7 @@ impl ExtensionsScreen {
                         }
                         s.loaded = true;
                         s.narrow(ui);
+                        s.measure(ui);
                     }
                     Err(e) => s.failed = Some(e),
                 }
@@ -430,8 +434,9 @@ impl ExtensionsScreen {
             .child(emblem(&self.art, icon_url, name, 38.).opacity(if dim { 0.45 } else { 1. }))
             .child(words(name.to_owned(), detail).opacity(if dim { 0.6 } else { 1. }));
         faces::opened(face, open).on_press(move |ui: &mut Ui| {
-            screen(ui, |s, _| {
+            screen(ui, |s, ui| {
                 s.open = (s.open.as_ref() != Some(&target)).then(|| target.clone());
+                s.measure(ui);
             });
         })
     }
@@ -565,7 +570,7 @@ impl ExtensionsScreen {
 
     fn bar(&self, ui: &Ui) -> Vec<El> {
         let count = |key: &str, n: usize| -> Cow<'static, str> {
-            if n == 0 {
+            if n == 0 || frame().phone() {
                 t(key)
             } else {
                 Cow::Owned(format!("{} · {}", t(key), sumiya_i18n::number(n as f64)))
@@ -606,11 +611,24 @@ impl ExtensionsScreen {
                 |_, _| {},
             )
             .min_w(180.)
-            .max_w(360.),
+            .max_w(touch(360., 4000.)),
         );
-        if self.tab == Tab::Installed {
-            return out;
+        if self.tab == Tab::Available {
+            if frame().phone() {
+                out.push(crate::overlay::options(
+                    "extensions-filter",
+                    "filters",
+                    self.repo.is_some() || !self.view.offered_languages.is_empty(),
+                    |ui| ui.screen::<Self>().map_or_else(Vec::new, |s| s.filters(ui)),
+                ));
+            } else {
+                out.extend(self.filters(ui));
+            }
         }
+        out
+    }
+    fn filters(&self, ui: &Ui) -> Vec<El> {
+        let mut out = Vec::new();
         let wanted = &self.view.offered_languages;
         let caption = match wanted.as_slice() {
             [] => t("sources-all-languages").into_owned(),
@@ -886,6 +904,12 @@ impl Screen for ExtensionsScreen {
                 .child(start::begin(ui, Footing::default()));
             return sheet(scroller("extensions-start", page)).build();
         }
+        if frame().mobile
+            && let Some(target) = &self.open
+            && let Some(view) = self.detail(ui, target, room())
+        {
+            return view;
+        }
         let main = col()
             .key("extensions-main")
             .w(split.main)
@@ -893,28 +917,38 @@ impl Screen for ExtensionsScreen {
             .min_h(0.)
             .child(self.list(ui, split.list, (g, split.right)));
         let mut content = row().w_full().grow(1.).shrink().min_h(0.).child(main);
-        if let Some(target) = &self.open
+        if !frame().mobile
+            && let Some(target) = &self.open
             && let Some(view) = self.detail(ui, target, split.panel)
         {
             content = content.child(split.place(view));
         }
         let refreshing = self.refreshing;
         let offline = matches!(barrier(ui), Some(Barrier::OfflineMode | Barrier::NoNetwork));
-        sheet(content)
-            .tool(
-                button(
-                    "repositories-refresh",
-                    if room() < 620. {
-                        t("refresh")
-                    } else {
-                        t("repository-refresh")
-                    },
-                )
-                .glyph(&icons::REFRESH)
-                .busy(refreshing)
-                .disabled(refreshing || offline || self.repos.is_empty())
-                .on(|ui, _| repos::refresh_all(ui)),
+        let refresh = if frame().mobile {
+            tool_state(
+                "repositories-refresh",
+                &icons::REFRESH,
+                t("repository-refresh"),
+                refreshing,
+                |ui, _| repos::refresh_all(ui),
             )
+        } else {
+            button(
+                "repositories-refresh",
+                if room() < 620. {
+                    t("refresh")
+                } else {
+                    t("repository-refresh")
+                },
+            )
+            .glyph(&icons::REFRESH)
+            .busy(refreshing)
+            .disabled(refreshing || offline || self.repos.is_empty())
+            .on(|ui, _| repos::refresh_all(ui))
+        };
+        sheet(content)
+            .tool(refresh.disabled(refreshing || offline || self.repos.is_empty()))
             .bar(self.bar(ui))
             .build()
     }
@@ -922,6 +956,9 @@ impl Screen for ExtensionsScreen {
         if *event == Event::Extensions {
             self.stale = true;
         }
+    }
+    fn takes_back(&self) -> bool {
+        self.open.is_some()
     }
     fn key(&mut self, _: &mut Ui, e: &KeyEvent, tx: &mut Tx) -> bool {
         let find = matches!(e.key, Key::Command('f')) && !e.mods.shift;

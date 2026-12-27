@@ -55,6 +55,11 @@ fn row_height() -> f32 {
 impl SearchScreen {
     pub(super) fn page(&self, ui: &Ui) -> El {
         let split = Split::of(MAX, PANEL, self.side.is_some());
+        if frame().mobile
+            && let Some(side) = self.side
+        {
+            return self.side_panel(ui, side, room());
+        }
         self.hints.show();
         let main = col()
             .key("search-main")
@@ -86,9 +91,26 @@ impl SearchScreen {
                 .disabled(!free || asks == 0 || self.query.is_empty())
                 .on(|ui, _| screen(ui, |s, ui| s.submit(ui))),
         );
-        if !self.sources.is_empty() {
-            out.extend(self.scope(ui));
+        if frame().phone() {
+            if !self.sources.is_empty() || !self.works.is_empty() {
+                let active = self.kept_only
+                    || self.only_favourites
+                    || self.only.is_some()
+                    || !self.languages.is_empty();
+                out.push(crate::overlay::options(
+                    "search-filter",
+                    "filters",
+                    active,
+                    |ui| ui.screen::<Self>().map_or_else(Vec::new, |s| s.filters(ui)),
+                ));
+            }
+        } else {
+            out.extend(self.filters(ui));
         }
+        out
+    }
+    fn filters(&self, ui: &Ui) -> Vec<El> {
+        let mut out = self.scope(ui);
         if self.kind == Kind::Works && !self.works.is_empty() {
             out.push(chip(
                 "search-kept",
@@ -169,7 +191,13 @@ impl SearchScreen {
                 });
             },
         )
-        .min_w(if room() < 640. { 180. } else { 320. })
+        .min_w(if frame().phone() {
+            120.
+        } else if room() < 640. {
+            180.
+        } else {
+            320.
+        })
         .max_w(640.)
         .on_focus_within_change(|ui: &mut Ui, on, _| {
             if !on {
@@ -178,7 +206,7 @@ impl SearchScreen {
         })
         .on_mount(|ui: &mut Ui, tx: &mut Tx| {
             // One comes here to type, unless something is being searched already.
-            if ui.screen::<Self>().is_some_and(|s| !s.asked) {
+            if !frame().mobile && ui.screen::<Self>().is_some_and(|s| !s.asked) {
                 tx.focus_when_shown(FIELD, false);
             }
         })
@@ -285,7 +313,8 @@ impl SearchScreen {
     fn body(&self, ui: &Ui, width: f32, left: f32, right: f32) -> El {
         let pad = |content: El| col().w_full().pl(left).pr(right).child(content);
         if self.query.is_empty() {
-            if let Some(footing) = self.footing
+            if !frame().mobile
+                && let Some(footing) = self.footing
                 && self.hints.recent.is_empty()
             {
                 // The library can be searched all the same, but this is the page for more.
@@ -759,6 +788,24 @@ impl SearchScreen {
                 None => (Cow::Borrowed(""), el()),
             },
         };
+        if frame().mobile {
+            return Sheet::new(
+                if side == Side::Status {
+                    title
+                } else {
+                    t("search-preview")
+                },
+                content,
+            )
+            .back(|ui, _| {
+                screen(ui, |s, _| {
+                    s.side = None;
+                    s.open = None;
+                })
+            })
+            .build()
+            .key("search-side");
+        }
         let head = row()
             .w_full()
             .pl(18.)

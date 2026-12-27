@@ -269,6 +269,9 @@ fn going_back_to_the_version_before() {
             ErrorKind::NotFound
         );
         // Not again by itself, but when the reader asks.
+        let mut settings = p.db.settings().unwrap();
+        settings.updates.extensions = true;
+        x.configure(&settings);
         x.update_automatically(&now()).await.unwrap();
         assert_eq!(x.installed().unwrap()[0].version, before.version - 5);
         let done = x.update_all(&now()).await.unwrap();

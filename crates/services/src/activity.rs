@@ -62,6 +62,8 @@ impl App {
     }
     /// The window is out of sight. Android may freeze this process at any moment.
     pub fn put_away(&self) {
+        // The window can report its final position after Android's own signal.
+        self.save_reading_places();
         let running = self.downloads().running();
         if !self.set_away(true) {
             return;
@@ -72,10 +74,10 @@ impl App {
                 app.pause_download_notice(running).await;
             });
         }
-        self.save_reading_places();
     }
 
     pub(crate) fn save_reading_places(&self) {
+        self.library().checkpoint_sessions();
         let app = self.clone();
         self.exec().vital(async move {
             let library = app.library().clone();
@@ -88,6 +90,7 @@ impl App {
             if let Err(e) = written {
                 tracing::error!("saving the progress: {e:#}");
             }
+            app.note_tracker_changes().await;
         });
     }
 }

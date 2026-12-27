@@ -23,9 +23,6 @@ struct Facts {
     revision: i64,
     custom: bool,
     tinted: bool,
-    thumbnail: Option<Vec<u8>>,
-    /// A chapter whose pages are here, and its address if it is a book.
-    saved: Option<(ChapterId, Option<PathBuf>)>,
 }
 
 impl App {
@@ -36,8 +33,46 @@ impl App {
     /// The cover of a title, about `width` pixels wide.
     pub async fn cover(&self, id: MangaId, width: u32, ctl: &Ctl) -> Result<Picture> {
         let _timer = Metric::Cover.timer();
-        let facts = self.cover_facts(id, ctl).await?;
-        let bytes = self.cover_bytes(id, &facts, ctl).await?;
+        let app = self.clone();
+        let (facts, key, cached) = self.exec().disk(ctl, move || {
+            let facts = app.database().read(|db| {
+                Ok(db.prepare_cached(
+                    "SELECT source,cover_url,cover_revision,custom_cover,tint IS NOT NULL FROM manga WHERE id=?",
+                )?.query_row([id.0], |r| Ok(Facts {
+                    source: SourceId(r.get(0)?),
+                    url: r.get(1)?,
+                    revision: r.get(2)?,
+                    custom: r.get(3)?,
+                    tinted: r.get(4)?,
+                }))?)
+            })?;
+            let key = format!("{id}-{}", facts.revision);
+            let cached = if facts.custom {
+                std::fs::read(app.paths().custom_cover(id, facts.revision)).ok()
+            } else {
+                app.cover_cache().read(&key).ok().flatten()
+            };
+            Ok((facts, key, cached))
+        }).await?;
+        if let Some(bytes) = cached {
+            match self.decode_cover(id, width, &facts, bytes, ctl).await {
+                Ok(picture) => return Ok(picture),
+                Err(e) if e.is_cancelled() => return Err(e),
+                Err(e) => tracing::debug!(%id, "damaged cover: {e:#}"),
+            }
+        }
+        let bytes = self.cover_bytes(id, key, &facts, ctl).await?;
+        self.decode_cover(id, width, &facts, bytes, ctl).await
+    }
+
+    async fn decode_cover(
+        &self,
+        id: MangaId,
+        width: u32,
+        facts: &Facts,
+        bytes: Vec<u8>,
+        ctl: &Ctl,
+    ) -> Result<Picture> {
         let app = self.clone();
         let revision = facts.revision;
         let tinted = facts.tinted;
@@ -63,78 +98,40 @@ impl App {
             .await
     }
 
-    async fn cover_facts(&self, id: MangaId, ctl: &Ctl) -> Result<Facts> {
-        let app = self.clone();
-        self.exec()
-            .disk(ctl, move || {
-                app.database().read(|db| {
-                    let (source, url, revision, custom, tinted, thumbnail) = db
-                        .prepare_cached(
-                            "SELECT m.source,m.cover_url,m.cover_revision,m.custom_cover,m.tint IS NOT NULL,a.thumbnail
-                             FROM manga m LEFT JOIN artwork a ON a.manga=m.id WHERE m.id=?",
-                        )?
-                        .query_row([id.0], |r| {
-                            Ok((
-                                SourceId(r.get(0)?),
-                                r.get(1)?,
-                                r.get(2)?,
-                                r.get(3)?,
-                                r.get(4)?,
-                                r.get(5)?,
-                            ))
-                        })?;
-                    let saved = db
-                        .prepare_cached(
-                            "SELECT id,url FROM chapter WHERE manga=? AND offline ORDER BY number IS NULL,number,position DESC LIMIT 1",
-                        )?
-                        .query_row([id.0], |r| Ok((ChapterId(r.get(0)?), r.get::<_, String>(1)?)))
-                        .optional()?
-                        .map(|(chapter, url)| (chapter, source.is_local().then(|| PathBuf::from(url))));
-                    Ok(Facts {
-                        source,
-                        url,
-                        revision,
-                        custom,
-                        tinted,
-                        thumbnail,
-                        saved,
-                    })
-                })
-            })
-            .await
-    }
-
-    async fn cover_bytes(&self, id: MangaId, facts: &Facts, ctl: &Ctl) -> Result<Vec<u8>> {
-        let key = format!("{id}-{}", facts.revision);
-        let kept = {
-            let (cache, key) = (self.cover_cache().clone(), key.clone());
-            let custom = facts
-                .custom
-                .then(|| self.paths().custom_cover(id, facts.revision));
-            self.exec()
-                .disk(ctl, move || match custom {
-                    Some(file) => Ok(Some(std::fs::read(file)?)),
-                    None => cache.read(&key),
-                })
-                .await
-        };
-        if let Ok(Some(bytes)) = kept {
-            return Ok(bytes);
-        }
+    async fn cover_bytes(
+        &self,
+        id: MangaId,
+        key: String,
+        facts: &Facts,
+        ctl: &Ctl,
+    ) -> Result<Vec<u8>> {
         let mut failure = Error::new(ErrorKind::NotFound, "no cover");
-        if let Some(url) = facts.url.clone().filter(|_| !facts.source.is_local())
+        if let Some(url) = facts.url.as_deref().filter(|_| !facts.source.is_local())
             && !self.settings().network.offline
         {
-            match self.gateway().cover(facts.source, &url, ctl).await {
+            match self.gateway().cover(facts.source, url, ctl).await {
                 Ok(bytes) => return self.keep_cover(key, bytes, ctl).await,
                 Err(e) if e.is_cancelled() => return Err(e),
                 Err(e) => failure = e,
             }
         }
-        if let Some((chapter, book)) = &facts.saved {
+        // The first saved chapter and old thumbnails only matter on a cache miss.
+        let local = facts.source.is_local();
+        let db = self.database().clone();
+        let (saved, thumbnail) = self.exec().disk(ctl, move || db.read(|db| {
+            let saved = db.prepare_cached(if local {
+                "SELECT id,url FROM chapter WHERE manga=? AND offline ORDER BY position DESC LIMIT 1"
+            } else {
+                "SELECT id,NULL FROM chapter WHERE manga=? AND offline ORDER BY number IS NULL,number,position DESC LIMIT 1"
+            })?.query_row([id.0], |r| Ok((ChapterId(r.get(0)?), r.get::<_,Option<String>>(1)?.map(PathBuf::from)))).optional()?;
+            let thumbnail = db.prepare_cached("SELECT thumbnail FROM artwork WHERE manga=?")?
+                .query_row([id.0], |r| r.get::<_, Option<Vec<u8>>>(0)).optional()?.flatten();
+            Ok((saved, thumbnail))
+        })).await?;
+        if let Some((chapter, book)) = saved {
             let page = match book {
                 Some(path) => {
-                    let (app, path, inner) = (self.clone(), path.clone(), ctl.clone());
+                    let (app, inner) = (self.clone(), ctl.clone());
                     self.exec()
                         .disk(ctl, move || {
                             let book = app.0.pages.shelf.open(&path, &inner)?;
@@ -142,12 +139,14 @@ impl App {
                         })
                         .await
                 }
-                None => {
-                    let file = self.paths().page(*chapter, 0);
-                    self.exec()
-                        .disk(ctl, move || Ok(std::fs::read(file)?))
-                        .await
-                }
+                None => match self.downloads().page(chapter, 0, ctl).await {
+                    Ok(page) => {
+                        self.exec()
+                            .disk(ctl, move || Ok(page.read()?.to_vec()))
+                            .await
+                    }
+                    Err(e) => Err(e),
+                },
             };
             match page {
                 Ok(bytes) => return self.keep_cover(key, bytes, ctl).await,
@@ -156,7 +155,7 @@ impl App {
             }
         }
         // Small, from version 0.2, but better than nothing.
-        facts.thumbnail.clone().ok_or(failure)
+        thumbnail.ok_or(failure)
     }
 
     /// A small square file with the cover, for places that only take files.
@@ -227,6 +226,7 @@ impl App {
                 std::fs::create_dir_all(&folder)?;
                 let mut staged = tempfile::NamedTempFile::new_in(&folder)?;
                 staged.write_all(&encoded)?;
+                staged.as_file().sync_all()?;
                 let mut placed = None;
                 // The next file name belongs to us only once we have the write turn.
                 app.database()
@@ -291,6 +291,33 @@ fn encode(picture: &Picture) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_damaged_cached_cover_falls_back_to_the_kept_thumbnail() {
+        let b = crate::testing::Bench::new(1);
+        let id = b.titles[0];
+        let image = encode(&Picture::solid(16, 24, [50, 20, 10, 255]).unwrap()).unwrap();
+        b.app
+            .database()
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO artwork(manga,url,thumbnail) VALUES(?,'',?)",
+                    params![id.0, image],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let revision = b.app.library().manga(id).unwrap().cover_revision;
+        b.app
+            .cover_cache()
+            .put(&format!("{id}-{revision}"), &[])
+            .unwrap();
+        let picture = b
+            .run(b.app.cover(id, 32, &Ctl::new(Priority::Visible)))
+            .unwrap();
+        assert_eq!(picture.size(), (16, 24));
+        b.app.shutdown();
+    }
+
     #[test]
     fn a_failed_cover_write_keeps_the_chosen_picture_and_revision() {
         let b = crate::testing::Bench::new(1);

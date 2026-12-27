@@ -225,6 +225,14 @@ pub fn shim() -> Result<()> {
         .arg("-d")
         .arg(&out)
         .args(&files))?;
+    let catalogue = catalogue()?;
+    let bridge = catalogue
+        .part("bridge")
+        .or_kind(ErrorKind::Internal, "bridge")?;
+    fs::write(
+        target.join(sumiya_components::BRIDGE_VERSION),
+        &bridge.version,
+    )?;
     println!("bridge: {} sources compiled", files.len());
     Ok(())
 }

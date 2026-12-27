@@ -110,7 +110,7 @@ pub fn reveal_chapter(ui: &mut Ui, chapter: ChapterId) {
 }
 /// The queue saves a message key on the first line and technical details below.
 /// Older rows may name a message whose arguments were never saved.
-fn why(error: Option<&str>) -> String {
+pub(super) fn why(error: Option<&str>) -> String {
     let key = error
         .and_then(|s| s.lines().next())
         .unwrap_or_default()
@@ -428,7 +428,18 @@ impl DownloadsScreen {
                 row()
                     .gap(2.)
                     .center_y()
-                    .child(if narrow() {
+                    .child(if frame().mobile {
+                        button("done-clear", t("downloads-clear"))
+                            .quiet()
+                            .on(move |ui, _| {
+                                ui.confirm(Question::new(
+                                    t("downloads-clear"),
+                                    t("downloads-clear-hint"),
+                                    t("downloads-clear"),
+                                    clear,
+                                ));
+                            })
+                    } else if narrow() {
                         tool("done-clear", &icons::CLOSE, t("downloads-clear"), clear).help(
                             format!("{}. {}", t("downloads-clear"), t("downloads-clear-hint")),
                         )
@@ -840,6 +851,9 @@ impl DownloadsScreen {
                 };
                 ("download-queued", text)
             }
+            DownloadState::Paused if job.error.as_deref() == Some("error-challenge") => {
+                ("download-paused", why(job.error.as_deref()))
+            }
             DownloadState::Paused => {
                 let text = match pages.filter(|_| job.completed > 0) {
                     Some(total) => count(total),
@@ -1215,6 +1229,18 @@ impl DownloadsScreen {
     fn bulk(&self) -> El {
         let c = p();
         let n = self.selection.len();
+        if frame().mobile {
+            return selection_bar(
+                n,
+                |ui| screen(ui, |s, _| s.selection.clear()),
+                |ui| screen(ui, |s, _| s.selection.all(s.jobs.iter().map(|j| j.chapter))),
+                |ui, _| {
+                    screen(ui, |s, ui| {
+                        ui.overlays().context_menu(0., 0., s.menu(&s.chosen()))
+                    });
+                },
+            );
+        }
         let slim = room() < 1080. * frame().text;
         let selected = t_args("selected-count", &[("count", &n.to_string())]);
         let mut offered = [false; ACTIONS.len()];

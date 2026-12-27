@@ -177,23 +177,23 @@ fn tidy(mut found: Vec<Seen>, page: f32) -> Vec<Rect> {
 fn ink(page: &Rgb) -> (Vec<bool>, usize, usize) {
     let step = (page.width.max(page.height) as f32 / 600.).max(1.);
     let (w, h) = (
-        (page.width as f32 / step) as usize,
-        (page.height as f32 / step) as usize,
+        (page.width as f32 / step).max(1.) as usize,
+        (page.height as f32 / step).max(1.) as usize,
     );
     let light = |x: usize, y: usize| {
         let p = page.at(
-            ((x as f32 + 0.5) * step) as u32,
-            ((y as f32 + 0.5) * step) as u32,
+            (((x as f32 + 0.5) * step) as u32).min(page.width - 1),
+            (((y as f32 + 0.5) * step) as u32).min(page.height - 1),
         );
         i32::from(p[0]) * 3 / 10 + i32::from(p[1]) * 6 / 10 + i32::from(p[2]) / 10
     };
     let mut border: Vec<i32> = (0..w)
-        .flat_map(|x| [(x, 0), (x, h.max(1) - 1)])
-        .chain((0..h).flat_map(|y| [(0, y), (w.max(1) - 1, y)]))
+        .flat_map(|x| [(x, 0), (x, h - 1)])
+        .chain((0..h).flat_map(|y| [(0, y), (w - 1, y)]))
         .map(|(x, y)| light(x, y))
         .collect();
     border.sort_unstable();
-    let paper = border.get(border.len() / 2).copied().unwrap_or(255);
+    let paper = border[border.len() / 2];
     let mut out = Vec::with_capacity(w * h);
     for y in 0..h {
         for x in 0..w {
@@ -272,6 +272,14 @@ mod tests {
             width: w,
             height: h,
             pixels,
+        }
+    }
+    #[test]
+    fn narrow_spacers_keep_their_whole_area() {
+        for (w, h) in [(1200, 1), (1, 1200), (2400, 2)] {
+            let found = layout(&page(w, h, &[]), Vec::new(), false);
+            assert_eq!(found.content, Rect::new(0., 0., w as f32, h as f32));
+            assert_eq!(found.fold, None);
         }
     }
     #[test]

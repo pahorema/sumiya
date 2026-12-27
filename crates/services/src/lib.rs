@@ -129,6 +129,7 @@ struct Inner {
     library: Library,
     downloads: Downloads,
     tracking: Tracking,
+    tracker_events: std::sync::OnceLock<sumiya_exec::Subscription>,
     presence: Presence,
     readers: Mutex<account::Readers>,
     gateway: Arc<dyn SourceGateway>,
@@ -272,10 +273,11 @@ impl App {
         let exec = Exec::new(ExecConfig::default())?;
         let library = Library::new(db.clone(), exec.clone(), paths.clone());
         library.apply_settings(&read(&settings));
-        let online = online::Online::open(&exec, &db, &paths, &library)?;
-        let gateway = online.gateway();
         let source = settings.clone();
         let current: Arc<dyn Fn() -> Arc<Settings> + Send + Sync> = Arc::new(move || read(&source));
+        let anilist = Arc::new(Mutex::new(None));
+        let online = online::Online::open(&exec, &db, &paths, &library, &current, &anilist)?;
+        let gateway = online.gateway();
         let chosen = read(&settings)
             .cache
             .folder
@@ -287,7 +289,10 @@ impl App {
             chosen.unwrap_or_else(|| paths.upscaled()),
             "png",
             budgets.results,
-        );
+        )
+        .recognize(|key| {
+            key.len() == 64 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        });
         // Without a card everything else works all the same.
         let engine = Engine::new(exec.clone(), db.clone(), &paths, enhance::runtime(None));
         let engine = engine
@@ -307,7 +312,7 @@ impl App {
         );
         Ok(Self(Arc::new(Inner {
             library,
-            gpu: engine.map(|e| enhance::Gpu::new(e, results.clone(), Vec::new())),
+            gpu: engine.map(|e| enhance::Gpu::new(e, results.clone(), vec![paths.models()])),
             results,
             text: Arc::new(text::TextState::new(ai)),
             backups: Backups::new(exec.clone(), db.clone(), paths.clone(), current.clone()),
@@ -334,7 +339,9 @@ impl App {
                 db.clone(),
                 Arc::new(sumiya_platform::Vault),
                 current.clone(),
+                anilist,
             )?,
+            tracker_events: std::sync::OnceLock::new(),
             presence: Presence::start(&exec, current),
             readers: Mutex::default(),
             gateway,
@@ -477,6 +484,7 @@ impl App {
         }
         self.configure_extensions();
         self.folders_follow(&before, &after);
+        self.upkeep_follows(&before, &after);
         self.conditions_changed();
         self.exec().emit(Event::Settings);
         Some(after)

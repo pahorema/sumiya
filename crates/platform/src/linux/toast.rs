@@ -162,8 +162,10 @@ impl Centre {
             (shown.links.get(word).cloned(), shown.token.take())
         };
         let Some(link) = link else { return };
-        let started = std::env::current_exe().and_then(|program| {
-            let mut command = Command::new(program);
+        // The name beside the running file: its own path follows it when an update puts it
+        // aside.
+        let started = std::env::current_exe().and_then(|running| {
+            let mut command = Command::new(running.with_file_name("sumiya"));
             command
                 .arg(link)
                 .stdin(Stdio::null())
@@ -388,17 +390,18 @@ impl Toaster {
             .show(&self.app, &p.toast, &progress_text(p), more)
     }
     /// Move the bar of a notification already shown. Returns `false` when the reader put
-    /// it away: then it should not be shown again for the same work.
+    /// it away: then it should not be shown again for the same work. Where the desktop takes
+    /// it off the screen after a while it stays off: moving the bar would pop it up again.
     pub fn update_progress(&self, p: &ToastProgress) -> Result<bool> {
-        let there = self
+        let (in_sight, wanted) = self
             .centre()?
             .board()
             .of(&p.toast.group, &p.toast.tag)
-            .is_some_and(|s| !s.dismissed);
-        if there {
+            .map_or((false, false), |s| (!s.gone, !s.dismissed));
+        if in_sight {
             self.show_progress(p, true)?;
         }
-        Ok(there)
+        Ok(wanted)
     }
 
     fn remove_those(&self, which: impl Fn(&Shown) -> bool) -> Result<()> {

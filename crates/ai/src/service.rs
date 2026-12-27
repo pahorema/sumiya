@@ -1,13 +1,13 @@
 //! The one door to everything this crate does.
 use crate::{
     clean::{Filler, Ground, Patch, ground, painted},
-    dictionary::{Dictionary, Lookup},
+    dictionary::{Dictionary, Lookup, Match},
     fonts::Fonts,
     language::Language,
     panels::{Layout, Panels},
     raster::Rgb,
     read::{PageText, Reader, Region},
-    store::{Store, TRANSLATION_EDITED},
+    store::{Store, TRANSLATION_EDITED, page_key},
     translate::Translator,
     typeset::{Lettering, Room, letter},
 };
@@ -125,9 +125,30 @@ struct Shared {
     filler: Slot<Filler>,
     translator: Slot<Translator, [Option<PathBuf>; 2]>,
     dictionary: Slot<OnceCell<Dictionary>>,
-    reading: Flights<(PageId, String), PageText>,
+    reading: Flights<(PageId, ContentHash), PageText>,
     looking: Flights<(PageId, String), Layout>,
-    translating: Flights<(PageId, String), PageText>,
+    translating: Flights<(PageId, String), Arc<Vec<String>>>,
+}
+/// The detectors, reader and lettering share one conversion. A cache hit needs none.
+struct Source {
+    picture: Picture,
+    rgb: OnceCell<Arc<Rgb>>,
+}
+impl Source {
+    fn new(picture: &Picture) -> Arc<Self> {
+        Arc::new(Self {
+            picture: picture.clone(),
+            rgb: OnceCell::new(),
+        })
+    }
+    async fn rgb(&self, exec: &Exec, ctl: &Ctl) -> Result<&Arc<Rgb>> {
+        self.rgb
+            .get_or_try_init(|| {
+                let picture = self.picture.clone();
+                exec.cpu(ctl, move || Ok(Arc::new(Rgb::of(&picture))))
+            })
+            .await
+    }
 }
 /// Cheap to clone.
 #[derive(Clone)]
@@ -204,18 +225,22 @@ impl Ai {
         self.0.exec.disk(ctl, move || work(&store)).await
     }
     async fn content(&self, picture: &Picture, ctl: &Ctl) -> Result<ContentHash> {
-        let pixels = picture.pixels().clone();
-        let size = [
-            picture.width().to_le_bytes(),
-            picture.height().to_le_bytes(),
-        ]
-        .concat();
+        let picture = picture.clone();
         self.0
             .exec
-            .cpu(ctl, move || {
-                Ok(ContentHash::of_parts([size.as_slice(), &pixels]))
-            })
+            .cpu(ctl, move || Ok(fingerprint(&picture)))
             .await
+    }
+    /// Bring corrections on old cropped pages into the coordinates of the
+    /// original. Blocks on disk; the crop is only requested for edited pages.
+    pub fn restore_origin(
+        &self,
+        page: PageId,
+        crop: impl FnOnce() -> Result<Option<(Picture, u32, u32)>>,
+    ) -> Result<()> {
+        self.0.store.restore_origin(page, || {
+            Ok(crop()?.map(|(picture, x, y)| (fingerprint(&picture), x, y)))
+        })
     }
 
     /// The language to read in: the one the reader set, or the one of the title.
@@ -266,10 +291,22 @@ impl Ai {
             .place(Part::Panels)
             .ok_or_else(|| missing(Part::Panels))?;
         let content = self.content(picture, ctl).await?;
+        self.panels(page, Source::new(picture), content, place, rtl, ctl)
+            .await
+    }
+    async fn panels(
+        &self,
+        page: PageId,
+        source: Arc<Source>,
+        content: ContentHash,
+        place: PathBuf,
+        rtl: bool,
+        ctl: &Ctl,
+    ) -> Result<Layout> {
         if let Some(known) = self.disk(ctl, move |s| s.layout(&content, rtl)).await? {
             return Ok(known);
         }
-        let (ai, picture) = (self.clone(), picture.clone());
+        let ai = self.clone();
         self.0
             .looking
             .run(
@@ -277,9 +314,8 @@ impl Ai {
                 ctl,
                 move |ctl| async move {
                     let panels = ai.0.panels.get(place.join("panels.onnx"), Panels::new);
-                    let source =
-                        Arc::new(ai.0.exec.cpu(&ctl, move || Ok(Rgb::of(&picture))).await?);
-                    let found = panels.find(ai.engine()?, &source, rtl, &ctl).await?;
+                    let rgb = source.rgb(&ai.0.exec, &ctl).await?;
+                    let found = panels.find(ai.engine()?, rgb, rtl, &ctl).await?;
                     let saved = found.clone();
                     ai.disk(&ctl, move |s| s.save_layout(page, &content, rtl, &saved))
                         .await?;
@@ -299,44 +335,72 @@ impl Ai {
         rtl: bool,
         ctl: &Ctl,
     ) -> Result<PageText> {
+        self.read(page, Source::new(picture), title, rtl, ctl).await
+    }
+    async fn read(
+        &self,
+        page: PageId,
+        source: Arc<Source>,
+        title: Option<&str>,
+        rtl: bool,
+        ctl: &Ctl,
+    ) -> Result<PageText> {
         let place = self.place(Part::Text).ok_or_else(|| missing(Part::Text))?;
         let hint = self.source(title);
-        let content = self.content(picture, ctl).await?;
-        let known = self
+        let content = self.content(&source.picture, ctl).await?;
+        let detector = self.place(Part::Panels);
+        let panels = detector.is_some();
+        let key = page_key(&content, hint, rtl, panels);
+        let (known, earlier) = self
             .disk(ctl, move |s| {
-                s.page(&content, hint, rtl)?
-                    .map(|p| s.adopt(page, &content, p))
-                    .transpose()
+                match s.page(&key)? {
+                    Some(p) => Ok((Some(s.adopt(page, &key, p)?), None)),
+                    // The detector only affects the order. Reuse earlier
+                    // recognitions even if the layout itself was evicted.
+                    None if panels => Ok((None, s.page(&page_key(&content, hint, rtl, false))?)),
+                    None => Ok((None, None)),
+                }
             })
             .await?;
         if let Some(known) = known {
             return Ok(known);
         }
-        let (ai, picture) = (self.clone(), picture.clone());
-        let name = format!("{content} {hint:?} {rtl}");
+        let ai = self.clone();
         self.0
             .reading
-            .run((page, name), ctl, move |ctl| async move {
+            .run((page, key), ctl, move |ctl| async move {
                 let _timer = Metric::Ocr.timer();
-                // The order of the panels is the order of what is said in them.
-                let panels = match ai.layout(page, &picture, rtl, &ctl).await {
-                    Ok(layout) => layout.panels,
-                    Err(e) if e.is_cancelled() => return Err(e),
-                    Err(e) => {
-                        if e.kind() != ErrorKind::Component {
+                let mut order = Vec::new();
+                let mut reading = key;
+                if let Some(folder) = detector {
+                    match ai
+                        .panels(page, source.clone(), content, folder, rtl, &ctl)
+                        .await
+                    {
+                        Ok(layout) => order = layout.panels,
+                        Err(e) if e.is_cancelled() => return Err(e),
+                        Err(e) => {
                             tracing::warn!("panels: {e:#}");
+                            reading = page_key(&content, hint, rtl, false);
                         }
-                        Vec::new()
                     }
+                }
+                let read = if let Some(mut earlier) = earlier {
+                    earlier.regions = crate::read::ordered(earlier.regions, &order, rtl);
+                    earlier
+                } else {
+                    let engine = ai.engine()?.clone();
+                    let reader =
+                        ai.0.reader
+                            .get(place, |f| Reader::new(engine, f, ai.0.work.clone()));
+                    let rgb = source.rgb(&ai.0.exec, &ctl).await?;
+                    reader.read(rgb, hint, &order, rtl, &ctl).await?
                 };
-                let engine = ai.engine()?.clone();
-                let reader =
-                    ai.0.reader
-                        .get(place, |f| Reader::new(engine, f, ai.0.work.clone()));
-                let read = reader.read(&picture, hint, &panels, rtl, &ctl).await?;
                 ai.disk(&ctl, move |s| {
-                    s.save_page(&content, hint, rtl, &read)?;
-                    s.adopt(page, &content, read)
+                    if reading == key {
+                        s.save_page(&key, &read)?;
+                    }
+                    s.adopt(page, &reading, read)
                 })
                 .await
             })
@@ -353,23 +417,58 @@ impl Ai {
         to: Language,
         ctl: &Ctl,
     ) -> Result<PageText> {
+        self.translate(page, Source::new(picture), title, rtl, to, ctl)
+            .await
+    }
+
+    /// Translate and letter in one pass over the page.
+    pub async fn lettered(
+        &self,
+        page: PageId,
+        picture: &Picture,
+        title: Option<&str>,
+        rtl: bool,
+        to: Language,
+        ctl: &Ctl,
+    ) -> Result<(PageText, Sheet)> {
+        let source = Source::new(picture);
+        let text = self
+            .translate(page, source.clone(), title, rtl, to, ctl)
+            .await?;
+        let sheet = self.make_sheet(&source, &text, ctl).await?;
+        Ok((text, sheet))
+    }
+    async fn translate(
+        &self,
+        page: PageId,
+        source: Arc<Source>,
+        title: Option<&str>,
+        rtl: bool,
+        to: Language,
+        ctl: &Ctl,
+    ) -> Result<PageText> {
         let translator = self.translator()?;
-        let text = self.text(page, picture, title, rtl, ctl).await?;
+        let mut text = self.read(page, source, title, rtl, ctl).await?;
         let Some(from) = text.language.filter(|_| !text.regions.is_empty()) else {
             return Ok(text);
         };
         translator.voice(from, to)?;
-        let ready = |r: &Region| r.translation.is_some() && r.target == Some(to);
-        if text.regions.iter().all(ready) {
+        if !text.regions.iter().any(|r| missing_translation(r, to)) {
             return Ok(text);
         }
         let lines: Vec<String> = text.regions.iter().map(|r| r.text.clone()).collect();
+        let jobs: Vec<bool> = text
+            .regions
+            .iter()
+            .map(|r| missing_translation(r, to))
+            .collect();
         let name = format!(
-            "{to} {}",
+            "{from} {to} {jobs:?} {}",
             ContentHash::of_parts(lines.iter().map(String::as_bytes))
         );
         let ai = self.clone();
-        self.0
+        let done = self
+            .0
             .translating
             .run((page, name), ctl, move |ctl| async move {
                 let _timer = Metric::Translate.timer();
@@ -381,47 +480,67 @@ impl Ai {
                 let done = match known {
                     Some(done) => done,
                     None => {
-                        let done = translator.translate(&lines, from, to, &ctl).await?;
-                        let copy = done.clone();
-                        ai.disk(&ctl, move |s| s.save_lines(&voice, from, to, &lines, &copy))
-                            .await?;
-                        done
+                        let done = if jobs.iter().all(|j| *j) {
+                            translator.translate(&lines, from, to, &ctl).await?
+                        } else {
+                            translator
+                                .translate_some(&lines, Some(&jobs), from, to, &ctl)
+                                .await?
+                        };
+                        if done.iter().all(|line| !line.trim().is_empty()) {
+                            ai.disk(&ctl, move |s| {
+                                s.save_lines(&voice, from, to, &lines, &done)?;
+                                Ok(done)
+                            })
+                            .await?
+                        } else {
+                            done
+                        }
                     }
                 };
-                let mut text = text;
-                for (region, done) in text.regions.iter_mut().zip(done) {
-                    let by_hand =
-                        region.edited & TRANSLATION_EDITED != 0 && region.target == Some(to);
-                    if !by_hand {
-                        region.translation = Some(done);
-                        region.target = Some(to);
-                    }
-                }
-                ai.disk(&ctl, move |s| {
-                    s.save_translation(&text.regions)?;
-                    Ok(text)
-                })
-                .await
+                Ok(Arc::new(done))
             })
-            .await
+            .await?;
+        // Two windows can be waiting for identical lines in different balloons.
+        // Share the answers, never the positions or row ids.
+        for (region, answer) in text.regions.iter_mut().zip(Arc::unwrap_or_clone(done)) {
+            if missing_translation(region, to) {
+                region.translation = (!answer.trim().is_empty()).then_some(answer);
+                region.target = region.translation.as_ref().map(|_| to);
+            }
+        }
+        self.disk(ctl, move |s| {
+            s.save_translation(&text.regions)?;
+            Ok(text)
+        })
+        .await
     }
 
     /// Take the text off a page and lay its translation out in the same places.
     pub async fn sheet(&self, picture: &Picture, text: &PageText, ctl: &Ctl) -> Result<Sheet> {
+        self.make_sheet(&Source::new(picture), text, ctl).await
+    }
+    async fn make_sheet(&self, source: &Source, text: &PageText, ctl: &Ctl) -> Result<Sheet> {
         let settings = (self.0.settings)();
         let regions: Vec<Region> = text
             .regions
             .iter()
-            .filter(|r| r.translation.is_some())
+            .filter(|r| has_translation(r))
             .cloned()
             .collect();
-        let (shared, source) = (self.0.clone(), picture.clone());
-        let size = picture.size();
+        if regions.is_empty() {
+            return Ok(Sheet {
+                patches: Vec::new(),
+                letterings: Vec::new(),
+            });
+        }
+        let shared = self.0.clone();
+        let size = source.picture.size();
+        let page = source.rgb(&self.0.exec, ctl).await?.clone();
         let (page, places) = self
             .0
             .exec
             .cpu(ctl, move || {
-                let page = Arc::new(Rgb::of(&source));
                 let scale = f32::from(settings.ai.font_scale) / 100.;
                 let mut places: Vec<(Lettering, Ground)> = Vec::with_capacity(regions.len());
                 for region in &regions {
@@ -532,6 +651,14 @@ impl Ai {
             .await?;
         Ok(found.clone())
     }
+    /// The best dictionary match at each successive word of a balloon.
+    pub async fn words(&self, sentence: String, limit: usize, ctl: &Ctl) -> Result<Vec<Match>> {
+        let dictionary = self.dictionary(ctl).await?;
+        self.0
+            .exec
+            .disk(ctl, move || dictionary.words(&sentence, limit))
+            .await
+    }
     /// The words at a character of a sentence, counted from zero.
     pub async fn look_up(&self, sentence: String, at: usize, ctl: &Ctl) -> Result<Lookup> {
         let dictionary = self.dictionary(ctl).await?;
@@ -540,6 +667,25 @@ impl Ai {
             .disk(ctl, move || dictionary.look_up(&sentence, at))
             .await
     }
+}
+
+fn fingerprint(picture: &Picture) -> ContentHash {
+    let size = [
+        picture.width().to_le_bytes(),
+        picture.height().to_le_bytes(),
+    ];
+    ContentHash::of_parts([size.as_flattened(), picture.pixels()])
+}
+
+fn missing_translation(region: &Region, to: Language) -> bool {
+    !region.text.trim().is_empty() && (region.target != Some(to) || !has_translation(region))
+}
+
+fn has_translation(region: &Region) -> bool {
+    region
+        .translation
+        .as_ref()
+        .is_some_and(|t| region.edited & TRANSLATION_EDITED != 0 || !t.trim().is_empty())
 }
 
 impl PageText {
@@ -592,6 +738,35 @@ mod tests {
         let first = load("general");
         assert!(Arc::ptr_eq(&first, &load("general")));
         assert!(!Arc::ptr_eq(&first, &load("new")));
+    }
+
+    #[test]
+    fn an_empty_machine_answer_leaves_the_original_visible() {
+        let mut r = region(Rect::new(0., 0., 32., 24.));
+        r.translation = Some("  ".into());
+        assert!(!has_translation(&r));
+        r.edited = TRANSLATION_EDITED;
+        assert!(has_translation(&r));
+    }
+
+    #[test]
+    fn only_a_missing_answer_is_retried_not_a_blank_source_or_its_neighbours() {
+        let mut ready = region(Rect::new(0., 0., 32., 24.));
+        ready.translation = Some("Hi".into());
+        ready.target = Some(Language::English);
+        let mut blank = ready.clone();
+        blank.text.clear();
+        blank.translation = None;
+        let mut failed = ready.clone();
+        failed.text = "missing".into();
+        failed.translation = Some(String::new());
+        let lines = [ready, blank, failed];
+        let pending: Vec<_> = lines
+            .iter()
+            .filter(|r| missing_translation(r, Language::English))
+            .map(|r| r.text.as_str())
+            .collect();
+        assert_eq!(pending, ["missing"]);
     }
 
     #[test]

@@ -3,4 +3,6 @@
 <resources>
     <string name="app_name" translatable="false">Sumiya</string>
     <string name="open_with">Read with Sumiya</string>
+    <string name="opening_library">Opening the library…</string>
+    <string name="download_refused">Couldn’t start the download. Open Sumiya or try again.</string>
 </resources>

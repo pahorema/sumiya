@@ -7,7 +7,7 @@ use crate::{
     screens::library::tiles,
 };
 use rune::TextEdit;
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 use sumiya_core::{
     CancellationToken, Collection, CollectionId, Condition, ContentKind, LibraryQuery,
     MangaSummary, NoticeLevel, Publication, ReadingState, Rule, RuleField, RuleValue, SortKey,
@@ -30,6 +30,9 @@ pub struct Editor {
     fields: HashMap<NodeId, TextEdit>,
     /// The collection had a rule when the window opened, or had none.
     was_smart: Option<bool>,
+    changed: bool,
+    instance: Arc<()>,
+    saving: Option<Arc<()>>,
     names: Option<(Facets, Shelves)>,
     found: Option<(u32, Vec<MangaSummary>)>,
     asked: bool,
@@ -86,6 +89,9 @@ fn show(ui: &mut Ui, tx: &mut Tx, collection: Option<Collection>, rules: Option<
         name: TextEdit::new(collection.as_ref().map_or("", |c| &c.name)),
         description: TextEdit::new(collection.as_ref().map_or("", |c| &c.description)),
         was_smart: collection.as_ref().map(|c| c.rule.is_some()),
+        changed: false,
+        instance: Arc::new(()),
+        saving: None,
         fields: HashMap::new(),
         rules,
         names: None,
@@ -94,13 +100,22 @@ fn show(ui: &mut Ui, tx: &mut Tx, collection: Option<Collection>, rules: Option<
         search: CancellationToken::new(),
     };
     editor.fill_fields();
+    let instance = editor.instance.clone();
     ui.overlays().show(editor);
-    tx.focus_when_shown("collection-name", true);
+    if !is_mobile() {
+        tx.focus_when_shown("collection-name", true);
+    }
     let app = ui.app.clone();
-    ui.act(async move { app.filters().await }, |ui, names, _| {
-        with(ui, |d| d.names = Some(names))
+    ui.act(async move { app.filters().await }, move |ui, names, _| {
+        if let Some(d) = editor_for(ui, &instance) {
+            d.names = Some(names);
+        }
     });
     count(ui);
+}
+fn editor_for<'a>(ui: &'a mut Ui, instance: &Arc<()>) -> Option<&'a mut Editor> {
+    ui.overlays()
+        .find_dialog_mut::<Editor>(|d| Arc::ptr_eq(&d.instance, instance))
 }
 fn with(ui: &mut Ui, f: impl FnOnce(&mut Editor)) {
     if let Some(d) = ui.overlays().dialog_mut::<Editor>() {
@@ -111,6 +126,7 @@ fn with(ui: &mut Ui, f: impl FnOnce(&mut Editor)) {
 fn change(ui: &mut Ui, f: impl FnOnce(&mut Tree)) {
     with(ui, |d| {
         if let Some(rules) = &mut d.rules {
+            d.changed = true;
             f(rules);
         }
         d.fill_fields();
@@ -123,6 +139,7 @@ fn count(ui: &mut Ui) {
     };
     d.search.cancel();
     d.search = CancellationToken::new();
+    let instance = d.instance.clone();
     let scope = d.search.clone();
     let Some(rule) = d.rules.as_ref().and_then(Tree::rule) else {
         d.found = None;
@@ -139,15 +156,15 @@ fn count(ui: &mut Ui) {
                 descending: true,
                 ..LibraryQuery::default()
             };
-            let mut list = library.summaries(&query)?;
-            let count = list.len() as u32;
-            list.truncate(12);
-            Ok((count, list))
+            Ok((library.count(&query)?, library.summaries_limit(&query, 12)?))
         })
         .await
     };
-    ui.work(&scope, work, |ui, found: sumiya_core::Result<_>, _| {
-        with(ui, |d| {
+    let request = scope.clone();
+    ui.work(&scope, work, move |ui, found: sumiya_core::Result<_>, _| {
+        if !request.is_cancelled()
+            && let Some(d) = editor_for(ui, &instance)
+        {
             d.asked = false;
             match found {
                 Ok(found) => d.found = Some(found),
@@ -156,7 +173,7 @@ fn count(ui: &mut Ui) {
                     d.found = None;
                 }
             }
-        });
+        }
     });
 }
 
@@ -167,6 +184,8 @@ fn save(ui: &mut Ui) {
     if !d.ready() {
         return;
     }
+    let save = Arc::new(());
+    d.saving = Some(save.clone());
     let (id, name, description) = (
         d.id,
         d.name.text.trim().to_owned(),
@@ -175,7 +194,8 @@ fn save(ui: &mut Ui) {
     let rule = d.rules.as_ref().and_then(Tree::rule);
     let app = ui.app.clone();
     // The window stays until the name has been accepted.
-    ui.act(
+    ui.work(
+        &CancellationToken::new(),
         async move {
             app.query(move |library| match id {
                 Some(id) => library
@@ -187,7 +207,25 @@ fn save(ui: &mut Ui) {
             })
             .await
         },
-        |ui, new, _| {
+        move |ui, result, _| {
+            let Some(d) = ui
+                .overlays()
+                .dialog_mut::<Editor>()
+                .filter(|d| d.saving.as_ref().is_some_and(|s| Arc::ptr_eq(s, &save)))
+            else {
+                if let Err(e) = result {
+                    ui.report(&e);
+                }
+                return;
+            };
+            d.saving = None;
+            let new = match result {
+                Ok(new) => new,
+                Err(e) => {
+                    ui.report(&e);
+                    return;
+                }
+            };
             ui.overlays().close_dialog();
             match new {
                 Some(id) => ui.overlays().toast_with(
@@ -208,7 +246,8 @@ fn save(ui: &mut Ui) {
 
 impl Editor {
     fn ready(&self) -> bool {
-        !self.name.text.trim().is_empty()
+        self.saving.is_none()
+            && !self.name.text.trim().is_empty()
             && self
                 .rules
                 .as_ref()
@@ -641,11 +680,24 @@ impl Editor {
     }
 }
 
+impl Drop for Editor {
+    fn drop(&mut self) {
+        self.search.cancel();
+    }
+}
+
 impl Dialog for Editor {
+    fn dismiss(&mut self, ui: &mut Ui) -> bool {
+        self.saving.is_none() && ui.discard_changes(self.changed)
+    }
     fn view(&self, ui: &Ui, _: &mut Cx<Ui>) -> El {
         let c = p();
         let outer = if self.rules.is_some() { 780. } else { 460. };
-        let width = (frame().w - 32.).min(outer) - 44.;
+        let width = if frame().mobile {
+            frame().w - 32.
+        } else {
+            (frame().w - 32.).min(outer) - 44.
+        };
         let mut form = col()
             .w_full()
             .gap(12.)
@@ -657,7 +709,7 @@ impl Dialog for Editor {
                     edit: &self.name,
                 },
                 |ui: &mut Ui| ui.overlays().dialog_mut::<Self>().map(|d| &mut d.name),
-                |_, _| {},
+                |ui, _| with(ui, |d| d.changed = true),
                 |ui, _| save(ui),
             )))
             .child(row().w_full().child(field(
@@ -672,7 +724,7 @@ impl Dialog for Editor {
                         .dialog_mut::<Self>()
                         .map(|d| &mut d.description)
                 },
-                |_, _| {},
+                |ui, _| with(ui, |d| d.changed = true),
                 |ui, _| save(ui),
             )));
         // Turning one kind into the other would throw away its titles or its rules.
@@ -687,6 +739,7 @@ impl Dialog for Editor {
                     smart,
                     |ui, on| {
                         with(ui, |d| {
+                            d.changed = true;
                             d.rules = on.then(Tree::default);
                             d.fill_fields();
                         });
@@ -700,8 +753,11 @@ impl Dialog for Editor {
             form = form
                 .child(rule())
                 .child(self.node(ui, rules.root(), 1, width - 14.));
-            content = content
-                .child(dialog_scroll("rules", form.pr(14.)).max_h((frame().h - 360.).max(180.)));
+            content = content.child(if frame().mobile {
+                form
+            } else {
+                dialog_scroll("rules", form.pr(14.)).max_h((frame().h - 360.).max(180.))
+            });
             let told = match (&self.found, rules.rule()) {
                 (_, None) => t("rules-start").into_owned(),
                 (Some((n, _)), _) => t_args("collection-matches", &[("count", &n.to_string())]),
@@ -735,6 +791,21 @@ impl Dialog for Editor {
             (false, true) => t("collection-new-smart"),
             (false, false) => t("collection-new"),
         };
+        let submit = button(
+            "confirm",
+            t(if self.id.is_some() { "save" } else { "create" }),
+        )
+        .primary()
+        .disabled(!self.ready())
+        .on(|ui, _| save(ui));
+        let content = if self.saving.is_some() {
+            content.inert()
+        } else {
+            content
+        };
+        if frame().mobile {
+            return crate::overlay::form("collection-editor", title, content, Some(submit));
+        }
         dialog(
             "collection-editor",
             title,
@@ -744,16 +815,34 @@ impl Dialog for Editor {
                 button("dismiss", t("cancel")).quiet().on(|ui, _| {
                     ui.dismiss();
                 }),
-                button(
-                    "confirm",
-                    t(if self.id.is_some() { "save" } else { "create" }),
-                )
-                .primary()
-                .disabled(!self.ready())
-                .on(|ui, _| save(ui)),
+                submit,
             ],
         )
     }
+}
+
+#[test]
+fn the_matching_titles_arrive_while_the_editor_asks_whether_to_discard() {
+    use crate::screens::testing::{book, until};
+
+    crate::test_window(Route::Collections, |window| {
+        let id = book(&window.state.app, "Winter");
+        book(&window.state.app, "Summer");
+        let rule = Rule::is(RuleField::Title, sumiya_core::RuleOp::Contains, "winter");
+        let ui = &mut window.state;
+        open(ui, &mut Tx::default(), None, Some(rule));
+        let editor = ui.overlays().dialog_mut::<Editor>().unwrap();
+        editor.changed = true;
+        let instance = editor.instance.clone();
+        assert!(ui.dismiss());
+        until(window, "count under the question", |w| {
+            editor_for(&mut w.state, &instance).is_some_and(|d| !d.asked && d.names.is_some())
+        });
+        assert!(window.state.dismiss());
+        let d = window.state.overlays().dialog::<Editor>().unwrap();
+        let (count, titles) = d.found.as_ref().unwrap();
+        assert_eq!((*count, titles[0].id), (1, id));
+    });
 }
 
 #[test]

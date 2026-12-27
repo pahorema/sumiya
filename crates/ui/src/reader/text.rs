@@ -35,7 +35,7 @@ pub struct Layer {
     pages: HashMap<PageId, Shown>,
     /// Being read right now.
     busy: HashMap<PageId, CancellationToken>,
-    recipe: Option<(AiSettings, String, bool)>,
+    recipe: Option<(AiSettings, String, bool, bool)>,
 }
 impl Layer {
     pub fn mode(&self) -> Mode {
@@ -50,14 +50,14 @@ impl Layer {
     }
     /// A cropped page has different coordinates. A change of language or font also
     /// invalidates both the overlays and requests that have not come back yet.
-    pub fn follow(&mut self, ai: &AiSettings, language: &str, crop: bool) {
+    pub fn follow(&mut self, ai: &AiSettings, language: &str, crop: bool, rtl: bool) {
         if self
             .recipe
             .as_ref()
-            .is_none_or(|(a, l, c)| a != ai || l != language || *c != crop)
+            .is_none_or(|(a, l, c, r)| a != ai || l != language || *c != crop || *r != rtl)
         {
             self.forget(|_| false);
-            self.recipe = Some((ai.clone(), language.to_owned(), crop));
+            self.recipe = Some((ai.clone(), language.to_owned(), crop, rtl));
         }
     }
     pub fn begin(&mut self, page: PageId, scope: &CancellationToken) -> Option<CancellationToken> {
@@ -127,11 +127,11 @@ pub fn overlay(r: &Reader, stage: &Stage) -> Vec<El> {
         let from = placed.columns.map_or(0., |c| c.0);
         let top = placed.y - stage.origin();
         // Clip the lettering as well as the replacement patches and hit targets.
-        // On a split spread the other half must never appear in the margin.
-        let split = placed.columns.is_some();
+        // Parts outside a split or a crop must never appear in the margin.
+        let clip = placed.columns.is_some() || r.prefs.style.crop;
         let start = out.len();
-        let left = if split { -from } else { placed.x };
-        let y = if split { 0. } else { top };
+        let left = if clip { -from } else { placed.x };
+        let y = if clip { 0. } else { top };
         let name = |what: &str, i: usize| {
             format!("{what}-{}-{}-{i}", placed.page.chapter, placed.page.index)
         };
@@ -214,13 +214,13 @@ pub fn overlay(r: &Reader, stage: &Stage) -> Vec<El> {
                     .on_press(move |ui: &mut Ui, _: &mut Tx| open(ui, page, &one, japanese)),
             );
         }
-        if split && out.len() > start {
-            let half = el()
+        if clip && out.len() > start {
+            let visible = el()
                 .absolute(point(placed.x), point(top))
                 .size(point(placed.shown()), point(placed.h))
                 .clip_rounded(0.)
                 .children(out.drain(start..));
-            out.push(half);
+            out.push(visible);
         }
     }
     out
@@ -496,15 +496,18 @@ mod tests {
         layer.set(Mode::Translation);
         assert!(next.is_cancelled());
         let ai = AiSettings::default();
-        layer.follow(&ai, "en", false);
+        layer.follow(&ai, "en", false, false);
         let work = layer.begin(page(1), &scope).unwrap();
-        layer.follow(&ai, "en", false);
+        layer.follow(&ai, "en", false, false);
         assert!(!work.is_cancelled());
-        layer.follow(&ai, "it", false);
+        layer.follow(&ai, "it", false, false);
         assert!(work.is_cancelled());
         let other = layer.begin(page(1), &scope).unwrap();
-        layer.follow(&ai, "it", true);
+        layer.follow(&ai, "it", true, false);
         assert!(other.is_cancelled());
+        let left_to_right = layer.begin(page(1), &scope).unwrap();
+        layer.follow(&ai, "it", true, true);
+        assert!(left_to_right.is_cancelled());
         let last = layer.begin(page(1), &scope).unwrap();
         layer.set(Mode::Off);
         assert!(last.is_cancelled() && !scope.is_cancelled() && !layer.is_busy());

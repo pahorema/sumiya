@@ -336,10 +336,11 @@ pub enum From {
 /// are in, so it opens as soon as the library has answered.
 pub fn menu(ui: &mut Ui, ids: Vec<MangaId>, (x, y): (f32, f32), from: From) {
     let app = ui.app.clone();
+    let page = ui.page().key;
     ui.act(
         async move { app.selected(ids).await },
         move |ui, facts, _| {
-            if facts.titles.is_empty() {
+            if ui.page().key != page || facts.titles.is_empty() {
                 return;
             }
             let items = items(&facts, from);
@@ -461,6 +462,7 @@ fn items(facts: &Selected, from: From) -> Vec<Item> {
     };
     let all = |of: fn(&MangaSummary) -> bool| facts.titles.iter().all(of);
     let online = facts.titles.iter().any(|m| !m.source.is_local());
+    let page_actions = frame().mobile && from == From::Page;
     let mut menu = Vec::new();
     let with = |run: fn(&mut Ui, Vec<MangaId>)| {
         let ids = ids.clone();
@@ -472,7 +474,7 @@ fn items(facts: &Selected, from: From) -> Vec<Item> {
     };
     if let Some(m) = &one {
         let id = m.id;
-        if m.counts.total > 0 {
+        if !page_actions && m.counts.total > 0 {
             let title = if m.counts.unread == 0 {
                 "title-read-again"
             } else if m.counts.visited.is_some() {
@@ -505,7 +507,7 @@ fn items(facts: &Selected, from: From) -> Vec<Item> {
                 crate::shell::open_window(ui, tx, Route::Manga(id));
             })
             .glyph(&icons::WINDOW)
-            .when(crate::system::HAS_WINDOWS),
+            .when(crate::system::HAS_WINDOWS && !frame().mobile),
         );
         menu.push(Item::rule());
     }
@@ -568,7 +570,7 @@ fn items(facts: &Selected, from: From) -> Vec<Item> {
             .glyph(&icons::RESTORE),
         );
     }
-    if online {
+    if online && !page_actions {
         let far: Vec<MangaId> = facts
             .titles
             .iter()
@@ -611,6 +613,9 @@ fn items(facts: &Selected, from: From) -> Vec<Item> {
             .glyph(&icons::FOLDER)
             .when(crate::system::SHOWS_FOLDERS),
         );
+    }
+    if page_actions {
+        return menu;
     }
     if all(|m| m.favorite) {
         menu.push(

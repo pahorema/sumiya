@@ -5,25 +5,41 @@ use sumiya_database::{Connection, OptionalExtension, rusqlite};
 
 /// Titles the reader is in the middle of: said so, or in the library with something
 /// read and nothing said.
+const READING: &str = "SELECT m.id FROM manga m JOIN manga_stat s ON s.manga=m.id
+    WHERE m.source!=0 AND (m.state=?1 OR (m.state=?2 AND m.favorite AND s.visited IS NOT NULL))";
+
 fn being_read(db: &Connection, manga: MangaId) -> Result<bool> {
     Ok(db
-        .prepare_cached(
-            "SELECT m.state=?2 OR (m.state=?3 AND m.favorite AND s.visited IS NOT NULL)
-             FROM manga m JOIN manga_stat s ON s.manga=m.id WHERE m.id=?1 AND m.source!=0",
-        )?
+        .prepare_cached(&format!("{READING} AND m.id=?3"))?
         .query_row(
             rusqlite::params![
-                manga.0,
                 ReadingState::Reading.code(),
-                ReadingState::Unset.code()
+                ReadingState::Unset.code(),
+                manga.0
             ],
-            |r| r.get(0),
+            |_| Ok(()),
         )
         .optional()?
-        .unwrap_or(false))
+        .is_some())
 }
 
 impl Downloads {
+    /// Titles eligible for automatic downloads when the settings change.
+    pub async fn reading_titles(&self) -> Result<Vec<MangaId>> {
+        self.disk(&settled(), |i| {
+            i.db.read(|db| {
+                Ok(db
+                    .prepare_cached(READING)?
+                    .query_map(
+                        [ReadingState::Reading.code(), ReadingState::Unset.code()],
+                        |r| Ok(MangaId(r.get(0)?)),
+                    )?
+                    .collect::<rusqlite::Result<_>>()?)
+            })
+        })
+        .await
+    }
+
     /// Called after an update found `chapters` new for a title. Queues them when the
     /// reader wants that, and fills the stock of chapters kept ahead.
     pub async fn after_update(&self, manga: MangaId, chapters: Vec<ChapterId>) -> Result<usize> {

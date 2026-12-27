@@ -33,11 +33,14 @@ pub struct PageWords {
 /// Reads the text of a page, and translates it when asked to.
 #[async_trait]
 pub trait ReadText: Send + Sync + 'static {
+    /// Recognise the untrimmed page; place the result on the displayed crop.
     async fn read(
         &self,
         page: PageId,
         picture: &Picture,
         translate: bool,
+        crop: bool,
+        rtl: bool,
         ctl: &Ctl,
     ) -> Result<PageWords>;
 }

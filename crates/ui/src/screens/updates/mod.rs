@@ -53,6 +53,7 @@ pub struct UpdatesScreen {
     place: Place,
     selection: Selection<ChapterId>,
     overview: UpdateOverview,
+    overview_stale: bool,
     progress: Progress,
     calendar: Calendar,
 }
@@ -112,6 +113,7 @@ impl UpdatesScreen {
             place: Place::default(),
             selection: Selection::default(),
             overview: UpdateOverview::default(),
+            overview_stale: false,
             progress: None,
             calendar: Calendar::new(today),
         };
@@ -356,13 +358,17 @@ impl UpdatesScreen {
             .chapter;
         let done = list.iter().all(|a| a.release.finished);
         let saved = list.iter().filter(|a| a.release.offline).count();
-        let mut actions = vec![tool(
-            format!("{key}-read"),
-            &icons::PLAY,
-            t("notify-read"),
-            move |ui, tx| read(ui, tx, next),
-        )];
-        if saved < list.len() {
+        let mut actions = if frame().phone() {
+            Vec::new()
+        } else {
+            vec![tool(
+                format!("{key}-read"),
+                &icons::PLAY,
+                t("notify-read"),
+                move |ui, tx| read(ui, tx, next),
+            )]
+        };
+        if saved < list.len() && !frame().phone() {
             let ids = ids.clone();
             actions.push(tool(
                 format!("{key}-download"),
@@ -371,7 +377,7 @@ impl UpdatesScreen {
                 move |ui, _| download(ui, ids.clone()),
             ));
         }
-        if room() >= 520. {
+        if room() >= 520. && !frame().phone() {
             let ids = ids.clone();
             actions.push(if done {
                 tool(
@@ -389,7 +395,9 @@ impl UpdatesScreen {
                 )
             });
         }
-        face = face.child(reveal(key.clone(), actions));
+        if !actions.is_empty() {
+            face = face.child(reveal(key.clone(), actions));
+        }
         if room() >= 620. {
             let mut states = row().gap(8.).center_y();
             if saved > 0 {
@@ -411,31 +419,56 @@ impl UpdatesScreen {
             }
             face = face.child(feed::cell(46., states));
         }
-        face = face.child(feed::cell(46., feed::quiet(time(first.release.detected))));
+        let when = feed::quiet(time(first.release.detected));
+        face = face.child(if frame().phone() {
+            when
+        } else {
+            feed::cell(46., when)
+        });
+        let id = first.release.manga;
+        let more = || {
+            let targets = ids.clone();
+            tool(
+                format!("{key}-more"),
+                &icons::MORE,
+                t("more"),
+                move |ui, _| {
+                    ui.overlays()
+                        .context_menu(0., 0., items(id, next, targets.clone()));
+                },
+            )
+        };
         if let Line::Title { entries, open } = line {
             let (day, id) = (first.day, first.release.manga);
             face = face.child(if entries.len() > 1 {
                 feed::fold(format!("{key}-fold"), *open, move |ui, _| {
                     screen(ui, |s, _| s.toggle(day, id))
                 })
+            } else if frame().phone() {
+                more()
             } else {
                 el().size(32., 32.)
             });
             let active = self.selection.is_active();
-            let ticked = ids.clone();
-            face = face.child(
-                tick(format!("{key}-tick"), t("select"), chosen, move |ui, _| {
-                    screen(ui, |s, _| s.choose(&ticked, false, true));
-                })
-                .absolute(4., 4.)
-                .focusable(false)
-                .group_opacity(if active { 1. } else { 0. }, 1.),
-            );
+            if active || !frame().mobile {
+                let ticked = ids.clone();
+                face = face.child(
+                    tick(format!("{key}-tick"), t("select"), chosen, move |ui, _| {
+                        screen(ui, |s, _| s.choose(&ticked, false, true));
+                    })
+                    .absolute(4., 4.)
+                    .focusable(false)
+                    .group_opacity(if active { 1. } else { 0. }, 1.),
+                );
+            }
         } else {
-            face = face.child(el().size(32., 1.));
+            face = face.child(if frame().phone() {
+                more()
+            } else {
+                el().size(32., 1.)
+            });
         }
         let (pressed, held, menu) = (ids.clone(), next, ids);
-        let id = first.release.manga;
         face.on_press(move |ui: &mut Ui, tx: &mut Tx| {
             let mods = tx.mods();
             let mut opens = false;
@@ -581,8 +614,8 @@ impl UpdatesScreen {
         if !categories.is_empty() {
             scopes.push(Item::rule());
         }
-        // Long menus scroll nowhere: the first ones, in the order the reader gave them.
-        scopes.extend(categories.into_iter().take(14).map(|c| {
+        let limit = if frame().mobile { categories.len() } else { 14 };
+        scopes.extend(categories.into_iter().take(limit).map(|c| {
             let name = c.name.clone();
             Item::new(
                 format!("update-{}", c.name),
@@ -594,6 +627,14 @@ impl UpdatesScreen {
             .hint(number(c.count.into()))
         }));
         overlay::menu(ui, "update-menu", Align::End, scopes);
+        if frame().mobile {
+            return tool(
+                "update-menu",
+                &icons::REFRESH,
+                t("library-update"),
+                |ui, _| ui.overlays().toggle("update-menu"),
+            );
+        }
         button("update-menu", t("library-update"))
             .primary()
             .glyph(&icons::REFRESH)
@@ -606,6 +647,56 @@ impl UpdatesScreen {
     fn bulk(&self) -> El {
         let c = p();
         let n = self.selection.len();
+        if frame().mobile {
+            return selection_bar(
+                n,
+                |ui| screen(ui, |s, _| s.selection.clear()),
+                |ui| {
+                    screen(ui, |s, _| {
+                        s.selection
+                            .all(s.arrivals.iter().map(|a| a.release.chapter))
+                    })
+                },
+                |ui, _| {
+                    let item = |key: &'static str,
+                                text: &'static str,
+                                glyph,
+                                run: fn(&mut Ui, Vec<ChapterId>)| {
+                        Item::new(key, t(text), move |ui, _| {
+                            screen(ui, |s, ui| {
+                                run(ui, s.chosen());
+                                s.selection.clear();
+                            })
+                        })
+                        .glyph(glyph)
+                    };
+                    let items = vec![
+                        item("bulk-seen", "updates-mark-seen", &icons::EYE, |ui, ids| {
+                            see(ui, Some(ids))
+                        }),
+                        item(
+                            "bulk-read",
+                            "chapter-mark-read",
+                            &icons::CHECK_ALL,
+                            |ui, ids| mark(ui, ids, Mark::Read),
+                        ),
+                        item(
+                            "bulk-unread",
+                            "chapter-mark-unread",
+                            &icons::RESTORE,
+                            |ui, ids| mark(ui, ids, Mark::Unread),
+                        ),
+                        item(
+                            "bulk-download",
+                            "chapter-download",
+                            &icons::DOWNLOAD,
+                            download,
+                        ),
+                    ];
+                    ui.overlays().context_menu(0., 0., items);
+                },
+            );
+        }
         let slim = room() < 820.;
         let entry = |key: &'static str,
                      glyph: &'static Icon,
@@ -799,6 +890,15 @@ fn items(id: MangaId, next: ChapterId, ids: Vec<ChapterId>) -> Vec<Item> {
         })
         .glyph(&icons::LIBRARY),
         Item::rule(),
+        Item::new(
+            "release-select",
+            t("select"),
+            with(|ui, ids| {
+                screen(ui, |s, _| s.choose(&ids, false, true));
+            }),
+        )
+        .glyph(&icons::SELECT)
+        .when(frame().mobile),
         Item::new("release-download", t("chapter-download"), with(download))
             .glyph(&icons::DOWNLOAD),
         Item::new(
@@ -835,25 +935,69 @@ impl Screen for UpdatesScreen {
         if unseen > 0 {
             sheet = sheet.count(unseen as usize);
         }
-        let view = segmented_icons(
-            "updates-view",
-            &[
-                ("list", &icons::LIST, t("updates-view-list")),
-                ("calendar", &icons::CALENDAR, t("updates-view-calendar")),
-            ],
-            Some(usize::from(calendar)),
-            |ui, i| {
-                screen(ui, |s, ui| {
-                    s.view = if i == 1 { View::Calendar } else { View::List };
-                    s.selection.clear();
-                    if i == 1 {
-                        let ctx = s.ctx.clone();
-                        s.calendar.load(ui, &ctx);
-                    }
-                });
-            },
-        );
-        sheet = sheet.tool(view).tool(self.update_button(ui));
+        let change_view = |ui: &mut Ui, i: usize| {
+            screen(ui, |s, ui| {
+                s.view = if i == 1 { View::Calendar } else { View::List };
+                s.selection.clear();
+                if i == 1 {
+                    let ctx = s.ctx.clone();
+                    s.calendar.load(ui, &ctx);
+                }
+            });
+        };
+        let view = if frame().mobile {
+            let items = vec![
+                Item::new("updates-view-list", t("updates-view-list"), move |ui, _| {
+                    change_view(ui, 0)
+                })
+                .glyph(&icons::LIST)
+                .checked(!calendar),
+                Item::new(
+                    "updates-view-calendar",
+                    t("updates-view-calendar"),
+                    move |ui, _| change_view(ui, 1),
+                )
+                .glyph(&icons::CALENDAR)
+                .checked(calendar),
+                Item::rule(),
+                Item::new("updates-unseen", t("updates-only-unseen"), |ui, _| {
+                    screen(ui, |s, ui| s.show_unseen(ui, !s.unseen))
+                })
+                .checked(self.unseen)
+                .when(!calendar),
+                Item::new("updates-seen", t("updates-mark-all"), |ui, _| see(ui, None))
+                    .glyph(&icons::EYE)
+                    .when(unseen > 0),
+                Item::new("updates-select", t("select"), |ui, _| {
+                    screen(ui, |s, _| s.selection.mode = true)
+                })
+                .glyph(&icons::SELECT)
+                .when(!calendar && !self.arrivals.is_empty()),
+            ];
+            overlay::menu(ui, "updates-view", Align::End, items);
+            tool_state(
+                "updates-view",
+                &icons::MORE,
+                t("more"),
+                self.unseen,
+                |ui, _| ui.overlays().toggle("updates-view"),
+            )
+        } else {
+            segmented_icons(
+                "updates-view",
+                &[
+                    ("list", &icons::LIST, t("updates-view-list")),
+                    ("calendar", &icons::CALENDAR, t("updates-view-calendar")),
+                ],
+                Some(usize::from(calendar)),
+                change_view,
+            )
+        };
+        sheet = if frame().mobile {
+            sheet.tool(self.update_button(ui)).tool(view)
+        } else {
+            sheet.tool(view).tool(self.update_button(ui))
+        };
         let narrow = room() < 620.;
         if calendar {
             sheet = sheet.bar(self.calendar.controls());
@@ -878,16 +1022,18 @@ impl Screen for UpdatesScreen {
                     |_, _| {},
                 )
                 .max_w(if narrow { 4000. } else { 360. }),
-                chip(
+            ];
+            if !frame().mobile {
+                bar.push(chip(
                     "updates-unseen",
                     t("updates-only-unseen"),
                     self.unseen,
                     |ui, _| {
                         screen(ui, |s, ui| s.show_unseen(ui, !s.unseen));
                     },
-                ),
-            ];
-            if unseen > 0 {
+                ));
+            }
+            if unseen > 0 && !frame().mobile {
                 bar.push(el().grow(1.).min_w(0.));
                 bar.push(
                     button("updates-seen", t("updates-mark-all"))
@@ -898,12 +1044,14 @@ impl Screen for UpdatesScreen {
             }
             sheet = sheet.bar(bar);
         }
-        let mut page = col()
-            .w_full()
-            .grow(1.)
-            .shrink()
-            .min_h(0.)
-            .child(row().w_full().px(g).pb(6.).child(self.status()));
+        let mut page = col().w_full().grow(1.).shrink().min_h(0.).children(
+            (!frame().mobile
+                || self.progress.is_some()
+                || self.overview.running
+                || self.overview.last.is_some()
+                || self.overview.next.is_some())
+            .then(|| row().w_full().px(g).pb(6.).child(self.status())),
+        );
         page = page.child(if calendar {
             self.calendar.view(ui, room() - 2. * g, g)
         } else {
@@ -915,24 +1063,25 @@ impl Screen for UpdatesScreen {
         sheet.body = page;
         sheet.build()
     }
-    fn event(&mut self, ui: &mut Ui, event: &Event) {
+    fn event(&mut self, _: &mut Ui, event: &Event) {
         match event {
             Event::LibraryUpdate { done, total, found } => {
                 self.progress = (done < total).then_some((*done, *total, *found));
                 self.overview.running = done < total;
                 if done >= total {
-                    self.look(ui);
+                    self.overview_stale = true;
                     self.stale = true;
                 }
             }
             Event::Library | Event::Chapters(..) | Event::Queue => self.stale = true,
-            Event::Settings | Event::Categories => self.look(ui),
-            // The update let go of the library, or began.
-            Event::Status => self.look(ui),
+            Event::Settings | Event::Categories | Event::Status => self.overview_stale = true,
             _ => {}
         }
     }
     fn tick(&mut self, ui: &mut Ui, _: &mut Tx) -> bool {
+        if std::mem::take(&mut self.overview_stale) {
+            self.look(ui);
+        }
         if self.stale && !self.busy {
             self.load(ui);
             return true;

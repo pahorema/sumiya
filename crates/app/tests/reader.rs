@@ -159,11 +159,15 @@ impl Stage {
         self.play_until(chapter, script, size, last + 1.5)
     }
     fn play_until(&self, chapter: usize, script: Value, size: &str, end: f64) -> Scene {
+        self.render(chapter, script, size, end, false)
+    }
+    fn render(&self, chapter: usize, script: Value, size: &str, end: f64, mobile: bool) -> Scene {
         let file = |name: &str| -> PathBuf { self.dir.path().join(name) };
         std::fs::write(file("script.json"), script.to_string()).unwrap();
         let out = Command::new(env!("CARGO_BIN_EXE_sumiya"))
             .env("MANGA_DATA", file("profile"))
             .env("MANGA_SCREEN", format!("read/{}", self.chapters[chapter]))
+            .envs(mobile.then_some(("MANGA_MOBILE", "32,0,24,0")))
             .args(["--size", size, "--scale", "1", "--realtime", "--fps", "30"])
             .args(["--at", &format!("{end}")])
             .arg("--script")
@@ -403,6 +407,29 @@ fn wheel_zoom_and_clicks() {
     assert_eq!(scene.rect("page-1-3-0")[3], 900.);
     let scene = s.play(0, json!([click(1.2, 600.), click(2., 600.)]));
     assert!(scene.has("reader-top") && scene.has("reader-dock"));
+}
+
+#[test]
+fn phone_reader_opens_over_the_page_and_back_closes_options_first() {
+    let stage = Stage::new(&[pages(6, 400, 600)]);
+    let center = |t| json!({"t": t, "type": "tap", "x": 206, "y": 455});
+    let mut script = vec![
+        center(1.2),
+        tap(2., "open-options"),
+        tap(2.6, "options-tab-2"),
+    ];
+    let options = stage.render(0, json!(script), "412x915", 4., true);
+    assert!(
+        options.has("double-click") && !options.has("wheel") && !options.has("zoom-at-pointer")
+    );
+    script.push(key(3.2, "Escape"));
+    let bars = stage.render(0, json!(script), "412x915", 4.4, true);
+    assert!(bars.has("reader-top") && bars.has("reader-dock") && !bars.has("options-panel"));
+    let [_, y, _, h] = bars.rect("open-options");
+    assert!(y + h <= 915. - 24.);
+    script.push(center(3.8));
+    let page = stage.render(0, json!(script), "412x915", 5., true);
+    assert!(!page.has("reader-top") && !page.has("reader-dock") && page.has("page-number"));
 }
 
 #[test]

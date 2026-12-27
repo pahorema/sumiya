@@ -89,6 +89,7 @@ enum Intent {
     Waiting {
         from: i64,
         to: i64,
+        automatic: bool,
     },
 }
 
@@ -103,6 +104,22 @@ impl Extensions {
             () = ctl.cancel.cancelled() => Err(Error::cancelled()),
             open = self.door(package).write_owned() => Ok(open),
         }
+    }
+
+    async fn for_update(
+        &self,
+        package: &PackageName,
+        automatic: bool,
+        ctl: &Ctl,
+    ) -> Result<tokio::sync::OwnedRwLockWriteGuard<()>> {
+        if !automatic {
+            return self.exclusive(package, ctl).await;
+        }
+        // A waiting writer would put a visible page behind the whole download batch.
+        ctl.check()?;
+        self.door(package)
+            .try_write_owned()
+            .map_err(|_| Error::new(ErrorKind::Busy, "the extension is in use"))
     }
 
     /// Install an extension or bring it to the version its repository offers.
@@ -138,6 +155,13 @@ impl Extensions {
         progress: &(dyn Fn(Phase) + Send + Sync),
         ctl: &Ctl,
     ) -> Result<Installed> {
+        let automatic = matches!(
+            intent,
+            Intent::Waiting {
+                automatic: true,
+                ..
+            }
+        );
         let _alone = tokio::select! {
             alone = self.0.installing.lock() => alone,
             () = ctl.cancel.cancelled() => return Err(Error::cancelled()),
@@ -153,7 +177,7 @@ impl Extensions {
                         let from = previous.or_kind(ErrorKind::NotFound, "not installed")?;
                         ensure!(from < offer.version, Conflict, "already up to date");
                     }
-                    Intent::Waiting { from, to } => {
+                    Intent::Waiting { from, to, .. } => {
                         ensure!(
                             previous == Some(from) && offer.version == to,
                             Conflict,
@@ -214,7 +238,7 @@ impl Extensions {
         // Kept under its digest before it is used. What was verified and what is copied is
         // the same: the digest of a published file was taken while it came in.
         // Nobody asks the extension anything while one version replaces another.
-        let _open = self.exclusive(package, ctl).await?;
+        let _open = self.for_update(package, automatic, ctl).await?;
         let (offer, at, pending) = self
             .disk(ctl, move |this| {
                 // Checks made before downloading may no longer hold, including the
@@ -367,7 +391,7 @@ impl Extensions {
                 )?;
             }
             sources::store(tx, package, loaded)?;
-            tx.execute("DELETE FROM setting WHERE key=?", [skipped(&offer.package)])?;
+            tx.execute("DELETE FROM setting WHERE key IN (?,?)", [skipped(&offer.package), crashes(&offer.package)])?;
             Ok(())
         })
     }
@@ -377,11 +401,12 @@ impl Extensions {
     pub async fn update_all(&self, ctl: &Ctl) -> Result<Vec<(PackageName, Result<Installed>)>> {
         self.update_waiting(false, ctl).await
     }
-    /// What [`Extensions::start`] does now and then if the settings allow it: catalogues
-    /// first, then the extensions, but not to a version that has already failed or that the
-    /// reader went back from.
+    /// Refresh stale catalogues. Only install updates if the reader chose to.
     pub async fn update_automatically(&self, ctl: &Ctl) -> Result<()> {
         self.refresh_old(ctl).await?;
+        if !crate::lock(&self.0.settings).updates.extensions || !self.0.pool.is_available() {
+            return Ok(());
+        }
         let done = self.update_waiting(true, ctl).await?;
         let count = done.iter().filter(|(_, r)| r.is_ok()).count();
         if count > 0 {
@@ -420,7 +445,7 @@ impl Extensions {
             if automatic {
                 let key = skipped(&package);
                 let skip: Option<i64> = self.disk(ctl, move |this| this.0.db.get(&key)).await?;
-                if skip == Some(version) {
+                if skip == Some(version) || self.door(&package).try_write().is_err() {
                     continue;
                 }
             }
@@ -428,7 +453,11 @@ impl Extensions {
                 .install_version(
                     RepoId(repo),
                     &package,
-                    Intent::Waiting { from, to: version },
+                    Intent::Waiting {
+                        from,
+                        to: version,
+                        automatic,
+                    },
                     &|_| {},
                     ctl,
                 )
@@ -438,15 +467,51 @@ impl Extensions {
                     return Err(e.clone());
                 }
                 tracing::warn!(%package, "not updated: {e:#}");
-                if matches!(e.kind(), ErrorKind::Load | ErrorKind::Integrity) {
-                    let key = skipped(&package);
-                    self.disk(ctl, move |this| this.0.db.set(&key, &version))
-                        .await?;
+                if automatic && e.kind() == ErrorKind::Busy {
+                    continue;
                 }
+                let (name, error) = (package.clone(), e.clone());
+                self.disk(ctl, move |this| this.failed_update(&name, version, &error))
+                    .await?;
             }
             out.push((package, result));
         }
         Ok(out)
+    }
+
+    /// A broken package can be tried by hand. A changed installation, missing component
+    /// or full disk says nothing about whether that version will work.
+    fn failed_update(&self, package: &PackageName, version: i64, error: &Error) -> Result<()> {
+        let db = &self.0.db;
+        match error.kind() {
+            ErrorKind::Load
+            | ErrorKind::Integrity
+            | ErrorKind::Unsupported
+            | ErrorKind::Corrupt
+            | ErrorKind::Invalid
+            | ErrorKind::NotFound => {}
+            ErrorKind::Conflict if error.message_key() == "error-extension-conflict" => {}
+            ErrorKind::Worker => {
+                let mut repeated = false;
+                db.change_setting(&crashes(package), |seen: &mut (i64, u8)| {
+                    *seen = (
+                        version,
+                        if seen.0 == version {
+                            seen.1.saturating_add(1)
+                        } else {
+                            1
+                        },
+                    );
+                    repeated = seen.1 >= 3;
+                    true
+                })?;
+                if !repeated {
+                    return Ok(());
+                }
+            }
+            _ => return Ok(()),
+        }
+        db.set(&skipped(package), &version)
     }
 
     fn version(&self, package: &str, previous: bool) -> Result<Option<Version>> {
@@ -617,8 +682,12 @@ impl Extensions {
                 tx.execute("DELETE FROM install WHERE package=?", [name.as_str()])?;
                 // Permission belongs to this installation, not to the package name.
                 tx.execute(
-                    "DELETE FROM setting WHERE key IN (?,?)",
-                    [skipped(&name), crate::note("this-computer", &name)],
+                    "DELETE FROM setting WHERE key IN (?,?,?)",
+                    [
+                        skipped(&name),
+                        crashes(&name),
+                        crate::note("this-computer", &name),
+                    ],
                 )?;
                 Ok(())
             })?;
@@ -671,14 +740,19 @@ impl Extensions {
 
     /// Every installed extension, by name.
     pub fn installed(&self) -> Result<Vec<Installed>> {
-        self.read_installed(None)
+        self.read_installed(None, true)
     }
-    fn installed_one(&self, package: &PackageName) -> Result<Installed> {
-        self.read_installed(Some(package))?
+    /// For lists: the same rows without measuring the files of each installation.
+    pub fn installed_brief(&self) -> Result<Vec<Installed>> {
+        self.read_installed(None, false)
+    }
+    /// One extension, including the space it occupies.
+    pub fn installed_one(&self, package: &PackageName) -> Result<Installed> {
+        self.read_installed(Some(package), true)?
             .pop()
             .or_kind(ErrorKind::NotFound, "not installed")
     }
-    fn read_installed(&self, only: Option<&PackageName>) -> Result<Vec<Installed>> {
+    fn read_installed(&self, only: Option<&PackageName>, measure: bool) -> Result<Vec<Installed>> {
         let mut found = self.0.db.read(|db| {
             let mut all = db
                 .prepare_cached(
@@ -706,7 +780,11 @@ impl Extensions {
                                 .unwrap_or_else(|| version.to_string()),
                         }))
                     };
-                    let hashes: [Option<String>; 2] = [r.get(13)?, r.get(14)?];
+                    let hashes: [Option<String>; 2] = if measure {
+                        [r.get(13)?, r.get(14)?]
+                    } else {
+                        [None, None]
+                    };
                     let library: String = r.get(16)?;
                     let offered: Option<String> = r.get(17)?;
                     let pinned: bool = r.get(7)?;
@@ -739,18 +817,20 @@ impl Extensions {
                 })?
                 .map(|r| Ok(r?))
                 .collect::<Result<Vec<_>>>()?;
-            for (one, _) in &mut all {
-                one.sources = sources::of_package(db, one.package.as_str())?;
-            }
+            sources::group(db, only, all.iter_mut()
+                .map(|(one, _)| (one.package.as_str(), &mut one.sources))
+                .collect())?;
             Ok(all)
         })?;
-        for (one, hashes) in &mut found {
-            for hash in hashes.iter().flatten() {
-                if let Ok(hash) = hash.parse() {
-                    one.code_bytes += fs::metadata(self.jar(hash)).map_or(0, |m| m.len());
+        if measure {
+            for (one, hashes) in &mut found {
+                for hash in hashes.iter().flatten() {
+                    if let Ok(hash) = hash.parse() {
+                        one.code_bytes += fs::metadata(self.jar(hash)).map_or(0, |m| m.len());
+                    }
                 }
+                one.data_bytes = weigh(&self.0.pool.data_folder(&one.package), 0);
             }
-            one.data_bytes = weigh(&self.0.pool.data_folder(&one.package), 0);
         }
         Ok(found.into_iter().map(|(one, _)| one).collect())
     }
@@ -857,6 +937,9 @@ fn same_jar(path: &Path, bytes: &[u8]) -> std::io::Result<bool> {
 fn skipped(package: &PackageName) -> String {
     crate::note("skip", package)
 }
+fn crashes(package: &PackageName) -> String {
+    crate::note("crashes", package)
+}
 fn weigh(folder: &Path, depth: u8) -> u64 {
     let Ok(entries) = fs::read_dir(folder) else {
         return 0;
@@ -911,6 +994,127 @@ mod tests {
             configurable: false,
             latest: true,
         }
+    }
+
+    #[test]
+    fn a_replaced_worker_repeats_a_read_once_but_not_a_change() {
+        use crate::gateway::Access;
+        use std::sync::atomic::AtomicUsize;
+        with_profile(|x| {
+            repositories(x);
+            let one = offer(1);
+            x.activate(
+                RepoId(1),
+                &one,
+                None,
+                ContentHash::of(b"one"),
+                "one.One",
+                &[source()],
+            )
+            .unwrap();
+            let ctl = Ctl::new(Priority::Visible);
+            let calls = AtomicUsize::new(0);
+            let ask = |_, _, _| {
+                let n = calls.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    if n == 0 {
+                        Err(Error::cancelled())
+                    } else {
+                        Ok(n)
+                    }
+                }
+            };
+            let run = |access| x.0.exec.block_on(x.with(source().id, &ctl, access, ask));
+            assert_eq!(run(Access::Read).unwrap(), 1);
+            calls.store(0, Ordering::Relaxed);
+            assert_eq!(run(Access::Change).unwrap_err().kind(), ErrorKind::Worker);
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            ctl.cancel.cancel();
+            assert!(run(Access::Read).unwrap_err().is_cancelled());
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+        });
+    }
+
+    #[test]
+    fn an_automatic_update_never_queues_behind_a_download() {
+        with_profile(|x| {
+            let package = offer(1).package;
+            let door = x.door(&package);
+            let download = door.try_read().unwrap();
+            let ctl = Ctl::new(Priority::Background);
+            let result = x.0.exec.block_on(async {
+                tokio::time::timeout(Duration::from_secs(1), x.for_update(&package, true, &ctl))
+                    .await
+                    .unwrap()
+            });
+            assert_eq!(result.unwrap_err().kind(), ErrorKind::Busy);
+            assert!(door.try_read().is_ok());
+            drop(download);
+            assert!(
+                x.0.exec
+                    .block_on(x.for_update(&package, true, &ctl))
+                    .is_ok()
+            );
+        });
+    }
+
+    #[test]
+    fn automatic_updates_skip_only_broken_versions() {
+        with_profile(|x| {
+            let package = offer(1).package;
+            let skipped = || x.0.db.get::<i64>(&skipped(&package)).unwrap();
+            let fail = |version, kind| {
+                x.failed_update(&package, version, &Error::new(kind, "test"))
+                    .unwrap()
+            };
+            fail(2, ErrorKind::Network);
+            fail(2, ErrorKind::Busy);
+            assert_eq!(skipped(), None);
+            fail(2, ErrorKind::Unsupported);
+            assert_eq!(skipped(), Some(2));
+            fail(3, ErrorKind::Worker);
+            fail(4, ErrorKind::Worker);
+            fail(4, ErrorKind::Worker);
+            assert_eq!(skipped(), Some(2));
+            fail(4, ErrorKind::Worker);
+            assert_eq!(skipped(), Some(4));
+        });
+    }
+
+    #[test]
+    fn the_list_groups_sources_by_package_and_only_details_measure_files() {
+        with_profile(|x| {
+            repositories(x);
+            for (name, id) in [("org.second", 9), ("org.first", 2)] {
+                let one = Offer {
+                    package: name.into(),
+                    ..offer(1)
+                };
+                let home = x.pool().data_folder(&one.package);
+                fs::create_dir_all(&home).unwrap();
+                fs::write(home.join("saved"), b"cache").unwrap();
+                let source = LoadedSource {
+                    id: SourceId(id),
+                    ..source()
+                };
+                x.activate(
+                    RepoId(1),
+                    &one,
+                    None,
+                    ContentHash::of(b"one"),
+                    "one.One",
+                    &[source],
+                )
+                .unwrap();
+            }
+            let list = x.installed_brief().unwrap();
+            assert_eq!(list.len(), 2);
+            for (row, id) in list.iter().zip([2, 9]) {
+                assert_eq!(row.sources[0].id, SourceId(id));
+                assert_eq!(row.data_bytes, 0);
+                assert_eq!(x.installed_one(&row.package).unwrap().data_bytes, 5);
+            }
+        });
     }
 
     /// Everything of an installation that happens after the package was checked.

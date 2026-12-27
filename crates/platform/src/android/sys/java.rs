@@ -5,6 +5,7 @@
 use jni::{
     Env, EnvUnowned, JValue, JValueOwned, JavaVM,
     errors::{Error as JniError, ThrowRuntimeExAndDefault},
+    jni_sig, jni_str,
     objects::{JByteArray, JClass, JObject},
     refs::Global,
     signature::RuntimeMethodSignature,
@@ -51,17 +52,13 @@ impl Arg<'_> {
 
 /// The exceptions of the framework, as the errors a file would give.
 fn explain(e: JniError) -> io::Error {
+    if matches!(e, JniError::JniCall(jni::errors::JniError::NoMemory)) {
+        return io::ErrorKind::OutOfMemory.into();
+    }
     let JniError::CaughtJavaException { name, msg, .. } = &e else {
         return io::Error::other(e);
     };
-    let kind = match name.rsplit('.').next().unwrap_or_default() {
-        "FileNotFoundException" => io::ErrorKind::NotFound,
-        "SecurityException" => io::ErrorKind::PermissionDenied,
-        "UnsupportedOperationException" => io::ErrorKind::Unsupported,
-        // How the program that keeps the files of the device says the same.
-        "IllegalArgumentException" if msg.contains("Missing file") => io::ErrorKind::NotFound,
-        _ => io::ErrorKind::Other,
-    };
+    let kind = super::super::failure::kind(name, msg);
     io::Error::new(kind, format!("{name}: {msg}"))
 }
 
@@ -91,6 +88,49 @@ fn call<T>(
         read(env, answer)
     });
     made.map_err(explain)
+}
+
+/// Copy the software bitmap straight into Rust memory. The decoder owns the only other pixels.
+pub fn decode(bytes: &[u8], most: i64) -> io::Result<super::super::pictures::Still> {
+    use super::super::pictures::Still;
+    call(
+        "decode",
+        "Landroid/graphics/Bitmap;",
+        &[Arg::Bytes(bytes), Arg::Number(most)],
+        |env, answer| {
+            let bitmap = answer.l()?;
+            let result = (|| {
+                let mut measure = |name| env.call_method(&bitmap, name, jni_sig!("()I"), &[])?.i();
+                let width = measure(jni_str!("getWidth"))? as u32;
+                let height = measure(jni_str!("getHeight"))? as u32;
+                let stride = measure(jni_str!("getRowBytes"))? as usize;
+                let size = stride * height as usize;
+                let mut pixels = Vec::<u8>::new();
+                if pixels.try_reserve_exact(size).is_err() {
+                    return Err(JniError::JniCall(jni::errors::JniError::NoMemory));
+                }
+                // SAFETY: the bitmap fills exactly rowBytes * height bytes. This synchronous
+                // framework method neither retains the buffer nor calls application code.
+                let out = unsafe { env.new_direct_byte_buffer(pixels.as_mut_ptr(), size)? };
+                env.call_method(
+                    &bitmap,
+                    jni_str!("copyPixelsToBuffer"),
+                    jni_sig!("(Ljava/nio/Buffer;)V"),
+                    &[JValue::Object(&out)],
+                )?;
+                // SAFETY: copyPixelsToBuffer succeeded, initializing the reserved bytes.
+                unsafe { pixels.set_len(size) };
+                super::super::pixels::pack(&mut pixels, width, height, stride);
+                Ok(Still {
+                    width,
+                    height,
+                    pixels,
+                })
+            })();
+            env.call_method(&bitmap, jni_str!("recycle"), jni_sig!("()V"), &[])?;
+            result
+        },
+    )
 }
 
 /// A function that answers with a number, or with nothing worth knowing.
@@ -129,6 +169,54 @@ pub fn descriptor(name: &str, args: &[Arg<'_>]) -> io::Result<OwnedFd> {
         .ok_or_else(|| io::Error::other("no file was opened"))?;
     // SAFETY: `Host` detaches the descriptor from its Java object, so this is the only owner.
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Called on the waiting pool thread, never the Java worker talking to the provider.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_sumiya_mangareader_Host_cancelled(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+) -> bool {
+    sumiya_core::Ctl::job_cancelled()
+}
+
+/// Like `rune::android_main!`, export the application's entry points without making it depend
+/// on JNI. Preparation runs on a worker even if no Rune window is ever requested.
+#[macro_export]
+macro_rules! android_services {
+    ($prepare:path, $enter:path, $act:path) => {
+        const _: () = {
+            #[unsafe(no_mangle)]
+            pub extern "system" fn Java_com_sumiya_mangareader_Host_prepare(
+                _: *mut ::std::ffi::c_void,
+                _: *mut ::std::ffi::c_void,
+            ) -> bool {
+                $crate::activity::on_button($act);
+                $prepare()
+            }
+
+            #[unsafe(no_mangle)]
+            pub extern "system" fn Java_com_sumiya_mangareader_Host_enter(
+                _: *mut ::std::ffi::c_void,
+                _: *mut ::std::ffi::c_void,
+            ) {
+                $enter();
+            }
+        };
+    };
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_sumiya_mangareader_Host_act<'local>(
+    mut env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    link: JByteArray<'local>,
+) -> bool {
+    env.with_env(|env| -> jni::errors::Result<bool> {
+        let bytes = env.convert_byte_array(&link)?;
+        Ok(std::str::from_utf8(&bytes).is_ok_and(super::super::activity::button))
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
 }
 
 /// `Host.attach`: the first call of the application, before it has a window.

@@ -11,7 +11,7 @@ use super::{
 };
 use rune::{Drag, Phase};
 use std::collections::HashMap;
-use sumiya_core::{ChapterId, Ctl, Fit, PageId, Priority};
+use sumiya_core::{CancellationToken, ChapterId, Ctl, Fit, PageId, Priority};
 use sumiya_reader::layout::{Size, fit};
 use sumiya_renderer::PageTexture;
 use sumiya_services::reading::{BAND, Want};
@@ -56,7 +56,21 @@ pub struct Compare {
     grabbed: Option<Option<Xy>>,
     /// Sizes of the pages, as far as they are known.
     sizes: HashMap<PageId, Size>,
-    pub made: HashMap<(PageId, String), Option<PageTexture>>,
+    pub made: HashMap<(PageId, String), Rendition>,
+}
+
+/// A texture for the lens or a comparison, and the work that makes it.
+pub(super) struct Rendition {
+    pub size: Size,
+    pub trim: bool,
+    pub factor: Option<u8>,
+    pub image: Option<PageTexture>,
+    pub cancel: CancellationToken,
+}
+impl Drop for Rendition {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
 }
 
 const MOST: usize = 4;
@@ -378,38 +392,76 @@ impl Reader {
         let Some(compare) = &mut self.compare else {
             return;
         };
+        let (trim, id) = (self.prefs.style.crop, self.ctx.page);
+        compare.made.retain(|(page, model), made| {
+            made.trim == trim
+                && compare.panes.iter().any(|p| {
+                    p.page == *page && matches!(&p.version, Version::Model(m) if m == model)
+                })
+        });
+        if compare.made.values().any(|m| m.image.is_none()) {
+            return;
+        }
         let cells = compare.cells(&room);
         for (pane, cell) in compare.panes.iter().zip(cells) {
             let Version::Model(model) = &pane.version else {
                 continue;
             };
-            let key = (pane.page, model.clone());
-            if compare.made.contains_key(&key) || !compare.sizes.contains_key(&pane.page) {
+            if !compare.sizes.contains_key(&pane.page)
+                || compare
+                    .made
+                    .keys()
+                    .any(|(page, m)| *page == pane.page && m == model)
+            {
                 continue;
             }
-            compare.made.insert(key.clone(), None);
+            let key = (pane.page, model.clone());
             let engine = self.engine.clone();
-            let (trim, id) = (self.prefs.style.crop, self.ctx.page);
             let size = (cell.page[2] as u32, cell.page[3] as u32);
-            ui.work(
-                &self.ctx.scope,
-                async move {
-                    engine
-                        .rendition(key.0, trim, &key.1, size, &Ctl::new(Priority::Visible))
-                        .await
-                        .map(|image| (key, image))
+            let cancel = self.ctx.scope.child_token();
+            let ctl = Ctl::new(Priority::Visible).cancel_with(cancel.clone());
+            compare.made.insert(
+                key.clone(),
+                Rendition {
+                    size,
+                    trim,
+                    factor: None,
+                    image: None,
+                    cancel: cancel.clone(),
                 },
-                move |ui, made, _| {
+            );
+            ui.work(
+                &cancel.clone(),
+                async move {
+                    let result = engine.rendition(key.0, trim, &key.1, size, &ctl).await;
+                    (key, result)
+                },
+                move |ui, (key, made), _| {
+                    if cancel.is_cancelled() {
+                        return;
+                    }
                     ui.with_page::<Self, _>(id, |r, ui| {
-                        // The next one, if there is another to make.
+                        let Some(compare) = &mut r.compare else {
+                            return;
+                        };
                         r.stale = true;
                         match made {
-                            Ok((key, image)) => {
-                                if let Some(compare) = &mut r.compare {
-                                    compare.made.insert(key, Some(image));
+                            Ok(image) => {
+                                if let Some(slot) = compare.made.get_mut(&key) {
+                                    slot.image = Some(image);
                                 }
                             }
-                            Err(e) => ui.report(&e),
+                            Err(e) => {
+                                compare.made.remove(&key);
+                                for pane in &mut compare.panes {
+                                    if pane.page == key.0
+                                        && matches!(&pane.version, Version::Model(m) if *m == key.1)
+                                    {
+                                        pane.version = Version::Original;
+                                    }
+                                }
+                                ui.report(&e);
+                            }
                         }
                     });
                 },

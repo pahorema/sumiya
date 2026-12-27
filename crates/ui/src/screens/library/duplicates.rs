@@ -63,10 +63,14 @@ impl Dialog for Duplicates {
         let c = p();
         let content = match &self.found {
             None => row().w_full().h(180.).center().child(spinner(26., c.ink3)),
-            Some(Err(e)) => label(sumiya_i18n::error(e), body(13.5, 450.).lh(20.), c.ink2)
-                .w_full()
-                .wrap()
-                .py(30.),
+            Some(Err(e)) => label(
+                sumiya_i18n::error(e),
+                body(13.5, 450.).lh((20. * frame().text).round()),
+                c.ink2,
+            )
+            .w_full()
+            .wrap()
+            .py(30.),
             Some(Ok(list)) if list.is_empty() => {
                 label(t("library-duplicates-none"), body(14., 480.), c.ink2)
                     .w_full()
@@ -95,7 +99,7 @@ impl Dialog for Duplicates {
                 .child(
                     label(
                         t("library-duplicates-explain"),
-                        body(13., 450.).lh(19.),
+                        body(13., 450.).lh((19. * frame().text).round()),
                         c.ink3,
                     )
                     .w_full()

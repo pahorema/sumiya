@@ -228,6 +228,79 @@ fn state(components: &Components, id: &str) -> PartState {
 }
 
 #[test]
+fn going_offline_blocks_both_documents_and_files_before_the_next_request() {
+    let place = Place::new();
+    let raw = b"data";
+    place.server.put("/file", raw.to_vec());
+    let url = format!("{}/file", place.server.base);
+    let offline = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let setting = offline.clone();
+    let fetcher = Fetcher::with_loopback()
+        .unwrap()
+        .with_offline(move || setting.load(SeqCst));
+    place.exec.block_on(async {
+        assert_eq!(fetcher.document(&url, 16, &ctl()).await.unwrap(), raw);
+        offline.store(true, SeqCst);
+        assert_eq!(
+            fetcher.document(&url, 16, &ctl()).await.unwrap_err().kind(),
+            ErrorKind::Offline
+        );
+        let file = fetcher
+            .file(
+                &place.exec,
+                &url,
+                ContentHash::of(raw),
+                4,
+                &place.root(),
+                &ctl(),
+                |_| {},
+            )
+            .await;
+        assert_eq!(file.unwrap_err().kind(), ErrorKind::Offline);
+    });
+    assert_eq!(place.server.sent.load(SeqCst), raw.len());
+}
+
+#[test]
+fn going_offline_stops_a_transfer_and_keeps_its_prefix_for_later() {
+    let place = Place::new();
+    let raw = vec![71; 2 << 20];
+    let hash = ContentHash::of(&raw);
+    let size = raw.len() as u64;
+    place.server.put("/book", raw);
+    let url = format!("{}/book", place.server.base);
+    let offline = Arc::new(AtomicBool::new(false));
+    let setting = offline.clone();
+    let fetcher = Fetcher::with_loopback()
+        .unwrap()
+        .with_offline(move || setting.load(SeqCst));
+    let folder = place.root();
+    let get = |progress: fn(u64)| {
+        place
+            .exec
+            .block_on(fetcher.file(&place.exec, &url, hash, size, &folder, &ctl(), progress))
+    };
+    let stopped =
+        place.exec.block_on(
+            fetcher.file(&place.exec, &url, hash, size, &folder, &ctl(), |n| {
+                if n > 0 {
+                    offline.store(true, SeqCst);
+                }
+            }),
+        );
+    assert_eq!(stopped.unwrap_err().kind(), ErrorKind::Offline);
+    let part = folder.join(hash.to_string()).with_extension("part");
+    let have = fs::metadata(&part).unwrap().len();
+    assert!((1..size).contains(&have));
+    offline.store(false, SeqCst);
+    assert_eq!(fs::metadata(get(|_| {}).unwrap()).unwrap().len(), size);
+    assert_eq!(
+        *place.server.ranges.lock().unwrap(),
+        [format!("bytes={have}-")]
+    );
+}
+
+#[test]
 fn installs_with_dependencies_and_continues_after_a_cut() {
     let place = Place::new();
     let library = zip_of(&[
@@ -605,6 +678,23 @@ fn fill(folder: &Path, files: &[(&str, &[u8])]) {
     }
 }
 
+fn start(here: &Installation, key: &sumiya_components::PublicKey) -> Option<Applied> {
+    swap_pending(
+        here,
+        Some(key),
+        |_| Ok(()),
+        |e| panic!("unexpected warning: {e:#}"),
+    )
+    .unwrap()
+}
+
+fn kept(here: &Installation, key: &sumiya_components::PublicKey) -> sumiya_core::Error {
+    let mut warning = None;
+    let applied = swap_pending(here, Some(key), |_| Ok(()), |e| warning = Some(e.clone())).unwrap();
+    assert!(applied.is_none());
+    warning.expect("the reader must hear why the update was not applied")
+}
+
 #[test]
 fn updates_swap_confirm_and_roll_back() {
     let place = Place::new();
@@ -717,13 +807,13 @@ fn updates_swap_confirm_and_roll_back() {
             .open(app.join("sumiya.exe"))
             .unwrap()
     };
-    assert!(swap_pending(&here, Some(&public)).is_err());
+    assert_eq!(kept(&here, &public).message_key(), "error-update-swap");
     assert_eq!(tree(&app), untouched);
     #[cfg(windows)]
     drop(blocker);
     #[cfg(unix)]
     close(false);
-    assert!(swap_pending(&here, Some(&public)).unwrap().is_none());
+    assert!(start(&here, &public).is_none());
 
     // Only a single file can be a package for the system to install.
     download();
@@ -738,14 +828,11 @@ fn updates_swap_confirm_and_roll_back() {
     for entry in fs::read_dir(&store).unwrap().flatten() {
         fs::write(entry.path(), "tampered!!!").unwrap();
     }
-    assert_eq!(
-        swap_pending(&here, Some(&public)).unwrap_err().kind(),
-        ErrorKind::Integrity
-    );
+    assert_eq!(kept(&here, &public).kind(), ErrorKind::Integrity);
     assert_eq!(tree(&app), untouched);
 
     download();
-    let applied = swap_pending(&here, Some(&public)).unwrap().unwrap();
+    let applied = start(&here, &public).unwrap();
     assert_eq!(
         applied,
         Applied {
@@ -768,18 +855,32 @@ fn updates_swap_confirm_and_roll_back() {
         folder: app.clone(),
         version: version("0.4.0"),
     };
-    assert!(swap_pending(&now, Some(&public)).unwrap().is_none());
+    assert!(start(&now, &public).is_none());
     confirm(&app).unwrap();
     for _ in 0..5 {
-        assert!(swap_pending(&now, Some(&public)).unwrap().is_none());
+        assert!(start(&now, &public).is_none());
     }
     // A damaged backup cannot leave half the application at an older version.
     let backup = app.join(".update/previous/gone.dll");
     fs::write(&backup, "wrong").unwrap();
-    assert_eq!(rollback(&app).unwrap_err().kind(), ErrorKind::Integrity);
+    assert_eq!(
+        rollback(&app, |_| Ok(())).unwrap_err().kind(),
+        ErrorKind::Integrity
+    );
     assert_eq!(tree(&app), tree(&new));
     fs::write(backup, "no longer needed").unwrap();
-    let back = rollback(&app).unwrap();
+    let refuse = |_: &Installation| {
+        Err(sumiya_core::Error::new(
+            ErrorKind::Unsupported,
+            "newer profile",
+        ))
+    };
+    assert_eq!(
+        rollback(&app, refuse).unwrap_err().kind(),
+        ErrorKind::Unsupported
+    );
+    assert_eq!(tree(&app), tree(&new));
+    let back = rollback(&app, |_| Ok(())).unwrap();
     assert_eq!((back.from.as_str(), back.to.as_str()), ("0.4.0", "0.3.0"));
     #[cfg(unix)]
     {
@@ -794,17 +895,37 @@ fn updates_swap_confirm_and_roll_back() {
         );
     }
     assert_eq!(tree(&app), untouched);
-    assert!(rollback(&app).is_err());
+    assert!(rollback(&app, |_| Ok(())).is_err());
     // What was given up is not offered again.
     assert!(check(&here, &feed, Some(&public)).unwrap().is_none());
     fs::remove_file(app.join(".update/skip")).unwrap();
 
     // A version that never confirms is given up at the third start.
     download();
-    assert!(swap_pending(&here, Some(&public)).unwrap().is_some());
-    assert!(swap_pending(&now, Some(&public)).unwrap().is_none());
-    assert!(swap_pending(&now, Some(&public)).unwrap().is_none());
-    let back = swap_pending(&now, Some(&public)).unwrap().unwrap();
+    assert!(start(&here, &public).is_some());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // A failed attempt count isn't a failed update. The next writable
+        // start must resume counting, so an unusable update still rolls back.
+        let receipt = app.join(".update");
+        let permissions = fs::metadata(&receipt).unwrap().permissions();
+        fs::set_permissions(&receipt, fs::Permissions::from_mode(0o555)).unwrap();
+        assert!(start(&now, &public).is_none());
+        fs::set_permissions(receipt, permissions).unwrap();
+        assert_eq!(tree(&app), tree(&new));
+    }
+    assert!(start(&now, &public).is_none());
+    assert!(start(&now, &public).is_none());
+    let mut warning = None;
+    assert!(
+        swap_pending(&now, Some(&public), refuse, |e| warning = Some(e.kind()))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(warning, Some(ErrorKind::Unsupported));
+    assert_eq!(tree(&app), tree(&new));
+    let back = start(&now, &public).unwrap();
     assert!(back.gave_up && back.to == "0.3.0");
     assert_eq!(tree(&app), untouched);
 }
@@ -860,7 +981,7 @@ fn an_interrupted_swap_is_undone() {
                 .await
                 .unwrap();
         });
-        swap_pending(&here, Some(&public)).unwrap().unwrap();
+        start(&here, &public).unwrap();
     };
     install();
     // Rewind the disk to several moments in the middle of the exchange.
@@ -883,7 +1004,7 @@ fn an_interrupted_swap_is_undone() {
             }
         }
         rewind();
-        assert!(swap_pending(&here, Some(&public)).unwrap().is_none());
+        assert!(start(&here, &public).is_none());
         assert_eq!(tree(&app), original);
     };
     interrupted(&|| {});
@@ -914,10 +1035,7 @@ fn an_interrupted_swap_is_undone() {
     fs::create_dir(update.join("alternate")).unwrap();
     fs::rename(app.join("z.exe"), update.join("alternate/z.exe")).unwrap();
     fs::write(app.join("z.exe"), "4").unwrap();
-    assert_eq!(
-        swap_pending(&next, Some(&public)).unwrap().unwrap().to,
-        "1.1.0"
-    );
+    assert_eq!(start(&next, &public).unwrap().to, "1.1.0");
     assert_eq!(tree(&app), tree(&new));
 
     // A manual rollback stopped after putting back just the program.
@@ -926,12 +1044,9 @@ fn an_interrupted_swap_is_undone() {
     save(&state);
     fs::remove_file(app.join("z.exe")).unwrap();
     fs::rename(update.join("previous/z.exe"), app.join("z.exe")).unwrap();
-    assert_eq!(
-        swap_pending(&here, Some(&public)).unwrap().unwrap().to,
-        "1.0.0"
-    );
+    assert_eq!(start(&here, &public).unwrap().to, "1.0.0");
     assert_eq!(tree(&app), original);
-    assert!(rollback(&app).is_err());
+    assert!(rollback(&app, |_| Ok(())).is_err());
 }
 
 #[test]
@@ -985,17 +1100,14 @@ fn an_additions_only_update_can_be_undone() {
         let outside = base.join("outside");
         fs::create_dir(&outside).unwrap();
         std::os::unix::fs::symlink(&outside, app.join("docs")).unwrap();
-        assert_eq!(
-            swap_pending(&here, Some(&public)).unwrap_err().kind(),
-            ErrorKind::Integrity
-        );
+        assert_eq!(kept(&here, &public).kind(), ErrorKind::Integrity);
         assert!(!outside.join("empty").exists());
         fs::remove_file(app.join("docs")).unwrap();
         download();
     }
-    swap_pending(&here, Some(&public)).unwrap().unwrap();
+    start(&here, &public).unwrap();
     assert_eq!(tree(&app), tree(&new));
-    rollback(&app).unwrap();
+    rollback(&app, |_| Ok(())).unwrap();
     assert_eq!(tree(&app), original);
 }
 /// The parts of this project, found where a development build looks for them.
@@ -1009,6 +1121,7 @@ fn the_project_runtime_is_complete() {
         None,
         Trust::default(),
         Vec::new(),
+        Fetcher::new().unwrap(),
     )
     .unwrap();
     for status in components.status() {

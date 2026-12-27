@@ -80,6 +80,22 @@ pub(super) fn signalled(what: i32, link: Option<String>) {
     }
 }
 
+static BUTTON: std::sync::OnceLock<fn(&str) -> bool> = std::sync::OnceLock::new();
+
+#[doc(hidden)]
+pub fn on_button(act: fn(&str) -> bool) {
+    let _ = BUTTON.set(act);
+}
+
+pub(super) fn button(link: &str) -> bool {
+    BUTTON.get().is_some_and(|act| act(link))
+}
+
+/// Ask the activity to come back on its own thread once preparation is complete.
+pub fn wait_for_services() -> io::Result<()> {
+    java::number("waitForServices", &[]).map(drop)
+}
+
 /// Android's elapsed realtime advances during sleep, unlike `Instant`.
 pub fn elapsed() -> Duration {
     use rustix::time::{ClockId, clock_gettime};
@@ -101,6 +117,12 @@ pub fn downloads(notice: &crate::ToastProgress, start: bool, working: bool) -> R
             Arg::Yes(working),
         ],
     )?;
+    Ok(())
+}
+
+/// Take over the foreground service started by a notification button.
+pub fn adopt_downloads() -> Result<()> {
+    java::number("adoptDownloads", &[])?;
     Ok(())
 }
 

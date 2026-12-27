@@ -1,5 +1,61 @@
 # Changelog
 
+## 0.4.0
+
+A version about solidity: some two hundred faults mended, less work done for the same result, and an interface made for the phone.
+
+### Android
+- The interface is made for the phone, no longer the one of the computer made larger. One heading for each page with an arrow to go back, five places at the bottom, menus and
+  filters that come up from below, forms on the whole screen. In landscape the five places stand at the side.
+- In the reader the title and the chapter are together at the top, options and thumbnails near the thumb. What needs a mouse or a wide window is gone.
+- Settings are a list of sections, with a search. Back never loses your place, nor a form half filled in: Sumiya asks first.
+- “Mark as read” and “Download” on a notification do their work without opening Sumiya.
+- Books on slow services, such as a cloud drive, open however long they take. One service that does not answer no longer stops the others, nor makes your books look missing.
+- Your place and reading time are saved when you leave the application, and a backup being exported survives a restart.
+- A renamed book is recognised, also in folders inside other folders. Large HEIC and AVIF pages need less memory.
+- Updating a large library no longer freezes the first start.
+
+### Reading
+- Automatic scrolling remembers your place, waits for a chapter that is slow to open, and stops when you leave the page.
+- Turning pages, swiping up and down, zooming for a moment and reading panel by panel stay right while pages load, the window changes size or the phone is turned.
+- Tall strips scroll more smoothly, and an enhanced page stays sharp while a better one is prepared.
+- If the next chapter fails to load in the background, Sumiya tries again by itself.
+- Preferences of a chapter no longer pass to the one after it. A note half written is not lost by pressing outside it.
+- The reader gives memory back when another page covers it.
+
+### Library
+- Renaming, moving and exchanging books or whole series keeps progress, ratings, notes, categories and tracking. A better edition in the place of the old one keeps your place.
+- “Remove missing” touches only books Sumiya has really looked for: not those on a drive that is away, nor those just restored.
+- Covers, pages and preferences of a deleted title no longer end up on another one.
+- Several titles moved quickly in a collection all keep their new place. Renaming a collection no longer changes the rules of others.
+- Home, collections and long lists read less data. More EPUB, solid RAR and folders with unusual names open.
+
+### Downloads
+- Downloads survive a connection that comes and goes, wait as long as a site asks, and go on by themselves after a check of the site you have passed. What you paused stays paused.
+- Long queues answer faster, and an empty one leaves the disks alone.
+- Deleting chapters does not hold up reading. If it is interrupted, chapters come back whole at the next start.
+- A chapter saved again to be read once more is not deleted as already read.
+- Offline mode also stops updates and components, and keeps what has already arrived.
+
+### Sources and extensions
+- Sign-ins and checks of a site last longer, also after a restart.
+- Pages, pictures and scripts of extensions fail less when there are many at once.
+- The list of extensions stays current even without automatic updates, which wait for a connection without limits and for a moment in which the extension is not in use.
+- Extensions are held more strictly apart from the rest of the system. A full copy of Sumiya can update its support for extensions.
+
+### Backups, sync and tracking
+- Backups contain the covers you chose and the folders you follow. After a restore those folders wait for you to turn them on in *Settings → Library*. A damaged cover no longer stops automatic backups.
+- Sync recovers from missing or damaged files, and asks before it forgets a device whose files are incomplete.
+- AniList and MyAnimeList work independently, and you can disconnect while changes are waiting. Progress you correct on the site stays corrected. Novels are no longer taken for manga.
+
+### Text and enhancement
+- Corrections stay on their balloon when you change crop, direction or language.
+- Long translations no longer stop half way, and a balloon without an answer keeps its original text. Looking up Japanese words is faster.
+- Enhancement recovers when the driver restarts. A damaged page no longer stops the rest of the chapter, and one network that fails does not rule out the others.
+
+### Updates
+- An update that fails leaves the present version working and says so. Sumiya does not go back to a version that cannot open your library.
+
 ## 0.3.4
 
 ### Android

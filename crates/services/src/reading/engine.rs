@@ -247,6 +247,8 @@ struct Slot<T> {
     view: View<T>,
     /// During a crop change these may still be drawn, but never satisfy the new wish.
     previous: Option<Layers<T>>,
+    /// The last complete enhancement while a new factor is being made.
+    previous_better: Option<(Layers<T>, u8, u8)>,
     want: Want,
     job: Option<Job>,
     serial: u64,
@@ -256,8 +258,19 @@ struct Slot<T> {
 /// Whether the margins are off, and the enhanced factor, 0 for the page as it came.
 type PictureKey = (PageId, bool, u8);
 
+/// One active strip can outgrow the cache. Hand its decoder output to the next
+/// band during a scroll, never to a prefetch or another page.
+struct Strip {
+    page: PageId,
+    trim: bool,
+    picture: Picture,
+    used: Instant,
+}
+const STRIP_IDLE: Duration = Duration::from_secs(2);
+
 struct State<T> {
     slots: HashMap<PageId, Slot<T>>,
+    strip: Option<Strip>,
     serial: u64,
     /// Moving average of the time from request to first texture.
     cost: Duration,
@@ -301,6 +314,7 @@ impl<T: Clone + Send + Sync + 'static> Engine<T> {
             pictures: RamCache::new(memory),
             state: Mutex::new(State {
                 slots: HashMap::new(),
+                strip: None,
                 serial: 0,
                 cost: Duration::from_millis(120),
             }),
@@ -312,6 +326,7 @@ impl<T: Clone + Send + Sync + 'static> Engine<T> {
         self.0.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
     pub fn set_memory(&self, bytes: u64) {
+        self.state().strip = None;
         self.0.pictures.set_budget(bytes);
     }
     /// Changes when any page does, so that a screen can tell at a glance.
@@ -341,6 +356,7 @@ impl<T: Clone + Send + Sync + 'static> Engine<T> {
         let mut state = self.state();
         self.0.pictures.retain(|key, _| key.2 == 0);
         for slot in state.slots.values_mut() {
+            slot.previous_better = None;
             slot.view.better = Layers::default();
             slot.view.enhanced = Enhanced::None;
             slot.want.factor = None;
@@ -367,6 +383,13 @@ impl<T: Clone + Send + Sync + 'static> Engine<T> {
             let state = &mut *guard;
             let mut wasted = 0;
             let mut cancelled = 0;
+            if let Some(strip) = &state.strip
+                && !wants.iter().any(|w| {
+                    w.page == strip.page && w.trim == strip.trim && w.priority == Priority::Visible
+                })
+            {
+                state.strip = None;
+            }
             state.slots.retain(|page, slot| {
                 let keep = wants.iter().any(|w| w.page == *page);
                 if !keep {
@@ -392,6 +415,7 @@ impl<T: Clone + Send + Sync + 'static> Engine<T> {
                 let slot = state.slots.entry(want.page).or_insert_with(|| Slot {
                     view: View::default(),
                     previous: None,
+                    previous_better: None,
                     want,
                     job: None,
                     serial,
@@ -414,8 +438,16 @@ impl<T: Clone + Send + Sync + 'static> Engine<T> {
                     slot.view.size = None;
                 }
                 if slot.want.factor != want.factor || slot.want.trim != want.trim {
+                    let old = std::mem::take(&mut slot.view.better);
+                    if want.factor.is_none() || slot.want.trim != want.trim {
+                        slot.previous_better = None;
+                    } else if let (Enhanced::Ready(actual), Some(key)) =
+                        (&slot.view.enhanced, slot.want.factor)
+                        && !old.is_empty()
+                    {
+                        slot.previous_better = Some((old, *actual, key));
+                    }
                     slot.view.enhanced = Enhanced::None;
-                    slot.view.better = Layers::default();
                 }
                 slot.want = want;
                 slot.forget();
@@ -458,7 +490,54 @@ impl<T: Clone + Send + Sync + 'static> Engine<T> {
         if let Some(previous) = &slot.previous {
             view.plain = previous.clone();
         }
+        if let Some((layers, actual, _)) = &slot.previous_better {
+            view.better = layers.clone();
+            view.enhanced = Enhanced::Ready(*actual);
+        }
         Some(view)
+    }
+    /// The recipe key of the enhancement being shown, even if the network made
+    /// a smaller image than requested.
+    pub fn enhancement_key(&self, page: PageId) -> Option<u8> {
+        let state = self.state();
+        let slot = state.slots.get(&page)?;
+        if let Some((_, _, key)) = slot.previous_better {
+            return Some(key);
+        }
+        slot.want
+            .factor
+            .filter(|_| matches!(slot.view.enhanced, Enhanced::Ready(_)))
+    }
+    /// Can the reader land here without showing a hole? Without a target any
+    /// texture is enough, for instance when deciding which neighbours to keep.
+    pub fn ready(
+        &self,
+        page: PageId,
+        target: Option<(u32, u32)>,
+        rows: Option<(u32, u32)>,
+    ) -> bool {
+        let state = self.state();
+        let Some(slot) = state.slots.get(&page) else {
+            return false;
+        };
+        let view = &slot.view;
+        if view.failed.is_some() {
+            return true;
+        }
+        if view.size.is_none() {
+            return false;
+        }
+        if view.plain.full.is_some() {
+            return true;
+        }
+        view.plain
+            .fitted
+            .as_ref()
+            .is_some_and(|f| match (target, rows) {
+                (Some(size), Some(rows)) if near(f.size, size) => f.covers(rows),
+                (Some(_), _) => f.covers((0, f.size.1)),
+                _ => !f.bands.is_empty(),
+            })
     }
     /// Read layout metadata without cloning the page's texture handles and band lists.
     pub fn size(&self, page: PageId) -> Option<(u32, u32)> {
@@ -530,8 +609,12 @@ impl<T: Clone + Send + Sync + 'static> Engine<T> {
         size: (u32, u32),
         ctl: &Ctl,
     ) -> Result<T> {
-        let picture = match factor.and_then(|f| self.enhanced_picture(page, trim, f)) {
-            Some(better) => better,
+        // When the enhanced source has already left RAM the lens can still
+        // scale its texture. A plain resample would replace the wrong version.
+        let picture = match factor {
+            Some(f) => self
+                .enhanced_picture(page, trim, f)
+                .ok_or_else(|| Error::new(ErrorKind::NotFound, "enhanced source left memory"))?,
             None => self.load(page, trim, ctl).await?,
         };
         let inner = self.0.clone();
@@ -648,6 +731,14 @@ impl<T: Clone + Send + Sync + 'static> Engine<T> {
         let start = Instant::now();
         let page = want.page;
         let plain = self.load(page, want.trim, ctl).await?;
+        if want.priority == Priority::Visible
+            && want.exact().map_or(plain.height() > 3 * BAND, |size| {
+                bands(size, None).nth(1).is_some()
+            })
+            && (1..plain.bytes()).contains(&self.memory().budget)
+        {
+            self.hold_strip(want, &plain, serial);
+        }
         step.check()?;
         let (size, gray, edge) = (
             plain.size(),
@@ -677,17 +768,17 @@ impl<T: Clone + Send + Sync + 'static> Engine<T> {
         let better = match self.0.pictures.get(&key) {
             Some(picture) => picture,
             None => {
-                self.publish(page, serial, |slot| {
-                    slot.view.enhanced = Enhanced::Working(0.)
+                let report = self.state().slots.get(&page).is_some_and(|slot| {
+                    slot.view.better.is_empty() && slot.previous_better.is_none()
                 });
-                let progress = {
-                    let engine = self.clone();
-                    move |done: f32| {
-                        engine.publish(page, serial, |slot| {
+                let progress = |done: f32| {
+                    if report {
+                        self.publish(page, serial, |slot| {
                             slot.view.enhanced = Enhanced::Working(done)
                         });
                     }
                 };
+                progress(0.);
                 let rows = want.target.zip(want.rows).map(|((_, h), (from, to))| {
                     (from as f32 / h.max(1) as f32, to as f32 / h.max(1) as f32)
                 });
@@ -711,6 +802,7 @@ impl<T: Clone + Send + Sync + 'static> Engine<T> {
                         // The page itself is fine: only its better version is missing.
                         tracing::warn!(?page, "enhancing failed: {e:#}");
                         self.publish(page, serial, |slot| {
+                            slot.previous_better = None;
                             slot.view.enhanced = Enhanced::Failed(e)
                         });
                         return Ok(());
@@ -719,16 +811,61 @@ impl<T: Clone + Send + Sync + 'static> Engine<T> {
             }
         };
         self.textures(&better, want, step, serial, true).await?;
+        let actual = (better.width() / plain.width()) as u8;
         self.publish(page, serial, |slot| {
-            slot.view.enhanced = Enhanced::Ready(factor)
+            slot.previous_better = None;
+            slot.view.enhanced = Enhanced::Ready(actual)
         });
         Ok(())
+    }
+
+    fn hold_strip(&self, want: Want, picture: &Picture, serial: u64) {
+        let mut state = self.state();
+        if !state.slots.get(&want.page).is_some_and(|slot| {
+            slot.serial == serial
+                && slot.want.trim == want.trim
+                && slot.want.priority == Priority::Visible
+        }) {
+            return;
+        }
+        let start = state.strip.is_none();
+        state.strip = Some(Strip {
+            page: want.page,
+            trim: want.trim,
+            picture: picture.clone(),
+            used: Instant::now(),
+        });
+        if start {
+            let weak = Arc::downgrade(&self.0);
+            self.0.exec.spawn(async move {
+                let mut left = STRIP_IDLE;
+                loop {
+                    tokio::time::sleep(left).await;
+                    let Some(engine) = weak.upgrade().map(Engine) else {
+                        break;
+                    };
+                    let mut state = engine.state();
+                    let Some(strip) = &state.strip else { break };
+                    left = STRIP_IDLE.saturating_sub(strip.used.elapsed());
+                    if left.is_zero() {
+                        state.strip = None;
+                        break;
+                    }
+                }
+            });
+        }
     }
 
     /// The decoded picture of a page, from memory if it is there.
     async fn load(&self, page: PageId, trim: bool, ctl: &Ctl) -> Result<Picture> {
         if let Some(hit) = self.0.pictures.get(&(page, trim, 0)) {
             return Ok(hit);
+        }
+        if let Some(strip) = &self.state().strip
+            && strip.page == page
+            && strip.trim == trim
+        {
+            return Ok(strip.picture.clone());
         }
         let whole = if trim {
             self.0.pictures.peek(&(page, false, 0))
@@ -941,6 +1078,9 @@ mod tests {
         (engine, disk, exec)
     }
     fn with_source(source: Arc<dyn PageBytes>) -> (Engine<(u32, u32)>, Exec) {
+        with_size(source, (100, 200))
+    }
+    fn with_size(source: Arc<dyn PageBytes>, size: (u32, u32)) -> (Engine<(u32, u32)>, Exec) {
         let exec = Exec::new(ExecConfig {
             async_threads: 2,
             cpu_threads: 2,
@@ -948,7 +1088,9 @@ mod tests {
         })
         .unwrap();
         let craft = Craft {
-            decode: Box::new(|b: &[u8]| Picture::solid(100, 200, [b[0], b[0], b[0], 255])),
+            decode: Box::new(move |b: &[u8]| {
+                Picture::solid(size.0, size.1, [b[0], b[0], b[0], 255])
+            }),
             trim: Box::new(|p: &Picture| p.crop(10, 10, 80, 180)),
             resample: Box::new(|_: &Picture, w, _, rows| {
                 Picture::solid(w, rows.end - rows.start, [1, 1, 1, 255])
@@ -1077,6 +1219,40 @@ mod tests {
     }
 
     #[test]
+    fn a_strip_larger_than_the_cache_is_not_decoded_for_each_band() {
+        let disk = Arc::new(Disk {
+            reads: AtomicUsize::new(0),
+            slow: Duration::ZERO,
+        });
+        let size = (64, BAND * 8);
+        let (engine, exec) = with_size(disk.clone(), size);
+        engine.set_memory(1 << 20);
+        for n in 0..8 {
+            let wants = [Want {
+                target: Some(size),
+                rows: Some((n * BAND, (n + 1) * BAND)),
+                ..want(0, Priority::Visible)
+            }];
+            engine.want(&wants);
+            settle(&engine, &wants);
+            assert!(
+                engine
+                    .view(wants[0].page)
+                    .unwrap()
+                    .plain
+                    .fitted
+                    .unwrap()
+                    .covers(wants[0].rows.unwrap())
+            );
+        }
+        assert_eq!(disk.reads.load(Ordering::SeqCst), 1);
+        assert!(engine.memory().bytes <= engine.memory().budget);
+        engine.want(&[]);
+        assert!(engine.state().strip.is_none());
+        exec.shutdown(Duration::from_secs(1));
+    }
+
+    #[test]
     fn tall_pages_come_in_bands() {
         assert!(bands((800, 6000), Some((2100, 2300))).eq([(0, 6000)]));
         assert!(
@@ -1102,6 +1278,9 @@ mod tests {
         let fitted = view.plain.fitted.unwrap();
         assert_eq!(fitted.bands.iter().map(|b| b.from).collect::<Vec<_>>(), [0]);
         assert!(fitted.covers((10, 2000)) && !fitted.covers((10, 2100)));
+        let page = want(0, Priority::Visible).page;
+        assert!(engine.ready(page, Some(fitted.size), Some((0, 1000))));
+        assert!(!engine.ready(page, Some(fitted.size), Some((14_000, 15_555))));
         engine.want(&tall((2000, 6200)));
         settle(&engine, &tall((2000, 6200)));
         let froms = |e: &Engine<(u32, u32)>| -> Vec<u32> {
@@ -1155,34 +1334,92 @@ mod tests {
         exec.shutdown(Duration::from_secs(1));
     }
 
+    #[derive(Default)]
+    struct Delayed {
+        running: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+    #[async_trait]
+    impl Enhance for Delayed {
+        async fn enhance(
+            &self,
+            _: PageId,
+            _: &Picture,
+            _: u8,
+            _: Option<(f32, f32)>,
+            progress: &(dyn Fn(f32) + Send + Sync),
+            _: &Ctl,
+        ) -> Result<Picture> {
+            progress(0.5);
+            self.running.notify_one();
+            self.release.notified().await;
+            // The GPU already had the submission when the network changed.
+            Picture::solid(200, 400, [1, 1, 1, 255])
+        }
+    }
+    #[test]
+    fn the_enhanced_page_stays_visible_during_new_bands_and_a_factor_change() {
+        let (engine, _, exec) = engine(0);
+        engine.set_memory(100_000);
+        let mut wish = Want {
+            factor: Some(2),
+            target: Some((40, 4 * BAND)),
+            rows: Some((0, BAND)),
+            ..want(0, Priority::Visible)
+        };
+        engine.want(&[wish]);
+        settle(&engine, &[wish]);
+        let delayed = Arc::new(Delayed::default());
+        engine.set_enhancer(Some(delayed.clone()));
+        for factor in [2, 4] {
+            wish.rows = Some((0, 2 * BAND));
+            wish.factor = Some(factor);
+            engine.want(&[wish]);
+            exec.block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), delayed.running.notified())
+                    .await
+                    .unwrap();
+            });
+            let view = engine.view(wish.page).unwrap();
+            assert!(matches!(view.enhanced, Enhanced::Ready(2)));
+            assert!(view.better.fitted.unwrap().covers((0, BAND)));
+            delayed.release.notify_one();
+            settle(&engine, &[wish]);
+        }
+        exec.shutdown(Duration::from_secs(1));
+    }
+
+    #[test]
+    fn the_bar_reports_the_scale_actually_made_and_the_lens_uses_the_same_picture() {
+        let (engine, _, exec) = engine(0);
+        let limited = Arc::new(Delayed::default());
+        limited.release.notify_one();
+        engine.set_enhancer(Some(limited));
+        let wish = Want {
+            factor: Some(4),
+            ..want(0, Priority::Visible)
+        };
+        engine.want(&[wish]);
+        settle(&engine, &[wish]);
+        assert!(matches!(
+            engine.view(wish.page).unwrap().enhanced,
+            Enhanced::Ready(2)
+        ));
+        let key = engine.enhancement_key(wish.page).unwrap();
+        assert_eq!(
+            engine
+                .enhanced_picture(wish.page, false, key)
+                .unwrap()
+                .size(),
+            (200, 400)
+        );
+        exec.shutdown(Duration::from_secs(1));
+    }
+
     #[test]
     fn changing_the_network_and_returning_to_the_same_wish_discards_old_work() {
-        struct Delayed {
-            running: tokio::sync::Notify,
-            release: tokio::sync::Notify,
-        }
-        #[async_trait]
-        impl Enhance for Delayed {
-            async fn enhance(
-                &self,
-                _: PageId,
-                _: &Picture,
-                _: u8,
-                _: Option<(f32, f32)>,
-                _: &(dyn Fn(f32) + Send + Sync),
-                _: &Ctl,
-            ) -> Result<Picture> {
-                self.running.notify_one();
-                self.release.notified().await;
-                // The GPU already had the submission when the network changed.
-                Picture::solid(200, 400, [1, 1, 1, 255])
-            }
-        }
         let (engine, _, exec) = engine(0);
-        let old = Arc::new(Delayed {
-            running: Default::default(),
-            release: Default::default(),
-        });
+        let old = Arc::new(Delayed::default());
         let wanted = [Want {
             factor: Some(2),
             ..want(0, Priority::Visible)

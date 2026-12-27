@@ -215,8 +215,12 @@ fn webp(b: &[u8]) -> Option<Raw> {
                 ..Raw::new(le24(b, 24)? + 1, le24(b, 27)? + 1)
             };
             if flags & 0x08 != 0 {
-                raw.orientation =
-                    riff_chunk(b, b"EXIF").map_or(Orientation::NoTransforms, exif_orientation);
+                if let Some(exif) = riff_chunk(b, b"EXIF") {
+                    raw.orientation = exif_orientation(exif);
+                } else if (b.len() as u64) < u64::from(le32(b, 4)?) + 8 {
+                    // EXIF normally follows the pixels.
+                    return None;
+                }
             }
             Some(raw)
         }

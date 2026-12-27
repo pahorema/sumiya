@@ -7,7 +7,7 @@ use sumiya_core::{
     ChapterId, Context, Ctl, Error, ErrorKind, Feed, LibraryQuery, MangaId, PackageName, PageId,
     Priority, Profile, Provider, RepoId, Result, SourceId, bail,
 };
-use sumiya_downloads::{Control, PageData, Pick, Place, Target};
+use sumiya_downloads::{Control, Hold, PageData, Pick, Place, Target};
 use sumiya_extensions::{CatalogQuery, Removal};
 use sumiya_library::{Mark, UpdateScope, Zone};
 use sumiya_platform::{FileLabels, Shell};
@@ -491,16 +491,31 @@ async fn queue(app: &App) -> Result<Answer> {
         "hold": progress.hold,
     })))
 }
-/// Run the queue until nothing is left that could still arrive.
+/// Return the queue rather than silently waiting through a long retry.
 async fn drain(app: &App) -> Result<()> {
     app.find_parts().await;
     app.downloads().force();
     app.downloads().start();
     loop {
         app.pause_for(Duration::from_millis(400)).await;
-        let now = app.downloads().progress().await?.all;
-        if now.active + now.queued == 0 {
+        let now = app.downloads().progress().await?;
+        if now.all.active + now.all.queued == 0 {
             return Ok(());
+        }
+        if now.all.active == 0 {
+            // What `force` does not get past would keep this waiting for ever.
+            match now.hold {
+                Some(Hold::Offline) => bail!(Offline, "downloads wait for the network"),
+                Some(Hold::Space) => {
+                    return Err(Error::new(ErrorKind::Storage, "downloads wait for space")
+                        .key("error-download-space"));
+                }
+                _ => {}
+            }
+            let until = sumiya_core::Timestamp(sumiya_core::Timestamp::now().0 + 60);
+            if !app.downloads().work_by(until).await? {
+                return Ok(());
+            }
         }
     }
 }

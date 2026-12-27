@@ -97,7 +97,12 @@ impl TextService {
         });
     }
 
-    async fn about(&self, chapter: ChapterId, ctl: &Ctl) -> Result<About> {
+    async fn about(
+        &self,
+        chapter: ChapterId,
+        original: Option<(u32, &Picture)>,
+        ctl: &Ctl,
+    ) -> Result<About> {
         let (chapter, manga) = self
             .app
             .query_with(ctl, move |library| {
@@ -107,9 +112,25 @@ impl TextService {
             })
             .await?;
         let (db, gateway) = (self.app.database().clone(), self.app.gateway().clone());
+        let original = original.map(|(index, picture)| (self.ai().clone(), index, picture.clone()));
         self.app
             .exec()
             .disk(ctl, move || {
+                if let Some((ai, index, picture)) = original {
+                    ai.restore_origin(PageId::new(chapter.id, index), || {
+                        let m = sumiya_reader::margins(&picture);
+                        if m.left == 0 && m.top == 0 {
+                            return Ok(None);
+                        }
+                        let cropped = picture.crop(
+                            m.left,
+                            m.top,
+                            picture.width() - m.left - m.right,
+                            picture.height() - m.top - m.bottom,
+                        )?;
+                        Ok(Some((cropped, m.left, m.top)))
+                    })?;
+                }
                 let (preferences, _) = db.preferences(&scopes(&manga, chapter.id))?;
                 // The edition matters, not the language the work was written in.
                 let source = || {
@@ -137,7 +158,9 @@ impl TextService {
     /// The text of a page in reading order. `picture` is the page as it came, without
     /// enhancement: positions are in its pixels.
     pub async fn page_text(&self, page: PageId, picture: &Picture, ctl: &Ctl) -> Result<PageText> {
-        let about = self.about(page.chapter, ctl).await?;
+        let about = self
+            .about(page.chapter, Some((page.index, picture)), ctl)
+            .await?;
         self.networks()
             .text(page, picture, about.language.as_deref(), about.rtl, ctl)
             .await
@@ -149,13 +172,14 @@ impl TextService {
         picture: &Picture,
         ctl: &Ctl,
     ) -> Result<Translated> {
-        let about = self.about(page.chapter, ctl).await?;
-        let to = self.target();
-        let text = self
-            .networks()
-            .translated(page, picture, about.language.as_deref(), about.rtl, to, ctl)
+        let about = self
+            .about(page.chapter, Some((page.index, picture)), ctl)
             .await?;
-        let sheet = self.networks().sheet(picture, &text, ctl).await?;
+        let to = self.target();
+        let (text, sheet) = self
+            .networks()
+            .lettered(page, picture, about.language.as_deref(), about.rtl, to, ctl)
+            .await?;
         Ok(Translated {
             from: text.language,
             text,
@@ -184,23 +208,7 @@ impl TextService {
     /// The words of a sentence, one after the other, each with what the dictionary says.
     pub async fn words(&self, sentence: String) -> Result<Vec<Match>> {
         let ctl = Ctl::new(Priority::Visible);
-        let letters = sentence.chars().count();
-        let (mut at, mut out) = (0, Vec::new());
-        while at < letters && out.len() < 60 {
-            let found = self.ai().look_up(sentence.clone(), at, &ctl).await?;
-            match found
-                .words
-                .into_iter()
-                .find(|w| w.from <= at && w.from + w.length > at)
-            {
-                Some(word) => {
-                    at = word.from + word.length;
-                    out.push(word);
-                }
-                None => at += 1,
-            }
-        }
-        Ok(out)
+        self.ai().words(sentence, 60, &ctl).await
     }
 
     /// Something better than blank space at telling panels apart, when it is installed.
@@ -239,7 +247,7 @@ impl TextService {
             chapter,
             from,
             &self.app.exec().stopping().child_token(),
-            &|| true,
+            false,
         )
         .await
     }
@@ -248,7 +256,7 @@ impl TextService {
         chapter: ChapterId,
         from: u32,
         cancel: &CancellationToken,
-        go_on: &(dyn Fn() -> bool + Sync),
+        idle_only: bool,
     ) -> Result<()> {
         {
             let mut work = self.work();
@@ -266,7 +274,7 @@ impl TextService {
         }
         let _ticket = Ticket(self);
         let ctl = Ctl::new(Priority::Background).cancel_with(cancel.clone());
-        let about = self.about(chapter, &ctl).await?;
+        let about = self.about(chapter, None, &ctl).await?;
         let done = self.state.ai.done(chapter, &ctl).await?;
         let start = from.min(about.pages);
         let left: Vec<u32> = (start..about.pages)
@@ -275,7 +283,7 @@ impl TextService {
             .collect();
         let already = about.pages - left.len() as u32;
         for (i, index) in left.iter().enumerate() {
-            if !go_on() {
+            if idle_only && !self.quiet().await {
                 return Err(Error::cancelled());
             }
             self.say(chapter, already + i as u32, about.pages);
@@ -299,6 +307,13 @@ impl TextService {
         self.app.exec().emit(Event::Task);
     }
 
+    async fn quiet(&self) -> bool {
+        self.app.settings().ai.index_saved
+            && self.state.ai.has(Part::Text)
+            && !self.app.is_saving()
+            && self.app.is_idle(QUIET).await
+    }
+
     async fn keep_reading(&self, stop: CancellationToken) {
         // A page that cannot be read today would be tried again and again.
         let mut failed: HashSet<ChapterId> = HashSet::new();
@@ -307,14 +322,7 @@ impl TextService {
                 () = stop.cancelled() => return,
                 () = tokio::time::sleep(PAUSE) => {}
             }
-            let quiet = || {
-                let app = &self.app;
-                app.settings().ai.index_saved
-                    && self.state.ai.has(Part::Text)
-                    && app.is_idle(QUIET)
-                    && !app.is_saving()
-            };
-            while quiet() && !stop.is_cancelled() {
+            while !stop.is_cancelled() && self.quiet().await {
                 let ctl = Ctl::new(Priority::Background).cancel_with(stop.clone());
                 let next = match self.state.ai.unread(failed.len() + 1, &ctl).await {
                     Ok(list) => list.into_iter().find(|c| !failed.contains(c)),
@@ -324,7 +332,7 @@ impl TextService {
                     }
                 };
                 let Some(chapter) = next else { break };
-                match self.chapter(chapter, 0, &stop.child_token(), &quiet).await {
+                match self.chapter(chapter, 0, &stop.child_token(), true).await {
                     Ok(()) => {}
                     Err(e) if e.is_cancelled() || e.kind() == ErrorKind::Busy => break,
                     Err(e) => {
@@ -361,15 +369,48 @@ impl ReadText for TextService {
         page: PageId,
         picture: &Picture,
         translate: bool,
+        crop: bool,
+        rtl: bool,
         ctl: &Ctl,
     ) -> Result<PageWords> {
-        let (text, sheet) = if translate {
-            let made = self.page_translation(page, picture, ctl).await?;
-            (made.text, Some(made.sheet))
+        let about = self
+            .about(page.chapter, Some((page.index, picture)), ctl)
+            .await?;
+        let language = about.language.as_deref();
+        let ai = self.networks();
+        let (text, mut sheet) = if translate {
+            let (text, sheet) = ai
+                .lettered(page, picture, language, rtl, self.target(), ctl)
+                .await?;
+            (text, Some(sheet))
         } else {
-            (self.page_text(page, picture, ctl).await?, None)
+            (ai.text(page, picture, language, rtl, ctl).await?, None)
         };
-        let (w, h) = (text.width, text.height);
+        // Corrections and recognition always use the full page. Only the overlay
+        // belongs to the cropped picture, including the baselines of its letters.
+        let margins = if crop {
+            let picture = picture.clone();
+            self.app
+                .exec()
+                .cpu(ctl, move || Ok(sumiya_reader::margins(&picture)))
+                .await?
+        } else {
+            sumiya_reader::Margins::default()
+        };
+        let (w, h) = (
+            text.width - margins.left - margins.right,
+            text.height - margins.top - margins.bottom,
+        );
+        let (x, y) = (margins.left as f32, margins.top as f32);
+        let area = |r: Rect| part(&r.moved(-x, -y), w, h);
+        if let Some(sheet) = &mut sheet {
+            for lettering in &mut sheet.letterings {
+                for line in &mut lettering.lines {
+                    line.x -= x;
+                    line.y -= y;
+                }
+            }
+        }
         Ok(PageWords {
             japanese: text.language == Some(Language::Japanese) && self.ai().has(Part::Dictionary),
             sheet: sheet.map(|sheet| Lettered {
@@ -377,7 +418,7 @@ impl ReadText for TextService {
                 patches: sheet
                     .patches
                     .into_iter()
-                    .map(|x| (part(&x.area, w, h), x.picture))
+                    .map(|x| (area(x.area), x.picture))
                     .collect(),
                 letterings: sheet.letterings,
             }),
@@ -386,7 +427,7 @@ impl ReadText for TextService {
                 .into_iter()
                 .map(|r| TextRegion {
                     id: r.id,
-                    area: part(&r.area, w, h),
+                    area: area(r.area),
                     text: r.text,
                     translation: r.translation.filter(|_| translate),
                 })

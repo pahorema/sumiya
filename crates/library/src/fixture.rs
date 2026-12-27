@@ -1,9 +1,9 @@
 //! A made-up library, large and varied, the same for the same seed. For benches,
 //! interface tests and trying things out: never part of a real profile.
-use crate::{progress::recount, row, rules::check_rule};
+use crate::{progress::recount, row};
 use sumiya_core::{
     ContentKind, MangaId, Publication, ReadingState, Result, Rule, RuleField, RuleOp, Timestamp,
-    text,
+    check_rule, text,
 };
 use sumiya_database::{Database, Transaction, params};
 

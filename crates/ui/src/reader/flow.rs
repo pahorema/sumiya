@@ -111,6 +111,16 @@ impl Flow {
         self.sections.iter().any(|s| s.chapter == chapter)
     }
 
+    /// The next chapter on a forward scroll, including one crossed in a single frame.
+    pub fn next_towards(&self, from: ChapterId, to: ChapterId) -> Option<ChapterId> {
+        let i = self.sections.iter().position(|s| s.chapter == from)?;
+        let ahead = &self.sections[i + 1..];
+        ahead
+            .iter()
+            .any(|s| s.chapter == to)
+            .then(|| ahead[0].chapter)
+    }
+
     /// Other chapters or other measures. Take a [`Mark`] first to find the place again.
     pub fn rebuild(&mut self, sections: Vec<Section>, measures: Measures) -> bool {
         if self.sections == sections && self.measures == measures {

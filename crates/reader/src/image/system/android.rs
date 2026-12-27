@@ -13,6 +13,7 @@ pub(crate) fn decode(
     let still = pictures::decode(bytes, max_pixels).map_err(|e| {
         let (kind, key) = match e.kind() {
             std::io::ErrorKind::Unsupported => (ErrorKind::Component, "error-codec-missing"),
+            std::io::ErrorKind::OutOfMemory => (ErrorKind::Busy, "error-page-memory"),
             _ => (ErrorKind::Corrupt, "error-page-damaged"),
         };
         Error::from_cause(kind, e)

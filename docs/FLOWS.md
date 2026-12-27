@@ -88,6 +88,8 @@ whoever talks to extensions and sites enforces. Cancelling takes queued work out
 `Ui::go` makes a page for a `Route` and puts the present one in the history of its tab. Going back swaps pages without making them again and calls `Screen::shown`;
 a new page does not get that call. `Ui::replace` leaves no history. `screens::open` turns a route into a screen.
 
+Android has one stack. `destinations` puts the same places below or beside the page and uses `Ui::start`. Links in More and the sections under `Route::Settings(None)` use `Ui::go`. Search opens `Route::Search`, not the command palette. `Sheet` supplies one heading; `Sheet::back` takes a detail view back to its list. `scroller_at` hides the main heading on a long downward scroll and brings it back on the way up. `Screen::takes_back` lets even a root page leave a local mode before Android leaves the application.
+
 A key goes through `key` in `ui/src/lib.rs`: Escape closes what is on top, then the screen is asked, then `commands::dispatch` compares it with the shortcuts of
 the reader. While a dialog, a menu or the palette is open nothing goes further.
 
@@ -110,7 +112,7 @@ the reader. While a dialog, a menu or the palette is open nothing goes further.
 
 `Request::parse` (`platform/src/launch.rs`) turns arguments and `sumiya:` links into `Launch` values. `Ui::requested` brings the window forward, or opens another with
 `--new-window`; `Ui::launch` goes to the page. Saving, marking as read and pausing downloads happen without showing a window. Links that act are signed
-with a digest of the machine, the user and the path of the program.
+with a digest of the machine, the user and what the link asks for.
 
 ### Closing
 
@@ -134,14 +136,15 @@ error. It may run beside the window on the same profile.
 ### Android
 
 1. `SumiyaApp` loads the library and calls `Host.open`. Rust keeps the virtual machine and registers who answers for documents (`platform/src/android`).
-2. `MainActivity` starts Rune, which calls `start` in `android/src/lib.rs` for every window. The first opens the services, the next ones find them open.
+2. `MainActivity` starts Rune, which calls `start` in `android/src/lib.rs` for every window. The services open once, on a worker. Rune takes the window when they are ready.
+   A button on a notice of new chapters can open the same services without a window.
 3. **Out of sight:** `Ui::put_away` saves reading progress as vital work. Automatic work waits. With `DownloadService` in the foreground the queue keeps its workers, page requests and processor, even if the task is swiped away. Without it `Hold::Away` gives the chapters back to the queue without using up an attempt. If Android ends the process, `saved_state` keeps a link that brings the page back.
 4. **Back on show:** a signal wakes the scan of the followed folders, since nobody tells of changes to documents.
 5. **Little memory:** covers go, books close unless one is being read, the page budget is worked out again.
 6. **Asking the system** for a file, a folder, a place to save or an installation: `activity::pick` and its neighbours keep the closure under a number, `Host` starts the
    screen of the system, the answer comes back on another thread and reaches the interface through the `Desk`.
 
-Rust calls `Host` by name through JNI, only in `platform/src/android/sys`. `Host` calls back `attach`, `signal` and `answer`.
+Rust calls `Host` by name through JNI, only in `platform/src/android/sys`. `Host` calls back `attach`, `prepare`, `enter`, `act`, `signal` and `answer`.
 
 ## Reading
 
@@ -189,7 +192,7 @@ Each window has its own `Reader`, engine and session. For the position, the last
 
 1. The layer is turned on: `Reader::read_text` asks `TextService::read` (`services/src/text.rs`) for the pages on the sheet and their neighbours.
 2. `Ai::text` (`ai/src/service.rs`) looks on disk by content, otherwise finds lines and balloons, groups them, reads the letters and puts them in order.
-3. `Ai::translated` adds the translation, through the network for manga for Japanese and then through the general one if the language is not English. `Ai::sheet` cleans the balloons and letters them.
+3. `Ai::translated` adds the translation, through the network for manga for Japanese and then through the general one if the language is not English. `Ai::lettered` cleans the balloons and letters them. The three share one copy of the picture.
 4. What the reader corrects by hand is kept and never overwritten.
 
 ### Panel by panel
@@ -203,7 +206,7 @@ flight.
 
 - **A file:** dialog, drop or command → `App::open_path` (`services/src/local.rs`) → `LocalBook::from_path`, `Shelf::open`, digest, `Library::open_book` → `Route::Read`.
 - **A folder:** `files::follow` → `App::follow_folder` → `App::scan_folder`. `reader::scan` lists the folder, skips files whose size and date have not changed, opens the others, and recognises a
-  moved book by its digest. `Library::import_books` writes 200 at a time, `Library::finish_scan` marks what is gone.
+  moved book by its digest. `Library::import_books` writes 200 at a time, more when books took each other's names, and `Library::finish_scan` marks what is gone.
 - **Later:** the service `folders` listens to the file system and scans again after two quiet seconds; every half hour it looks anyway. A drive that does not
   answer marks books as missing and forgets nothing.
 
@@ -290,8 +293,8 @@ check and agrees; the cookies go to that extension only, and the request is made
 1. `Downloads::enqueue` writes the queue; `Event::Queue`.
 2. The scheduler (`downloads/src/scheduler.rs`) takes chapters within the limits: in all, for each source, speed. It holds while offline, on battery, on a metered line or out of hours, as the settings say.
 3. For each chapter: page list, then pages through the gateway. Every picture is checked before it counts. Pages already read online are not downloaded again.
-4. `PageProcessor` enhances them if asked. `storage::publish` moves the chapter into place and closes the queue row in one transaction, as a folder or a CBZ.
-5. Temporary failures are tried again up to five times, from five seconds to half an hour. Stopping keeps the pages that arrived.
+4. `PageProcessor` enhances them if asked and available. Failure does not prevent saving the originals. `storage::publish` moves the chapter into place and closes the queue row in one transaction, as a folder or a CBZ.
+5. Five consecutive failures without progress end a download. Waits grow from five seconds to half an hour. A site asking for a longer wait or a manual check holds its other queued chapters too. Stopping keeps the pages that arrived.
 
 A page read online takes the same road through `Downloads::page` and stays in a cache with a limit. Checking, repairing, moving and exporting are tasks (`run_task` in `services/src/tasks.rs`), one of each kind at a time, that can be stopped.
 
@@ -345,7 +348,7 @@ A profile is a folder. Creating, renaming and deleting go through `Profiles` (`s
 
 1. The daily job `newer`, if allowed, or the button → `App::check_update` (`services/src/version.rs`): signed list, higher version, files that differ.
 2. `App::download_update` stores only those. At the next start `swap_pending` (`components/src/update.rs`) puts them in place and removes the files the list says are gone.
-3. A version that never gets as far as its window is taken back.
+3. A version that never gets as far as its window is taken back only if the previous version can still open the profiles. Going back never restores a pre-upgrade copy over the reader's library.
 4. On Android the only file is the package, and the system installs it after asking.
 
 ## Conditions, upkeep, notifications
@@ -353,7 +356,7 @@ A profile is a folder. Creating, renaming and deleting go through `Profiles` (`s
 - **Conditions** (`services/src/conditions.rs`): power and network are watched; every change decides whether downloads hold. Coming back online wakes the tracking queue.
 - **Upkeep** (`services/src/upkeep.rs`): the table `JOBS` has new chapters, caches, new version, history and database. Each remembers its last run in the settings of the database.
 - **Preparing ahead:** when the computer is quiet, `services/src/enhance.rs` enhances saved chapters and `services/src/text.rs` reads their text, if the settings say so.
-- **Notifications:** `App::notify` → `Toaster` of the system. The buttons are signed `sumiya:` links, which come back as a second start. For the downloads `services/src/notifications.rs` listens to the queue: one
-  notification with the progress, at most every two seconds, then how many chapters are ready and how many failed. On Android the first running chapter starts `DownloadService` while the window is visible.
+- **Notifications:** `App::notify` → `Toaster` of the system. Actions use signed `sumiya:` links. Download and Mark as read need no window on Android. For the downloads `services/src/notifications.rs` listens to the queue: one
+  notification with the progress, at most every two seconds, then how many chapters are ready and how many failed. On Android the first running chapter starts `DownloadService` while the window is visible; a press on Download can also start it directly.
   The service uses that same notification. Pause sends its signed link straight to the queue without opening a window. With notifications off or permission refused the service gives Android a silent notice without progress.
 - **Log:** `tracing` → personal data masked → a thread that writes JSON lines, with a limit for each file (`diagnostics/src/logs.rs`).

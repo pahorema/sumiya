@@ -20,11 +20,13 @@ impl JvmRuntime {
     }
 }
 
-#[derive(Debug)]
-pub(crate) struct Prepared;
+#[derive(Debug, Default)]
+pub(crate) struct Prepared {
+    pub archiving: crate::pool::Archiving,
+}
 impl Prepared {
     pub fn new(_: &JvmRuntime, _: &Path) -> Result<Self> {
-        Ok(Self)
+        Ok(Self::default())
     }
     pub fn share(&self) -> Result<()> {
         Ok(())

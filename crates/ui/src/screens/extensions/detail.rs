@@ -21,6 +21,51 @@ use sumiya_services::online::{Extension, Isolation};
 const FEW: usize = 12;
 
 impl ExtensionsScreen {
+    pub(super) fn measure(&mut self, ui: &mut Ui) {
+        self.measured = false;
+        let Some(target) = self.open.clone() else {
+            return;
+        };
+        let Some(row) = self.installed.iter().find(|row| match &target {
+            Open::Installed(package) => row.installed.package == *package,
+            Open::Offer(repo, package) => {
+                row.installed.package == *package && row.installed.repo == *repo
+            }
+        }) else {
+            return;
+        };
+        let (package, version) = (row.installed.package.clone(), row.installed.version);
+        let (app, page) = (ui.app.clone(), self.ctx.page);
+        ui.work(
+            &self.ctx.scope,
+            async move { app.extension_size(package).await },
+            move |ui, result, _| {
+                ui.with_page::<Self, _>(page, |s, _| {
+                    if s.open.as_ref() != Some(&target) {
+                        return;
+                    }
+                    let package = match &target {
+                        Open::Installed(package) | Open::Offer(_, package) => package,
+                    };
+                    if let Some(row) = s
+                        .installed
+                        .iter_mut()
+                        .find(|e| e.installed.package == *package && e.installed.version == version)
+                    {
+                        match result {
+                            Ok((code, data)) => {
+                                row.installed.code_bytes = code;
+                                row.installed.data_bytes = data;
+                                s.measured = true;
+                            }
+                            Err(error) => s.failed = Some(error),
+                        }
+                    }
+                });
+            },
+        );
+    }
+
     pub(super) fn detail(&self, ui: &Ui, target: &Open, width: f32) -> Option<El> {
         let c = p();
         let package = match target {
@@ -41,6 +86,19 @@ impl ExtensionsScreen {
                 (a.repo, a.name.clone(), self.of_offer(ui, a, own.is_some()))
             }
         };
+        if frame().mobile {
+            return Some(
+                Sheet::new(
+                    name,
+                    scroller(
+                        format!("detail-{repo}-{package}"),
+                        content.key("extension-detail"),
+                    ),
+                )
+                .back(|ui, _| screen(ui, |s, _| s.open = None))
+                .build(),
+            );
+        }
         Some(
             col()
                 .key("extension-detail")
@@ -73,14 +131,14 @@ impl ExtensionsScreen {
                     .min_w(0.)
                     .gap(5.)
                     .pt(3.)
-                    .child(
+                    .children((!frame().mobile).then(|| {
                         label(name.to_owned(), display(22., 640.), c.ink)
                             .role("heading")
                             .level(2)
                             .w_full()
                             .wrap()
-                            .max_lines(3),
-                    )
+                            .max_lines(3)
+                    }))
                     .child(
                         row()
                             .w_full()
@@ -91,8 +149,10 @@ impl ExtensionsScreen {
                             .children(warning_tag(warning)),
                     ),
             )
-            .child(tool("detail-close", &icons::CLOSE, t("close"), |ui, _| {
-                screen(ui, |s, _| s.open = None)
+            .children((!frame().mobile).then(|| {
+                tool("detail-close", &icons::CLOSE, t("close"), |ui, _| {
+                    screen(ui, |s, _| s.open = None)
+                })
             }))
     }
 
@@ -366,16 +426,19 @@ impl ExtensionsScreen {
                     ),
             );
         }
-        let mut facts = vec![(
-            t("extension-space"),
-            t_args(
-                "extension-space-value",
-                &[
-                    ("code", &bytes(i.code_bytes)),
-                    ("data", &bytes(i.data_bytes)),
-                ],
-            ),
-        )];
+        let mut facts = Vec::new();
+        if self.measured {
+            facts.push((
+                t("extension-space"),
+                t_args(
+                    "extension-space-value",
+                    &[
+                        ("code", &bytes(i.code_bytes)),
+                        ("data", &bytes(i.data_bytes)),
+                    ],
+                ),
+            ));
+        }
         if let Some(at) = i.installed {
             facts.push((t("extension-installed-on"), date(at)));
         }
@@ -396,6 +459,7 @@ impl ExtensionsScreen {
                 row().w_full().pt(4.).child(
                     button("detail-remove", t("uninstall"))
                         .danger()
+                        .disabled(!self.measured)
                         .glyph(&icons::TRASH)
                         .on(move |ui, _| remove::extension(ui, &own)),
                 ),
@@ -445,7 +509,7 @@ impl ExtensionsScreen {
     fn confinement(&self, ui: &Ui, e: &Extension) -> El {
         let c = p();
         let i = &e.installed;
-        let strongest = ui.app.extensions().pool().status().isolation;
+        let strongest = ui.app.extensions().pool().isolation();
         let now = if i.this_computer && strongest == Isolation::Container {
             Isolation::LowIntegrity
         } else {

@@ -105,6 +105,19 @@ fn answers_are_understood_and_kept() {
 }
 
 #[test]
+fn refresh_asks_again_before_the_cached_list_expires() {
+    let p = Profile::new();
+    let server = Server::start(&p.exec, |_| page(vec![berserk()]));
+    let cat = p.catalogue(&server);
+    for asked in [Asked::ByReader, Asked::Refresh, Asked::ByReader] {
+        p.exec
+            .block_on(cat.discover(Discover::Popular, None, 1, asked, &ctl()))
+            .unwrap();
+    }
+    assert_eq!(server.count(), 2);
+}
+
+#[test]
 fn nothing_leaves_when_it_should_not() {
     let p = Profile::new();
     let server = Server::start(&p.exec, |_| page(vec![berserk()]));
@@ -125,6 +138,8 @@ fn nothing_leaves_when_it_should_not() {
         s.network.offline = false;
         s.network.catalogues = true;
     });
+    // Settings are live even before the background save reaches the database.
+    assert!(!p.db.settings().unwrap().network.catalogues);
     ask(Asked::InBackground).unwrap();
     assert_eq!(server.count(), 1);
     // What was seen before can be seen again without a connection, however old.
@@ -184,6 +199,12 @@ fn failures_are_told_apart() {
         )
     );
     // The pause is respected without asking: the service blocks those who do not.
+    assert!(
+        p.closed
+            .lock()
+            .unwrap()
+            .is_some_and(|t| t > std::time::Instant::now())
+    );
     let count = server.count();
     assert_eq!(ask("other").unwrap_err().kind(), ErrorKind::RateLimited);
     assert_eq!(server.count(), count);
@@ -263,7 +284,13 @@ fn enrichment_changes_only_what_was_accepted() {
 #[ignore = "needs the network"]
 fn the_real_catalogue_answers() {
     let p = Profile::new();
-    let cat = sumiya_metadata::AniList::new(p.db.clone(), p.exec.clone()).unwrap();
+    let cat = sumiya_metadata::AniList::new(
+        p.db.clone(),
+        p.exec.clone(),
+        std::sync::Arc::new(Default::default),
+        p.closed.clone(),
+    )
+    .unwrap();
     let c = ctl();
     p.exec.block_on(async {
         let found = cat

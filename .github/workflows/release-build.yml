@@ -58,6 +58,10 @@ jobs:
         env:
           BUNDLE: ${{ matrix.bundle }}
         run: tar xzf "$BUNDLE" --strip-components=1 --wildcards 'Sumiya/runtime/*'
+      # The Java side is part of this version: what came with the bundle is an older one.
+      - if: matrix.bundle
+        name: Compile the bridge of extensions
+        run: cargo xtask setup
       - name: Build and verify
         shell: bash
         env:

@@ -145,11 +145,8 @@ pub fn tool_state(
     let c = p();
     let tip = tip.into();
     let side = touch(32., 44.);
-    row()
-        .key(key.into())
-        .role("button")
-        .label(tip.clone())
-        .help(tip)
+    let tool = row().key(key.into()).role("button").label(tip.clone());
+    (if frame().mobile { tool } else { tool.help(tip) })
         .focusable(true)
         .no_window_drag()
         .size(side, side)
@@ -164,8 +161,57 @@ pub fn tool_state(
         .press(c.press)
         .press_scale(0.94)
         .cursor(Cursor::Pointer)
-        .child(icon(glyph, touch(17., 19.)).color(if active { c.accent_ink } else { c.ink2 }))
+        .child(icon(glyph, touch(17., 21.)).color(if active { c.accent_ink } else { c.ink2 }))
         .on_press(press)
+}
+
+/// Selection on a touch screen: count and select-all stay visible. A named menu
+/// replaces a strip of unlabeled tools that could slide off the right edge.
+pub fn selection_bar(
+    n: usize,
+    clear: fn(&mut Ui),
+    all: fn(&mut Ui),
+    more: fn(&mut Ui, &mut Tx),
+) -> El {
+    use sumiya_i18n::{t, t_args};
+    let c = p();
+    let count = t_args("selected-count", &[("count", &n.to_string())]);
+    row()
+        .key("bulk")
+        .role("toolbar")
+        .label(count.clone())
+        .pin(Some(0.), None, Some(0.), Some(0.))
+        .px(8.)
+        .py(6.)
+        .gap(6.)
+        .center_y()
+        .fill(c.surface)
+        .border_sides([1., 0., 0., 0.], c.line)
+        .child(tool(
+            "bulk-close",
+            &icons::CLOSE,
+            t("select-none"),
+            move |ui, _| clear(ui),
+        ))
+        .child(
+            label(count, body(14., 620.), c.ink)
+                .grow(1.)
+                .shrink()
+                .wrap()
+                .live_region(rune::LiveRegion::Polite),
+        )
+        .child(tool(
+            "bulk-all",
+            &icons::CHECK_ALL,
+            t("select-all"),
+            move |ui, _| all(ui),
+        ))
+        .child(
+            button("bulk-more", t("more"))
+                .primary()
+                .disabled(n == 0)
+                .on(more),
+        )
 }
 
 /// A filter that is either applied or not.

@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="open_with">Leggi con Sumiya</string>
+    <string name="opening_library">Apertura della libreria…</string>
+    <string name="download_refused">Impossibile avviare il download. Apri Sumiya o riprova.</string>
 </resources>

@@ -18,12 +18,15 @@ pub(crate) struct Lease {
 }
 
 fn open(path: &Path) -> Result<File> {
-    Ok(OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(path)?)
+    let mut options = OpenOptions::new();
+    options.create(true).truncate(false).read(true).write(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // The worker can replace a lock in its folder with a link.
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    Ok(options.open(path)?)
 }
 fn taken(result: std::result::Result<(), TryLockError>) -> Result<bool> {
     match result {
@@ -94,6 +97,26 @@ impl Lease {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_link_cannot_make_another_file_the_worker_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = dir.path().join("other");
+        std::fs::write(&other, "private").unwrap();
+        for name in ["worker.want", "worker.lock"] {
+            let path = dir.path().join(name);
+            std::os::unix::fs::symlink(&other, &path).unwrap();
+            let lease = Lease::take(
+                dir.path(),
+                &CancellationToken::new(),
+                Duration::from_secs(1),
+            )
+            .await;
+            assert!(lease.is_err());
+            std::fs::remove_file(path).unwrap();
+        }
+    }
 
     #[tokio::test]
     async fn the_owner_learns_that_someone_waits() {

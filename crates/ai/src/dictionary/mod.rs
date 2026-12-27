@@ -176,15 +176,14 @@ impl Dictionary {
         let mut out = Vec::new();
         for candidate in candidates(piece) {
             for text in spellings(&candidate.base) {
-                let hits = match known.get(&text) {
-                    Some(hits) => hits.clone(),
-                    None => {
-                        let hits = Self::hits(db, &text)?;
-                        known.insert(text.clone(), hits.clone());
-                        hits
+                let hits = match known.entry(text) {
+                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        let hits = Self::hits(db, e.key())?;
+                        e.insert(hits)
                     }
                 };
-                for hit in hits {
+                for &hit in hits.iter() {
                     let fits = candidate.class.is_none_or(|c| c.meets(hit.class));
                     if fits && !out.iter().any(|(h, _): &(Hit, _)| h.word == hit.word) {
                         out.push((hit, candidate.changes.clone()));
@@ -202,41 +201,13 @@ impl Dictionary {
         if at >= letters.len() {
             return Ok(Lookup::default());
         }
-        let start = self
-            .segments(sentence)?
-            .iter()
-            .find(|s| (s.from..s.from + s.length).contains(&at))
-            .map_or(at, |s| s.from);
         let db = self.db();
         let mut known = HashMap::new();
-        let mut words = Vec::new();
-        let mut seen = Vec::new();
-        // From the start of the word, then from the pointer itself.
-        for from in [start, at] {
-            let most = LONGEST.min(letters.len() - from);
-            for length in (1..=most).rev().filter(|l| from + l > at) {
-                let piece: String = letters[from..from + length].iter().collect();
-                let mut found = Self::entries(&db, &piece, &mut known)?;
-                found.sort_by_key(|(hit, changes)| (hit.rank, changes.len()));
-                for (hit, changes) in found {
-                    if words.len() < 12 && !seen.contains(&hit.word) {
-                        seen.push(hit.word);
-                        words.push(Match {
-                            from,
-                            length,
-                            word: Self::word(&db, hit.word)?,
-                            changes,
-                        });
-                    }
-                }
-            }
-            if from == at {
-                break;
-            }
-        }
+        let segments = Self::cut(&db, &letters, &mut known)?;
+        let words = Self::at(&db, &letters, &segments, at, &mut known, 12)?;
         let covered = words
             .first()
-            .map_or(at..at + 1, |w: &Match| w.from..w.from + w.length);
+            .map_or(at..at + 1, |w| w.from..w.from + w.length);
         let mut kanji = Vec::new();
         for c in &letters[covered] {
             if sumiya_core::text::is_cjk(*c)
@@ -247,6 +218,64 @@ impl Dictionary {
             }
         }
         Ok(Lookup { words, kanji })
+    }
+    /// Walk a balloon with the same choices as successive pointer lookups.
+    pub fn words(&self, sentence: &str, limit: usize) -> Result<Vec<Match>> {
+        let letters: Vec<_> = sentence.chars().collect();
+        let db = self.db();
+        let mut known = HashMap::new();
+        let segments = Self::cut(&db, &letters, &mut known)?;
+        let mut words = Vec::new();
+        let mut at = 0;
+        while at < letters.len() && words.len() < limit {
+            if let Some(word) = Self::at(&db, &letters, &segments, at, &mut known, 1)?.pop() {
+                at = word.from + word.length;
+                words.push(word);
+            } else {
+                at += 1;
+            }
+        }
+        Ok(words)
+    }
+    fn at(
+        db: &Connection,
+        letters: &[char],
+        segments: &[Segment],
+        at: usize,
+        known: &mut HashMap<String, Vec<Hit>>,
+        limit: usize,
+    ) -> Result<Vec<Match>> {
+        let i = segments.partition_point(|s| s.from + s.length <= at);
+        let start = segments.get(i).map_or(at, |s| s.from);
+        let mut words = Vec::new();
+        let mut seen = Vec::new();
+        // From the start of the word, then from the pointer itself.
+        for from in [start, at] {
+            let most = LONGEST.min(letters.len() - from);
+            for length in (1..=most).rev().filter(|l| from + l > at) {
+                let piece: String = letters[from..from + length].iter().collect();
+                let mut found = Self::entries(db, &piece, known)?;
+                found.sort_by_key(|(hit, changes)| (hit.rank, changes.len()));
+                for (hit, changes) in found {
+                    if !seen.contains(&hit.word) {
+                        seen.push(hit.word);
+                        words.push(Match {
+                            from,
+                            length,
+                            word: Self::word(db, hit.word)?,
+                            changes,
+                        });
+                        if words.len() == limit {
+                            return Ok(words);
+                        }
+                    }
+                }
+            }
+            if from == at {
+                break;
+            }
+        }
+        Ok(words)
     }
     fn character(db: &Connection, c: char) -> Result<Option<Kanji>> {
         let raw: Option<String> = db

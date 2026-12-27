@@ -64,6 +64,7 @@ pub struct Site {
     pub challenge: Option<String>,
     /// Hold a MyAnimeList acknowledgement after applying the PATCH.
     pub hold_patch: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
+    pub hold_token: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
 }
 pub type Shared = Arc<Mutex<Site>>;
 
@@ -127,6 +128,8 @@ pub async fn serve(site: Shared, answer: fn(&mut Site, &Request) -> Response) ->
                     };
                     let hold = if request.method == "PATCH" {
                         site.hold_patch.take()
+                    } else if request.path == "/token" {
+                        site.hold_token.take()
                     } else {
                         None
                     };

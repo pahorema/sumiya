@@ -155,10 +155,19 @@ impl Engine<'_> {
     ) -> Result<Option<Value>> {
         let before = old.map_or(&Value::Null, |f| &f.value);
         if before == here
+            || kind == Kind::Collection
+                && name == "rule"
+                && here.is_null()
+                && !before.is_null()
+                && crate::tables::checked_rule(before).is_none()
             || kind == Kind::Setting
                 && name == "value"
                 && !before.is_null()
                 && same_setting(key, here, before)?
+            || kind == Kind::Preference
+                && name == "value"
+                && serde_json::from_value::<sumiya_core::Preferences>(before.clone())
+                    .is_ok_and(|prefs| serde_json::json!(prefs.checked()) == *here)
         {
             return Ok(None);
         }
@@ -458,7 +467,7 @@ impl Engine<'_> {
                             .is_none_or(|old| field.rank(old).is_gt())
                 })
             {
-                local = match tables.find(record.kind, &record.key)? {
+                local = match tables.find_record(record.kind, &record.key, &mine.fields)? {
                     Some(row) => self.differences(record.kind, &row, &mut mine.fields)?,
                     None => self.missing(&mut tables, record.kind, &record.key, &mut mine)?,
                 };
@@ -505,7 +514,7 @@ impl Engine<'_> {
         let Some(mut record) = kept(self.tx, kind, key)? else {
             return Ok(false);
         };
-        let row = tables.find(kind, key)?;
+        let row = tables.find_record(kind, key, &record.fields)?;
         let info = record.fields.get(INFO).map(|f| f.value.clone());
         let at = Self::latest(&record.fields);
         let (values, complete) = match &row {
@@ -1009,6 +1018,7 @@ mod tests {
         settle(&sides);
         assert_eq!(number(&a.db, "SELECT progress FROM chapter WHERE id=1"), 0);
         // Removed there while renamed here: both are kept.
+        sql(&b.db, "UPDATE manga SET listed=1 WHERE url='/a'");
         a.act("UPDATE manga SET favorite=0,added=NULL WHERE url='/a';");
         b.act("UPDATE manga SET state=5 WHERE url='/a';");
         settle(&sides);
@@ -1016,6 +1026,7 @@ mod tests {
             number(&b.db, "SELECT favorite*10+state FROM manga WHERE url='/a'"),
             5
         );
+        assert!(number(&b.db, "SELECT listed FROM manga WHERE url='/a'") > 1);
     }
 
     #[test]
@@ -1150,6 +1161,121 @@ mod tests {
             side.db.get::<String>("future 7").unwrap().as_deref(),
             Some("local")
         );
+    }
+
+    #[test]
+    fn a_newer_rule_and_preferences_are_not_sent_back_stripped_of_unknown_fields() {
+        let side = Side::new("here", 0);
+        let mut future = serde_json::json!({"all":[]});
+        for _ in 0..15 {
+            future = serde_json::json!({"not":future});
+        }
+        let record = |kind, key: &str, values: Vec<(&str, Value)>| Record {
+            kind,
+            key: key.into(),
+            fields: values
+                .into_iter()
+                .map(|(name, value)| {
+                    (
+                        name.into(),
+                        Field {
+                            value,
+                            at: 10,
+                            by: "away".into(),
+                        },
+                    )
+                })
+                .collect(),
+        };
+        let records = vec![
+            record(
+                Kind::Preference,
+                "reader",
+                vec![("value", serde_json::json!({"gap":8,"later":true}))],
+            ),
+            record(
+                Kind::Collection,
+                "one",
+                vec![
+                    ("name", "One".into()),
+                    ("rule", serde_json::json!({"later":true})),
+                ],
+            ),
+            record(
+                Kind::Collection,
+                "two",
+                vec![("name", "Two".into()), ("rule", future)],
+            ),
+        ];
+        side.with(0, |e| {
+            e.absorb(records, "away", &mut Touched::default())?;
+            assert_eq!(e.capture(None)?, 0);
+            assert!(
+                e.outgoing(Kind::Preference, true, "", 10)?[0].fields["value"].value["later"]
+                    == true
+            );
+            assert!(
+                e.outgoing(Kind::Collection, true, "", 10)?[0].fields["rule"].value["later"]
+                    == true
+            );
+            Ok(())
+        });
+        assert_eq!(
+            number(
+                &side.db,
+                "SELECT count(*) FROM collection WHERE rule IS NOT NULL"
+            ),
+            0
+        );
+        side.act(r#"UPDATE collection SET rule='{"all":[]}' WHERE name='One'"#);
+        assert_eq!(side.capture(), 1);
+        let edits = side.with(0, |e| e.outgoing(Kind::Collection, false, "", 10));
+        assert_eq!(edits[0].fields["rule"].value, serde_json::json!({"all":[]}));
+    }
+
+    #[test]
+    fn only_a_valid_session_is_accepted_from_elsewhere() {
+        use crate::tables::SessionData;
+        let side = Side::new("here", 0);
+        let records = [
+            (1, 0, -1),
+            (2, 5_000_000_000, 1),
+            (-100_000_000_000_000, 1, 2),
+            (i64::MAX, 1, 1),
+            (10, 4, 3),
+            (10, 8, 2),
+        ]
+        .into_iter()
+        .map(|(started, seconds, pages)| {
+            let data = SessionData {
+                started,
+                seconds,
+                pages,
+                ..SessionData::default()
+            };
+            Record {
+                kind: Kind::Session,
+                key: data.key(),
+                fields: [(
+                    "session".into(),
+                    Field {
+                        value: serde_json::json!(data),
+                        at: 1,
+                        by: "away".into(),
+                    },
+                )]
+                .into(),
+            }
+        })
+        .collect::<Vec<_>>();
+        side.with(0, |e| {
+            for _ in 0..2 {
+                e.absorb(records.clone(), "away", &mut Touched::default())?;
+            }
+            Ok(())
+        });
+        assert_eq!(number(&side.db, "SELECT count(*) FROM session"), 2);
+        assert_eq!(number(&side.db, "SELECT sum(seconds) FROM session"), 12);
     }
 
     #[test]
@@ -1422,6 +1548,26 @@ mod tests {
             number(&b.db, "SELECT count(*) FROM page_mark WHERE chapter=500"),
             1
         );
+    }
+
+    #[test]
+    fn a_full_comparison_does_not_revert_to_an_older_copy_of_the_same_book() {
+        let a = Side::new("a", 0);
+        a.act(
+            "INSERT INTO manga(id,package,source,url,title) VALUES(50,'local',0,'/books','Books');
+            INSERT INTO chapter(id,manga,url,title,position,progress,modified) VALUES
+            (500,50,'/one','One',0,4,10),(501,50,'/two','Two',1,12,20);
+            INSERT INTO local_file(path,chapter,size,modified,fingerprint) VALUES
+            ('/one',500,10,1,'same'),('/two',501,10,1,'same');",
+        );
+        a.with(0, |e| e.capture(Some(15)));
+        assert_eq!(a.capture(), 0);
+        let record = a
+            .everything()
+            .into_iter()
+            .find(|r| r.kind == Kind::Chapter)
+            .unwrap();
+        assert_eq!(record.fields["read"].value["page"], 12);
     }
 
     #[test]

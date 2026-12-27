@@ -151,7 +151,9 @@ fn place(
     }
     let other = route.clone();
     item.on_press(move |ui: &mut Ui, tx: &mut Tx| {
-        if tx.mods().cmd {
+        if frame().phone() || frame().landscape() {
+            ui.go(route.clone());
+        } else if tx.mods().cmd {
             ui.open_tab(route.clone(), false);
         } else {
             ui.start(route.clone());
@@ -282,37 +284,34 @@ const CLOSEST: [&str; 4] = ["home", "library", "updates", "discover"];
 fn is_close(key: &str) -> bool {
     CLOSEST.contains(&key)
 }
-/// The band at the top: where one is, or the way back from there, and search.
-fn phone_band(ui: &Ui) -> El {
+pub(crate) fn primary(route: &Route) -> bool {
+    matches!(
+        route,
+        Route::Home | Route::Library | Route::Updates | Route::Discover
+    )
+}
+
+/// Only Home carries the brand. Other places supply their own title and actions.
+pub(crate) fn home(ui: &Ui, content: El) -> El {
+    if !frame().mobile || frame().header_hidden {
+        return content;
+    }
     let c = p();
     let settings = ui.settings();
-    let deep = ui.can_go(false)
-        && !matches!(ui.route(), Route::Home)
-        && !PLACES
-            .iter()
-            .flat_map(|g| g.iter())
-            .any(|x| x.3 == *ui.route());
     let mut band = row()
-        .key("band")
+        .key("header")
         .w_full()
-        .h(BAR)
-        .pl(if deep { 4. } else { 16. })
-        .pr(4.)
-        .gap(2.)
+        .h(56.)
+        .pl(16.)
+        .pr(6.)
+        .gap(9.)
         .center_y()
-        .fill(c.rail)
-        .child(if deep {
-            tool("go-back", &icons::BACK, t("command-back"), |ui, _| {
-                ui.step(false)
-            })
-        } else {
-            row()
-                .key("brand")
-                .gap(9.)
-                .center_y()
-                .child(ui.brand(28.))
-                .child(label("Sumiya", display(20., 700.), c.ink).mt(1.))
-        })
+        .child(ui.brand(30.))
+        .child(
+            label("Sumiya", display(22., 700.), c.ink)
+                .shrink()
+                .truncate(),
+        )
         .child(el().grow(1.));
     for (on, key, glyph, tip) in [
         (
@@ -335,12 +334,15 @@ fn phone_band(ui: &Ui) -> El {
             band = band.child(mark);
         }
     }
-    band.child(tool(
-        "palette-button",
-        &icons::SEARCH,
-        t("search"),
-        crate::palette::open,
-    ))
+    col()
+        .w_full()
+        .h_full()
+        .child(
+            band.child(tool("home-search", &icons::SEARCH, t("search"), |ui, _| {
+                ui.go(Route::Search(String::new()))
+            })),
+        )
+        .child(content.grow(1.).shrink().min_h(0.))
 }
 fn spot(
     key: &str,
@@ -380,7 +382,11 @@ fn spot(
         .shrink()
         .flex_basis(0.)
         .min_w(0.)
-        .h_full()
+        .min_h(if frame().landscape() {
+            48.
+        } else {
+            frame().nav
+        })
         .gap(3.)
         .center()
         .press(c.press)
@@ -397,18 +403,28 @@ fn spot(
         )
         .on_press(press)
 }
-/// The places at the bottom, where the thumb is.
-fn bottom(ui: &Ui) -> El {
+/// One set of destinations, along the short edge in either orientation.
+fn destinations(ui: &Ui) -> El {
     let c = p();
+    let f = frame();
     let section = ui.route().section();
-    let mut bar = row()
-        .key("bottom")
-        .role("navigation")
-        .w_full()
-        .h(frame().nav)
-        .px(4.)
-        .fill(c.rail)
-        .border_sides([1., 0., 0., 0.], c.line);
+    let mut bar = if f.landscape() {
+        col()
+            .key("rail")
+            .w(f.sidebar)
+            .h_full()
+            .scroll(Default::default())
+            .border_sides([0., 1., 0., 0.], c.line)
+    } else {
+        row()
+            .key("bottom")
+            .w_full()
+            .h(f.nav)
+            .border_sides([1., 0., 0., 0.], c.line)
+    }
+    .role("navigation")
+    .px(4.)
+    .fill(c.rail);
     let mut others = 0;
     for (key, title, glyph, route) in groups(ui).flatten() {
         if is_close(key) {
@@ -417,7 +433,7 @@ fn bottom(ui: &Ui) -> El {
                 t(title),
                 glyph,
                 section == *key,
-                false,
+                news(ui, key) > 0,
                 |ui, _| ui.start(route.clone()),
             ));
         } else {
@@ -429,7 +445,7 @@ fn bottom(ui: &Ui) -> El {
         t("nav-more"),
         &icons::MORE,
         !is_close(section),
-        others > 0,
+        others > 0 || ui.settings().network.offline || ui.settings().privacy.incognito,
         |ui, _| ui.overlays().show(More),
     ))
 }
@@ -458,7 +474,21 @@ impl overlay::Dialog for More {
     fn view(&self, ui: &Ui, _: &mut Cx<Ui>) -> El {
         let c = p();
         let settings = ui.settings();
-        let mut list = col().w_full().px(12.);
+        let mut list = col().w_full().px(12.).child(
+            row()
+                .key("more-search")
+                .role("button")
+                .label(t("search"))
+                .w_full()
+                .h(item_height())
+                .px(10.)
+                .gap(11.)
+                .center_y()
+                .press(c.press)
+                .child(icon(&icons::SEARCH, 18.).color(c.accent_ink))
+                .child(label(t("search"), body(14., 600.), c.ink))
+                .on_press(|ui: &mut Ui| ui.go(Route::Search(String::new()))),
+        );
         for (key, title, glyph, route) in groups(ui).flatten().filter(|x| !is_close(x.0)) {
             list = list.child(place(
                 ui,
@@ -741,18 +771,17 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
     MICA.set(CLEAR.get() && cx.window_backdrop_supported(MATERIAL));
     let c = p();
     let page = ui.page();
+    let f = frame();
     let content = ui
         .screen_view(cx)
         .key(format!("page-{}", page.key))
         .transition(transition(false));
-    let f = frame();
     let mut root = if immersive {
         el().w_full().h_full().child(content)
     } else if f.phone() {
         col()
             .w_full()
             .h_full()
-            .child(phone_band(ui))
             .child(
                 el().key("stage")
                     .role("main")
@@ -763,26 +792,34 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
                     .fill(c.bg)
                     .child(content.w_full().h_full()),
             )
-            .children((f.nav > 0.).then(|| bottom(ui)))
+            .children((f.nav > 0.).then(|| destinations(ui)))
     } else {
-        col().w_full().h_full().child(band(ui)).child(
-            row()
-                .w_full()
-                .grow(1.)
-                .shrink()
-                .min_h(0.)
-                .child(sidebar(ui, mica_on(ui)))
-                .child(
-                    el().key("stage")
-                        .role("main")
-                        .grow(1.)
-                        .shrink()
-                        .min_w(0.)
-                        .h_full()
-                        .fill(c.bg)
-                        .child(content.w_full().h_full()),
-                ),
-        )
+        col()
+            .w_full()
+            .h_full()
+            .children((!f.mobile).then(|| band(ui)))
+            .child(
+                row()
+                    .w_full()
+                    .grow(1.)
+                    .shrink()
+                    .min_h(0.)
+                    .child(if f.landscape() {
+                        destinations(ui)
+                    } else {
+                        sidebar(ui, mica_on(ui))
+                    })
+                    .child(
+                        el().key("stage")
+                            .role("main")
+                            .grow(1.)
+                            .shrink()
+                            .min_w(0.)
+                            .h_full()
+                            .fill(c.bg)
+                            .child(content.w_full().h_full()),
+                    ),
+            )
     };
     for layer in overlay::layers(ui, cx) {
         root = root.child(layer);
@@ -793,9 +830,9 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
         root = el()
             .w_full()
             .h_full()
-            .fill(c.rail)
+            .fill(c.bg)
             .child(root.absolute(-x, -y).size(f.w, f.h));
-        if ui.can_go(false) || ui.window().overlays.busy() {
+        if ui.can_go(false) || ui.window().overlays.busy() || ui.takes_back() {
             // With somebody to hear it Android leaves the gesture to us, which then comes
             // as Escape. Without, it shows the way out of the application by itself.
             root = root.on_back_gesture(|_: &mut Ui, e, _| {

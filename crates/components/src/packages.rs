@@ -46,6 +46,24 @@ pub struct Package {
     pub installed: u64,
 }
 impl PackageList {
+    /// The signed list of an earlier release, read before publishing another.
+    pub fn published(path: &Path, key: &PublicKey) -> Result<Self> {
+        let raw = document(path, MAX_LIST)?;
+        let signature = document(&path.with_added_extension("sig"), 1024)?;
+        Self::verified(&raw, &signature, key)
+    }
+
+    fn verified(raw: &[u8], signature: &[u8], key: &PublicKey) -> Result<Self> {
+        key.verify(raw, &String::from_utf8_lossy(signature))?;
+        Self::parse(raw)
+    }
+
+    pub fn into_package(self, id: &str, version: &str) -> Option<Package> {
+        self.packages
+            .into_iter()
+            .find(|p| p.id == id && p.version == version)
+    }
+
     fn parse(raw: &[u8]) -> Result<Self> {
         let list: Self = serde_json::from_slice(raw)?;
         ensure!(
@@ -77,14 +95,10 @@ impl PackageSource {
     ) -> Result<PackageList> {
         let (raw, signature) = match self {
             Self::Folder(folder) => {
-                let folder = folder.clone();
-                exec.disk(ctl, move || {
-                    Ok((
-                        document(&folder.join(LIST), MAX_LIST)?,
-                        document(&folder.join(format!("{LIST}.sig")), 1024)?,
-                    ))
-                })
-                .await?
+                let (path, key) = (folder.join(LIST), key.clone());
+                return exec
+                    .disk(ctl, move || PackageList::published(&path, &key))
+                    .await;
             }
             Self::Url(base) => {
                 let base = base.trim_end_matches('/');
@@ -98,8 +112,7 @@ impl PackageSource {
                 )
             }
         };
-        key.verify(&raw, &String::from_utf8_lossy(&signature))?;
-        PackageList::parse(&raw)
+        PackageList::verified(&raw, &signature, key)
     }
     /// The verified file of a package.
     pub(crate) async fn file(
@@ -212,6 +225,7 @@ pub fn write_packages(packages: Vec<Package>, out: &Path, key: &SecretKey) -> Re
         format: 1,
         packages,
     })?;
+    ensure!(raw.len() <= MAX_LIST, Invalid, "package list too large");
     PackageList::parse(&raw)?;
     fs::write(out.join(format!("{LIST}.sig")), key.sign(&raw))?;
     fs::write(out.join(LIST), raw)?;

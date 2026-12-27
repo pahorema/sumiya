@@ -43,7 +43,7 @@ pub type Step = Arc<dyn Fn(u32, u32) + Send + Sync>;
 #[derive(Clone)]
 pub struct BackupOptions {
     pub sections: BTreeSet<Section>,
-    /// Covers the reader chose, and those already fetched.
+    /// Include fetched covers as well as those the reader chose.
     pub covers: bool,
     /// Pages of these saved chapters. They can make the file very large.
     pub chapters: Vec<ChapterId>,
@@ -76,6 +76,9 @@ struct Manifest {
     records: BTreeMap<String, u32>,
     covers: u32,
     chapters: u32,
+    // Older readers reject unknown ZIP members but ignore extra manifest fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    library: Option<LibraryData>,
     members: Vec<Member>,
 }
 /// What a backup holds.
@@ -117,6 +120,27 @@ struct SourceChoice {
 struct Extensions {
     installed: Vec<SavedExtension>,
     sources: Vec<SourceChoice>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct LibraryData {
+    roots: Vec<Root>,
+    works: Vec<Work>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Root {
+    path: String,
+    enabled: bool,
+    added: i64,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Work {
+    title: String,
+    fixed: bool,
+    anilist: Option<i64>,
+    myanimelist: Option<i64>,
+    preferred: Option<String>,
+    editions: Vec<String>,
 }
 
 fn damaged(what: impl std::fmt::Display) -> Error {
@@ -214,19 +238,6 @@ pub fn create_backup(
     ctl: &Ctl,
     step: Option<&Step>,
 ) -> Result<BackupContents> {
-    publish(db, paths, target, options, ctl, step, inspect_backup)
-}
-
-/// Automatic backups must pass verification before they can enter rotation.
-pub(crate) fn publish(
-    db: &Database,
-    paths: &Paths,
-    target: &Path,
-    options: &BackupOptions,
-    ctl: &Ctl,
-    step: Option<&Step>,
-    check: impl FnOnce(&Path) -> Result<BackupContents>,
-) -> Result<BackupContents> {
     ctl.check()?;
     let target = std::path::absolute(target)?;
     let exists = || {
@@ -256,7 +267,7 @@ pub(crate) fn publish(
     let mut counts: BTreeMap<String, u32> = BTreeMap::new();
     let mut covers: Vec<(String, PathBuf)> = Vec::new();
     // One look at the database for everything, so that the parts fit together.
-    db.read(|db| {
+    let library = db.read(|db| {
         let scope = Scope {
             files: true,
             memo: true,
@@ -290,7 +301,7 @@ pub(crate) fn publish(
                                 )
                             })
                             .collect();
-                        if fields.is_empty() {
+                        if fields.is_empty() && kind != Kind::Setting {
                             return Ok(());
                         }
                         count += 1;
@@ -322,8 +333,14 @@ pub(crate) fn publish(
                             ctl.check()?;
                             if kind == Kind::Manga {
                                 titles.push(row.key.clone());
-                                if options.covers {
-                                    covers.extend(cover_of(db, paths, &row.key, row.id)?);
+                                if options.sections.contains(&Section::Library) {
+                                    covers.extend(cover_of(
+                                        db,
+                                        paths,
+                                        &row.key,
+                                        row.id,
+                                        options.covers,
+                                    )?);
                                 }
                             }
                             write(row)?;
@@ -340,26 +357,29 @@ pub(crate) fn publish(
                 Ok(serde_json::to_writer(out, &list)?)
             })?;
         }
-        Ok(())
+        options
+            .sections
+            .contains(&Section::Library)
+            .then(|| library_data(db))
+            .transpose()
     })?;
     progress(1);
     let mut cover_count = 0;
+    let mut cover = Vec::new();
     for (name, path) in covers {
         ctl.check()?;
-        // Only a fetched cover can leave the cache and be fetched again.
-        let file = match File::open(&path) {
-            Ok(file) => file,
-            Err(e)
-                if e.kind() == std::io::ErrorKind::NotFound
-                    && name.starts_with("covers/fetched/") =>
-            {
-                continue;
-            }
-            Err(e) => return Err(e.into()),
-        };
-        add_picture(&mut archive, name, file)?;
+        // Finish reading before starting a ZIP member. A bad cover can be
+        // skipped, but a write error must still fail the backup.
+        if let Err(e) = read_cover(&path, &mut cover) {
+            tracing::warn!("skipping cover {name}: {e:#}");
+            continue;
+        }
+        archive.add(name, CompressionMethod::Stored, |out| {
+            Ok(out.write_all(&cover)?)
+        })?;
         cover_count += 1;
     }
+    drop(cover);
     progress(2);
     let mut chapter_count = 0;
     for (n, chapter) in options.chapters.iter().enumerate() {
@@ -378,6 +398,7 @@ pub(crate) fn publish(
         records: counts,
         covers: cover_count,
         chapters: chapter_count,
+        library,
         members: std::mem::take(&mut archive.members),
     };
     archive.add(MANIFEST.to_owned(), CompressionMethod::Deflated, |out| {
@@ -388,7 +409,7 @@ pub(crate) fn publish(
     out.flush()?;
     drop(out);
     temp.as_file().sync_all()?;
-    let mut contents = check(temp.path())?;
+    let mut contents = verify_backup(temp.path(), ctl)?;
     ctl.check()?;
     temp.persist_noclobber(&target).map_err(|e| {
         if e.error.kind() == std::io::ErrorKind::AlreadyExists {
@@ -412,10 +433,14 @@ fn cover_of(
     paths: &Paths,
     key: &str,
     id: i64,
+    fetched: bool,
 ) -> Result<Option<(String, PathBuf)>> {
     let (custom, revision): (bool, i64) = db
         .prepare_cached("SELECT custom_cover,cover_revision FROM manga WHERE id=?")?
         .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    if !custom && !fetched {
+        return Ok(None);
+    }
     let path = if custom {
         paths.custom_cover(MangaId(id), revision)
     } else {
@@ -428,6 +453,158 @@ fn cover_of(
     };
     Ok(path.is_file().then(|| (member_name(folder, key), path)))
 }
+fn library_data(db: &Connection) -> Result<LibraryData> {
+    let roots = db
+        .prepare("SELECT path,enabled,added FROM library_root ORDER BY id")?
+        .query_map([], |r| {
+            Ok(Root {
+                path: r.get(0)?,
+                enabled: r.get(1)?,
+                added: r.get(2)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut works: Vec<Work> = Vec::new();
+    let mut last = None;
+    let mut stmt = db.prepare(
+        "SELECT w.id,w.title,w.fixed,w.anilist,w.myanimelist,m.source,m.url,w.preferred IS m.id
+         FROM work w JOIN manga m ON m.work=w.id ORDER BY w.id,m.id",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let id = row.get::<_, i64>(0)?;
+        if last != Some(id) {
+            works.push(Work {
+                title: row.get(1)?,
+                fixed: row.get(2)?,
+                anilist: row.get(3)?,
+                myanimelist: row.get(4)?,
+                preferred: None,
+                editions: Vec::new(),
+            });
+            last = Some(id);
+        }
+        let work = works.last_mut().expect("a work for each edition");
+        let key = crate::tables::manga_key(row.get(5)?, &row.get::<_, String>(6)?);
+        if row.get(7)? {
+            work.preferred = Some(key.clone());
+        }
+        work.editions.push(key);
+    }
+    Ok(LibraryData { roots, works })
+}
+
+impl LibraryData {
+    fn restore_roots(&self, db: &Connection, choice: &Choice, ctl: &Ctl) -> Result<u32> {
+        if choice.titles.is_some() || self.roots.is_empty() {
+            return Ok(0);
+        }
+        let folded = |path: String| {
+            PathBuf::from(if cfg!(windows) {
+                path.to_lowercase()
+            } else {
+                path
+            })
+        };
+        let mut known = db
+            .prepare("SELECT path FROM library_root")?
+            .query_map([], |r| r.get::<_, String>(0).map(folded))?
+            .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+        let mut added = 0;
+        for root in &self.roots {
+            ctl.check()?;
+            let path = folded(root.path.clone());
+            if !path.is_absolute()
+                || path
+                    .components()
+                    .any(|c| c == std::path::Component::ParentDir)
+                || path.ancestors().any(|p| known.contains(p))
+                || known
+                    .range::<PathBuf, _>(&path..)
+                    .next()
+                    .is_some_and(|p| p.starts_with(&path))
+            {
+                continue;
+            }
+            // A backup cannot grant permission to watch a folder or network
+            // share. Existing choices never change, even on Replace.
+            added += db.prepare_cached(
+                "INSERT INTO library_root(path,enabled,added) VALUES(?,0,?) ON CONFLICT DO NOTHING",
+            )?.execute(params![root.path, root.added])? as u32;
+            known.insert(path);
+        }
+        Ok(added)
+    }
+
+    fn restore_works(
+        &self,
+        tables: &Tables<'_>,
+        choice: &Choice,
+        titles: &HashSet<String>,
+        ctl: &Ctl,
+    ) -> Result<()> {
+        let db = tables.db;
+        if choice.rule == crate::Rule::Replace {
+            // Detach only editions mentioned by the backup. A work can
+            // still have other editions, and those stay together.
+            let mut query =
+                db.prepare("SELECT id,source,url,work FROM manga WHERE work IS NOT NULL")?;
+            let mut rows = query.query([])?;
+            let mut detach = Vec::new();
+            while let Some(row) = rows.next()? {
+                let key = crate::tables::manga_key(row.get(1)?, &row.get::<_, String>(2)?);
+                if titles.contains(&key) {
+                    detach.push((row.get::<_, i64>(0)?, row.get::<_, i64>(3)?));
+                }
+            }
+            for (id, work) in detach {
+                db.prepare_cached("UPDATE manga SET work=NULL WHERE id=?")?
+                    .execute([id])?;
+                db.prepare_cached("UPDATE work SET preferred=NULL WHERE id=? AND preferred=?")?
+                    .execute(params![work, id])?;
+                db.prepare_cached(
+                    "DELETE FROM work WHERE id=?1 AND NOT EXISTS(SELECT 1 FROM manga WHERE work=?1)")?
+                    .execute([work])?;
+            }
+        }
+        for work in &self.works {
+            ctl.check()?;
+            let mut ids = Vec::new();
+            let mut preferred = None;
+            for key in &work.editions {
+                if !titles.contains(key) {
+                    continue;
+                }
+                let Some(id) = tables.manga_id(key)? else {
+                    continue;
+                };
+                if choice.rule != crate::Rule::Replace
+                    && db
+                        .prepare_cached("SELECT 1 FROM manga WHERE id=? AND work IS NOT NULL")?
+                        .exists([id])?
+                {
+                    continue;
+                }
+                if work.preferred.as_ref() == Some(key) {
+                    preferred = Some(id);
+                }
+                ids.push(id);
+            }
+            if ids.is_empty() {
+                continue;
+            }
+            let group: i64 = db.prepare_cached(
+                "INSERT INTO work(title,preferred,fixed,anilist,myanimelist) VALUES(?,?,?,?,?) RETURNING id")?
+                .query_row(params![work.title, preferred, work.fixed, work.anilist, work.myanimelist], |r| r.get(0))?;
+            for id in ids {
+                db.prepare_cached("UPDATE manga SET work=? WHERE id=?")?
+                    .execute(params![group, id])?;
+            }
+        }
+        Ok(())
+    }
+}
+
 fn extensions(db: &Connection) -> Result<Extensions> {
     Ok(Extensions {
         installed: db
@@ -458,6 +635,25 @@ fn extensions(db: &Connection) -> Result<Extensions> {
             })?
             .collect::<rusqlite::Result<_>>()?,
     })
+}
+
+fn read_cover(path: &Path, buffer: &mut Vec<u8>) -> Result<()> {
+    let file = File::open(path)?;
+    let len = file.metadata()?.len();
+    ensure!(
+        (1..=MAX_PICTURE).contains(&len),
+        Corrupt,
+        "cover has {len} bytes"
+    );
+    buffer.clear();
+    buffer.reserve(len as usize + 1);
+    file.take(len + 1).read_to_end(buffer)?;
+    ensure!(
+        buffer.len() as u64 == len,
+        Corrupt,
+        "cover changed during backup"
+    );
+    Ok(())
 }
 
 fn add_picture(archive: &mut Archive<'_>, name: String, file: File) -> Result<()> {
@@ -745,7 +941,32 @@ pub fn restore_backup(
     ctl: &Ctl,
     step: Option<&Step>,
 ) -> Result<RestoreReport> {
+    let mut report = RestoreReport::default();
+    restore_into(db, paths, path, choice, files, ctl, step, &mut report)?;
+    Ok(report)
+}
+
+pub(crate) fn restore_into(
+    db: &Database,
+    paths: &Paths,
+    path: &Path,
+    choice: &Choice,
+    files: RestoreFiles,
+    ctl: &Ctl,
+    step: Option<&Step>,
+    report: &mut RestoreReport,
+) -> Result<()> {
     let (mut zip, manifest) = verified(path, ctl)?;
+    let mut selected;
+    let choice = if choice.sections.is_subset(&manifest.sections) {
+        choice
+    } else {
+        selected = choice.clone();
+        selected
+            .sections
+            .retain(|section| manifest.sections.contains(section));
+        &selected
+    };
     if files.safety_copy {
         let folder = paths.backups();
         let copy = crate::backups::next_path(&folder, SAFETY, ".sqlite", Timestamp::now())?;
@@ -758,20 +979,49 @@ pub fn restore_backup(
         memo: true,
         every_chapter: true,
     };
-    let mut report = RestoreReport::default();
     db.write(|tx| {
         let mut tables = Tables::new(tx, scope.clone());
+        let library = manifest.library.as_ref().filter(|_| choice.sections.contains(&Section::Library));
+        if let Some(library) = library {
+            report.folders = library.restore_roots(tx, choice, ctl)?;
+        }
+        let replace_items = choice.rule == crate::Rule::Replace
+            && choice.sections.contains(&Section::Collections);
+        let remember = replace_items || library.is_some_and(|l| !l.works.is_empty() || choice.rule == crate::Rule::Replace);
+        let mut titles = HashSet::new();
         for kind in Kind::ALL {
             let name = format!("records/{kind}.jsonl");
             if !reads(kind, &choice.sections) || zip.index_for_name(&name).is_none() {
                 continue;
             }
             let member = zip.by_name(&name).map_err(from_zip)?;
+            let collection_choice = if kind == Kind::Collection && replace_items {
+                Some(Choice {
+                    sections: choice.sections.clone(),
+                    rule: choice.rule,
+                    titles: Some(std::mem::take(&mut titles)),
+                })
+            } else {
+                None
+            };
             read_records(member, manifest.records[kind.as_str()], ctl, |line| {
                 let record: Record = serde_json::from_slice(line).map_err(|_| damaged(&name))?;
                 ensure!(record.kind == kind, Corrupt, "a record in the wrong place");
-                restore(&mut tables, &record, choice, now, &mut report)
+                restore(&mut tables, &record, collection_choice.as_ref().unwrap_or(choice), now, report)?;
+                if kind == Kind::Manga
+                    && remember
+                    && choice.titles.as_ref().is_none_or(|t| t.contains(&record.key))
+                {
+                    titles.insert(record.key);
+                }
+                Ok(())
             })?;
+            if let Some(selected) = collection_choice.and_then(|c| c.titles) {
+                titles = selected;
+            }
+        }
+        if let Some(library) = library {
+            library.restore_works(&tables, choice, &titles, ctl)?;
         }
         if choice.sections.contains(&Section::Extensions)
             && zip.index_for_name(EXTENSIONS).is_some()
@@ -804,7 +1054,7 @@ pub fn restore_backup(
     };
     progress(1);
     if files.covers && manifest.covers > 0 && choice.sections.contains(&Section::Library) {
-        report.covers = restore_covers(db, paths, &mut zip, choice, ctl)?;
+        restore_covers(db, paths, &mut zip, choice, ctl, &mut report.covers)?;
     }
     if files.saved_chapters && manifest.chapters > 0 {
         let chapters = manifest
@@ -819,7 +1069,7 @@ pub fn restore_backup(
             progress(2 + n as u32);
         }
     }
-    Ok(report)
+    Ok(())
 }
 fn restore_covers(
     db: &Database,
@@ -827,7 +1077,8 @@ fn restore_covers(
     zip: &mut Zip,
     choice: &Choice,
     ctl: &Ctl,
-) -> Result<u32> {
+    count: &mut u32,
+) -> Result<()> {
     ensure!(
         !paths.covers().is_symlink() && !paths.covers().join("custom").is_symlink(),
         Invalid,
@@ -846,7 +1097,6 @@ fn restore_covers(
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?)
     })?;
-    let mut count = 0;
     for (id, key, custom, revision) in titles {
         ctl.check()?;
         if choice.titles.as_ref().is_some_and(|c| !c.contains(&key)) {
@@ -878,16 +1128,16 @@ fn restore_covers(
                 }
                 Ok(changed)
             })?;
-            count += changed as u32;
+            *count += changed as u32;
         } else if !custom && let Some(raw) = read(zip, "covers/fetched")? {
             let path = paths.cover(MangaId(id), revision);
             if !path.exists() {
                 place(&path, &raw)?;
-                count += 1;
+                *count += 1;
             }
         }
     }
-    Ok(count)
+    Ok(())
 }
 fn stage(path: &Path, raw: &[u8]) -> Result<tempfile::NamedTempFile> {
     let folder = path
@@ -1043,6 +1293,18 @@ mod tests {
     #[test]
     fn a_whole_profile_comes_back() {
         let a = full();
+        sql(&a.db, "INSERT INTO work(id,title,preferred,fixed,anilist,myanimelist) VALUES(7,'Serie',2,1,77,88);
+            UPDATE manga SET work=7 WHERE id IN (1,2);
+            INSERT INTO local_file(path,chapter,size,modified,fingerprint) VALUES('D:/libri/uno.cbz',90,105,4,'book');");
+        a.db.write(|tx| {
+            tx.execute(
+                "INSERT INTO library_root(id,path,enabled,added) VALUES(8,?,1,1)",
+                [a.dir.path().to_str().unwrap()],
+            )?;
+            tx.execute("UPDATE local_file SET root=8", [])?;
+            Ok(())
+        })
+        .unwrap();
         let file = a.dir.path().join("out/uno.sumiya");
         let options = BackupOptions {
             covers: true,
@@ -1100,6 +1362,21 @@ mod tests {
             1
         );
         assert_eq!(b.db.settings().unwrap().language, "en");
+        assert_eq!(number(&b.db, "SELECT count(*) FROM work w JOIN manga m ON m.work=w.id
+                WHERE w.fixed AND w.anilist=77 AND w.myanimelist=88 AND w.preferred=(SELECT id FROM manga WHERE url='/b')"), 2);
+        assert_eq!(
+            number(
+                &b.db,
+                "SELECT count(*) FROM local_file f JOIN library_root r ON r.id=f.root
+                WHERE NOT f.missing AND f.size=105 AND f.fingerprint='book' AND NOT r.enabled"
+            ),
+            1
+        );
+        assert_eq!(report.folders, 1);
+        assert_eq!(
+            Path::new(&text(&b.db, "SELECT path FROM library_root")),
+            a.dir.path()
+        );
         let (id, revision) = (
             number(&b.db, "SELECT id FROM manga WHERE custom_cover"),
             number(&b.db, "SELECT cover_revision FROM manga WHERE custom_cover"),
@@ -1149,6 +1426,317 @@ mod tests {
             .collect::<Vec<_>>();
         counts.sort_unstable();
         assert_eq!(counts, [0, 3]);
+    }
+
+    #[test]
+    fn a_book_found_at_another_path_keeps_its_progress() {
+        use sumiya_exec::{Exec, ExecConfig};
+        use sumiya_library::{Library, LocalBook};
+
+        let a = full();
+        sql(
+            &a.db,
+            "INSERT INTO local_file(path,chapter,size,modified,fingerprint) VALUES('D:/libri/uno.cbz',90,105,4,'book');",
+        );
+        let file = a.dir.path().join("moved.sumiya");
+        let made = create_backup(
+            &a.db,
+            &a.paths,
+            &file,
+            &BackupOptions::default(),
+            &ctl(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(made.covers, 1);
+        let b = home();
+        restore_backup(
+            &b.db,
+            &b.paths,
+            &file,
+            &Choice::default(),
+            RestoreFiles::default(),
+            &ctl(),
+            None,
+        )
+        .unwrap();
+        let exec = Exec::new(ExecConfig::default()).unwrap();
+        let library = Library::new(b.db.clone(), exec.clone(), b.paths.clone());
+        let path = b.dir.path().join("new.cbz");
+        fs::write(&path, [1; 105]).unwrap();
+        let opened = library
+            .open_book(&LocalBook {
+                path,
+                size: 105,
+                title: "Uno".into(),
+                fingerprint: "book".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(library.chapter(opened.chapter).unwrap().progress, 3);
+        assert_eq!(
+            number(&b.db, "SELECT count(*) FROM manga WHERE source=0"),
+            1
+        );
+        assert_eq!(
+            number(&b.db, "SELECT count(*) FROM local_file WHERE missing"),
+            0
+        );
+        exec.shutdown(std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn restored_titles_and_chapters_do_not_reuse_deleted_numbers() {
+        let a = full();
+        let file = a.dir.path().join("new.sumiya");
+        create_backup(
+            &a.db,
+            &a.paths,
+            &file,
+            &BackupOptions::default(),
+            &ctl(),
+            None,
+        )
+        .unwrap();
+        let b = home();
+        fill(&b.db);
+        sql(&b.db, "DELETE FROM chapter; DELETE FROM manga;");
+        restore_backup(
+            &b.db,
+            &b.paths,
+            &file,
+            &Choice::default(),
+            RestoreFiles::default(),
+            &ctl(),
+            None,
+        )
+        .unwrap();
+        assert!(number(&b.db, "SELECT min(id) FROM manga") > 3);
+        assert!(number(&b.db, "SELECT min(id) FROM chapter") > 9);
+        // This profile had a local chapter but no fingerprint, like older backups.
+        assert_eq!(
+            number(
+                &b.db,
+                "SELECT count(*) FROM local_file f JOIN chapter c ON c.id=f.chapter
+            WHERE f.path='D:/libri/uno.cbz' AND NOT f.missing AND f.fingerprint=''"
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn a_restored_folder_never_overlaps_or_changes_an_existing_one() {
+        let a = home();
+        let b = home();
+        let base = a.dir.path();
+        for (db, paths) in [
+            (
+                &a.db,
+                vec![
+                    ("books", true),
+                    ("old/sub", true),
+                    ("known", false),
+                    ("paused", true),
+                    ("new", true),
+                ],
+            ),
+            (
+                &b.db,
+                vec![
+                    ("books/s", true),
+                    ("old", true),
+                    ("known", true),
+                    ("paused", false),
+                ],
+            ),
+        ] {
+            db.write(|tx| {
+                for (folder, enabled) in &paths {
+                    tx.execute(
+                        "INSERT INTO library_root(path,enabled) VALUES(?,?)",
+                        params![base.join(folder).to_str().unwrap(), enabled],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
+        let file = base.join("roots.sumiya");
+        create_backup(
+            &a.db,
+            &a.paths,
+            &file,
+            &BackupOptions::default(),
+            &ctl(),
+            None,
+        )
+        .unwrap();
+        let choice = Choice {
+            rule: Rule::Replace,
+            ..Choice::default()
+        };
+        for expected in [1, 0] {
+            let report = restore_backup(
+                &b.db,
+                &b.paths,
+                &file,
+                &choice,
+                RestoreFiles::default(),
+                &ctl(),
+                None,
+            )
+            .unwrap();
+            assert_eq!(report.folders, expected);
+            assert_eq!(number(&b.db, "SELECT count(*) FROM library_root"), 5);
+            assert_eq!(
+                number(
+                    &b.db,
+                    "SELECT count(*) FROM library_root WHERE enabled AND (path LIKE '%known' OR path LIKE '%paused' OR path LIKE '%new')"
+                ),
+                1
+            );
+            assert_eq!(
+                number(
+                    &b.db,
+                    "SELECT enabled FROM library_root WHERE path LIKE '%known'"
+                ),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn forgetting_missing_books_does_not_remove_unchecked_books_from_old_or_new_backups() {
+        use sumiya_exec::{Exec, ExecConfig};
+        use sumiya_library::Library;
+        let a = home();
+        let path = a.dir.path().join("one.cbz");
+        fs::write(&path, b"book").unwrap();
+        let plain = path.to_str().unwrap();
+        a.db.write(|tx| {
+            tx.execute("INSERT INTO manga(id,package,source,url,title,favorite) VALUES(1,'local',0,?,'one',1)", [plain])?;
+            tx.execute("INSERT INTO chapter(id,manga,url,position,title,offline,progress) VALUES(1,1,?,0,'one',1,5)", [plain])?;
+            Ok(())
+        }).unwrap();
+        let exec = Exec::new(ExecConfig::default()).unwrap();
+        for old in [true, false] {
+            if !old {
+                a.db.write(|tx| {
+                    tx.execute("INSERT INTO library_root(id,path) VALUES(1,?)",[a.dir.path().to_str().unwrap()])?;
+                    tx.execute("INSERT INTO local_file(path,chapter,root,size,modified,fingerprint) VALUES(?,1,1,4,1,'known')",[plain])?;
+                    Ok(())
+                }).unwrap();
+            }
+            let file = a
+                .dir
+                .path()
+                .join(if old { "old.sumiya" } else { "new.sumiya" });
+            create_backup(
+                &a.db,
+                &a.paths,
+                &file,
+                &BackupOptions::default(),
+                &ctl(),
+                None,
+            )
+            .unwrap();
+            if old {
+                // In 0.3 neither the chapter description nor the manifest knew the file.
+                let (mut zip, mut manifest) = open(&file).unwrap();
+                manifest.library = None;
+                let mut out = ZipWriter::new(File::create(file.with_extension("legacy")).unwrap());
+                for m in &manifest.members {
+                    out.raw_copy_file(zip.by_name(&m.name).unwrap()).unwrap();
+                }
+                out.start_file(MANIFEST, SimpleFileOptions::default())
+                    .unwrap();
+                serde_json::to_writer(&mut out, &manifest).unwrap();
+                drop(out.finish().unwrap());
+            }
+            let b = home();
+            let backup = if old {
+                file.with_extension("legacy")
+            } else {
+                file
+            };
+            restore_backup(
+                &b.db,
+                &b.paths,
+                &backup,
+                &Choice::default(),
+                RestoreFiles::default(),
+                &ctl(),
+                None,
+            )
+            .unwrap();
+            let library = Library::new(b.db.clone(), exec.clone(), b.paths.clone());
+            assert_eq!(
+                library
+                    .roots()
+                    .unwrap()
+                    .iter()
+                    .map(|r| r.missing)
+                    .sum::<u32>(),
+                0
+            );
+            assert_eq!(library.forget_missing().unwrap(), 0);
+            assert_eq!(
+                number(&b.db, "SELECT progress FROM chapter WHERE offline"),
+                5
+            );
+            // Also protect a profile restored by a build that assumed files missing.
+            sql(&b.db, "UPDATE local_file SET missing=1;");
+            assert_eq!(
+                library
+                    .roots()
+                    .unwrap()
+                    .iter()
+                    .map(|r| r.missing)
+                    .sum::<u32>(),
+                0
+            );
+            assert_eq!(library.forget_missing().unwrap(), 0);
+            assert_eq!(number(&b.db, "SELECT progress FROM chapter"), 5);
+        }
+        exec.shutdown(std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn an_empty_custom_cover_does_not_prevent_backing_up_the_library() {
+        let a = full();
+        fs::write(a.paths.custom_cover(MangaId(1), 4), b"").unwrap();
+        sql(
+            &a.db,
+            "UPDATE manga SET custom_cover=1,cover_revision=2 WHERE id=2;",
+        );
+        place(&a.paths.custom_cover(MangaId(2), 2), b"second").unwrap();
+        let file = a.dir.path().join("automatic.sumiya");
+        let made = create_backup(
+            &a.db,
+            &a.paths,
+            &file,
+            &BackupOptions::default(),
+            &ctl(),
+            None,
+        )
+        .unwrap();
+        assert_eq!((made.titles, made.covers), (3, 1));
+        let b = home();
+        restore_backup(
+            &b.db,
+            &b.paths,
+            &file,
+            &Choice::default(),
+            RestoreFiles::default(),
+            &ctl(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            text(&b.db, "SELECT url FROM manga WHERE custom_cover"),
+            "/b"
+        );
+        assert_eq!(number(&b.db, "SELECT rating FROM manga WHERE url='/a'"), 70);
     }
 
     #[test]
@@ -1231,6 +1819,51 @@ mod tests {
     }
 
     #[test]
+    fn restoring_a_cover_is_announced_even_if_the_next_chapter_fails() {
+        use crate::testing::{Shared, source};
+        use sumiya_core::Event;
+        use sumiya_exec::{Exec, ExecConfig};
+        let a = full();
+        let file = a.dir.path().join("with-pages.sumiya");
+        let options = BackupOptions {
+            chapters: vec![ChapterId(2)],
+            ..BackupOptions::default()
+        };
+        create_backup(&a.db, &a.paths, &file, &options, &ctl(), None).unwrap();
+        let b = home();
+        fs::write(b.paths.chapters(), b"not a folder").unwrap();
+        let exec = Exec::new(ExecConfig::default()).unwrap();
+        let backups = crate::Backups::new(
+            exec.clone(),
+            b.db.clone(),
+            b.paths.clone(),
+            source(&Shared::default()),
+        );
+        let events = exec.bus().subscribe(None);
+        let result = exec.block_on(backups.restore(
+            file,
+            Choice::default(),
+            RestoreFiles::default(),
+            &ctl(),
+            None,
+        ));
+        assert!(result.is_err());
+        assert_eq!(
+            number(&b.db, "SELECT count(*) FROM manga WHERE custom_cover"),
+            1
+        );
+        assert_eq!(
+            events
+                .drain()
+                .iter()
+                .filter(|e| **e == Event::Library)
+                .count(),
+            2
+        );
+        exec.shutdown(std::time::Duration::from_secs(5));
+    }
+
+    #[test]
     fn parts_of_a_backup() {
         let a = full();
         let file = a.dir.path().join("p.sumiya");
@@ -1295,6 +1928,160 @@ mod tests {
         assert_eq!(b.db.settings().unwrap().language, "");
         // Restored values count as changes made now, so other computers hear of them.
         assert!(number(&b.db, "SELECT modified FROM manga WHERE id=1") > 1_700_000_000_000);
+
+        sql(
+            &b.db,
+            "UPDATE manga SET rating=50 WHERE id IN (2,3);
+            UPDATE chapter SET finished=1,bookmark=1 WHERE id IN (3,7);
+            INSERT INTO category(name) VALUES('New');
+            INSERT INTO membership VALUES(1,'New');",
+        );
+        run(&only(&[Section::Library, Section::Progress], Rule::Replace));
+        assert_eq!(
+            number(
+                &b.db,
+                "SELECT count(*) FROM manga WHERE id=2 AND rating IS NULL"
+            ),
+            1
+        );
+        assert_eq!(
+            number(&b.db, "SELECT finished+bookmark FROM chapter WHERE id=3"),
+            0
+        );
+        assert_eq!(number(&b.db, "SELECT count(*) FROM membership"), 2);
+        run(&only(&[Section::Categories], Rule::Replace));
+        assert_eq!(
+            text(&b.db, "SELECT group_concat(name) FROM membership"),
+            "X"
+        );
+        assert_eq!(number(&b.db, "SELECT rating FROM manga WHERE id=3"), 50);
+        assert_eq!(
+            number(&b.db, "SELECT finished+bookmark FROM chapter WHERE id=7"),
+            2
+        );
+    }
+
+    #[test]
+    fn replacing_editions_and_collection_membership_leaves_other_titles_alone() {
+        let a = full();
+        sql(
+            &a.db,
+            "INSERT INTO work(id,title,preferred,fixed) VALUES(1,'Series',2,1);
+                    UPDATE manga SET work=1 WHERE id IN (1,2);",
+        );
+        let file = a.dir.path().join("groups.sumiya");
+        create_backup(
+            &a.db,
+            &a.paths,
+            &file,
+            &BackupOptions::default(),
+            &ctl(),
+            None,
+        )
+        .unwrap();
+        let b = home();
+        fill(&b.db);
+        sql(
+            &b.db,
+            "INSERT INTO work(id,title,preferred,fixed) VALUES(2,'Other',1,1);
+                    UPDATE manga SET work=2 WHERE id IN (1,3);
+                    INSERT INTO collection(name) VALUES('C');
+                    INSERT INTO collection_item VALUES(1,1,1),(1,3,2);",
+        );
+        let choice = Choice {
+            rule: Rule::Replace,
+            ..Choice::default()
+        };
+        for _ in 0..2 {
+            restore_backup(
+                &b.db,
+                &b.paths,
+                &file,
+                &choice,
+                RestoreFiles::default(),
+                &ctl(),
+                None,
+            )
+            .unwrap();
+        }
+        assert_eq!(number(&b.db, "SELECT count(*) FROM work"), 2);
+        assert_eq!(
+            number(
+                &b.db,
+                "SELECT count(*) FROM manga WHERE work=(SELECT id FROM work WHERE preferred=2)"
+            ),
+            2
+        );
+        assert_eq!(number(&b.db, "SELECT work FROM manga WHERE id=3"), 2);
+        assert_eq!(
+            number(&b.db, "SELECT preferred IS NULL FROM work WHERE id=2"),
+            1
+        );
+        assert_eq!(
+            text(
+                &b.db,
+                "SELECT group_concat(manga) FROM (SELECT manga FROM collection_item ORDER BY manga)"
+            ),
+            "2,3"
+        );
+    }
+
+    #[test]
+    fn replacing_progress_from_a_partial_backup_does_not_clear_a_rating() {
+        let a = full();
+        let file = a.dir.path().join("partial.sumiya");
+        let options = BackupOptions {
+            sections: [Section::Progress].into(),
+            ..BackupOptions::default()
+        };
+        create_backup(&a.db, &a.paths, &file, &options, &ctl(), None).unwrap();
+        let b = home();
+        fill(&b.db);
+        sql(
+            &b.db,
+            "UPDATE manga SET rating=99 WHERE id=1; UPDATE chapter SET progress=8 WHERE id=1;",
+        );
+        let choice = Choice {
+            rule: Rule::Replace,
+            ..Choice::default()
+        };
+        restore_backup(
+            &b.db,
+            &b.paths,
+            &file,
+            &choice,
+            RestoreFiles::default(),
+            &ctl(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(number(&b.db, "SELECT rating FROM manga WHERE id=1"), 99);
+        assert_eq!(number(&b.db, "SELECT progress FROM chapter WHERE id=1"), 5);
+    }
+
+    #[test]
+    fn looking_up_one_preference_does_not_read_an_unrelated_damaged_row() {
+        let a = home();
+        fill(&a.db);
+        sql(
+            &a.db,
+            "INSERT INTO setting(key,value) VALUES
+            ('source/5','{\"gap\":8}'),('book/1','{\"gap\":4}'),('chapter/2','{\"gap\":3}'),
+            ('book/2',cast('{}' AS BLOB));",
+        );
+        a.db.read(|db| {
+            let mut tables = Tables::new(db, Scope::default());
+            for (key, gap) in [
+                ("source 5", 8),
+                (r#"manga [5,"/a"]"#, 4),
+                (r#"chapter [5,"/a","2"]"#, 3),
+            ] {
+                let row = tables.find(Kind::Preference, key)?.unwrap();
+                assert_eq!(row.fields["value"]["gap"], gap);
+            }
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]
@@ -1355,6 +2142,36 @@ mod tests {
             Some(&step),
         );
         assert!(result.unwrap_err().is_cancelled());
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn a_bad_write_is_detected_before_the_backup_gets_its_name() {
+        use std::io::{Seek, SeekFrom};
+        let a = full();
+        let file = a.dir.path().join("bad-write.sumiya");
+        // Larger than the write buffer so the first page is already on disk.
+        fs::write(a.paths.page(ChapterId(2), 0), vec![42; 2 << 20]).unwrap();
+        let folder = a.dir.path().to_owned();
+        let step: Step = Arc::new(move |done, total| {
+            if done == total {
+                let temp = fs::read_dir(&folder)
+                    .unwrap()
+                    .flatten()
+                    .find(|e| e.path().extension().is_some_and(|s| s == "part"))
+                    .unwrap()
+                    .path();
+                let mut out = File::options().write(true).open(temp).unwrap();
+                out.seek(SeekFrom::Start(1 << 19)).unwrap();
+                out.write_all(&[0]).unwrap();
+            }
+        });
+        let options = BackupOptions {
+            chapters: vec![ChapterId(2)],
+            ..BackupOptions::default()
+        };
+        let e = create_backup(&a.db, &a.paths, &file, &options, &ctl(), Some(&step)).unwrap_err();
+        assert_eq!(e.message_key(), "error-backup-damaged");
         assert!(!file.exists());
     }
 

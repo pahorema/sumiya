@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 
 /// Raised whenever the meaning of a saved [`BookIndex`] changes: older ones are made
 /// again.
-pub const INDEX_VERSION: i64 = 1;
+pub const INDEX_VERSION: i64 = 2;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BookFormat {
@@ -111,8 +111,22 @@ pub struct BookIndex {
     pub toc: Vec<TocEntry>,
     /// Pages are compressed together: far jumps cost time, reading on does not.
     pub solid: bool,
+    /// Other files of a RAR set, beside the first one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<(String, Stamp)>,
 }
 impl BookIndex {
+    pub(crate) fn volumes_current(&self, first: &std::path::Path) -> bool {
+        self.volumes.iter().all(|(name, stamp)| {
+            *stamp != Stamp::default()
+                && std::path::Path::new(name)
+                    .file_name()
+                    .is_some_and(|n| n == name.as_str())
+                && sumiya_files::meta(&first.with_file_name(name))
+                    .is_ok_and(|meta| Stamp::of(&meta) == *stamp)
+        })
+    }
+
     pub fn cover_page(&self) -> u32 {
         self.cover
             .filter(|c| (*c as usize) < self.pages.len())

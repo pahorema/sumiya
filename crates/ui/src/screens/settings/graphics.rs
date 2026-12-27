@@ -477,10 +477,14 @@ pub fn text_parts(s: &SettingsScreen, ui: &Ui) -> El {
         ));
     }
     block.child(
-        label(t("dictionary-credit"), body(12., 450.).lh(17.), c.ink3)
-            .w_full()
-            .wrap()
-            .pt(10.),
+        label(
+            t("dictionary-credit"),
+            body(12., 450.).lh((17. * frame().text).round()),
+            c.ink3,
+        )
+        .w_full()
+        .wrap()
+        .pt(10.),
     )
 }
 

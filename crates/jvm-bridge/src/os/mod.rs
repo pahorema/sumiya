@@ -2,6 +2,8 @@
 //! is in this folder.
 #[cfg(target_os = "android")]
 mod android;
+#[cfg(any(test, target_os = "android"))]
+mod apk;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(windows)]

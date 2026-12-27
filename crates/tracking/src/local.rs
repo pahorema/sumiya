@@ -60,6 +60,8 @@ pub(crate) struct Agreement {
     pub send: Change,
     /// For the library: chapters read up to this number, the state, the score.
     pub read_to: Option<u32>,
+    /// Progress of this edition when it differs from the service's.
+    pub local_progress: Option<u32>,
     pub state: Option<ReadingState>,
     pub score: Option<Option<u8>>,
     pub conflicts: Vec<Conflict>,
@@ -72,19 +74,33 @@ pub(crate) fn agree(
     here: &Here,
     there: Option<&Entry>,
     base: Option<&Entry>,
+    local_progress: Option<u32>,
     pending: &[Conflict],
     scale: ScoreScale,
     settings: &TrackingSettings,
 ) -> Agreement {
     let waits = |field| pending.iter().any(|c| c.field == field);
-    let mut out = Agreement::default();
+    let mut out = Agreement {
+        local_progress,
+        ..Agreement::default()
+    };
     let remote = there.cloned().unwrap_or_default();
     // A completed copy here describes the first read, not the new one on the
     // service. Do not fast-forward a reread to the end of the book.
     let rereading = remote.rereading && here.state == ReadingState::Completed;
-    if settings.progress && !rereading {
+    if settings.progress && rereading {
+        out.local_progress = (here.progress != remote.progress).then_some(here.progress);
+    } else if settings.progress {
         let moved_there = base.is_none_or(|b| b.progress != remote.progress);
-        if here.progress > remote.progress
+        let moved_here = base.is_none_or(|b| local_progress.unwrap_or(b.progress) != here.progress);
+        out.local_progress = None;
+        if here.progress != remote.progress
+            && !moved_here
+            && there.is_some()
+            && (here.progress > remote.progress || !moved_there)
+        {
+            out.local_progress = Some(here.progress);
+        } else if here.progress > remote.progress
             || here.progress < remote.progress && !moved_there && here.progress > 0
         {
             out.send.progress = Some(here.progress);
@@ -162,13 +178,21 @@ pub(crate) fn agree(
     out
 }
 
-pub(crate) fn base(db: &Connection, manga: MangaId, service: Service) -> Result<Option<Entry>> {
+pub(crate) struct Base {
+    pub entry: Entry,
+    pub local_progress: Option<u32>,
+}
+
+pub(crate) fn base(db: &Connection, manga: MangaId, service: Service) -> Result<Option<Base>> {
     Ok(db
         .prepare_cached(
-            "SELECT entry,state,progress,volumes,score,started,completed,private,synced FROM tracking
+            "SELECT entry,state,progress,volumes,score,started,completed,private,local_progress FROM tracking
              WHERE manga=? AND service=? AND synced IS NOT NULL",
         )?
-        .query_row(params![manga.0, service.as_str()], entry)
+        .query_row(params![manga.0, service.as_str()], |r| Ok(Base {
+            entry: entry(r)?,
+            local_progress: r.get(8)?,
+        }))
         .optional()?)
 }
 /// Columns: entry, state, progress, volumes, score, started, completed, private.
@@ -194,16 +218,25 @@ pub(crate) fn remember(
     manga: MangaId,
     service: Service,
     entry: &Entry,
-    conflicts: &[Conflict],
+    agreed: &Agreement,
     now: Timestamp,
 ) -> Result<()> {
+    // Following an entry can only finish the chapters actually available
+    // from this source, not necessarily every chapter up to `read_to`.
+    let local_progress = if agreed.read_to.is_some() {
+        here(tx, manga)?
+            .map(|h| h.progress)
+            .filter(|p| *p != entry.progress)
+    } else {
+        agreed.local_progress
+    };
     let moment = |d: Option<Day>| d.map(|d| d.start(0).0);
-    let conflict = (!conflicts.is_empty())
-        .then(|| serde_json::to_string(conflicts))
+    let conflict = (!agreed.conflicts.is_empty())
+        .then(|| serde_json::to_string(&agreed.conflicts))
         .transpose()?;
     tx.prepare_cached(
         "UPDATE tracking SET entry=coalesce(?3,entry),state=?4,progress=?5,volumes=?6,score=?7,started=?8,completed=?9,
-            private=?10,conflict=?11,synced=?12 WHERE manga=?1 AND service=?2",
+            private=?10,conflict=?11,synced=?12,local_progress=?13 WHERE manga=?1 AND service=?2",
     )?
     .execute(params![
         manga.0,
@@ -217,7 +250,8 @@ pub(crate) fn remember(
         moment(entry.finished),
         entry.private,
         conflict,
-        now.0
+        now.0,
+        local_progress
     ])?;
     Ok(())
 }
@@ -280,6 +314,7 @@ mod tests {
             here,
             there,
             base,
+            None,
             &[],
             ScoreScale::Ten,
             &TrackingSettings::default(),
@@ -327,6 +362,7 @@ mod tests {
             &at(R::Completed, 9, Some(90)),
             Some(&there),
             Some(&there),
+            None,
             &a.conflicts,
             ScoreScale::Ten,
             &TrackingSettings::default(),
@@ -376,6 +412,7 @@ mod tests {
             &at(R::Completed, 9, Some(90)),
             Some(&base),
             Some(&base),
+            None,
             &[],
             ScoreScale::Hundred,
             &nothing,
@@ -391,7 +428,7 @@ mod tests {
         };
         let here = at(R::Dropped, 5, None);
         let send = |settings: &TrackingSettings| {
-            agree(&here, None, None, &[], ScoreScale::Ten, settings).send
+            agree(&here, None, None, None, &[], ScoreScale::Ten, settings).send
         };
         let hidden = send(&settings);
         assert_eq!((hidden.state, hidden.progress), (Some(R::Planned), None));
@@ -438,12 +475,14 @@ mod tests {
             if let Some(v) = a.state { here.state = v; }
             if let Some(v) = a.score { here.score = v; }
             let asked = |f| a.conflicts.iter().any(|c| c.field == f);
-            prop_assert!(here.progress == there.progress || here.progress == 0);
+            prop_assert!(here.progress == there.progress || here.progress == 0 ||
+                (a.local_progress == Some(here.progress) && here.progress > there.progress &&
+                 base.as_ref().is_some_and(|b| b.progress == here.progress)));
             prop_assert!(asked(ConflictField::Score) || ScoreScale::Ten.same(here.score, there.score));
             prop_assert!(asked(ConflictField::State) || here.state == there.state || here.state == R::Unset);
             // A second look finds nothing more to do.
             if a.conflicts.is_empty() {
-                let again = run(&here, Some(&there), Some(&there));
+                let again = agree(&here, Some(&there), Some(&there), a.local_progress, &[], ScoreScale::Ten, &TrackingSettings::default());
                 prop_assert!(again.send.is_empty() && again.read_to.is_none(), "{again:?}");
             }
         }

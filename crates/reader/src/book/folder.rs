@@ -131,49 +131,81 @@ pub(crate) fn list(folder: &Path, links: bool) -> Result<Vec<Item>> {
     Ok(out)
 }
 fn sort(items: &mut [Item]) {
-    items.sort_by_cached_key(|item| (order_key(&item.name), item.name.clone()));
+    items.sort_by_cached_key(|item| {
+        (
+            order_key(&item.name),
+            item.path.file_name().unwrap_or_default().to_owned(),
+        )
+    });
+}
+
+/// A page or ComicInfo encountered while classifying folders.
+pub(crate) struct File {
+    path: PathBuf,
+    meta: Meta,
+}
+
+pub(crate) struct Pages {
+    pub(super) entries: Vec<FoundEntry>,
+    pub stamp: Stamp,
+    // Only names which cannot be represented by the text of the index.
+    pub(super) original: Vec<PathBuf>,
+}
+impl Pages {
+    pub fn from_listing(root: &Path, files: &[File]) -> Result<Self> {
+        super::span::ensure_count(files.len())?;
+        let mut entries = Vec::with_capacity(files.len());
+        let mut original = Vec::new();
+        let mut stamp = Stamp::default();
+        for file in files {
+            let path = file.path.strip_prefix(root).expect("a page of this folder");
+            let mut name = path.to_string_lossy().into_owned();
+            if cfg!(windows) {
+                name = name.replace('\\', "/");
+            }
+            let place = if path.to_str().is_none() {
+                let at = original.len();
+                original.push(path.to_owned());
+                Place::Entry(at as u32)
+            } else {
+                Place::File
+            };
+            stamp.size = stamp.size.saturating_add(file.meta.size);
+            stamp.modified = stamp.modified.max(file.meta.modified);
+            entries.push(FoundEntry {
+                name,
+                size: file.meta.size,
+                place,
+            });
+        }
+        // A rename changes where to read, even when every file keeps its size and time.
+        let names = ContentHash::of_parts(entries.iter().map(|entry| match entry.place {
+            Place::Entry(at) => original[at as usize].as_os_str().as_encoded_bytes(),
+            _ => entry.name.as_bytes(),
+        }));
+        stamp.modified ^= i64::from_le_bytes(names.bytes().as_chunks::<8>().0[0]);
+        Ok(Self {
+            entries,
+            stamp,
+            original,
+        })
+    }
 }
 
 /// All pictures of a folder and of the folders inside it.
-pub(super) fn pages(root: &Path, ctl: &Ctl) -> Result<(Vec<FoundEntry>, Stamp)> {
-    fn walk(
-        folder: &Path,
-        prefix: &str,
-        depth: usize,
-        ctl: &Ctl,
-        out: &mut Vec<FoundEntry>,
-        stamp: &mut Stamp,
-    ) -> Result<()> {
-        ctl.check()?;
-        for item in list(folder, false)? {
-            let name = format!("{prefix}{}", item.name);
-            if item.is_folder() {
-                if depth < MAX_DEPTH {
-                    walk(&item.path, &format!("{name}/"), depth + 1, ctl, out, stamp)?;
-                }
-            } else if is_page_name(&item.name) || is_info_name(&item.name) {
-                super::span::ensure_count(out.len() + 1)?;
-                stamp.size += item.meta.size;
-                stamp.modified = stamp.modified.max(item.meta.modified);
-                out.push(FoundEntry {
-                    name,
-                    size: item.meta.size,
-                    place: Place::File,
-                });
-            }
-        }
-        Ok(())
+pub(super) fn pages(root: &Path, ctl: &Ctl) -> Result<Pages> {
+    let mut visit = Visit::new(false, ctl);
+    if let Node::Series(_) = visit.folder(root, 0, false)? {
+        return Err(
+            Error::new(ErrorKind::Invalid, "a folder of books, not a book")
+                .key("error-book-series"),
+        );
     }
-    let mut out = Vec::new();
-    let mut stamp = Stamp::default();
-    walk(root, "", 0, ctl, &mut out, &mut stamp)?;
-    // A rename changes where to read, even when every file keeps its size and time.
-    let names = ContentHash::of_parts(out.iter().map(|entry| entry.name.as_bytes()));
-    stamp.modified ^= i64::from_le_bytes(names.bytes().as_chunks::<8>().0[0]);
-    Ok((out, stamp))
+    Pages::from_listing(root, &visit.files)
 }
+
 pub(crate) fn stamp(root: &Path, ctl: &Ctl) -> Result<Stamp> {
-    pages(root, ctl).map(|(_, stamp)| stamp)
+    pages(root, ctl).map(|pages| pages.stamp)
 }
 pub(super) fn is_info_name(name: &str) -> bool {
     name.eq_ignore_ascii_case("ComicInfo.xml")
@@ -223,8 +255,9 @@ pub fn classify(path: &Path) -> Result<Classified> {
     if meta.is_dir() {
         let ctl = Ctl::new(Priority::Visible);
         let mut visit = Visit::new(false, &ctl);
+        visit.names_only = true;
         return Ok(match visit.folder(path, 0, false)? {
-            Node::Book => Classified::Book,
+            Node::Book(_) => Classified::Book,
             Node::Series(children) => {
                 Classified::Series(children.into_iter().map(|c| c.path).collect())
             }
@@ -239,17 +272,23 @@ pub fn classify(path: &Path) -> Result<Classified> {
     })
 }
 
+pub(crate) enum Contents {
+    Archive,
+    Folder(std::ops::Range<usize>),
+    Unchanged,
+}
 pub(crate) enum Node {
-    Book,
+    Book(Contents),
     Series(Vec<Child>),
     Nothing,
 }
 pub(crate) struct Child {
     pub path: PathBuf,
     pub node: Node,
-    /// Present for archives.
-    pub stamp: Option<Stamp>,
+    pub stamp: Stamp,
 }
+
+type Unchanged<'a> = dyn Fn(&Path, &[File]) -> bool + 'a;
 
 /// One walk down a tree of folders.
 pub(crate) struct Visit<'a> {
@@ -257,6 +296,9 @@ pub(crate) struct Visit<'a> {
     links: bool,
     seen: HashSet<PathBuf>,
     ctl: &'a Ctl,
+    names_only: bool,
+    pub unchanged: Option<&'a Unchanged<'a>>,
+    pub files: Vec<File>,
     /// Folders that could not be read, whose content is therefore unknown.
     pub unreadable: Vec<(PathBuf, Error)>,
 }
@@ -266,26 +308,44 @@ impl<'a> Visit<'a> {
             links,
             seen: HashSet::new(),
             ctl,
+            names_only: false,
+            unchanged: None,
+            files: Vec::new(),
             unreadable: Vec::new(),
         }
     }
     /// `root` marks the top of a library, which is a book only when it holds none.
     pub fn folder(&mut self, path: &Path, depth: usize, root: bool) -> Result<Node> {
+        self.walk(path, depth, root, false)
+    }
+    fn walk(&mut self, path: &Path, depth: usize, root: bool, enclosed: bool) -> Result<Node> {
         self.ctl.check()?;
+        let listing = list(path, self.links)?;
+        // A book with a subfolder of extras needs every page of that subfolder.
+        let keep = enclosed
+            || (self.unchanged.is_some()
+                && !root
+                && listing
+                    .iter()
+                    .filter(|item| !item.is_folder() && is_page_name(&item.name))
+                    .nth(4)
+                    .is_some());
         let mut pages = 0;
         let mut covers = 0;
         let mut children = Vec::new();
-        for item in list(path, self.links)? {
+        let start = self.files.len();
+        let failures = self.unreadable.len();
+        for item in listing {
             if item.is_folder() {
-                if depth >= MAX_DEPTH || (item.link && !self.first_time(&item.path)) {
+                if depth >= MAX_DEPTH || (item.link && !self.first_time(&item.path, depth + 1)) {
                     continue;
                 }
-                match self.folder(&item.path, depth + 1, false) {
+                match self.walk(&item.path, depth + 1, false, keep) {
                     Ok(Node::Nothing) => {}
                     Ok(node) => children.push(Child {
                         path: item.path,
                         node,
-                        stamp: None,
+                        stamp: Stamp::of(&item.meta),
                     }),
                     Err(e) if e.is_cancelled() => return Err(e),
                     // A folder that cannot be read says nothing about its neighbours.
@@ -293,44 +353,91 @@ impl<'a> Visit<'a> {
                 }
             } else if is_archive_name(&item.name) {
                 children.push(Child {
-                    stamp: Some(Stamp::of(&item.meta)),
+                    stamp: Stamp::of(&item.meta),
                     path: item.path,
-                    node: Node::Book,
+                    node: Node::Book(Contents::Archive),
                 });
-            } else if is_page_name(&item.name) {
-                if is_cover_name(&item.name) {
-                    covers += 1;
-                } else {
-                    pages += 1;
+            } else {
+                let page = is_page_name(&item.name);
+                if page {
+                    if is_cover_name(&item.name) {
+                        covers += 1;
+                    } else {
+                        pages += 1;
+                    }
+                }
+                if !self.names_only && (page || is_info_name(&item.name)) {
+                    self.files.push(File {
+                        path: item.path,
+                        meta: item.meta,
+                    });
                 }
             }
         }
         if children.is_empty() {
-            return Ok(if pages + covers > 0 {
-                Node::Book
-            } else {
-                Node::Nothing
-            });
+            if pages + covers == 0 {
+                return Ok(Node::Nothing);
+            }
+        } else {
+            // A chapter with a folder of extras, not volumes with a stray picture.
+            let mostly_pages = pages >= 5 && pages > 2 * children.len();
+            if !mostly_pages || root || children.iter().any(Child::has_archives) {
+                return Ok(Node::Series(children));
+            }
         }
-        // A chapter with a folder of extras, not volumes with a stray picture.
-        let mostly_pages = pages >= 5 && pages > 2 * children.len();
-        if mostly_pages && !root && !children.iter().any(Child::has_archives) {
-            return Ok(Node::Book);
+        // An incomplete list of extras must not replace the full page table.
+        if !self.names_only
+            && let Some((_, error)) = self.unreadable.get(failures)
+        {
+            return Err(error.clone());
         }
-        Ok(Node::Series(children))
+        if !enclosed
+            && self
+                .unchanged
+                .is_some_and(|same| same(path, &self.files[start..]))
+        {
+            self.files.truncate(start);
+            return Ok(Node::Book(Contents::Unchanged));
+        }
+        Ok(Node::Book(Contents::Folder(start..self.files.len())))
     }
-    fn first_time(&mut self, link: &Path) -> bool {
+    fn first_time(&mut self, link: &Path, depth: usize) -> bool {
         std::fs::canonicalize(link).is_ok_and(|real| {
-            // A link to a folder above would go round in circles.
-            !link.ancestors().any(|above| {
-                std::fs::canonicalize(above).is_ok_and(|above| above == real) && above != link
-            }) && self.seen.insert(real)
+            // A link inside this tree is another way to a folder already visited.
+            !link
+                .ancestors()
+                .nth(depth)
+                .and_then(|root| root.canonicalize().ok())
+                .is_some_and(|root| {
+                    root.starts_with(&real)
+                        || real.strip_prefix(&root).is_ok_and(|below| {
+                            below.components().count() <= MAX_DEPTH
+                                && !below
+                                    .iter()
+                                    .any(|name| is_junk_name(&name.to_string_lossy()))
+                                && !hidden_ancestor(&root, below)
+                        })
+                })
+                && self.seen.insert(real)
         })
     }
 }
+#[cfg(windows)]
+fn hidden_ancestor(root: &Path, below: &Path) -> bool {
+    let mut path = root.to_path_buf();
+    below.iter().any(|part| {
+        path.push(part);
+        path.metadata().is_ok_and(|meta| is_marked(&meta))
+    })
+}
+#[cfg(not(windows))]
+fn hidden_ancestor(_: &Path, _: &Path) -> bool {
+    false
+}
+
 impl Child {
     fn has_archives(&self) -> bool {
-        self.stamp.is_some()
+        matches!(&self.node, Node::Book(Contents::Archive))
             || matches!(&self.node, Node::Series(children) if children.iter().any(Self::has_archives))
     }
 }

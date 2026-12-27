@@ -10,7 +10,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, sync::Arc};
-use sumiya_core::{Ctl, Picture, Result};
+use sumiya_core::{Ctl, Result};
 use sumiya_inference::Engine;
 use tokio::sync::OnceCell;
 
@@ -90,6 +90,16 @@ pub struct PageText {
     pub height: u32,
 }
 
+pub(crate) fn ordered(regions: Vec<Region>, panels: &[Rect], rtl: bool) -> Vec<Region> {
+    let areas: Vec<Rect> = regions
+        .iter()
+        .map(|r| r.balloon.unwrap_or(r.area))
+        .collect();
+    let order = order_in(&areas, panels, rtl);
+    let mut slots: Vec<_> = regions.into_iter().map(Some).collect();
+    order.into_iter().filter_map(|i| slots[i].take()).collect()
+}
+
 /// Files of the part that recognises text, relative to its folder.
 const LINES: &str = "lines.onnx";
 const BALLOONS: &str = "balloons.onnx";
@@ -135,21 +145,19 @@ impl Reader {
     /// from which side the book is read.
     pub async fn read(
         &self,
-        picture: &Picture,
+        page: &Arc<Rgb>,
         hint: Option<Language>,
         panels: &[Rect],
         rtl: bool,
         ctl: &Ctl,
     ) -> Result<PageText> {
-        let (width, height) = picture.size();
+        let (width, height) = (page.width, page.height);
         let empty = PageText {
             regions: Vec::new(),
             language: None,
             width,
             height,
         };
-        let (exec, source) = (self.engine.exec(), picture.clone());
-        let page = Arc::new(exec.cpu(ctl, move || Ok(Rgb::of(&source))).await?);
         // Opening takes seconds the first time, so both are opened at once.
         let (finder, balloons) = tokio::try_join!(
             self.lines.get_or_try_init(|| async {
@@ -159,14 +167,14 @@ impl Reader {
                 Balloons::open(&self.engine, &self.folder.join(BALLOONS), ctl).await
             }),
         )?;
-        let lines = finder.find(&self.engine, &page, ctl).await?;
+        let lines = finder.find(&self.engine, page, ctl).await?;
         if lines.is_empty() {
             return Ok(empty);
         }
-        let shapes = balloons.find(&self.engine, &page, ctl).await?;
+        let shapes = balloons.find(&self.engine, page, ctl).await?;
         let language = match hint {
             Some(language) => language,
-            None => self.guess(&page, &lines, ctl).await?,
+            None => self.guess(page, &lines, ctl).await?,
         };
         let blocks = blocks(&lines, &shapes, language.is_dense());
         let which = match language {
@@ -178,10 +186,10 @@ impl Reader {
             .iter()
             .flat_map(|b| b.lines.iter().flatten().map(|i| (lines[*i], b.vertical)))
             .collect();
-        let crops = self.crops(&page, list, ctl).await?;
+        let crops = self.crops(page, list, ctl).await?;
         let readings = self.letters(which, ctl).await?.read(&crops, ctl).await?;
         let mut readings = readings.into_iter();
-        let mut regions: Vec<Region> = blocks
+        let regions: Vec<Region> = blocks
             .into_iter()
             .filter_map(|block| {
                 let pieces: Vec<Vec<(usize, Reading)>> = block
@@ -200,13 +208,7 @@ impl Reader {
         if regions.is_empty() {
             return Ok(empty);
         }
-        let areas: Vec<Rect> = regions
-            .iter()
-            .map(|r| r.balloon.unwrap_or(r.area))
-            .collect();
-        let order = order_in(&areas, panels, rtl);
-        let mut slots: Vec<Option<Region>> = regions.drain(..).map(Some).collect();
-        let regions: Vec<Region> = order.into_iter().filter_map(|i| slots[i].take()).collect();
+        let regions = ordered(regions, panels, rtl);
         let all: String = regions
             .iter()
             .flat_map(|r| [r.text.as_str(), " "])

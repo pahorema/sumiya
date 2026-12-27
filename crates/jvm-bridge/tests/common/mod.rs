@@ -60,12 +60,12 @@ pub fn pool(exec: &Exec, homes: &Path, isolation: Isolation) -> Pool {
 }
 
 /// A program of the JDK that `xtask setup` leaves in `runtime/`.
-fn jdk(name: &str) -> Command {
+pub fn jdk(name: &str) -> Command {
     let tools = root().join("runtime/jdk-21.0.13.1+2/bin");
     Command::new(tools.join(format!("{name}{}", std::env::consts::EXE_SUFFIX)))
 }
 /// Run it, and give back what it printed.
-fn output(command: &mut Command) -> String {
+pub fn output(command: &mut Command) -> String {
     let done = command.output().unwrap();
     let said = String::from_utf8_lossy(&done.stderr);
     assert!(done.status.success(), "{command:?}: {said}");
@@ -218,7 +218,7 @@ pub fn server() -> Server {
                         reader.read_line(&mut line).unwrap();
                     }
                     log.lock().unwrap().push(path.clone());
-                    let answer = answer(&path);
+                    let answer = answer(&path, stream.local_addr().unwrap().port());
                     if stream.write_all(&answer).is_err() {
                         return;
                     }
@@ -233,7 +233,12 @@ pub fn image(n: usize) -> Vec<u8> {
         .map(|i| (i * 31 + n) as u8)
         .collect()
 }
-fn answer(path: &str) -> Vec<u8> {
+fn answer(path: &str, port: u16) -> Vec<u8> {
+    if path == "/redirect" {
+        return format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://pictures.example.net:{port}/status/429\r\nContent-Length: 0\r\n\r\n"
+        ).into_bytes();
+    }
     let last = path.rsplit('/').next().unwrap_or_default();
     let number: usize = last
         .split('?')
@@ -246,6 +251,8 @@ fn answer(path: &str) -> Vec<u8> {
         (200, "Content-Type: image/png\r\n", image(number))
     } else if path.starts_with("/status/") {
         let more = match number {
+            429 if path.ends_with("?bare") => "",
+            429 if path.ends_with("?date") => "Retry-After: Thu, 31 Dec 2099 23:59:59 GMT\r\n",
             429 => "Retry-After: 77\r\n",
             403 => "cf-mitigated: challenge\r\n",
             _ => "",

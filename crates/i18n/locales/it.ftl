@@ -217,6 +217,9 @@ default = Predefinito
 custom = Personalizzato
 unlimited = Senza limite
 cancel = Annulla
+discard-title = Scartare le modifiche?
+discard-body = Le modifiche non sono state salvate.
+discard = Scarta
 confirm = Conferma
 close = Chiudi
 save = Salva
@@ -336,7 +339,10 @@ languages-count = { $count ->
     [one] 1 lingua
    *[other] { NUMBER($count) } lingue
 }
-list-and-more = { $list } e altre { $count }
+list-and-more = { $count ->
+    [one] { $list } e un’altra
+   *[other] { $list } e altre { $count }
+}
 latency-ms = { $time } ms
 latency-s = { $time } s
 
@@ -356,6 +362,8 @@ nav-marks = Segnalibri
 nav-settings = Impostazioni
 nav-search = Ricerca
 nav-more = Altro
+discover-unavailable = Non è stato possibile caricare alcuni elenchi
+discover-options = Scegli le fonti
 new-tab = Nuova scheda
 close-tab = Chiudi scheda
 close-other-tabs = Chiudi le altre schede
@@ -613,6 +621,8 @@ kind-novel = Romanzo
 library-random = Apri un titolo a caso
 library-shuffle = Mescola di nuovo
 library-look = Aspetto della libreria
+library-options = Filtri, ordine e vista
+library-view = Vista
 library-on-covers = Sulle copertine
 library-drop-here = Lascia qui i titoli per aggiungerli
 library-duplicates-explain = Tieni un’edizione sola oppure collegale: restano tutte in libreria e ognuna rimanda alle altre.
@@ -649,6 +659,7 @@ stars-count = { $count ->
    *[other] { $count } stelle
 }
 sources-local-short = Computer
+sources-local-short-android = Dispositivo
 duplicate-read = Letti
 filter-ignore = Ignora
 filter-include = Includi
@@ -700,7 +711,10 @@ title-no-chapters = Senza capitoli
 title-by-person = Titoli di { $name }
 title-progress = A che punto sei
 title-pace = Ritmo
-title-pace-value = { $pages } pagine al minuto
+title-pace-value = { $pages ->
+    [one] { $pages } pagina al minuto
+   *[other] { $pages } pagine al minuto
+}
 title-time-left = Tempo per finire
 title-about = circa { $time }
 title-first-read = Prima lettura
@@ -773,7 +787,7 @@ chapter-missing = { $count ->
    *[other] Mancano { NUMBER($count) } capitoli
 }
 chapter-from-start = Apri dall’inizio
-chapter-go-current = Vai al capitolo a cui sei
+chapter-go-current = Vai al capitolo a cui sei arrivato
 chapter-mark-all-unread = Segna tutti come da leggere
 chapter-mark-volume = Segna il volume come letto
 chapter-no-volume = Fuori dai volumi
@@ -852,6 +866,7 @@ assign-none = Scrivi un nome per creare il primo gruppo
 collection-edit = Modifica raccolta
 collection-delete = Elimina raccolta
 category-explain = Le categorie dividono la libreria in sezioni. Un titolo può stare in più di una. Trascinale per cambiarne l’ordine.
+category-explain-android = Un titolo può appartenere a più categorie. Usa il menu di una categoria per spostarla in alto o in basso.
 category-open = Mostra i titoli
 tag-explain = Le etichette sono appunti brevi sui titoli: un umore, un regalo, una serie da rileggere.
 rules-categories = Categorie
@@ -938,8 +953,17 @@ calendar-week = Settimana
 calendar-out = Uscito
 calendar-expected = Previsto
 calendar-nothing = Nessuna uscita
-calendar-guess = Previsto, di solito ogni { $days } giorni. Affidabilità { $sure }.
-calendar-day-count = { $out } usciti, { $expected } previsti
+calendar-guess = { $days ->
+    [one] Previsto, di solito ogni giorno. Affidabilità { $sure }.
+   *[other] Previsto, di solito ogni { $days } giorni. Affidabilità { $sure }.
+}
+calendar-day-count = { $out ->
+    [one] { $out } uscito
+   *[other] { $out } usciti
+}, { $expected ->
+    [one] { $expected } previsto
+   *[other] { $expected } previsti
+}
 calendar-more = Mostra gli altri { NUMBER($count) }
 
 ## Search, discover and sources
@@ -1007,10 +1031,14 @@ preference-saved = Salvato. Scrivi per cambiarlo.
 preference-cleared = Verrà cancellato quando salvi
 preference-forget = Cancella il valore salvato
 web-check-text = { $source } chiede una verifica che può superare solo una persona. Si apre una finestra con il sito. Completa la verifica, poi chiudi la finestra.
+web-check-text-android = { $source } ti chiede di dimostrare che non sei un robot. Completa la verifica sul sito, poi torna indietro.
 web-check-private = La finestra è privata e la usi solo tu. Alla chiusura ti chiede se dare all’estensione i cookie di questo sito, che servono a riconoscerti.
+web-check-private-android = Solo tu puoi interagire con la pagina. Quando torni indietro, scegli se dare all’estensione i cookie con cui il sito ti riconosce.
 web-check-open = Finestra aperta. Chiudila quando hai finito.
+web-check-open-android = Torna indietro quando hai completato la verifica.
 web-check-start = Apri il sito
 web-window-title = Completa la verifica e chiudi la finestra
+web-window-title-android = Completa la verifica, poi torna indietro
 web-window-question = Dare a { $source } i cookie di questo sito?
 diagnosis-success = Ultima risposta
 diagnosis-failure = Ultimo errore
@@ -1052,6 +1080,10 @@ search-intro = { $count ->
    *[other] Scrivi un titolo. La libreria risponde mentre scrivi, Invio cerca anche nelle tue { NUMBER($count) } fonti.
 }
 search-intro-library = Scrivi un titolo, un autore o una frase letta in una pagina. Per ora risponde solo la libreria.
+search-intro-android = { $count ->
+    [one] Scrivi per cercare nella libreria. Tocca Cerca per includere anche la tua fonte.
+   *[other] Scrivi per cercare nella libreria. Tocca Cerca per includere anche le tue { NUMBER($count) } fonti.
+}
 search-not-remembered = Le ricerche non vengono ricordate, come hai scelto nella privacy.
 search-forget-one = Dimentica questa ricerca
 search-suggestions = Suggerimenti
@@ -1228,7 +1260,13 @@ extension-removed = “{ $name }” è stata disinstallata
 repository-hint = Un repository è un elenco di estensioni curato da qualcuno. Sumiya non ne include nessuno. Scegli tu di chi fidarti.
 repository-add-text = Incolla l’indirizzo dell’indice, di solito finisce con index.pb. Prima di aggiungerlo vedrai chi lo firma.
 repository-offers = Offre
-repository-offers-value = { NUMBER($extensions) } estensioni, { NUMBER($sources) } fonti
+repository-offers-value = { $extensions ->
+    [one] { NUMBER($extensions) } estensione
+   *[other] { NUMBER($extensions) } estensioni
+}, { $sources ->
+    [one] { NUMBER($sources) } fonte
+   *[other] { NUMBER($sources) } fonti
+}
 repository-site = Sito
 repository-trust-text = Le sue estensioni sono programmi che gireranno su questo computer, isolati. Confronta l’impronta con quella che l’editore pubblica sul proprio sito.
 repository-trust-text-android = Le sue estensioni sono programmi che gireranno su questo dispositivo, isolati. Confronta l’impronta con quella che l’editore pubblica sul proprio sito.
@@ -1243,7 +1281,10 @@ repository-installed = { $count ->
     [one] 1 installata
    *[other] { NUMBER($count) } installate
 }
-repository-now = { $name } offre { NUMBER($count) } estensioni
+repository-now = { $count ->
+    [one] { $name } offre un’estensione
+   *[other] { $name } offre { NUMBER($count) } estensioni
+}
 repository-up-to-date = Elenchi delle estensioni aggiornati
 repository-remove-unused = Nessuna estensione installata viene da qui. Potrai aggiungerlo di nuovo quando vuoi.
 repository-remove-used = { $count ->
@@ -1275,6 +1316,7 @@ downloads-pause-all = Metti tutto in pausa
 downloads-resume-all = Riprendi tutto
 downloads-retry-all = Riprova i non riusciti
 downloads-clear = Togli i completati dall’elenco
+downloads-clear-android = Svuota elenco
 downloads-clear-hint = I capitoli scaricati restano sul computer
 downloads-clear-hint-android = I capitoli scaricati restano sul dispositivo
 downloads-first = Scarica per primo
@@ -1463,6 +1505,7 @@ pref-layout = Disposizione
 pref-layout-hint = Una pagina, due pagine o una striscia continua
 pref-fit = Adattamento
 pref-fit-hint = Come la pagina riempie la finestra
+pref-fit-hint-android = Come adattare la pagina allo schermo
 pref-rtl = Da destra a sinistra
 pref-rtl-hint = Il verso di lettura dei manga giapponesi
 pref-split = Dividi le tavole doppie
@@ -1475,11 +1518,13 @@ pref-gap = Spazio tra le pagine
 pref-gap-hint = In punti
 pref-margin = Margini della striscia
 pref-margin-hint = Spazio vuoto ai lati, in percentuale della finestra
+pref-margin-hint-android = Spazio libero per lato, in percentuale della larghezza dello schermo
 pref-crop = Taglia i margini
 pref-crop-hint = Toglie il bordo vuoto intorno alla pagina
 pref-background = Sfondo
 pref-background-hint = Il colore intorno alla pagina
 pref-zones = Zone di clic
+pref-zones-android = Aree di tocco
 pref-zones-hint = Larghezza delle fasce laterali che voltano pagina. Zero le disattiva.
 pref-preload = Pagine pronte in anticipo
 pref-preload-hint = Quante pagine caricare prima di arrivarci
@@ -1606,7 +1651,7 @@ dictionary-credit = JMdict e KANJIDIC2, © Electronic Dictionary Research and De
 text-original = Testo
 text-translation = Traduzione
 text-balloon = Testo della vignetta
-text-revert = Torna al riconosciuto
+text-revert = Torna al testo riconosciuto
 text-copied = Testo copiato
 
 ## Statistics
@@ -1836,7 +1881,6 @@ settings-diagnostics = Diagnostica
 settings-profiles = Profili
 settings-about = Informazioni
 settings-reset-section = Ripristina questa sezione
-settings-restart = Si applica al prossimo avvio
 settings-environment = Deciso da una variabile di ambiente
 set-language = Lingua
 set-language-hint = La lingua dei testi di Sumiya
@@ -1849,8 +1893,10 @@ settings-reset-all = Ripristina tutte le impostazioni
 settings-search-none = Prova con un’altra parola, per esempio “tema” o “memoria”
 settings-text-and-room = Testo e spazio
 settings-sidebar = Barra laterale
+settings-sidebar-android = Navigazione
 settings-covers = Copertine
 settings-home-hint = Scegli cosa mostrare nella pagina iniziale e in quale ordine. Trascina le righe oppure usa le frecce.
+settings-home-hint-android = Scegli cosa mostrare nella pagina iniziale. Usa le frecce per cambiare l’ordine.
 settings-shelf = Come si presenta
 settings-movement = Movimento e controlli
 settings-on-page = Sulla pagina
@@ -1858,9 +1904,12 @@ settings-lens = Lente
 settings-advance = Avanzamento automatico
 settings-presets = Preferenze per tipo di opera
 settings-presets-hint = Valgono per i titoli senza preferenze proprie. Mentre leggi puoi cambiarle per un titolo, un capitolo o una fonte.
+settings-presets-android = Lettura per tipo di opera
+settings-presets-hint-android = Scegli un tipo di opera e imposta come aprirne le pagine. Puoi fare eccezioni mentre leggi.
 settings-presets-general = Hai salvato preferenze valide per tutti i titoli, e queste vengono dopo.
 settings-kind-other = Altro
 settings-zones-picture = Zone di clic sulla pagina
+settings-zones-picture-android = Dove toccare la pagina
 settings-saved-pages = Capitoli scaricati
 settings-hardware = Hardware
 settings-engine-missing = Il miglioramento delle pagine non è disponibile su questo computer. Le scelte restano salvate.
@@ -1874,6 +1923,7 @@ settings-on-request = Solo a richiesta
 settings-connection = Connessione
 settings-cache-now = Spazio usato dai file temporanei
 settings-on-disk = Limiti su disco
+settings-on-disk-android = Limiti di archiviazione
 settings-in-memory = Limiti in memoria
 settings-auto-now = Automatico ({ $size })
 settings-toast-test = Notifica di prova
@@ -1928,13 +1978,14 @@ app-update-download = Scarica, { $size }
 app-update-restart = Riavvia
 app-update-restart-android = Installa
 app-update-back = Torna alla versione precedente
-app-update-back-hint = Disponibile dopo un aggiornamento. I tuoi dati restano.
+app-update-back-hint = Puoi tornare indietro se la versione precedente riesce ancora ad aprire tutti i tuoi profili.
 app-update-back-button = Torna indietro
 
 ## Settings, appearance
 
 set-appearance-theme = Tema
 set-appearance-theme-hint = I colori della finestra
+set-appearance-theme-hint-android = I colori dell’app
 set-appearance-accent = Colore in evidenza
 set-appearance-accent-hint = Segna ciò che è attivo o selezionato
 set-appearance-custom-accent = Colore scelto
@@ -1958,12 +2009,13 @@ set-appearance-sidebar-width-hint = Puoi anche trascinarne il bordo
 set-appearance-sidebar-collapsed = Barra laterale ridotta
 set-appearance-sidebar-collapsed-hint = Mostra solo le icone
 set-appearance-sidebar-hidden = Voci della barra laterale
+set-appearance-sidebar-hidden-android = Destinazioni
 set-appearance-sidebar-hidden-hint = Scegli quali mostrare
 set-appearance-show-unread = Capitoli da leggere
 set-appearance-show-unread-hint = Mostra quanti ne restano sulla copertina
 set-appearance-show-saved = Capitoli scaricati
-set-appearance-show-saved-hint = Mostra quanti sono sul computer sulla copertina
-set-appearance-show-saved-hint-android = Mostra quanti sono sul dispositivo sulla copertina
+set-appearance-show-saved-hint = Mostra sulla copertina quanti sono sul computer
+set-appearance-show-saved-hint-android = Mostra sulla copertina quanti sono sul dispositivo
 set-appearance-show-language = Lingua del titolo
 set-appearance-show-language-hint = Mostra la lingua sulla copertina
 set-appearance-show-source = Fonte del titolo
@@ -1980,6 +2032,7 @@ theme-light = Chiaro
 theme-amoled = Nero
 theme-system = Come Windows
 theme-system-linux = Come il sistema
+theme-system-android = Sistema
 theme-custom = Personalizzato
 accent-saffron = Zafferano
 accent-sky = Cielo
@@ -2031,7 +2084,7 @@ folder-missing = { $count ->
    *[other] { NUMBER($count) } non trovati
 }
 folder-scanned = Controllata { $date }
-folder-never-scanned = Mai controllata
+folder-never-scanned = In attesa di un controllo completo
 folder-keep-titles = Tieni i titoli in libreria
 folder-keep-hint = I titoli restano con i loro progressi, ma le novità della cartella non arrivano più
 folders-forget = { $count ->
@@ -2050,6 +2103,8 @@ set-reader-wheel = Rotella del mouse
 set-reader-wheel-hint = Cosa fa la rotella sopra la pagina
 set-reader-double-click = Doppio clic
 set-reader-double-click-hint = Cosa fa il doppio clic sulla pagina
+set-reader-double-click-android = Doppio tocco
+set-reader-double-click-hint-android = Cosa succede quando tocchi due volte la pagina
 set-reader-scroll-speed = Velocità di scorrimento
 set-reader-scroll-speed-hint = Quanto si sposta la pagina a ogni scatto della rotella
 set-reader-inertia = Inerzia
@@ -2165,7 +2220,7 @@ set-updates-feed-hint = Dove cercare le nuove versioni
 ## Settings, network and memory
 
 set-network-offline = Modalità offline
-set-network-offline-hint = Sumiya non usa la rete. Restano i capitoli scaricati e i file del computer.
+set-network-offline-hint = Sumiya non usa la rete. Restano i capitoli scaricati e i file locali.
 set-network-timeout-seconds = Attesa massima
 set-network-timeout-seconds-hint = Secondi prima di rinunciare a una risposta
 set-network-retries = Tentativi
@@ -2183,6 +2238,7 @@ set-cache-texture-mib-hint = Quanta può usarne Sumiya per le pagine pronte
 set-cache-results-mib = Pagine migliorate su disco
 set-cache-results-mib-hint = Evita di elaborare di nuovo la stessa pagina
 set-cache-covers-mib = Copertine su disco
+set-cache-covers-mib-android = Spazio per le copertine
 set-cache-covers-mib-hint = Le più vecchie vengono eliminate per prime
 set-cache-online-mib = Pagine lette online
 set-cache-online-mib-hint = Pagine viste e non scaricate, tenute per rileggerle
@@ -2191,8 +2247,8 @@ set-cache-folder-hint = Contiene solo dati che Sumiya può ricreare
 cache-used = { $used } usati su { $limit }
 cache-clear = Svuota
 cache-cleared = Liberati { $size }
-set-network-catalogues = Dati dai cataloghi pubblici
-set-network-catalogues-hint = Completa da sola i titoli in libreria chiedendo ad AniList. Altrimenti solo quando lo chiedi.
+set-network-catalogues = Suggerimenti da AniList
+set-network-catalogues-hint = In Scopri chiede automaticamente ad AniList i titoli simili. Altrimenti solo su richiesta.
 cache-covers = Copertine
 cache-online = Pagine lette online
 cache-archives = Indici degli archivi
@@ -2327,6 +2383,7 @@ tracking-queue = { $count ->
    *[other] { NUMBER($count) } modifiche da inviare
 }
 tracking-send = Invia adesso
+tracking-waiting-for-queue = In attesa che finisca la sincronizzazione in corso con il servizio.
 tracking-link = Collega a { $service }
 tracking-unlink = Togli il collegamento
 tracking-search = Cerca su { $service }
@@ -2368,12 +2425,16 @@ backup-none = Nessun backup
 backup-created = Backup creato
 backup-contents = Contenuto del backup
 backup-merge = Unisci ai dati attuali
-backup-replace = Sostituisci i dati attuali
+backup-replace = Usa i dati del backup
 backup-merge-hint = I titoli si aggiungono alla libreria e nulla viene eliminato
-backup-replace-hint = Prima viene creata una copia dei dati attuali
+backup-replace-hint = Sumiya crea prima una copia di sicurezza. Per i titoli e i capitoli presenti nel backup, i dati salvati sostituiscono quelli attuali anche quando sono vuoti. Gli altri titoli e capitoli restano invariati.
 backup-restored = { $count ->
     [one] 1 titolo ripristinato
    *[other] { NUMBER($count) } titoli ripristinati
+}
+backup-enable-folders = { $count ->
+    [one] Attiva 1 cartella ripristinata in Impostazioni → Libreria per controllarne i libri.
+   *[other] Attiva { NUMBER($count) } cartelle ripristinate in Impostazioni → Libreria per controllarne i libri.
 }
 backup-missing-sources = { $count ->
     [one] 1 fonte da installare
@@ -2393,8 +2454,10 @@ sync-webdav = Indirizzo WebDAV
 sync-user = Nome utente
 sync-password = Password
 sync-devices = Computer collegati
+sync-devices-android = Dispositivi collegati
 sync-this-device = Questo computer
 sync-this-device-android = Questo dispositivo
+error-sync-incomplete = Alcuni file mancano o sono danneggiati. Dimenticare comunque questo dispositivo? Le modifiche che non si possono recuperare andranno perse.
 sync-device-forget = Dimentica questo computer
 sync-device-forget-android = Dimentica questo dispositivo
 sync-changes = { $count ->
@@ -2425,7 +2488,7 @@ backup-exported = { $count ->
    *[other] { NUMBER($count) } titoli esportati
 }
 sync-password-hint = Resta su questo computer, protetta da Windows
-sync-password-hint-linux = Resta su questo computer, protetta dal portachiavi del desktop
+sync-password-hint-linux = Resta su questo computer, protetta dal portachiavi del desktop o, se non c’è, in un file che solo il tuo account può leggere
 sync-password-hint-android = Resta su questo dispositivo, protetta dal portachiavi di Android
 sync-words = Frase segreta
 sync-forget-words = Dimenticare la frase segreta salvata?
@@ -2436,6 +2499,7 @@ sync-save = Salva e sincronizza
 sync-stop = Scollega
 sync-met = Modifiche incrociate
 sync-met-hint = Quando la stessa cosa cambia su due computer vince la modifica più recente. Qui vedi le ultime.
+sync-met-hint-android = Quando la stessa cosa cambia su due dispositivi vince la modifica più recente. Qui vedi le ultime.
 sync-kept-here = Tenuta quella di qui, non di { $device }
 sync-kept-there = Tenuta quella di { $device }
 profile-switch-body = Sumiya si riavvia con il profilo scelto.
@@ -2519,10 +2583,12 @@ component-dictionary-text = JMdict e KANJIDIC2, con i significati in inglese
 
 diagnostics-title = Diagnostica
 diagnostics-computer = Computer
+diagnostics-computer-android = Dispositivo
 diagnostics-processor = Processore
 diagnostics-cores = { $cores } core, { $threads } thread
 diagnostics-memory = Memoria
 diagnostics-graphics = Scheda grafica
+diagnostics-graphics-android = Processore grafico
 diagnostics-free = { $free } liberi su { $total }
 diagnostics-shared = { $free } disponibili su { $total } condivisi
 diagnostics-screen = Schermo
@@ -2530,7 +2596,9 @@ diagnostics-screen-value = { $width } × { $height }, { $rate } Hz, scala { $sca
 diagnostics-hdr = HDR
 diagnostics-power = Alimentazione
 diagnostics-power-mains = Corrente
+diagnostics-power-mains-android = Collegato alla corrente
 diagnostics-power-battery = Batteria al { $charge }
+diagnostics-power-battery-unknown = A batteria
 diagnostics-power-saver = Risparmio energetico attivo
 diagnostics-network = Rete
 diagnostics-online = Collegato
@@ -2565,6 +2633,7 @@ diagnostics-slowest = 99 volte su 100 entro { $time }
 diagnostics-again = Ricomincia le misure
 diagnostics-hits-memory = Pagine già in memoria
 diagnostics-hits-disk = Pagine già su disco
+diagnostics-hits-disk-android = Pagine già sul dispositivo
 diagnostics-ahead = Pagine preparate in anticipo
 diagnostics-ahead-value = { $used } usate su { $done }
 diagnostics-pool = { $running } in corso su { $threads }, { $waiting } in attesa
@@ -2621,6 +2690,7 @@ metric-reader-decode = Decodifica di una pagina
 metric-reader-page-ready = Pagina pronta
 metric-reader-page-turn = Cambio di pagina
 metric-render-frame = Disegno della finestra
+metric-render-frame-android = Disegno dello schermo
 metric-render-prepare = Adattamento alla dimensione
 metric-render-upload = Invio alla scheda grafica
 metric-source-request = Risposta di una fonte
@@ -2632,7 +2702,10 @@ notify-new-chapters = { $count ->
     [one] Nuovo capitolo
    *[other] { NUMBER($count) } nuovi capitoli
 }
-notify-new-chapters-many = { $titles } e altri { $count }
+notify-new-chapters-many = { $count ->
+    [one] { $titles } e un altro
+   *[other] { $titles } e altri { $count }
+}
 notify-heading-releases = Nuovi capitoli
 notify-heading-downloads = Download
 notify-open = Apri
@@ -2921,14 +2994,17 @@ error-archive-volume = Serve la parte { $number } di questo archivio, nella stes
 error-book-changed = Il file è cambiato durante la lettura. Aprilo di nuovo.
 error-book-missing = Il file non c’è più. È stato spostato o eliminato.
 error-book-too-many = Il file contiene troppe pagine
+error-book-name = Rinomina il file o la cartella con un nome che Sumiya possa leggere
 error-book-unreachable = Il disco o la rete con questo file non è raggiungibile
 error-page-damaged = L’immagine di questa pagina è danneggiata
+error-page-memory = Memoria libera insufficiente per aprire questa pagina
 error-page-dimensions = L’immagine di questa pagina è troppo grande
 error-page-format = Il formato di questa immagine non è supportato
 error-codec-missing = Per questa immagine Windows ha bisogno di un’estensione dal Microsoft Store
 error-codec-missing-linux = Per questa immagine serve la libreria libheif con i suoi decodificatori. Installala dalla tua distribuzione.
 error-codec-missing-android = Questa versione di Android non sa leggere questo tipo di immagine
 error-keyring = Il portachiavi del desktop è chiuso o non è attivo. Sbloccalo e riprova.
+error-keyring-android = Android non è riuscito ad accedere alle credenziali salvate. Sblocca il dispositivo e riprova.
 error-chapter-changed = La fonte ha cambiato le pagine di questo capitolo. Scaricalo di nuovo.
 error-download-place = Impossibile usare la cartella dei download. Scegline un’altra.
 error-download-space = Spazio insufficiente sul disco dei download
@@ -2951,6 +3027,7 @@ error-library-watch = Impossibile seguire le modifiche a una cartella. Usa il co
 error-chapter-empty = La fonte non ha pagine per questo capitolo
 error-extension-altered = I file dell’estensione sono stati modificati. Installala di nuovo.
 error-extension-busy = Un’altra finestra sta usando questa estensione. Riprova tra poco.
+error-extension-busy-android = L’estensione è occupata. Riprova tra poco.
 error-extension-signature = La firma dell’estensione non è valida e l’estensione non è stata avviata
 error-rate-limited-for = { $seconds ->
     [one] Il sito chiede di aspettare 1 secondo
@@ -2999,6 +3076,7 @@ error-disk-space = Servono { BYTES($needed) } e sul disco ne restano { BYTES($fr
 error-download-damaged = Il file scaricato è danneggiato ed è stato eliminato. Riprova.
 error-package-unavailable = Questo componente non è disponibile per questa versione di Sumiya
 error-no-previous-version = Non c’è una versione precedente a cui tornare
+error-update-profile = La versione precedente non può aprire un profilo aggiornato. Sumiya ha mantenuto la versione attuale e i tuoi dati.
 error-update-folder = Sumiya non può scrivere nella propria cartella. Spostala in un posto scrivibile e riprova.
 error-update-swap = Aggiornamento non riuscito. È rimasta la versione attuale.
 error-update-unsigned = Questa copia di Sumiya non può verificare gli aggiornamenti
@@ -3017,6 +3095,7 @@ error-extension-library = L’estensione richiede la versione { $version } dell�
 error-extension-missing = Il repository non contiene più questa estensione
 error-extension-owner = Questa estensione è già installata da un altro repository
 error-webview-empty = Il sito non ha salvato nessun cookie. Completa la verifica prima di chiudere la finestra.
+error-webview-empty-android = Il sito non ha salvato nessun cookie. Completa la verifica prima di tornare indietro.
 error-webview-missing = Serve Microsoft Edge WebView2. Installalo dal sito di Microsoft.
 error-webview-missing-linux = Serve la libreria WebKitGTK 4.1. Installala dalla tua distribuzione.
 error-sync-folder = La cartella { $path } non è raggiungibile. Controlla che il disco sia collegato.

@@ -498,6 +498,16 @@ impl Swap {
         }
         Ok(())
     }
+    fn previous(&self, state: &State) -> Result<Installation> {
+        Ok(Installation {
+            folder: self.folder.clone(),
+            version: state
+                .from
+                .parse()
+                .or_kind(ErrorKind::Corrupt, "previous version")?,
+        })
+    }
+
     /// Return to the old version and do not offer the new one again.
     fn go_back(&self, state: &mut State) -> Result<Applied> {
         self.inspect(state)?;
@@ -525,10 +535,13 @@ impl Swap {
 
 /// Exchange the files if an update waits, undo one that stopped half way, give up one
 /// that never works. Call first thing at the start, before anything else is loaded.
-/// If it returns something, start the program again and leave.
+/// If it returns something, start the program again and leave. Report failures
+/// that leave a usable installation; propagate errors during recovery.
 pub fn swap_pending(
     installation: &Installation,
     key: Option<&PublicKey>,
+    can_return: impl FnOnce(&Installation) -> Result<()>,
+    report: impl FnOnce(&Error),
 ) -> Result<Option<Applied>> {
     let swap = Swap::new(&installation.folder);
     if !directory(&swap.root)? {
@@ -552,6 +565,10 @@ pub fn swap_pending(
             }
             Step::RollingBack => return swap.go_back(state).map(Some),
             Step::Trying(n) if n >= TRIES - 1 => {
+                if let Err(e) = can_return(&swap.previous(state)?) {
+                    report(&e);
+                    return Ok(None);
+                }
                 let back = swap.go_back(state)?;
                 return Ok(Some(Applied {
                     gave_up: true,
@@ -560,30 +577,43 @@ pub fn swap_pending(
             }
             Step::Trying(n) => {
                 state.step = Step::Trying(n + 1);
-                swap.save(state)?;
+                if let Err(e) = swap.save(state) {
+                    tracing::warn!("recording the start of the new version: {e:#}");
+                    return Ok(None);
+                }
             }
             Step::Confirmed => {}
         }
     }
-    let outcome = match document(&swap.root.join(MANIFEST), MAX_MANIFEST) {
-        Ok(raw) => exchange(&swap, installation, key, &raw, previous),
+    let pending = match document(&swap.root.join(MANIFEST), MAX_MANIFEST) {
+        Ok(raw) => prepare(&swap, installation, key, &raw, previous),
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => Err(e),
     };
-    if outcome.is_err() {
-        // A broken download must not fail again at every start.
-        swap.forget_pending();
+    match pending {
+        Ok(Some(plan)) => exchange(&swap, plan, report),
+        Ok(None) => Ok(None),
+        Err(e) => {
+            // No installed file has moved. Do not retry a broken download.
+            swap.forget_pending();
+            report(&e.key("error-update-swap"));
+            Ok(None)
+        }
     }
-    outcome
 }
 
-fn exchange(
+struct Plan {
+    moves: Vec<(PathBuf, Option<PathBuf>, bool)>,
+    state: State,
+}
+
+fn prepare(
     swap: &Swap,
     installation: &Installation,
     key: Option<&PublicKey>,
     raw: &[u8],
     previous: Option<State>,
-) -> Result<Option<Applied>> {
+) -> Result<Option<Plan>> {
     let manifest = swap.trusted(key, raw)?;
     if manifest.version <= installation.version {
         swap.forget_pending();
@@ -653,7 +683,7 @@ fn exchange(
                 .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("exe"))
     });
     let (moves, files): (Vec<_>, Vec<_>) = files.into_iter().unzip();
-    let mut state = State {
+    let state = State {
         from: installation.version.to_string(),
         to: manifest.version.to_string(),
         step: Step::Swapping,
@@ -664,6 +694,12 @@ fn exchange(
     let backup = swap.backup(&state);
     clear(&backup)?;
     swap.save(&state)?;
+    Ok(Some(Plan { moves, state }))
+}
+
+fn exchange(swap: &Swap, plan: Plan, report: impl FnOnce(&Error)) -> Result<Option<Applied>> {
+    let Plan { moves, mut state } = plan;
+    let backup = swap.backup(&state);
     let work = || -> Result<()> {
         for (i, (path, staged, program)) in moves.iter().enumerate() {
             let current = swap.folder.join(path);
@@ -701,7 +737,8 @@ fn exchange(
     if let Err(e) = work().and_then(|_| swap.save(&state)) {
         state.before = before;
         swap.abort(&state)?;
-        return Err(e.key("error-update-swap"));
+        report(&e.key("error-update-swap"));
+        return Ok(None);
     }
     if let Some(before) = before {
         let _ = clear(&swap.backup(&before));
@@ -728,7 +765,10 @@ pub fn confirm(folder: &Path) -> Result<()> {
 }
 /// Return to the version before the last update, if it is still there. The program has
 /// to start again afterwards.
-pub fn rollback(folder: &Path) -> Result<Applied> {
+pub fn rollback(
+    folder: &Path,
+    can_return: impl FnOnce(&Installation) -> Result<()>,
+) -> Result<Applied> {
     let swap = Swap::new(folder);
     directory(&swap.root)?;
     let mut state = swap
@@ -736,6 +776,7 @@ pub fn rollback(folder: &Path) -> Result<Applied> {
         .filter(|s| s.step != Step::Swapping)
         .or_kind(ErrorKind::NotFound, "there is no previous version")
         .map_err(|e| e.key("error-no-previous-version"))?;
+    can_return(&swap.previous(&state)?)?;
     swap.go_back(&mut state)
 }
 

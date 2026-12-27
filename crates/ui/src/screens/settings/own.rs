@@ -151,6 +151,7 @@ impl Own {
             Self::Keys => &["shortcuts-title", "shortcuts-hint"],
             Self::Live => &["diagnostics-title", "settings-live-hint"],
             Self::Database => &["diagnostics-database", "diagnostics-database-check"],
+            Self::Logs if is_mobile() => &["diagnostics-logs"],
             Self::Logs => &["diagnostics-logs", "diagnostics-open-logs"],
             Self::Parts => &[
                 "components-title",
@@ -169,6 +170,7 @@ impl Own {
                 #[cfg(not(windows))]
                 "component-webgpu",
             ],
+            Self::About if is_mobile() => &["about-title", "about-licences"],
             Self::About => &["about-title", "about-licences", "about-data-folder"],
         }
     }
@@ -321,7 +323,11 @@ fn language(ui: &Ui) -> El {
         t("set-language"),
         names,
         Some(current),
-        210.,
+        if frame().phone() {
+            room() - 2. * gutter(room())
+        } else {
+            210.
+        },
         move |ui, i| {
             let code = codes[i].clone();
             ui.change(|s| s.language = code);

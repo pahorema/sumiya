@@ -57,6 +57,12 @@ impl Stage {
         self.play_at(screen, script, "1360x880")
     }
     fn play_at(&self, screen: &str, script: Value, size: &str) -> Scene {
+        self.render(screen, script, size, false)
+    }
+    fn phone(&self, screen: &str, script: Value) -> Scene {
+        self.render(screen, script, "412x915", true)
+    }
+    fn render(&self, screen: &str, script: Value, size: &str, mobile: bool) -> Scene {
         let file = |name: &str| -> PathBuf { self.dir.path().join(name) };
         let last = script
             .as_array()
@@ -67,6 +73,7 @@ impl Stage {
         let out = Command::new(env!("CARGO_BIN_EXE_sumiya"))
             .env("MANGA_DATA", self.dir.path())
             .env("MANGA_SCREEN", screen)
+            .envs(mobile.then_some(("MANGA_MOBILE", "32,0,24,0")))
             .args(["--size", size, "--scale", "1", "--realtime", "--fps", "20"])
             .args(["--at", &format!("{}", last + 1.6)])
             .arg("--script")
@@ -140,6 +147,131 @@ fn key(t: f64, name: &str) -> Value {
 }
 fn typed(t: f64, text: &str) -> Value {
     json!({"t": t, "type": "type", "text": text})
+}
+
+#[test]
+fn phone_search_opens_recent_books_and_searches_from_both_entrances() {
+    let stage = Stage::new();
+    let recent = stage.library(|l| {
+        l.record_search("Garden").unwrap();
+        l.continue_reading(1).unwrap()[0].0.id
+    });
+    let scene = stage.phone("home", json!([tap(1.2, "home-search")]));
+    assert!(scene.has("recent-0") && scene.says("Garden") && scene.has("search-field-main"));
+    assert!(!scene.has("palette-input"));
+    let title = format!("recent-title-{recent}");
+    assert!(scene.has(&title));
+    let scene = stage.phone(
+        "library",
+        json!([
+            tap(1.2, "nav-more"),
+            tap(1.8, "more-search"),
+            tap(2.6, &title)
+        ]),
+    );
+    assert!(scene.has("chapter-search") && !scene.has("palette-input"));
+}
+
+#[test]
+fn the_landscape_rail_has_the_phone_destinations_and_opens_more() {
+    let stage = Stage::new();
+    let rail = stage.render("library", json!([]), "915x412", true);
+    let positions = [
+        "nav-home",
+        "nav-library",
+        "nav-updates",
+        "nav-discover",
+        "nav-more",
+    ]
+    .map(|key| rail.top(key));
+    assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+    assert!(!rail.has("nav-settings") && !rail.has("nav-sources"));
+    let scene = stage.render(
+        "library",
+        json!([tap(1.2, "nav-more"), tap(1.8, "nav-settings")]),
+        "915x412",
+        true,
+    );
+    assert!(scene.has("section-general") && !scene.has("shelf-search"));
+}
+
+#[test]
+fn phone_title_editor_keeps_a_draft_while_choosing_the_cover() {
+    let stage = Stage::new();
+    let id = stage.library(|l| l.summaries(&Default::default()).unwrap()[0].id);
+    let route = format!("manga/{id}");
+    let mut steps = vec![
+        tap(1.2, "title-more"),
+        tap(1.9, "title-edit"),
+        tap(2.6, "edit-title-clear"),
+        typed(3., "New title"),
+        tap(3.9, "cover-change"),
+    ];
+    let menu = stage.phone(&route, json!(steps));
+    assert!(menu.has("cover-file") && menu.has("cover-page"));
+    assert_eq!(menu.find("cover-file").unwrap()["inert"], false);
+    steps.extend([key(4.5, "Escape"), tap(5.1, "confirm")]);
+    let scene = stage.phone(&route, json!(steps));
+    assert!(!scene.has("edit-title-dialog") && scene.says("New title"));
+    assert_eq!(stage.library(|l| l.manga(id).unwrap().title), "New title");
+}
+
+#[test]
+fn phone_settings_back_returns_to_the_list_and_then_the_previous_place() {
+    let stage = Stage::new();
+    let mut path = vec![
+        tap(1.2, "nav-more"),
+        tap(1.8, "nav-settings"),
+        tap(2.4, "section-reader"),
+    ];
+    let section = stage.phone("library", json!(path));
+    assert!(section.has("preset-kind") && !section.has("settings-nav"));
+    path.push(key(3., "Escape"));
+    let list = stage.phone("library", json!(path));
+    assert!(list.has("section-reader") && list.has("settings-search") && !list.has("preset-kind"));
+    path.push(tap(3.6, "go-back"));
+    let library = stage.phone("library", json!(path));
+    assert!(library.has("shelf-search") && !library.has("settings-nav"));
+}
+
+#[test]
+fn phone_shelf_filters_and_view_survive_closing_the_sheet() {
+    let stage = Stage::new();
+    let scene = stage.phone(
+        "home",
+        json!([
+            tap(1.2, "nav-library"),
+            tap(1.8, "filters-toggle"),
+            tap(2.4, "choice-State-Reading"),
+            tap(3., "shelf-options-tab-2"),
+            tap(3.6, "shelf-view-2"),
+            tap(4.2, "shelf-options-done"),
+        ]),
+    );
+    assert!(scene.has("active-0") && !scene.has("shelf-options"));
+    assert_eq!(
+        stage.library(|l| l.database().settings().unwrap().library.view),
+        sumiya_core::LibraryView::List
+    );
+}
+
+#[test]
+fn phone_chapter_filter_changes_the_first_chapter_without_leaving_the_title() {
+    let stage = Stage::new();
+    let (id, oldest) = stage.library(|l| {
+        let title = l
+            .summaries(&Default::default())
+            .unwrap()
+            .into_iter()
+            .find(|m| m.counts.total > 12)
+            .unwrap();
+        (title.id, l.chapters(title.id).unwrap().last().unwrap().id)
+    });
+    let scene = stage.phone(
+        &format!("manga/{id}"),
+        json!([tap(1.4, "chapter-filter"), tap(2., "chapter-oldest-first")]),
+    );
+    assert!(scene.has(&format!("chapter-{oldest}")) && scene.has("chapter-search"));
 }
 
 #[test]

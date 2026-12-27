@@ -233,7 +233,7 @@ impl TitleScreen {
                     .label(t(if open { "less" } else { "more" }))
                     .expanded(open)
                     .focusable(true)
-                    .h(24.)
+                    .h(touch(24., 40.))
                     .gap(5.)
                     .center_y()
                     .self_start()
@@ -270,7 +270,7 @@ impl TitleScreen {
                     .role("link")
                     .label(genre.clone())
                     .focusable(true)
-                    .h((24. * frame().text).round())
+                    .h((touch(24., 36.) * frame().text).round())
                     .px(8.)
                     .center()
                     .radius(3.)
@@ -292,8 +292,6 @@ impl TitleScreen {
     /// Start or go on, and what else one comes here for.
     fn actions(&self, m: &MangaSummary, width: f32) -> El {
         let c = p();
-        let id = m.id;
-        let local = m.source.is_local();
         let mut line = row().w_full().gaps(8., 8.).center_y().flex_wrap();
         if let Some(page) = &self.page {
             let resume = page.resume;
@@ -377,8 +375,18 @@ impl TitleScreen {
                 }));
             }
         }
-        // Keep the secondary actions together if the resume button fills the row.
-        let mut actions = row().gap(8.).center_y().child(if m.favorite {
+        if frame().mobile {
+            line
+        } else {
+            line.child(self.secondary(m, width))
+        }
+    }
+
+    pub(super) fn secondary(&self, m: &MangaSummary, width: f32) -> El {
+        let c = p();
+        let id = m.id;
+        let local = m.source.is_local();
+        let mut actions = row().gap(touch(8., 4.)).center_y().child(if m.favorite {
             button("title-kept", t("library-in"))
                 .glyph(&icons::CHECK)
                 .on(move |ui, _| act::remove(ui, vec![id]))
@@ -412,7 +420,7 @@ impl TitleScreen {
             });
         }
         // On a narrow page these two are only in the menu.
-        let roomy = width >= 690.;
+        let roomy = width >= 690. && !frame().mobile;
         if roomy {
             actions = actions.child(tool(
                 "title-edit-open",
@@ -436,17 +444,15 @@ impl TitleScreen {
                 move |ui, _| migrate::open(ui, id),
             ));
         }
-        line.child(
-            actions.child(tool("title-more", &icons::MORE, t("more"), move |_, tx| {
-                tx.read_layout(
-                    "title-more",
-                    move |ui: &mut Ui, at: Option<[f32; 4]>, _: &mut Tx| {
-                        let [x, y, _, h] = at.unwrap_or([0.; 4]);
-                        act::menu(ui, vec![id], (x, y + h + 4.), act::From::Page);
-                    },
-                );
-            })),
-        )
+        actions.child(tool("title-more", &icons::MORE, t("more"), move |_, tx| {
+            tx.read_layout(
+                "title-more",
+                move |ui: &mut Ui, at: Option<[f32; 4]>, _: &mut Tx| {
+                    let [x, y, _, h] = at.unwrap_or([0.; 4]);
+                    act::menu(ui, vec![id], (x, y + h + 4.), act::From::Page);
+                },
+            );
+        }))
     }
 
     pub(super) fn download_items(&self) -> Vec<Item> {
@@ -566,7 +572,7 @@ fn quiet_menu(
         .label(title.clone())
         .has_popup(rune::HasPopup::Menu)
         .focusable(true)
-        .h((28. * frame().text).round())
+        .h((touch(28., 40.) * frame().text).round())
         .pl(10.)
         .pr(7.)
         .gap(6.)

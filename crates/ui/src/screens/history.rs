@@ -240,10 +240,28 @@ impl HistoryScreen {
                 }
                 let clear = tool(
                     format!("day-clear-{}", day.0),
-                    &icons::CLOSE,
+                    if frame().mobile {
+                        &icons::MORE
+                    } else {
+                        &icons::CLOSE
+                    },
                     t("history-clear-day"),
                     move |ui, _| {
-                        forget(ui, Forget::Day(day));
+                        if frame().mobile {
+                            ui.overlays().context_menu(
+                                0.,
+                                0.,
+                                vec![
+                                    Item::new("clear-day", t("history-clear-day"), move |ui, _| {
+                                        forget(ui, Forget::Day(day))
+                                    })
+                                    .glyph(&icons::TRASH)
+                                    .danger(),
+                                ],
+                            );
+                        } else {
+                            forget(ui, Forget::Day(day));
+                        }
                     },
                 );
                 feed::day_line(day, self.today, tail.join(" · "), Some(clear))
@@ -286,19 +304,17 @@ impl HistoryScreen {
                     },
                 );
                 let (day, id) = (first.day, first.entry.manga);
-                let fold = if many {
+                let fold = many.then(|| {
                     feed::fold(format!("{key}-fold"), *open, move |ui, _| {
                         screen(ui, |s, _| s.toggle(day, id))
                     })
-                } else {
-                    el().size(32., 32.)
-                };
+                });
                 self.finish(
                     face,
                     key,
                     first,
                     if counted { spent(&list) } else { 0 },
-                    Some(fold),
+                    fold,
                 )
             }
             Line::Entry(_) => {
@@ -337,25 +353,28 @@ impl HistoryScreen {
                 },
             ),
         ];
-        // On a phone pressing the line resumes, and one control is all that fits.
-        let spare = usize::from(frame().phone());
-        let mut face = face.child(reveal(key, actions.into_iter().skip(spare)));
-        if room >= 700. {
-            face = face.child(feed::cell(172., reached(v)));
-        }
-        if room >= 860. {
-            face = face.child(feed::cell(
-                76.,
-                if seconds > 0 {
-                    feed::quiet(duration(seconds))
-                } else {
-                    el()
-                },
-            ));
-        }
-        face = face
-            .child(feed::cell(46., feed::quiet(time(v.entry.visited))))
-            .child(fold.unwrap_or_else(|| el().size(32., 1.)));
+        let face = if frame().phone() {
+            // The row resumes. A long press always offers the menu, even on a group.
+            face.child(feed::quiet(time(v.entry.visited)))
+                .child(fold.unwrap_or_else(|| actions.into_iter().last().unwrap()))
+        } else {
+            let mut face = face.child(reveal(key, actions));
+            if room >= 700. {
+                face = face.child(feed::cell(172., reached(v)));
+            }
+            if room >= 860. {
+                face = face.child(feed::cell(
+                    76.,
+                    if seconds > 0 {
+                        feed::quiet(duration(seconds))
+                    } else {
+                        el()
+                    },
+                ));
+            }
+            face.child(feed::cell(46., feed::quiet(time(v.entry.visited))))
+                .child(fold.unwrap_or_else(|| el().size(32., 1.)))
+        };
         let (press, middle) = (v.clone(), v.entry.chapter);
         face.on_press(move |ui: &mut Ui, tx: &mut Tx| read(ui, tx, &press))
             .on_middle_press(move |ui: &mut Ui| {
@@ -462,15 +481,22 @@ impl Screen for HistoryScreen {
                     |_, _| {},
                 )
                 .max_w(if room() < 620. { 4000. } else { 360. })])
-                .tool(
+                .tool(if frame().mobile {
+                    tool(
+                        "history-clear",
+                        &icons::MORE,
+                        t("history-clear"),
+                        |ui, _| ui.overlays().toggle("history-clear"),
+                    )
+                } else {
                     button("history-clear", t("history-clear"))
                         .quiet()
                         .glyph(&icons::TRASH)
                         .menu()
                         .on(|ui, _| {
                             ui.overlays().toggle("history-clear");
-                        }),
-                );
+                        })
+                });
         }
         let mut page = col().w_full().grow(1.).shrink().min_h(0.);
         if ui.settings().privacy.incognito {

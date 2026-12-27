@@ -236,11 +236,14 @@ fn or_variable(name: &str, control: El) -> El {
 const SIZES: [u32; 9] = [128, 256, 512, 1024, 2048, 4096, 8192, 16_384, 32_768];
 
 /// What needs windows, a pointer, a pad, a way out, or folders to write in.
-const DESKTOP_ROWS: [&str; 14] = [
+const DESKTOP_ROWS: [&str; 17] = [
+    "reader.lens_zoom",
+    "reader.lens_size",
     "appearance.mica",
     "appearance.sidebar_collapsed",
     "appearance.hover_preview",
     "reader.wheel",
+    "reader.scroll_speed",
     "reader.zoom_at_pointer",
     "reader.controller",
     "reader.immersive",
@@ -382,7 +385,18 @@ fn everything(section: &str) -> Vec<Part> {
             Part::Own(Own::Presets),
             Part::Title("settings-movement"),
             choice!(reader.wheel),
-            choice!(reader.double_click),
+            row!(reader.double_click, |ui| {
+                let selected = ui.settings().reader.double_click;
+                named(
+                    ui,
+                    "reader.double_click",
+                    crate::kit::double_taps(selected)
+                        .map(|action| (action, action.name()))
+                        .collect(),
+                    selected,
+                    |ui, v| ui.change(|s| s.reader.double_click = v),
+                )
+            }),
             row!(reader.scroll_speed, |ui| slide(
                 "reader.scroll_speed",
                 ui.settings().reader.scroll_speed,

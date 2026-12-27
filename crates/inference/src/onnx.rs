@@ -52,6 +52,14 @@ pub struct Signature {
 const MAX_PORTS: usize = 256;
 
 pub fn signature(file: &[u8]) -> Result<Signature> {
+    parse(file, false)
+}
+
+/// A model the reader installs must contain its own weights.
+pub(crate) fn standalone(file: &[u8]) -> Result<Signature> {
+    parse(file, true)
+}
+fn parse(file: &[u8], standalone: bool) -> Result<Signature> {
     let mut found = Signature::default();
     let mut constants = Vec::new();
     let mut graphs = 0;
@@ -66,8 +74,12 @@ pub fn signature(file: &[u8]) -> Result<Signature> {
                 // GraphProto.initializer, whose field 8 is the name
                 (5, Value::Bytes(tensor)) => {
                     for field in Fields(tensor) {
-                        if let (8, Value::Bytes(name)) = field? {
-                            constants.push(name);
+                        match field? {
+                            (8, Value::Bytes(name)) => constants.push(name),
+                            (13, Value::Bytes(_)) | (14, Value::Number(1)) if standalone => {
+                                bail!(Unsupported, "the model uses external weights")
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -229,7 +241,7 @@ pub(crate) mod tests {
     use super::*;
     use proptest::prelude::*;
 
-    fn bytes(field: u8, content: &[u8]) -> Vec<u8> {
+    pub(crate) fn bytes(field: u8, content: &[u8]) -> Vec<u8> {
         let mut out = vec![field << 3 | 2];
         let mut n = content.len();
         while n >= 128 {
@@ -240,7 +252,7 @@ pub(crate) mod tests {
         out.extend_from_slice(content);
         out
     }
-    fn port_of(name: &str, element: u8, shape: &[Result<u8, &str>]) -> Vec<u8> {
+    pub(crate) fn port_of(name: &str, element: u8, shape: &[Result<u8, &str>]) -> Vec<u8> {
         let shape: Vec<u8> = shape
             .iter()
             .flat_map(|d| match d {
@@ -273,6 +285,23 @@ pub(crate) mod tests {
         assert_eq!(s.outputs[0].element, Element::F32);
         assert!(signature(&model[..model.len() - 3]).is_err());
         assert!(signature(b"").is_err());
+    }
+    #[test]
+    fn separate_weights_are_allowed_only_for_installed_components() {
+        let port = port_of("x", 1, &[Ok(1), Ok(1), Err("h"), Err("w")]);
+        let weight = [
+            bytes(8, b"w"),
+            bytes(13, &bytes(2, b"model.data")),
+            vec![112, 1],
+        ]
+        .concat();
+        let graph = [bytes(5, &weight), bytes(11, &port), bytes(12, &port)].concat();
+        let file = bytes(7, &graph);
+        assert!(signature(&file).is_ok());
+        assert_eq!(
+            standalone(&file).unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
     }
     #[test]
     fn rejects_overflowing_lengths_instead_of_truncating_them() {

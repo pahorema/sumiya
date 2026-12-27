@@ -80,6 +80,15 @@ impl Period {
             Self::Month(y, m) => Self::Month(y, m - 1),
         }
     }
+    fn comparison(self, today: Day) -> (Day, Day) {
+        let (from, to) = self.days();
+        let (start, end) = self.previous().days();
+        if (from..to).contains(&today) {
+            (start, end.min(start.plus(today.0 - from.0)))
+        } else {
+            (start, end)
+        }
+    }
     pub fn next(self) -> Self {
         match self {
             Self::Year(y) => Self::Year(y + 1),
@@ -298,7 +307,7 @@ fn review(library: &Library, period: Period) -> Result<Review> {
     let zone = Zone::local();
     let (from, to) = period.days();
     let stats = library.statistics(StatsRange::days(from, to), &zone)?;
-    let (a, b) = period.previous().days();
+    let (a, b) = period.comparison(zone.today());
     let before = library.statistics(StatsRange::days(a, b), &zone)?.totals;
     let days = library.activity(from, to, &zone)?;
     let (start, end) = (zone.start(from).0, zone.start(to.plus(1)).0);
@@ -619,6 +628,29 @@ mod tests {
         assert_eq!(
             Period::of(Day::from_civil(2026, 7, 31), true),
             Period::Month(2026, 7)
+        );
+    }
+
+    #[test]
+    fn unfinished_reviews_compare_the_same_number_of_days() {
+        let today = Day::from_civil(2026, 1, 10);
+        assert_eq!(
+            Period::Year(2026).comparison(today).1,
+            Day::from_civil(2025, 1, 10)
+        );
+        assert_eq!(
+            Period::Month(2026, 1).comparison(today).1,
+            Day::from_civil(2025, 12, 10)
+        );
+        assert_eq!(
+            Period::Month(2025, 2).comparison(today).1,
+            Day::from_civil(2025, 1, 31)
+        );
+        assert_eq!(
+            Period::Month(2026, 3)
+                .comparison(Day::from_civil(2026, 3, 30))
+                .1,
+            Day::from_civil(2026, 2, 28)
         );
     }
 

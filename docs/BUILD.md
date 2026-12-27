@@ -75,9 +75,9 @@ Never put it in the repository or give it to the workflow. The signing commands 
 4. Where the private key is, sign each **small** archive. Replace `DIGEST` with that archive’s SHA-256 from the run summary.
    The commands add files side by side in `dist/update`:
    ```sh
-   cargo xtask sign dist/Sumiya-0.3.4-win-x64.zip --sha256 DIGEST --notes notes.txt --previous previous/update.json
-   cargo xtask sign dist/Sumiya-0.3.4-linux-x64.tar.gz --sha256 DIGEST --notes notes.txt --previous previous/update-linux-x64.json
-   cargo xtask sign dist/Sumiya-0.3.4-linux-aarch64.tar.gz --sha256 DIGEST --notes notes.txt --previous previous/update-linux-aarch64.json
+   cargo xtask sign dist/Sumiya-0.4.0-win-x64.zip --sha256 DIGEST --notes notes.txt --previous previous/update.json
+   cargo xtask sign dist/Sumiya-0.4.0-linux-x64.tar.gz --sha256 DIGEST --notes notes.txt --previous previous/update-linux-x64.json
+   cargo xtask sign dist/Sumiya-0.4.0-linux-aarch64.tar.gz --sha256 DIGEST --notes notes.txt --previous previous/update-linux-aarch64.json
    ```
 5. Build the APK and its update with `cargo xtask android --notes notes.txt --previous previous/update-android-arm64.json`.
    Android also needs its [own tools and package key](../ANDROID.md#building).
@@ -88,5 +88,10 @@ Never put it in the repository or give it to the workflow. The signing commands 
 For one computer, `cargo xtask dist --full --notes notes.txt --previous previous/update.json` builds and signs in one go. On Linux use the matching
 previous manifest. This command empties `dist/update` for a native build, so run it before signing other archives or building the APK.
 
-When Java or the bridge changes in `catalogue.json`, run `cargo xtask components` on Windows and publish `dist/components` in the separate
-`components-1` release. Only Windows packages the reduced Java runtime alongside the bridge.
+When Java or the bridge changes in `catalogue.json`, publish the components **before the application**:
+
+1. Download `packages.json` and `packages.json.sig` from the current `components-1` release into `previous/`.
+2. On Windows, with the signing key, run `cargo xtask setup` and `cargo xtask components --previous previous/packages.json`.
+   The previous signature is checked and the list keeps all earlier versions. Only Windows packages the reduced Java runtime alongside the bridge.
+3. Upload the new ZIP files from `dist/components/` to `components-1` first. Leave every previous ZIP in place.
+   Then replace `packages.json` and `packages.json.sig` together with the ones from `dist/components/`.

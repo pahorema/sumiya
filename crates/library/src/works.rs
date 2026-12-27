@@ -370,7 +370,7 @@ impl Library {
                 }
             }
             hand_over(tx, from, to)?;
-            row::execute(tx, "UPDATE manga SET favorite=0,pinned=0,added=NULL WHERE id=?", &[&from.0])?;
+            row::execute(tx, "UPDATE manga SET favorite=0,pinned=0,added=NULL,listed=unixepoch() WHERE id=?", &[&from.0])?;
             tracing::info!(from = %old.id, to = %new.id, chapters = pairing.pairs.len(), "title moved to another source");
             Ok(report(&olds, &pairing))
         })?;

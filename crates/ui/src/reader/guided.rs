@@ -96,20 +96,26 @@ impl Reader {
         self.wake(tx);
         true
     }
+    pub(super) fn reframe(&self, stage: &mut super::Stage) {
+        if self.is_guided()
+            && let Some(at) = self.guided.at
+            && let Some(panels) = panels(&self.guided.found, &stage.sheet)
+            && let Some(&(corner, size)) = panels.get(at)
+        {
+            frame(stage, corner, size, 0.);
+            stage.publish();
+        }
+    }
     fn fly_to(&mut self, panels: &[(Xy, Xy)], to: usize) {
         let Some((corner, size)) = panels.get(to).copied() else {
             return;
         };
         self.guided.at = Some(to);
         self.guided.due = None;
-        let corner: Xy = std::array::from_fn(|i| corner[i] - size[i] * AIR);
-        let size = size.map(|v| v * (1. + 2. * AIR));
-        let camera = &mut self.stage.get_mut().camera;
-        let mut framing = camera.framing_of(corner, size);
-        // A small panel does not become a poster.
-        framing.zoom = framing.zoom.clamp(1., 5.);
-        camera.fly(
-            framing,
+        frame(
+            self.stage.get_mut(),
+            corner,
+            size,
             if crate::kit::frame().motion {
                 FLIGHT
             } else {
@@ -202,6 +208,15 @@ impl Reader {
         self.guided.found.clear();
         self.guided_landed(true);
     }
+}
+
+fn frame(stage: &mut super::Stage, corner: Xy, size: Xy, duration: f64) {
+    let corner: Xy = std::array::from_fn(|i| corner[i] - size[i] * AIR);
+    let size = size.map(|v| v * (1. + 2. * AIR));
+    let mut framing = stage.camera.framing_of(corner, size);
+    // A small panel does not become a poster.
+    framing.zoom = framing.zoom.clamp(1., 5.);
+    stage.camera.fly(framing, duration);
 }
 
 #[cfg(test)]

@@ -21,6 +21,41 @@ impl Rule {
     }
 }
 
+/// Counts every node, including groups and references to other collections.
+#[derive(Default)]
+pub struct RuleBudget {
+    used: usize,
+}
+
+impl RuleBudget {
+    /// Share a budget across all rules expanded for a single question.
+    pub fn check(&mut self, rule: &Rule) -> crate::Result<()> {
+        fn walk(rule: &Rule, depth: usize, count: &mut usize) -> bool {
+            *count += 1;
+            depth <= 12
+                && *count <= 300
+                && match rule {
+                    Rule::All(list) | Rule::Any(list) => {
+                        list.iter().all(|r| walk(r, depth + 1, count))
+                    }
+                    Rule::Not(inner) => walk(inner, depth + 1, count),
+                    Rule::Is(_) => true,
+                }
+        }
+        crate::ensure!(
+            walk(rule, 0, &mut self.used),
+            Invalid,
+            "the rule is too complex"
+        );
+        Ok(())
+    }
+}
+
+/// Check a rule before saving it.
+pub fn check_rule(rule: &Rule) -> crate::Result<()> {
+    RuleBudget::default().check(rule)
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Condition {
     pub field: RuleField,

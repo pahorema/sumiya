@@ -15,6 +15,7 @@ const ARCHITECTURE: u32 = 0xc000_00b7;
 const NEWEST: u32 = 462;
 
 const LOAD: u16 = 0x20;
+const AND: u16 = 0x54;
 const JUMP_EQUAL: u16 = 0x15;
 const JUMP_GREATER: u16 = 0x25;
 #[cfg(target_arch = "x86_64")]
@@ -36,6 +37,8 @@ fn refuse(error: i32) -> u32 {
 /// When a call goes through; otherwise it fails with the error beside it.
 enum Only {
     Never,
+    /// Only TCP and UDP go through the connection guard.
+    Internet,
     /// The argument, a whole number, is one of these.
     OneOf(u32, Vec<u32>),
     /// The argument is none of these.
@@ -61,6 +64,25 @@ impl Program {
         let mut body = Self(Vec::new());
         match only {
             Only::Never => {}
+            Only::Internet => {
+                // Both the type and the protocol matter: zero selects the type's default.
+                body.step(LOAD, 0, 0, argument(0));
+                body.step(JUMP_EQUAL, 1, 0, libc::AF_INET as u32);
+                body.step(JUMP_EQUAL, 0, 8, libc::AF_INET6 as u32);
+                body.step(LOAD, 0, 0, argument(1));
+                body.step(
+                    AND,
+                    0,
+                    0,
+                    !(libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK) as u32,
+                );
+                body.step(JUMP_EQUAL, 1, 0, libc::SOCK_STREAM as u32);
+                body.step(JUMP_EQUAL, 0, 4, libc::SOCK_DGRAM as u32);
+                body.step(LOAD, 0, 0, argument(2));
+                body.step(JUMP_EQUAL, 3, 0, 0);
+                body.step(JUMP_EQUAL, 2, 0, libc::IPPROTO_TCP as u32);
+                body.step(JUMP_EQUAL, 1, 0, libc::IPPROTO_UDP as u32);
+            }
             Only::OneOf(at, values) => {
                 body.step(LOAD, 0, 0, argument(*at));
                 for (n, value) in values.iter().enumerate() {
@@ -136,8 +158,7 @@ pub fn program(level: Isolation, guarded: bool) -> Vec<sock_filter> {
     );
     // The desktop, passwords and everything else that listens on a socket of this kind.
     // A pair of them connected to each other reaches nobody, and Java wants one.
-    let internet = [libc::AF_INET, libc::AF_INET6].map(i32::cast_unsigned);
-    p.rule(libc::SYS_socket, &OneOf(0, internet.into()), EAFNOSUPPORT);
+    p.rule(libc::SYS_socket, &Internet, EAFNOSUPPORT);
     // A new connection only the usual way, where somebody can look at it.
     p.rule(libc::SYS_io_uring_setup, &Never, ENOSYS);
     for call in NEVER {
@@ -295,6 +316,10 @@ mod tests {
                     held = word(step.k);
                     continue;
                 }
+                AND => {
+                    held &= step.k;
+                    continue;
+                }
                 RETURN => return step.k,
                 JUMP_EQUAL => held == step.k,
                 JUMP_GREATER => held > step.k,
@@ -326,13 +351,24 @@ mod tests {
         assert_eq!(at(libc::SYS_kill, u64::MAX), refuse(EPERM));
         assert_eq!(at(libc::SYS_prctl, 1), refuse(EPERM));
         assert_eq!(at(libc::SYS_prctl, 15), FINE);
-        for (family, answer) in [
-            (1, refuse(EAFNOSUPPORT)),
-            (2, FINE),
-            (10, FINE),
-            (16, refuse(EAFNOSUPPORT)),
+        for (family, kind, protocol, answer) in [
+            (1, 1, 0, refuse(EAFNOSUPPORT)),
+            (2, 1, 0, FINE),
+            (10, 2, 17, FINE),
+            (
+                2,
+                (libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK) as u64,
+                6,
+                FINE,
+            ),
+            (16, 1, 0, refuse(EAFNOSUPPORT)),
+            (2, 1, 132, refuse(EAFNOSUPPORT)),
+            (10, 5, 0, refuse(EAFNOSUPPORT)),
         ] {
-            assert_eq!(at(libc::SYS_socket, family), answer, "{family}");
+            assert_eq!(
+                run(&all, libc::SYS_socket, [family, kind, protocol, 0, 0, 0]),
+                answer
+            );
         }
         assert_eq!(at(libc::SYS_connect, 5), libc::SECCOMP_RET_USER_NOTIF);
         let send = |address| run(&all, libc::SYS_sendto, [3, 1, 1, 0, address, 0]);

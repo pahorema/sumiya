@@ -16,14 +16,14 @@ pub struct Command {
 const ALWAYS: fn(&Ui) -> bool = |_| true;
 /// Where there are windows to move, to fill the screen with and to close.
 const WINDOWS: fn(&Ui) -> bool = |_| crate::system::HAS_WINDOWS;
-const TABS: fn(&Ui) -> bool = |_| !crate::theme::frame().phone();
+const TABS: fn(&Ui) -> bool = |_| !crate::theme::is_mobile();
 
 pub static GENERAL: &[Command] = &[
     Command {
         id: "palette",
         keys: &["Ctrl+K", "Ctrl+P"],
         glyph: &icons::SEARCH,
-        when: ALWAYS,
+        when: TABS,
         run: crate::palette::open,
     },
     Command {
@@ -255,12 +255,6 @@ pub fn keys(ui: &Ui, id: &str) -> Vec<String> {
             c.keys.iter().map(|k| (*k).to_owned()).collect()
         }),
     }
-}
-/// The commands that already use a chord, for the settings to warn about.
-pub fn users(ui: &Ui, chord: &str) -> Vec<&'static Command> {
-    all()
-        .filter(|c| keys(ui, c.id).iter().any(|k| k == chord))
-        .collect()
 }
 
 /// How a key press is written: `Ctrl+Shift+K`, `PageDown`, `F11`, `+`.

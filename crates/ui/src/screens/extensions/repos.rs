@@ -340,6 +340,16 @@ impl AddRepository {
     }
 }
 impl Dialog for AddRepository {
+    fn dismiss(&mut self, _: &mut Ui) -> bool {
+        if !frame().mobile {
+            return true;
+        }
+        if self.busy {
+            return self.preview.is_none();
+        }
+        self.failed = None;
+        self.preview.take().is_none()
+    }
     fn view(&self, _: &Ui, _: &mut Cx<Ui>) -> El {
         let c = p();
         let words = |text: Cow<'static, str>| {
@@ -453,6 +463,10 @@ impl Dialog for AddRepository {
                 sumiya_i18n::error(e),
                 None,
             ));
+        }
+        if frame().mobile {
+            let action = (actions.len() > 1).then(|| actions.pop().unwrap());
+            return crate::overlay::form("repository-add-dialog", title, content, action);
         }
         let content = if self.preview.is_some() {
             dialog_scroll("repository-preview-scroll", content).key("repository-preview")

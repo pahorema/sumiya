@@ -40,6 +40,9 @@ pub struct Model {
     pub purpose: Use,
     /// Set when the file only accepts tiles of one size.
     pub tile: Option<u32>,
+    /// Measured for added networks, whose output shape may be unspecified.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_channels: Option<u8>,
     pub official: bool,
 }
 
@@ -85,6 +88,7 @@ fn official(sha: ContentHash, name: &str) -> Option<Model> {
         arch,
         purpose,
         tile: None,
+        output_channels: None,
         official: true,
     })
 }
@@ -397,6 +401,7 @@ mod tests {
             arch: Arch::Custom,
             purpose: Use::Any,
             tile: Some(256),
+            output_channels: Some(3),
             official: false,
         };
         let mut custom = HashMap::from([(mine.name.clone(), mine)]);

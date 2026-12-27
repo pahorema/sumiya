@@ -20,6 +20,8 @@ pub(crate) const IDLE_HANDLES: usize = 4;
 pub(crate) const MAX_DICTIONARY: u64 = 256 << 20;
 /// Pages of a solid archive kept because the decoder walked over them.
 pub(crate) const SOLID_KEEP: u64 = 96 << 20;
+/// Oversized members a solid decoder may pass to reach a page.
+pub(crate) const SOLID_SKIP: u64 = 256 << 20;
 /// XML documents: one, and all those of one book.
 pub(crate) const MAX_XML: u64 = 4 << 20;
 pub(crate) const MAX_XML_TOTAL: u64 = 64 << 20;

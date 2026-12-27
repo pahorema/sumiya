@@ -21,6 +21,8 @@ final class Task {
     }
 
     final long id;
+    final long started = System.nanoTime();
+    eu.kanade.tachiyomi.source.online.HttpSource site;
     // A failing page must not take the other pages with it.
     private final CompletableJob job = SupervisorKt.SupervisorJob(null);
     private final AtomicBoolean answered = new AtomicBoolean();
@@ -28,7 +30,7 @@ final class Task {
     private final List<Runnable> stops = new ArrayList<>();
     private volatile long stopped;
     /** When something last came of it. */
-    private volatile long alive = System.nanoTime();
+    private volatile long alive = started;
 
     Task(long id) {
         this.id = id;

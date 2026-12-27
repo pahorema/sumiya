@@ -18,6 +18,7 @@ pub struct Hints {
     asking: CancellationToken,
     history: CancellationToken,
     pub recent: Vec<String>,
+    titles: Vec<sumiya_core::MangaSummary>,
 }
 impl Hints {
     pub fn close(&mut self) {
@@ -82,14 +83,36 @@ impl Hints {
         self.history = ctx.scope.child_token();
         let request = self.history.clone();
         let (app, page) = (ui.app.clone(), ctx.page);
+        let titles = is_mobile() && !ui.settings().privacy.incognito;
         ui.work(
             &self.history,
-            async move { app.query(|library| library.recent_searches(12)).await },
+            async move {
+                app.query(move |library| {
+                    let recent = library.recent_searches(12)?;
+                    let titles = if titles {
+                        library
+                            .continue_reading(6)?
+                            .into_iter()
+                            .map(|(m, _)| m)
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    Ok((recent, titles))
+                })
+                .await
+            },
             move |ui, found, _| {
-                if !request.is_cancelled()
-                    && let Ok(found) = found
-                {
-                    ui.with_page::<SearchScreen, _>(page, |s, _| s.hints.recent = found);
+                if !request.is_cancelled() {
+                    match found {
+                        Ok((recent, titles)) => {
+                            ui.with_page::<SearchScreen, _>(page, |s, _| {
+                                s.hints.recent = recent;
+                                s.hints.titles = titles;
+                            });
+                        }
+                        Err(e) => ui.report(&e),
+                    }
                 }
             },
         );
@@ -177,16 +200,48 @@ impl SearchScreen {
         } else {
             t("search-intro-library").into_owned()
         };
-        let mut page = col().w_full().max_w(760.).pt(10.).gap(22.).child(
-            label(
-                intro,
-                body(14.5, 450.).lh((22. * frame().text).round()),
-                c.ink2,
-            )
-            .w_full()
-            .wrap(),
-        );
-        if !self.hints.recent.is_empty() {
+        let mut page = col().w_full().max_w(760.).pt(10.).gap(22.);
+        if !self.hints.titles.is_empty() && !ui.settings().privacy.incognito {
+            let mut list = col()
+                .key("recent-titles")
+                .w_full()
+                .child(section(t("jump-recent"), None));
+            for m in &self.hints.titles {
+                let id = m.id;
+                list = list.child(
+                    line(format!("recent-title-{id}"))
+                        .role("link")
+                        .label(m.title.clone())
+                        .min_h(62.)
+                        .child(cover(
+                            ui.covers.get(id, m.cover_revision, 34.),
+                            &m.title,
+                            34.,
+                            50.,
+                        ))
+                        .child(
+                            words(m.title.clone(), m.author.clone().unwrap_or_default()).min_w(0.),
+                        )
+                        .child(chevron())
+                        .on_press(move |ui: &mut Ui| ui.go(crate::Route::Manga(id))),
+                );
+            }
+            page = page.child(list);
+        } else if !frame().mobile || self.hints.recent.is_empty() {
+            page = page.child(
+                label(
+                    intro,
+                    body(14.5, 450.).lh((22. * frame().text).round()),
+                    c.ink2,
+                )
+                .w_full()
+                .wrap(),
+            );
+        }
+        if !self.hints.recent.is_empty()
+            && (!frame().mobile
+                || (!ui.settings().privacy.incognito && ui.settings().privacy.search_history))
+        {
             let clear = button("recent-clear", t("search-recent-clear"))
                 .quiet()
                 .on(|ui, _| forget(ui, None));

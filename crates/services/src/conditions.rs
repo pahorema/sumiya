@@ -104,16 +104,21 @@ impl App {
             .foreground
     }
 
-    /// Reserve the service only from a visible window. If Android refuses it or takes
-    /// it back, the ordinary Away hold applies again immediately.
+    /// Automatic starts require a visible window.
     #[cfg(any(target_os = "android", test))]
     pub(crate) fn set_download_service(&self, running: bool) -> bool {
+        self.download_service_state(running, false)
+    }
+
+    /// The person can also start the service from a notification, without a window.
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn download_service_state(&self, running: bool, from_notice: bool) -> bool {
         let mut settings = self
             .0
             .settings
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        if settings.foreground == running || (running && settings.away.is_some()) {
+        if settings.foreground == running || (running && !from_notice && settings.away.is_some()) {
             return false;
         }
         settings.foreground = running;
@@ -159,8 +164,13 @@ impl App {
             && !machine.saving(&settings)
     }
     /// Nobody touched keyboard or mouse for that long.
-    pub fn is_idle(&self, since: Duration) -> bool {
-        sumiya_platform::idle_time().is_some_and(|t| t >= since)
+    pub async fn is_idle(&self, since: Duration) -> bool {
+        self.exec()
+            .disk(&Ctl::new(Priority::Background), move || {
+                Ok(sumiya_platform::idle_time().is_some_and(|t| t >= since))
+            })
+            .await
+            .unwrap_or(false)
     }
 
     pub(crate) fn watch_conditions(&self) {
@@ -340,7 +350,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_service_started_in_sight_keeps_the_queue_online() {
+    fn a_download_button_can_keep_the_queue_online_but_not_automatic_work() {
         let dir = tempfile::tempdir().unwrap();
         let app = App::open_quietly(sumiya_core::Paths::single(dir.path())).unwrap();
         app.change_settings_here(|s| s.updates.library_hours = 12);
@@ -366,6 +376,11 @@ mod tests {
         assert!(app.set_download_service(false));
         assert!(offline());
         assert!(!app.set_download_service(true));
+        assert!(app.download_service_state(true, true));
+        assert!(!offline());
+        assert!(app.is_offline() && !app.automatic_updates_allowed());
+        assert!(app.set_download_service(false));
+        assert!(offline());
         assert!(app.set_away(false));
         assert!(!app.set_away(false));
         assert!(!offline() && !app.extensions().http().is_offline());

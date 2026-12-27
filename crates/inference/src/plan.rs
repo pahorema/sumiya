@@ -120,6 +120,14 @@ pub(crate) fn choose(
                 .iter()
                 .copied()
                 .filter(|s| !refused.iter().any(|(p, r)| *p == provider && r <= s))
+                .filter(|s| {
+                    !measured.iter().any(|m| {
+                        m.provider == provider
+                            && m.tile == *s
+                            && m.model == model.name
+                            && m.error.is_some()
+                    })
+                })
                 // The smallest size is always worth a try: the figures are estimates.
                 .filter(|s| {
                     Some(*s) == smallest

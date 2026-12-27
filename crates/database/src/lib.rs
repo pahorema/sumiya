@@ -48,6 +48,24 @@ struct Inner {
 #[derive(Clone)]
 pub struct Database(Arc<Inner>);
 
+/// Call in the write transaction immediately before inserting the title.
+pub fn next_manga_id(db: &Connection) -> Result<i64> {
+    Ok(db
+        .prepare_cached(
+            "SELECT max(manga,coalesce((SELECT max(id) FROM manga),0))+1 FROM removed_id",
+        )?
+        .query_row([], |r| r.get(0))?)
+}
+
+/// Call in the write transaction immediately before inserting the chapter.
+pub fn next_chapter_id(db: &Connection) -> Result<i64> {
+    Ok(db
+        .prepare_cached(
+            "SELECT max(chapter,coalesce((SELECT max(id) FROM chapter),0))+1 FROM removed_id",
+        )?
+        .query_row([], |r| r.get(0))?)
+}
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }

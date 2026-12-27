@@ -14,7 +14,7 @@ const SPEED: f64 = 1500.;
 #[derive(Default)]
 pub struct Pad {
     pads: Option<Pads>,
-    events: Option<mpsc::Receiver<PadEvent>>,
+    pub(super) events: Option<mpsc::Receiver<PadEvent>>,
     /// Starting failed: once is enough.
     given_up: bool,
     active: bool,
@@ -96,19 +96,23 @@ impl Pad {
 impl Reader {
     /// What the controller did since the last frame. True when that changed the screen.
     pub(super) fn pad_tick(&mut self, ui: &mut Ui, tx: &mut Tx, dt: f64) -> bool {
-        let events: Vec<PadEvent> = self
-            .pad
-            .events
-            .iter()
-            .flat_map(mpsc::Receiver::try_iter)
-            .collect();
         let mut dirty = false;
-        for event in events {
+        let blocked = ui.window().overlays.busy();
+        if blocked {
+            self.pad.sticks = Sticks::default();
+        }
+        while let Some(event) = self.pad.events.as_ref().and_then(|e| e.try_recv().ok()) {
             self.touch();
             match event {
                 PadEvent::Pressed { button, repeat } => {
                     let wish = wish(button);
                     if repeat && !matches!(wish, Wish::Turn(_) | Wish::Arrow(..)) {
+                        continue;
+                    }
+                    if blocked {
+                        if wish == Wish::Close {
+                            dirty |= ui.dismiss();
+                        }
                         continue;
                     }
                     match wish {
@@ -129,8 +133,8 @@ impl Reader {
                     }
                     dirty = true;
                 }
-                PadEvent::Released(_) => {}
-                PadEvent::Moved(sticks) => self.pad.sticks = sticks,
+                PadEvent::Moved(sticks) if !blocked => self.pad.sticks = sticks,
+                PadEvent::Released(_) | PadEvent::Moved(_) => {}
                 PadEvent::Connected(_) => {
                     ui.overlays()
                         .toast(NoticeLevel::Info, t("notice-controller-connected"));

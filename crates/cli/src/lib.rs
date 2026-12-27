@@ -6,7 +6,12 @@ mod bench;
 mod commands;
 
 use clap::{CommandFactory, Parser, Subcommand};
-use std::{path::PathBuf, process::ExitCode};
+use std::{
+    ffi::OsString,
+    io::{ErrorKind, Write},
+    path::PathBuf,
+    process::ExitCode,
+};
 use sumiya_services::App;
 
 #[derive(Parser)]
@@ -143,7 +148,7 @@ pub(crate) enum Command {
         #[arg(default_value_t = 1)]
         page: u32,
     },
-    /// Save chapters now and wait for them.
+    /// Save chapters now. Ends early when the next attempt is more than a minute away.
     Download {
         chapter: Vec<i64>,
         #[arg(long)]
@@ -167,7 +172,7 @@ pub(crate) enum Command {
         #[arg(long)]
         chapter: Option<i64>,
     },
-    /// Work through the queue until it is empty.
+    /// Work through the queue until it is empty or the next attempt is more than a minute away.
     Drain,
     /// Write a saved chapter as CBZ.
     Cbz {
@@ -266,8 +271,8 @@ pub fn is_command(word: &str) -> bool {
 }
 
 /// `args` without the name of the program.
-pub fn run(args: &[String]) -> ExitCode {
-    let line = std::iter::once("sumiya".to_owned()).chain(args.iter().cloned());
+pub fn run(args: &[OsString]) -> ExitCode {
+    let line = std::iter::once("sumiya".into()).chain(args.iter().cloned());
     let cli = match Cli::try_parse_from(line) {
         Ok(cli) => cli,
         Err(e) => {
@@ -286,18 +291,24 @@ pub fn run(args: &[String]) -> ExitCode {
         answer
     })();
     match result {
-        Ok(commands::Answer::Json(value)) => {
-            println!("{value:#}");
-            ExitCode::SUCCESS
-        }
-        Ok(commands::Answer::Text(text)) => {
-            println!("{text}");
-            ExitCode::SUCCESS
-        }
+        Ok(commands::Answer::Json(value)) => say(format_args!("{value:#}")),
+        Ok(commands::Answer::Text(text)) => say(format_args!("{text}")),
         Err(e) => {
+            sumiya_i18n::speak_early();
             eprintln!("{}\n{e:#}", sumiya_i18n::error(&e));
             ExitCode::FAILURE
         }
+    }
+}
+/// Whoever reads the answer may have had enough before its end, like `head`.
+fn say(answer: std::fmt::Arguments) -> ExitCode {
+    let mut out = std::io::stdout().lock();
+    match writeln!(out, "{answer}").and_then(|()| out.flush()) {
+        Err(e) if e.kind() != ErrorKind::BrokenPipe => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+        _ => ExitCode::SUCCESS,
     }
 }
 

@@ -17,7 +17,9 @@ mod update;
 pub use catalogue::{Archive, Catalogue, Download, Hardware, Licence, Needs, PLATFORM, Part, Take};
 pub use fetch::Fetcher;
 pub use packages::{Package, PackageList, PackageSource, pack_folder, write_packages};
-pub use parts::{Checked, Components, JavaParts, OrtParts, PartState, PartStatus, Space, Trust};
+pub use parts::{
+    BRIDGE_VERSION, Checked, Components, JavaParts, OrtParts, PartState, PartStatus, Space, Trust,
+};
 pub use signed::{PublicKey, SecretKey};
 pub use update::{
     Applied, Available, Installation, UpdateFile, UpdateManifest, confirm, pack_update, rollback,

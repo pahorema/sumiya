@@ -49,11 +49,21 @@ pub fn named<T: Copy + PartialEq + 'static>(
     let values: Vec<T> = options.iter().map(|(v, _)| *v).collect();
     let names: Vec<Cow<'static, str>> = options.into_iter().map(|(_, n)| n).collect();
     let pick = move |ui: &mut Ui, i: usize| set(ui, values[i]);
-    if each * names.len() as f32 * frame().text <= super::CONTROL {
+    let available = if frame().phone() {
+        room() - 2. * gutter(room())
+    } else {
+        super::CONTROL
+    };
+    if each * names.len() as f32 * frame().text <= available {
         segmented(&key(id), &names, current, each, pick)
     } else {
         let width = (widest * 7.4 + 46.).clamp(150., 300.) * frame().text.min(1.3);
-        select(ui, &key(id), title(id), names, current, width, pick)
+        let choice = select(ui, &key(id), title(id), names, current, width, pick);
+        if frame().phone() {
+            choice.w_full()
+        } else {
+            choice
+        }
     }
 }
 /// A few sensible amounts. One that was chosen elsewhere is listed too.

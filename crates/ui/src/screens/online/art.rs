@@ -19,6 +19,7 @@ pub struct Art {
     /// Nothing for a picture that could not be had.
     loaded: HashMap<Key, Option<Image>>,
     pending: HashSet<Key>,
+    epoch: u64,
     wanted: RefCell<Vec<Key>>,
 }
 /// A screen, or the screen under a dialog, that draws such pictures.
@@ -43,8 +44,15 @@ impl Art {
             .find_map(|s| self.loaded.get(&(url.to_owned(), s))?.as_ref())
             .map(Image::pixels)
     }
+    pub fn retry_missing(&mut self) {
+        self.loaded.retain(|_, image| image.is_some());
+    }
     /// Ask for what the last frame missed. Call it from `Screen::tick`.
     pub fn fetch<S: HasArt>(&mut self, ui: &Ui, ctx: &Ctx) {
+        if self.epoch != ui.picture_epoch {
+            self.epoch = ui.picture_epoch;
+            self.retry_missing();
+        }
         for key in std::mem::take(self.wanted.get_mut()) {
             if self.pending.len() >= PARALLEL {
                 break;

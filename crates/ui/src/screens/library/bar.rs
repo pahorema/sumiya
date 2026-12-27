@@ -29,7 +29,8 @@ impl LibraryScreen {
     pub(super) fn tools(&self, ui: &Ui) -> Vec<El> {
         let mut tools = Vec::new();
         let any = !self.found.is_empty();
-        if any && room() >= 620. {
+        let compact = room() < 620. || frame().landscape();
+        if any && !compact {
             tools.push(tool_state(
                 "shelf-select",
                 &icons::SELECT,
@@ -44,7 +45,7 @@ impl LibraryScreen {
                 |ui, _| screen(ui, |s, ui| s.random(ui)),
             ));
         }
-        if self.collection.is_none() && room() >= 620. {
+        if self.collection.is_none() && !compact {
             tools.push(tool(
                 "shelf-update",
                 &icons::REFRESH,
@@ -53,7 +54,7 @@ impl LibraryScreen {
             ));
         }
         let mut more = Vec::new();
-        if any && room() < 620. {
+        if any && compact {
             more.push(
                 Item::new("menu-select", t("select"), |ui, _| {
                     screen(ui, |s, _| s.toggle_selection())
@@ -78,7 +79,7 @@ impl LibraryScreen {
         }
         match &self.about {
             None if self.collection.is_none() => {
-                if room() < 620. {
+                if compact {
                     more.push(
                         Item::new("menu-update", t("library-update"), |ui, _| {
                             act::update(ui, UpdateScope::Library)
@@ -147,6 +148,10 @@ impl LibraryScreen {
     }
 
     fn toggle_filters(ui: &mut Ui, tx: &mut Tx) {
+        if frame().mobile {
+            ui.overlays().show(ShelfOptions { tab: 0 });
+            return;
+        }
         screen(ui, |s, _| {
             s.preview.close();
             s.panel.open = !s.panel.open;
@@ -158,26 +163,17 @@ impl LibraryScreen {
 
     /// Under the title: search, filters, order, view.
     pub(super) fn controls(&self, ui: &Ui) -> Vec<El> {
-        let Order {
-            sort,
-            descending,
-            group,
-        } = self.order(ui);
-        let narrow = room() < 760.;
-        // On a phone the two lists share a line with the arrow between them.
-        let half = |usual: f32| {
-            if frame().phone() {
-                ((room() - 2. * gutter(room()) - 44. - 2. - 8.) / 2.).floor()
-            } else {
-                usual
-            }
-        };
+        let narrow = room() < 760. || frame().mobile;
         let on = self.filters.picks.len();
         let mut filter = if narrow {
             row().child(tool_state(
                 "filters-toggle",
                 &icons::FILTER,
-                t("filters"),
+                t(if frame().mobile {
+                    "library-options"
+                } else {
+                    "filters"
+                }),
                 self.panel.open || on > 0,
                 Self::toggle_filters,
             ))
@@ -194,6 +190,59 @@ impl LibraryScreen {
         if !narrow && (self.panel.open || on > 0) {
             filter = filter.fill(p().accent_soft);
         }
+        let search = self
+            .search_field()
+            .max_w(if narrow { 4000. } else { 340. })
+            .min_w(180.);
+        if frame().mobile {
+            return vec![search, filter];
+        }
+        let (order, turn, groups) = self.order_controls(ui, 172., 188.);
+        let view = ui.settings().library.view;
+        let views = segmented_icons(
+            "shelf-view",
+            &[
+                ("grid", &icons::GRID, t("view-grid")),
+                ("compact", &icons::GRID_SMALL, t("view-compact")),
+                ("list", &icons::LIST, t("view-list")),
+                ("detailed", &icons::ROW_TALL, t("view-detailed")),
+            ],
+            LibraryView::CHOICES.iter().position(|v| *v == view),
+            |ui, i| ui.change(|s| s.library.view = LibraryView::CHOICES[i]),
+        );
+        let look = tool_state(
+            "shelf-look",
+            &icons::ADJUST,
+            t("library-look"),
+            ui.window().overlays.is_open("shelf-look"),
+            |ui, _| ui.overlays().toggle("shelf-look"),
+        )
+        .has_popup(rune::HasPopup::Dialog);
+        if ui.window().overlays.is_open("shelf-look") {
+            float(look_panel(ui).anchored_fit(
+                "shelf-look".to_owned(),
+                Side::Bottom,
+                Align::End,
+                4.,
+            ));
+        }
+        vec![
+            search,
+            filter,
+            row().gap(2.).center_y().child(order).child(turn),
+            groups,
+            el().grow(1.).min_w(0.),
+            views,
+            look,
+        ]
+    }
+
+    fn order_controls(&self, ui: &Ui, order_width: f32, group_width: f32) -> (El, El, El) {
+        let Order {
+            sort,
+            descending,
+            group,
+        } = self.order(ui);
         let by_hand = self.about.as_ref().is_some_and(|c| c.rule.is_none());
         let sorts = act::sorts(by_hand);
         let names = sorts.iter().map(|s| s.name()).collect();
@@ -204,7 +253,7 @@ impl LibraryScreen {
             t("sort"),
             names,
             current,
-            half(172.),
+            order_width,
             move |ui, i| {
                 let key = sorts[i];
                 screen(ui, |s, ui| {
@@ -274,7 +323,7 @@ impl LibraryScreen {
                 })
                 .collect(),
             GroupBy::CHOICES.iter().position(|g| *g == group),
-            half(188.),
+            group_width,
             |ui, i| {
                 ui.desk().put(move |ui, tx| {
                     screen(ui, |s, ui| {
@@ -286,74 +335,38 @@ impl LibraryScreen {
                 });
             },
         );
-        let view = ui.settings().library.view;
-        let views = segmented_icons(
-            "shelf-view",
-            &[
-                ("grid", &icons::GRID, t("view-grid")),
-                ("compact", &icons::GRID_SMALL, t("view-compact")),
-                ("list", &icons::LIST, t("view-list")),
-                ("detailed", &icons::ROW_TALL, t("view-detailed")),
-            ],
-            LibraryView::CHOICES.iter().position(|v| *v == view),
-            |ui, i| ui.change(|s| s.library.view = LibraryView::CHOICES[i]),
-        );
-        let look = tool_state(
-            "shelf-look",
-            &icons::ADJUST,
-            t("library-look"),
-            ui.window().overlays.is_open("shelf-look"),
-            |ui, _| {
-                ui.overlays().toggle("shelf-look");
+        (order, turn, groups)
+    }
+
+    fn search_field(&self) -> El {
+        field(
+            Field {
+                key: "shelf-search",
+                glyph: Some(&icons::SEARCH),
+                hint: t(if self.collection.is_some() {
+                    "search"
+                } else {
+                    "library-search"
+                }),
+                edit: &self.search,
+            },
+            |ui: &mut Ui| ui.edit::<Self>(|s| &mut s.search),
+            |ui, tx| {
+                screen(ui, |s, _| {
+                    s.refilter();
+                    s.rewind = true;
+                    s.rewind(tx);
+                });
+            },
+            |ui, tx| {
+                // Return goes on to the first title found.
+                screen(ui, |s, _| {
+                    if s.drawn().count() > 0 {
+                        s.go_to(tx, 0);
+                    }
+                });
             },
         )
-        .has_popup(rune::HasPopup::Dialog);
-        if ui.window().overlays.is_open("shelf-look") {
-            float(look_panel(ui).anchored_fit(
-                "shelf-look".to_owned(),
-                Side::Bottom,
-                Align::End,
-                4.,
-            ));
-        }
-        vec![
-            field(
-                Field {
-                    key: "shelf-search",
-                    glyph: Some(&icons::SEARCH),
-                    hint: t(if self.collection.is_some() {
-                        "search"
-                    } else {
-                        "library-search"
-                    }),
-                    edit: &self.search,
-                },
-                |ui: &mut Ui| ui.edit::<Self>(|s| &mut s.search),
-                |ui, tx| {
-                    screen(ui, |s, _| {
-                        s.refilter();
-                        s.rewind = true;
-                        s.rewind(tx);
-                    });
-                },
-                |ui, tx| {
-                    // Return goes on to the first title found.
-                    screen(ui, |s, _| {
-                        if s.drawn().count() > 0 {
-                            s.go_to(tx, 0);
-                        }
-                    });
-                },
-            )
-            .max_w(if narrow { 4000. } else { 340. })
-            .min_w(180.),
-            filter,
-            row().gap(2.).center_y().child(order).child(turn),
-            groups,
-            el().grow(1.).min_w(0.),
-            views,
-            look,
-        ]
     }
 
     /// The conditions in force, under the controls.
@@ -483,6 +496,22 @@ impl LibraryScreen {
     pub(super) fn bulk(&self, ui: &Ui, width: f32) -> El {
         let c = p();
         let n = self.selection.len();
+        if frame().mobile {
+            return selection_bar(
+                n,
+                |ui| screen(ui, |s, _| s.selection.clear()),
+                |ui| screen(ui, |s, _| s.select_all()),
+                |ui, _| {
+                    screen(ui, |s, ui| {
+                        let from = s
+                            .collection
+                            .filter(|_| s.about.as_ref().is_some_and(|c| c.rule.is_none()))
+                            .map_or(act::From::Anywhere, act::From::Collection);
+                        act::menu(ui, s.chosen(), (0., 0.), from);
+                    });
+                },
+            );
+        }
         let slim = width < 900. * frame().text.max(1.);
         let act_on = |run: fn(&mut Ui, &mut Tx, Vec<MangaId>)| {
             move |ui: &mut Ui, tx: &mut Tx| {
@@ -828,6 +857,111 @@ fn quiet_link(
 }
 
 /// Size of the covers, density, and what is written on them.
+struct ShelfOptions {
+    tab: usize,
+}
+
+impl overlay::Dialog for ShelfOptions {
+    fn view(&self, ui: &Ui, _: &mut Cx<Ui>) -> El {
+        let Some(s) = ui.screen::<LibraryScreen>() else {
+            return el();
+        };
+        let f = frame();
+        let width = if f.landscape() {
+            f.side_width()
+        } else {
+            f.w.min(540.)
+        };
+        let inner = width - 32.;
+        let tabs = segmented(
+            "shelf-options-tab",
+            &[t("filters"), t("sort"), t("library-view")],
+            Some(self.tab),
+            (inner - 4.) / 3. / frame().text,
+            |ui, tab| {
+                if let Some(dialog) = ui.overlays().dialog_mut::<Self>() {
+                    dialog.tab = tab;
+                }
+            },
+        );
+        let body = match self.tab {
+            0 => s.panel.view(&s.filters, width, s.kept),
+            1 => {
+                let (order, turn, group) = s.order_controls(ui, inner - 52., inner);
+                col()
+                    .w_full()
+                    .px(16.)
+                    .gap(10.)
+                    .child(label(t("sort"), body(14., 600.), p().ink))
+                    .child(row().w_full().gap(8.).center_y().child(order).child(turn))
+                    .child(label(t("group"), body(14., 600.), p().ink).mt(6.))
+                    .child(group)
+            }
+            _ => col()
+                .w_full()
+                .px(16.)
+                .gap(16.)
+                .child(segmented(
+                    "shelf-view",
+                    &[
+                        t("view-grid"),
+                        t("view-compact"),
+                        t("view-list"),
+                        t("view-detailed"),
+                    ],
+                    LibraryView::CHOICES
+                        .iter()
+                        .position(|v| *v == ui.settings().library.view),
+                    (inner - 4.) / 4. / frame().text,
+                    |ui, i| ui.change(|s| s.library.view = LibraryView::CHOICES[i]),
+                ))
+                .child(look_panel(ui)),
+        };
+        let mut content = col()
+            .w(width)
+            .gap(12.)
+            .child(row().w_full().px(16.).center_y().child(tabs));
+        if self.tab == 0 {
+            content = content
+                .h(if f.landscape() {
+                    (f.h - 22.).max(150.)
+                } else {
+                    (f.h - 56.).clamp(128., 648.)
+                })
+                .child(body.shrink().min_h(0.));
+        } else {
+            content = content.child(body);
+        }
+        let mut foot = row().w_full().px(16.).center_y().gap(8.);
+        if self.tab == 0 && !s.filters.is_empty() {
+            foot = foot.child(
+                button("filters-reset", t("filter-clear"))
+                    .quiet()
+                    .on(|ui, _| {
+                        screen(ui, |s, ui| s.narrow(ui, super::Filters::clear));
+                    }),
+            );
+        }
+        if !f.landscape() {
+            content = content.child(
+                foot.child(
+                    button("shelf-options-done", t("done"))
+                        .primary()
+                        .on(|ui, _| ui.overlays().close_dialog())
+                        .grow(1.),
+                ),
+            );
+        } else if self.tab == 0 && !s.filters.is_empty() {
+            content = content.child(foot);
+        }
+        overlay::from_below(
+            "shelf-options",
+            t("library-options"),
+            col().w_full().center().child(content),
+        )
+    }
+}
+
 fn look_panel(ui: &Ui) -> El {
     let c = p();
     let look = &ui.settings().appearance;
@@ -849,7 +983,11 @@ fn look_panel(ui: &Ui) -> El {
         ui.settings().library.view,
         LibraryView::Grid | LibraryView::Compact
     );
-    let width = (frame().w - 24.).min(372.);
+    let width = if frame().mobile {
+        frame().w.min(540.) - 32.
+    } else {
+        (frame().w - 24.).min(372.)
+    };
     let mut panel = col().w_full().gap(2.);
     if grid {
         let size = f32::from(look.cover_width);
@@ -884,7 +1022,7 @@ fn look_panel(ui: &Ui) -> El {
     );
     let title = t("set-appearance-density");
     panel = panel
-        .child(if frame().text > 1.1 {
+        .child(if frame().mobile || frame().text > 1.1 {
             col()
                 .w_full()
                 .gap(6.)
@@ -906,6 +1044,9 @@ fn look_panel(ui: &Ui) -> El {
         ("preview", look.hover_preview, |a, on| a.hover_preview = on),
     ];
     for (key, on, set) in badges {
+        if frame().mobile && key == "preview" {
+            continue;
+        }
         let title = if key == "preview" {
             t("set-appearance-hover-preview")
         } else {
@@ -917,6 +1058,9 @@ fn look_panel(ui: &Ui) -> El {
                 ui.change(|s| set(&mut s.appearance, on))
             }),
         ));
+    }
+    if frame().mobile {
+        return panel;
     }
     popover("shelf-look-menu").w(width).padding(14.).child(
         scrolling(

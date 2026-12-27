@@ -104,6 +104,9 @@ final class Extension {
         if (source == null) {
             throw new Failure("missing", "the extension no longer has this source");
         }
+        if (source instanceof HttpSource site) {
+            task.site = site;
+        }
         return switch (op) {
             case "list" -> new Host.Result(list(task, source, request));
             case "details" -> new Host.Result(details(task, source, request.getJSONObject("manga")));
@@ -336,7 +339,8 @@ final class Extension {
             task.check();
             // The address may have expired. Worth one new list, unless this one is new.
             boolean old = started - listing.made > 30_000_000_000L;
-            if (!old || !(e instanceof IOException || e instanceof IllegalStateException)) {
+            if (!old || e instanceof Failure.Status s && (s.code == 429 || s.code == 503)
+                || !(e instanceof IOException || e instanceof IllegalStateException)) {
                 throw e;
             }
             var again = listing(task, source, chapter, listing);
@@ -348,9 +352,10 @@ final class Extension {
     }
 
     private static void fetch(Task task, HttpSource source, Page page, int index) throws Exception {
-        if (page.getImageUrl() == null) {
+        if (page.getImageUrl() == null || page.getImageUrl().isEmpty()) {
             page.setImageUrl(task.await(next -> source.getImageUrl(page, next)));
         }
+        long started = System.nanoTime();
         try (Response response = task.await((Task.Suspend<Response>) next -> source.getImage(page, next))) {
             picture(response);
             long total = 0;
@@ -383,6 +388,9 @@ final class Extension {
                 throw new Failure("answer", "empty picture");
             }
             Host.event(task, new JSONObject().put("event", "page").put("page", index).put("bytes", total));
+        } catch (eu.kanade.tachiyomi.network.HttpException e) {
+            // The image host can differ from the site, and other pages may be running.
+            throw new Failure.Status(e, page.getImageUrl(), started);
         }
     }
 
@@ -403,7 +411,7 @@ final class Extension {
 
     private static void picture(Response response) throws IOException {
         if (!response.isSuccessful()) {
-            throw new Failure.Status(response.code());
+            throw new Failure.Status(response);
         }
         String type = response.header("Content-Type");
         if (type != null && type.startsWith("text/html")) {
@@ -450,15 +458,21 @@ final class Extension {
             if (row.optBoolean("http_only")) {
                 cookie.httpOnly();
             }
-            if (row.optLong("expires") > 0) {
-                cookie.expiresAt(row.getLong("expires"));
-            }
+            // A worker's lifetime is not the reader's session. Android gives us no dates.
+            cookie.expiresAt(row.isNull("expires")
+                ? System.currentTimeMillis() + java.util.concurrent.TimeUnit.DAYS.toMillis(30)
+                : row.getLong("expires"));
             var made = cookie.build();
             if (made.matches(url)) {
                 kept.add(made);
             }
         }
-        source.getClient().cookieJar().saveFromResponse(url, kept);
+        var jar = source.getClient().cookieJar();
+        if (jar instanceof CheckedCookies checked) {
+            checked.accept(url, kept);
+        } else {
+            jar.saveFromResponse(url, kept);
+        }
         return kept.size();
     }
 }

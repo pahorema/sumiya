@@ -164,9 +164,9 @@ pub fn title_line(ui: &Ui, line: TitleLine<'_>) -> El {
         .cursor(Cursor::Pointer)
         .w_full()
         .h(title_height())
-        .pl(10.)
-        .pr(6.)
-        .gap(14.)
+        .pl(touch(10., 6.))
+        .pr(touch(6., 0.))
+        .gap(touch(14., 8.))
         .center_y()
         .border_sides([0., 0., 1., 0.], c.line)
         .fill(if line.chosen {
@@ -230,7 +230,7 @@ pub fn entry_line(
     chosen: bool,
 ) -> El {
     let c = p();
-    let inset = 10. + ((title_height() - 12.) * 0.7).round() + 14.;
+    let inset = touch(24., 14.) + ((title_height() - 12.) * 0.7).round();
     let mut face = row()
         .key(key)
         .role("button")
@@ -240,8 +240,8 @@ pub fn entry_line(
         .w_full()
         .h(entry_height())
         .pl(inset)
-        .pr(6.)
-        .gap(14.)
+        .pr(touch(6., 0.))
+        .gap(touch(14., 8.))
         .center_y()
         .border_sides([0., 0., 1., 0.], c.line)
         .fill(if chosen {

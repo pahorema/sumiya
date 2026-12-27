@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.sumiya.mangareader"
-    android:versionCode="304"
-    android:versionName="0.3.4">
+    android:versionCode="400"
+    android:versionName="0.4.0">
 
     <uses-sdk
         android:minSdkVersion="29"
@@ -73,6 +73,35 @@
                 <data android:pathPattern=".*\\.cbr" />
                 <data android:pathPattern=".*\\.cb7" />
                 <data android:pathPattern=".*\\.cbt" />
+                <data android:pathPattern=".*\\.CBZ" />
+                <data android:pathPattern=".*\\.CBR" />
+                <data android:pathPattern=".*\\.CB7" />
+                <data android:pathPattern=".*\\.CBT" />
+                <!-- Before API 31 simple globs stop at the first dot. -->
+                <data android:pathPattern=".*\\..*\\.cbz" />
+                <data android:pathPattern=".*\\..*\\.cbr" />
+                <data android:pathPattern=".*\\..*\\.cb7" />
+                <data android:pathPattern=".*\\..*\\.cbt" />
+                <data android:pathPattern=".*\\..*\\.CBZ" />
+                <data android:pathPattern=".*\\..*\\.CBR" />
+                <data android:pathPattern=".*\\..*\\.CB7" />
+                <data android:pathPattern=".*\\..*\\.CBT" />
+                <data android:pathPattern=".*\\..*\\..*\\.cbz" />
+                <data android:pathPattern=".*\\..*\\..*\\.cbr" />
+                <data android:pathPattern=".*\\..*\\..*\\.cb7" />
+                <data android:pathPattern=".*\\..*\\..*\\.cbt" />
+                <data android:pathPattern=".*\\..*\\..*\\.CBZ" />
+                <data android:pathPattern=".*\\..*\\..*\\.CBR" />
+                <data android:pathPattern=".*\\..*\\..*\\.CB7" />
+                <data android:pathPattern=".*\\..*\\..*\\.CBT" />
+                <data android:pathSuffix=".cbz" />
+                <data android:pathSuffix=".cbr" />
+                <data android:pathSuffix=".cb7" />
+                <data android:pathSuffix=".cbt" />
+                <data android:pathSuffix=".CBZ" />
+                <data android:pathSuffix=".CBR" />
+                <data android:pathSuffix=".CB7" />
+                <data android:pathSuffix=".CBT" />
             </intent-filter>
             <intent-filter android:label="@string/open_with">
                 <action android:name="android.intent.action.SEND" />
@@ -84,6 +113,10 @@
                 <data android:mimeType="application/x-cb7" />
                 <data android:mimeType="application/x-cbt" />
                 <data android:mimeType="application/zip" />
+                <data android:mimeType="application/x-zip-compressed" />
+                <data android:mimeType="application/vnd.rar" />
+                <data android:mimeType="application/x-rar-compressed" />
+                <data android:mimeType="application/x-7z-compressed" />
                 <data android:mimeType="application/octet-stream" />
                 <data android:mimeType="application/epub+zip" />
             </intent-filter>
@@ -124,6 +157,9 @@
             android:process=":extension" />
         <receiver
             android:name=".Installed"
+            android:exported="false" />
+        <receiver
+            android:name=".NoticeAction"
             android:exported="false" />
         <provider
             android:name="dev.rune.RuneClipboardProvider"

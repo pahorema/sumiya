@@ -37,6 +37,7 @@ impl GpuProfile {
         if error.is_cancelled()
             || error.kind().is_transient()
             || crate::sessions::is_memory(error)
+            || crate::sessions::device_lost(error)
             || matches!(error.kind(), ErrorKind::Component | ErrorKind::NotFound)
         {
             return None;
@@ -175,11 +176,18 @@ impl Profiles {
         }
         changed.then(|| row.clone())
     }
-    pub fn fail(&self, provider: Provider, model: &str, error: &Error) -> Option<GpuProfile> {
+    pub fn fail(
+        &self,
+        provider: Provider,
+        model: &str,
+        tile: u32,
+        error: &Error,
+    ) -> Option<GpuProfile> {
         let mut known = self.lock();
         let (device, map) = known.as_mut()?;
-        let row = GpuProfile::failure(device, provider, model, error)?;
-        map.insert((provider, model.to_owned(), 0), row.clone());
+        let mut row = GpuProfile::failure(device, provider, model, error)?;
+        row.tile = tile;
+        map.insert((provider, model.to_owned(), tile), row.clone());
         Some(row)
     }
     /// Blocks on the database.
@@ -217,6 +225,19 @@ impl Profiles {
             Ok(known)
         })?;
         *known = Some((device, indexed(rows)));
+        Ok(())
+    }
+
+    /// A replacement file with the same name is a different network.
+    pub fn forget_model(&self, name: &str) -> Result<()> {
+        let mut known = self.db.write(|tx| {
+            let known = self.lock();
+            tx.execute("DELETE FROM gpu_profile WHERE model=?", [name])?;
+            Ok(known)
+        })?;
+        if let Some((_, map)) = known.as_mut() {
+            map.retain(|_, p| p.model != name);
+        }
         Ok(())
     }
 
@@ -287,7 +308,7 @@ mod tests {
                 .is_none()
         );
         let e = Error::new(ErrorKind::Gpu, "no kernel");
-        let failed = profiles.fail(Provider::Cuda, "a", &e).unwrap();
+        let failed = profiles.fail(Provider::Cuda, "a", 0, &e).unwrap();
         profiles.store(&[row, failed]).unwrap();
 
         let again = Profiles::new(db.clone());
@@ -356,6 +377,7 @@ mod tests {
             .fail(
                 Provider::Cuda,
                 "span",
+                0,
                 &Error::new(ErrorKind::Gpu, "no kernel"),
             )
             .unwrap();
@@ -364,6 +386,39 @@ mod tests {
         let reopened = Profiles::new(db);
         reopened.load("card").unwrap();
         assert_eq!(reopened.all(), [new]);
+    }
+
+    #[test]
+    fn a_replacement_network_does_not_inherit_the_old_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("reader.sqlite")).unwrap();
+        let profiles = Profiles::new(db.clone());
+        profiles.load("card").unwrap();
+        let error = Error::new(ErrorKind::Gpu, "no kernel");
+        let bad = profiles.fail(Provider::Webgpu, "bad", 512, &error).unwrap();
+        let other = profiles.fail(Provider::Webgpu, "other", 0, &error).unwrap();
+        profiles.store(&[bad.clone(), other.clone()]).unwrap();
+        profiles.forget_model("bad").unwrap();
+        profiles.store(&[bad]).unwrap();
+        assert_eq!(profiles.all(), std::slice::from_ref(&other));
+        let reopened = Profiles::new(db);
+        reopened.load("card").unwrap();
+        assert_eq!(reopened.all(), [other]);
+    }
+
+    #[test]
+    fn a_lost_device_is_not_a_failure_of_the_network() {
+        for message in [
+            "Failed to download data from buffer. [Device] is lost.",
+            "VK_ERROR_DEVICE_LOST",
+            "DXGI_ERROR_DEVICE_REMOVED",
+            "DXGI_ERROR_DEVICE_HUNG",
+            "HRESULT 0x887A0006",
+            "HRESULT 0x887A0020",
+        ] {
+            let error = Error::new(ErrorKind::Gpu, message);
+            assert!(GpuProfile::failure("card", Provider::Webgpu, "span", &error).is_none());
+        }
     }
 
     #[test]

@@ -56,7 +56,7 @@ final class Compat {
         if (network != null) {
             return;
         }
-        network = new NetworkHelper(context);
+        network = new NetworkHelper(new CookieContext(context));
         KoinRegistrar.put(Application.class, context);
         KoinRegistrar.put(android.content.Context.class, context);
         KoinRegistrar.put(NetworkHelper.class, network);

@@ -45,8 +45,27 @@ impl CollectionsScreen {
         for (i, category) in list.iter().enumerate() {
             let name = category.name.clone();
             let key = format!("category-{i}");
-            let drag = name.clone();
             let mut entry = self.entry(&key, &name, category.count, RuleField::Category, None);
+            if frame().mobile {
+                if !self
+                    .naming
+                    .as_ref()
+                    .is_some_and(|n| n.target.matches(&name, None))
+                {
+                    entry = entry.child(tool(
+                        format!("{key}-more"),
+                        &icons::MORE,
+                        t("more"),
+                        move |ui, _| {
+                            ui.overlays()
+                                .context_menu(0., 0., category_menu(&name, i, count));
+                        },
+                    ));
+                }
+                lines = lines.child(entry);
+                continue;
+            }
+            let drag = name.clone();
             if self.landing == Some(i) {
                 entry = entry.child(
                     el().absolute(0., -1.5)
@@ -92,13 +111,30 @@ impl CollectionsScreen {
         for tag in &shelves.tags {
             let key = format!("tag-{}", tag.id);
             let menu = tag.clone();
-            lines = lines.child(
-                self.entry(&key, &tag.name, tag.count, RuleField::Tag, Some(tag))
-                    .on_secondary_press(move |ui: &mut Ui, at, _| {
-                        let items = tag_menu(&menu);
-                        ui.overlays().context_menu(at.x, at.y, items);
-                    }),
-            );
+            let entry = self.entry(&key, &tag.name, tag.count, RuleField::Tag, Some(tag));
+            lines = lines.child(if frame().mobile {
+                if self
+                    .naming
+                    .as_ref()
+                    .is_some_and(|n| n.target.matches(&tag.name, Some(tag)))
+                {
+                    entry
+                } else {
+                    entry.child(tool(
+                        format!("{key}-more"),
+                        &icons::MORE,
+                        t("more"),
+                        move |ui, _| {
+                            ui.overlays().context_menu(0., 0., tag_menu(&menu));
+                        },
+                    ))
+                }
+            } else {
+                entry.on_secondary_press(move |ui: &mut Ui, at, _| {
+                    let items = tag_menu(&menu);
+                    ui.overlays().context_menu(at.x, at.y, items);
+                })
+            });
         }
         for tag in &shelves.tags {
             let anchor = format!("tag-{}-color", tag.id);
@@ -126,15 +162,19 @@ impl CollectionsScreen {
         none: bool,
     ) -> El {
         let c = p();
-        let ready = !self.fresh.text.trim().is_empty();
+        let ready = !self.creating && !self.fresh.text.trim().is_empty();
         let mut content = col()
             .w_full()
             .max_w(WIDTH)
             .gap(14.)
             .child(
-                label(about, body(13.5, 450.).lh(20.), c.ink2)
-                    .w_full()
-                    .wrap(),
+                label(
+                    about,
+                    body(13.5, 450.).lh((20. * frame().text).round()),
+                    c.ink2,
+                )
+                .w_full()
+                .wrap(),
             )
             .child(
                 row()
@@ -195,6 +235,7 @@ impl CollectionsScreen {
                 }));
         }
         entry = entry.child(match tag {
+            None if frame().mobile => icon(&icons::LIBRARY, 17.).color(c.ink3),
             None => icon(&icons::DRAG, 16.)
                 .color(c.ink3)
                 .cursor(Cursor::Grab)
@@ -208,7 +249,7 @@ impl CollectionsScreen {
                     .label(t("tag-color"))
                     .help(t("tag-color"))
                     .focusable(true)
-                    .size(26., 26.)
+                    .size(touch(26., 44.), touch(26., 44.))
                     .center()
                     .radius(3.)
                     .hover(c.hover)
@@ -222,6 +263,17 @@ impl CollectionsScreen {
             }
         });
         let value = name.to_owned();
+        if frame().mobile {
+            return entry
+                .child(
+                    label(name.to_owned(), body(14.5, 580.), c.ink)
+                        .grow(1.)
+                        .shrink()
+                        .wrap(),
+                )
+                .child(label(number(f64::from(count)), figures(14., 520.), c.ink3))
+                .on_press(move |ui: &mut Ui, tx: &mut Tx| show(ui, tx, pick_of(of, &value, None)));
+        }
         let edit = (tag.map(|t| t.id), name.to_owned());
         let actions = vec![
             tool(
@@ -339,14 +391,18 @@ fn start(ui: &mut Ui, tx: &mut Tx, tag: Option<TagId>, name: &str) {
 fn create(ui: &mut Ui) {
     screen(ui, |s, ui| {
         let name = s.fresh.text.trim().to_owned();
-        if name.is_empty() {
+        if name.is_empty() || s.creating {
             return;
         }
+        s.creating = true;
+        let (page, tab) = (s.ctx.page, s.tab);
         let tags = s.tab == super::Tab::Tags;
         let n = s.shelves.as_ref().map_or(0, |s| s.tags.len());
         let color = act::TAG_COLORS[n % act::TAG_COLORS.len()];
         let app = ui.app.clone();
-        ui.act(
+        let created = name.clone();
+        ui.work(
+            &sumiya_core::CancellationToken::new(),
             async move {
                 app.query(move |library| {
                     if tags {
@@ -357,7 +413,17 @@ fn create(ui: &mut Ui) {
                 })
                 .await
             },
-            |ui, (), _| screen(ui, |s, _| s.fresh = TextEdit::new("")),
+            move |ui, result, _| {
+                ui.with_page::<CollectionsScreen, _>(page, |s, _| {
+                    s.creating = false;
+                    if result.is_ok() && s.tab == tab && s.fresh.text.trim() == created {
+                        s.fresh = TextEdit::new("");
+                    }
+                });
+                if let Err(e) = result {
+                    ui.report(&e);
+                }
+            },
         );
     });
 }

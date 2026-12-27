@@ -8,6 +8,7 @@ import androidx.preference.ListPreference;
 import androidx.preference.MultiSelectListPreference;
 import androidx.preference.PreferenceScreen;
 import androidx.preference.SwitchPreferenceCompat;
+import eu.kanade.tachiyomi.network.OkHttpExtensionsKt;
 import eu.kanade.tachiyomi.source.ConfigurableSource;
 import eu.kanade.tachiyomi.source.Source;
 import eu.kanade.tachiyomi.source.SourceFactory;
@@ -81,6 +82,16 @@ public final class Fixture implements SourceFactory {
         @Override
         public String getBaseUrl() {
             return getSourcePreferences().getString("address", "https://fixture.invalid");
+        }
+
+        @Override
+        public okhttp3.OkHttpClient getClient() {
+            if (!getBaseUrl().startsWith("http://www.example.org:")) {
+                return super.getClient();
+            }
+            return super.getClient().newBuilder()
+                .dns(host -> List.of(java.net.InetAddress.getByAddress(new byte[] {127, 0, 0, 1})))
+                .build();
         }
 
         @Override
@@ -160,6 +171,31 @@ public final class Fixture implements SourceFactory {
                         }
                         yield new MangasPage(List.of(manga("/", found)), false);
                     }
+                    case "coroutine", "observable", "unrelated" -> {
+                        var api = getBaseUrl().replace("www.example.org",
+                            query.equals("unrelated") ? "api.example.net" : "api.example.org");
+                        var call = getClient().newCall(new Request.Builder().url(api + "/status/429").build());
+                        try (Response response = query.equals("observable")
+                            ? OkHttpExtensionsKt.asObservableSuccess(call).subscribeOn(rx.schedulers.Schedulers.io())
+                                .toBlocking().single()
+                            : kotlinx.coroutines.BuildersKt.runBlocking(kotlin.coroutines.EmptyCoroutineContext.INSTANCE,
+                                (scope, continuation) -> OkHttpExtensionsKt.awaitSuccess(call, continuation))) {
+                            throw new AssertionError("expected HTTP 429, got " + response.code());
+                        }
+                    }
+                    case "without a response" -> throw new eu.kanade.tachiyomi.network.HttpException(429);
+                    case "access" -> throw new SecurityException("permission denied");
+                    case "cookies", "renew" -> {
+                        var url = okhttp3.HttpUrl.get(getBaseUrl());
+                        if (query.equals("renew")) {
+                            var cookie = new okhttp3.Cookie.Builder().name("check").value("renewed")
+                                .domain("example.org").path("/").secure().expiresAt(Long.MAX_VALUE).build();
+                            getClient().cookieJar().saveFromResponse(url, List.of(cookie));
+                        }
+                        var cookies = getClient().cookieJar().loadForRequest(url);
+                        yield new MangasPage(List.of(manga("/", cookies.stream()
+                            .map(c -> c.name() + "=" + c.value()).sorted().toList().toString())), false);
+                    }
                     case "say" -> throw new Exception("Sign in on the site first");
                     case "parse" -> throw new IndexOutOfBoundsException("Index 3 out of bounds for length 1");
                     default -> {
@@ -235,9 +271,19 @@ public final class Fixture implements SourceFactory {
         public Object getPageList(SChapter chapter, Continuation<? super List<? extends Page>> next) {
             calls++;
             var pages = new ArrayList<Page>();
+            if (chapter.getUrl().equals("/redirect")) {
+                return List.of(new Page(0, "/page", getBaseUrl() + "/redirect", null));
+            }
+            if (chapter.getUrl().startsWith("/status/")) {
+                // The image host differs from that of the source.
+                var host = getBaseUrl().replace("127.0.0.1", "localhost");
+                return List.of(new Page(0, "/page", host + chapter.getUrl(), null));
+            }
             for (int i = 0; i < 12; i++) {
                 // Half of the pages need a second question for their address.
-                pages.add(new Page(i, "/page/" + i, i % 2 == 0 ? getBaseUrl() + "/image/" + i + "?list=" + calls : null, null));
+                String address = i % 2 == 0 ? getBaseUrl() + "/image/" + i + "?list=" + calls
+                    : i % 4 == 1 ? "" : null;
+                pages.add(new Page(i, "/page/" + i, address, null));
             }
             return pages;
         }

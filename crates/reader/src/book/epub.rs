@@ -133,13 +133,33 @@ fn file(document: &str, link: &str) -> Option<String> {
 }
 
 fn content(node: Node<'_, '_>) -> Option<String> {
-    let text: String = node
+    // Both text and markup can be shared by thousands of enclosing links or subjects.
+    let limit = if node.tag_name().name() == "description" {
+        20_000
+    } else {
+        512
+    };
+    let mut text = String::new();
+    let mut space = false;
+    for c in node
         .descendants()
+        .take(limit)
         .filter(Node::is_text)
         .filter_map(|n| n.text())
-        .collect();
-    let words: Vec<&str> = text.split_whitespace().collect();
-    (!words.is_empty()).then(|| words.join(" "))
+        .flat_map(str::chars)
+        .take(limit)
+    {
+        if c.is_whitespace() {
+            space = !text.is_empty();
+        } else {
+            if space {
+                text.push(' ');
+                space = false;
+            }
+            text.push(c);
+        }
+    }
+    (!text.is_empty()).then_some(text)
 }
 
 pub(super) fn read(entries: &[FoundEntry], spans: &Spans, ctl: &Ctl) -> Result<Epub> {
@@ -267,7 +287,11 @@ pub(super) fn read(entries: &[FoundEntry], spans: &Spans, ctl: &Ctl) -> Result<E
         );
     }
 
-    let page_of = |name: &str| pages.iter().position(|p| p.name == name).map(|i| i as u32);
+    let mut pictures = HashMap::new();
+    for (i, page) in pages.iter().enumerate() {
+        pictures.entry(page.name.as_str()).or_insert(i as u32);
+    }
+    let page_of = |name: &str| pictures.get(name).copied();
     let place = |document: &str, link: &str| {
         let (name, anchor) = target(document, link)?;
         let page = anchors
@@ -280,6 +304,7 @@ pub(super) fn read(entries: &[FoundEntry], spans: &Spans, ctl: &Ctl) -> Result<E
     };
 
     let mut toc = Vec::new();
+    let mut text_left = MAX_XML;
     let nav = manifest
         .values()
         .find(|i| i.properties.split_whitespace().any(|p| p == "nav"));
@@ -299,7 +324,11 @@ pub(super) fn read(entries: &[FoundEntry], spans: &Spans, ctl: &Ctl) -> Result<E
                 && let Some(page) = link.attribute("href").and_then(|h| place(&nav.file, h))
                 && let Some(title) = content(link)
             {
+                charge_headers(&mut text_left, title.capacity())?;
                 toc.push(TocEntry { title, page });
+                if toc.len() == MAX_PAGES {
+                    break;
+                }
             }
         }
     }
@@ -325,11 +354,14 @@ pub(super) fn read(entries: &[FoundEntry], spans: &Spans, ctl: &Ctl) -> Result<E
                 .and_then(|h| place(&ncx.file, h))
                 && let Some(title) = child("navLabel").and_then(content)
             {
+                charge_headers(&mut text_left, title.capacity())?;
                 toc.push(TocEntry { title, page });
+                if toc.len() == MAX_PAGES {
+                    break;
+                }
             }
         }
     }
-    toc.truncate(MAX_PAGES);
 
     let cover = manifest
         .values()
@@ -342,7 +374,7 @@ pub(super) fn read(entries: &[FoundEntry], spans: &Spans, ctl: &Ctl) -> Result<E
             manifest.get(id)
         })
         .and_then(|i| page_of(&i.file).or_else(|| starts.get(i.file.as_str()).copied()));
-    let mut info = metadata(&package);
+    let mut info = metadata(&package, ctl, &mut text_left)?;
     if let Some(direction) = spine.and_then(|s| s.attribute("page-progression-direction")) {
         info.manga = match direction {
             "rtl" => MangaFlag::YesAndRightToLeft,
@@ -358,7 +390,23 @@ pub(super) fn read(entries: &[FoundEntry], spans: &Spans, ctl: &Ctl) -> Result<E
     })
 }
 
-fn metadata(package: &Document<'_>) -> ComicInfo {
+fn metadata(package: &Document<'_>, ctl: &Ctl, text_left: &mut u64) -> Result<ComicInfo> {
+    // EPUB 3 writes facts about an element in another one that points at it.
+    let mut facts = HashMap::new();
+    for node in package.descendants() {
+        if let Some(property @ ("role" | "group-position")) = node.attribute("property")
+            && let Some(id) = node.attribute("refines").and_then(|r| r.strip_prefix('#'))
+        {
+            ctl.check()?;
+            if let std::collections::hash_map::Entry::Vacant(slot) = facts.entry((id, property)) {
+                let value = content(node);
+                if let Some(text) = &value {
+                    charge_headers(text_left, text.capacity())?;
+                }
+                slot.insert(value);
+            }
+        }
+    }
     let mut info = ComicInfo::default();
     let first = |name: &str| {
         package
@@ -373,31 +421,40 @@ fn metadata(package: &Document<'_>) -> ComicInfo {
     let mut writers = Vec::new();
     let mut artists = Vec::new();
     for node in package.descendants() {
+        ctl.check()?;
+        let refined =
+            |property: &'static str| facts.get(&(node.attribute("id")?, property))?.as_deref();
         match node.tag_name().name() {
             "creator" => {
                 let Some(name) = content(node) else { continue };
+                charge_headers(text_left, name.capacity())?;
                 let role = node
                     .attributes()
                     .find(|a| a.name() == "role")
-                    .map(|a| a.value().to_owned())
-                    .or_else(|| refined(package, node, "role"));
-                match role.as_deref() {
+                    .map(|a| a.value())
+                    .or_else(|| refined("role"));
+                match role {
                     Some("art" | "ill" | "pbd") => artists.push(name),
                     _ => writers.push(name),
                 }
             }
-            "subject" => info.genres.extend(content(node)),
+            "subject" => {
+                if let Some(genre) = content(node) {
+                    charge_headers(text_left, genre.capacity())?;
+                    info.genres.push(genre);
+                }
+            }
             "meta" => {
                 let value = node.attribute("content").map(str::to_owned);
                 match node.attribute("name").or(node.attribute("property")) {
                     Some("calibre:series") => info.series = value,
                     Some("calibre:series_index") => info.number = value,
                     Some("belongs-to-collection") => {
-                        info.series = info.series.take().or(content(node));
+                        info.series = info.series.take().or_else(|| content(node));
                         info.number = info
                             .number
                             .take()
-                            .or_else(|| refined(package, node, "group-position"));
+                            .or_else(|| refined("group-position").map(str::to_owned));
                     }
                     _ => {}
                 }
@@ -416,16 +473,5 @@ fn metadata(package: &Document<'_>) -> ComicInfo {
             info.day = parts.next().flatten().filter(|d| (1..=31).contains(d));
         }
     }
-    info
-}
-/// EPUB 3 writes facts about an element in another one that points at it.
-fn refined(package: &Document<'_>, node: Node<'_, '_>, property: &str) -> Option<String> {
-    let id = node.attribute("id")?;
-    package
-        .descendants()
-        .find(|n| {
-            n.attribute("property") == Some(property)
-                && n.attribute("refines").and_then(|r| r.strip_prefix('#')) == Some(id)
-        })
-        .and_then(content)
+    Ok(info)
 }

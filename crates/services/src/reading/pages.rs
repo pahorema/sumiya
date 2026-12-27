@@ -115,16 +115,7 @@ impl App {
     }
     /// The file or the folder a chapter is in.
     pub async fn chapter_place(&self, id: ChapterId) -> Result<PathBuf> {
-        let saved = self.paths().chapter(id);
-        self.query(move |library| {
-            let chapter = library.chapter(id)?;
-            Ok(if library.manga(chapter.manga)?.source.is_local() {
-                PathBuf::from(chapter.url)
-            } else {
-                saved
-            })
-        })
-        .await
+        self.downloads().chapter_place(id).await
     }
 }
 

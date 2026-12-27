@@ -6,10 +6,12 @@
 //! be asked is left out.
 pub mod activity;
 mod documents;
+mod failure;
 pub mod machine;
 pub mod network;
 pub mod pad;
 pub mod pictures;
+mod pixels;
 pub mod power;
 pub mod process;
 pub mod secrets;

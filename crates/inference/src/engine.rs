@@ -505,10 +505,15 @@ impl Loader {
                 d.ep()
                     .is_ok_and(|name| name.to_ascii_lowercase().contains(wanted))
             })
-            .or_kind(
-                ErrorKind::Gpu,
-                format!("{} found no usable card", spec.provider),
-            )?;
+            // The system can still list a card after a driver crash. This is not a
+            // failure of any model or tile size, and another provider may work.
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorKind::Component,
+                    format!("{} found no usable card", spec.provider),
+                )
+                .key("error-gpu-none")
+            })?;
         let prefix = device.ep().map_err(gpu_error)?.to_owned();
         let mut settings: Vec<(String, String)> = Vec::new();
         let mut set = |key: &str, value: String| settings.push((format!("{prefix}.{key}"), value));

@@ -79,8 +79,12 @@ pub struct Entry {
 pub trait Documents: Send + Sync {
     fn meta(&self, path: &Path) -> io::Result<Meta>;
     fn list(&self, folder: &Path) -> io::Result<Vec<Entry>>;
-    /// Open for reading from any place in it.
-    fn open(&self, path: &Path) -> io::Result<File>;
+    /// The file and its description from the same lookup.
+    fn open(&self, path: &Path) -> io::Result<(File, Meta)>;
+    /// Whether a separately granted folder lies below another.
+    fn contains_tree(&self, _parent: &Path, _child: &Path) -> bool {
+        false
+    }
 }
 
 static SYSTEM: OnceLock<Box<dyn Documents>> = OnceLock::new();
@@ -96,6 +100,13 @@ pub fn documents(path: &Path) -> Option<&'static dyn Documents> {
     path.starts_with(DOCUMENTS).then_some(system.as_ref())
 }
 
+/// Paths of separate grants need not have anything in common.
+pub fn contains_tree(parent: &Path, child: &Path) -> bool {
+    documents(parent).is_some_and(|system| {
+        child.starts_with(DOCUMENTS) && parent != child && system.contains_tree(parent, child)
+    })
+}
+
 pub fn meta(path: &Path) -> io::Result<Meta> {
     match documents(path) {
         Some(documents) => documents.meta(path),
@@ -106,10 +117,7 @@ pub fn meta(path: &Path) -> io::Result<Meta> {
 /// keeps it: the file behind it may have another time or a length missing from the listing.
 pub fn open(path: &Path) -> io::Result<(File, Meta)> {
     match documents(path) {
-        Some(documents) => {
-            let meta = documents.meta(path)?;
-            Ok((documents.open(path)?, meta))
-        }
+        Some(documents) => documents.open(path),
         None => {
             let file = File::open(path)?;
             let meta = Meta::from(&file.metadata()?);
@@ -132,10 +140,12 @@ pub fn list(folder: &Path) -> io::Result<Box<dyn Iterator<Item = Entry>>> {
     Ok(Box::new(entries))
 }
 
-pub fn exists(path: &Path) -> bool {
-    match documents(path) {
-        Some(documents) => documents.meta(path).is_ok(),
-        None => path.exists(),
+/// A provider that did not answer has not said the file is gone.
+pub fn exists(path: &Path) -> io::Result<bool> {
+    match meta(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
     }
 }
 pub fn is_dir(path: &Path) -> bool {
@@ -159,7 +169,12 @@ pub fn shown(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
+    use std::{
+        io::{Read, Write},
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    static READS: AtomicUsize = AtomicUsize::new(0);
 
     /// Documents that are really in a folder, as the tests of other crates see them too.
     struct Elsewhere(PathBuf);
@@ -171,13 +186,18 @@ mod tests {
     }
     impl Documents for Elsewhere {
         fn meta(&self, path: &Path) -> io::Result<Meta> {
+            READS.fetch_add(1, Ordering::Relaxed);
+            if path.ends_with("busy.cbz") {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
             std::fs::metadata(self.real(path)).map(|m| Meta::from(&m))
         }
         fn list(&self, folder: &Path) -> io::Result<Vec<Entry>> {
             super::list(&self.real(folder)).map(Iterator::collect)
         }
-        fn open(&self, path: &Path) -> io::Result<File> {
-            File::open(self.real(path))
+        fn open(&self, path: &Path) -> io::Result<(File, Meta)> {
+            let file = File::open(self.real(path))?;
+            Ok((file, self.meta(path)?))
         }
     }
 
@@ -191,28 +211,33 @@ mod tests {
 
         // Before anybody provides documents their paths are ordinary ones.
         let book = Path::new("/documents/a1/Manga/uno.cbz");
-        assert!(documents(book).is_none() && !exists(book));
+        assert!(documents(book).is_none() && !exists(book).unwrap());
         assert_eq!(shown(book), book);
         provide(Box::new(Elsewhere(dir.path().to_owned())));
+        let busy = book.with_file_name("busy.cbz");
+        assert_eq!(exists(&busy).unwrap_err().kind(), io::ErrorKind::TimedOut);
 
         for (folder, book) in [
             (folder.as_path(), file.as_path()),
             (Path::new("/documents/a1/Manga"), book),
         ] {
-            assert!(is_dir(folder) && is_file(book) && exists(book));
+            assert!(is_dir(folder) && is_file(book) && exists(book).unwrap());
             let mut names: Vec<_> = list(folder).unwrap().collect();
             names.sort_by(|a, b| a.name.cmp(&b.name));
             assert_eq!(names[0].name, "Serie");
             assert!(names[0].meta.is_dir());
             assert_eq!((names[1].name.as_str(), names[1].meta.size), ("uno.cbz", 6));
+            let before = READS.load(Ordering::Relaxed);
             let (mut opened, seen) = open(book).unwrap();
+            let lookups = READS.load(Ordering::Relaxed) - before;
+            assert_eq!(lookups, usize::from(documents(book).is_some()));
             assert_eq!(seen, meta(book).unwrap());
             let mut text = String::new();
             opened.read_to_string(&mut text).unwrap();
             assert_eq!(text, "pagine");
             let gone = folder.join("due.cbz");
             assert_eq!(meta(&gone).unwrap_err().kind(), io::ErrorKind::NotFound);
-            assert!(open(&gone).is_err() && list(&gone).is_err() && !exists(&gone));
+            assert!(open(&gone).is_err() && list(&gone).is_err() && !exists(&gone).unwrap());
         }
         assert_eq!(shown(book), Path::new("Manga/uno.cbz"));
         assert_eq!(shown(&file), file);

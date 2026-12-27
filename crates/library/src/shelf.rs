@@ -55,7 +55,7 @@ pub(crate) fn filter(db: &Connection, query: &LibraryQuery) -> Result<rules::Fil
     })
 }
 
-/// Pinned titles always come first and titles without a value always last.
+/// Pinned titles come first except in a collection ordered by hand.
 fn order(query: &LibraryQuery, seed: i64, values: &mut Vec<Value>) -> String {
     let key = match query.sort {
         SortKey::Title => "m.sort_key",
@@ -79,7 +79,7 @@ fn order(query: &LibraryQuery, seed: i64, values: &mut Vec<Value>) -> String {
         SortKey::Manual => match query.collection {
             Some(id) => {
                 values.push(Value::Integer(id.0));
-                "(SELECT i.position FROM collection_item i WHERE i.collection=? AND i.manga=m.id)"
+                return "ORDER BY (SELECT i.position FROM collection_item i WHERE i.collection=? AND i.manga=m.id),m.id".to_owned();
             }
             None => "m.sort_key",
         },
@@ -91,17 +91,23 @@ fn order(query: &LibraryQuery, seed: i64, values: &mut Vec<Value>) -> String {
     format!("ORDER BY m.pinned DESC,{key} {direction} NULLS LAST,m.sort_key,m.id")
 }
 
-pub(crate) fn summaries(
+fn summaries(
     db: &Connection,
-    query: &LibraryQuery,
-    seed: i64,
+    filter: rules::Filter,
+    order: &str,
+    limit: Option<usize>,
 ) -> Result<Vec<MangaSummary>> {
-    let rules::Filter { sql, mut values } = filter(db, query)?;
-    let order = order(query, seed, &mut values);
+    let rules::Filter { sql, mut values } = filter;
+    let limit = if let Some(limit) = limit {
+        values.push(Value::Integer(limit.try_into()?));
+        " LIMIT ?"
+    } else {
+        ""
+    };
     let mut list = row::collect_with(
         db,
         &format!(
-            "SELECT {} FROM {} WHERE {sql} {order}",
+            "SELECT {} FROM {} WHERE {sql} {order}{limit}",
             row::SUMMARY,
             row::SUMMARY_FROM
         ),
@@ -251,9 +257,31 @@ fn put_code(
 
 impl Library {
     pub fn summaries(&self, query: &LibraryQuery) -> Result<Vec<MangaSummary>> {
+        self.list(query, None)
+    }
+    /// The first few matches, in the same order as the full shelf.
+    pub fn summaries_limit(&self, query: &LibraryQuery, limit: usize) -> Result<Vec<MangaSummary>> {
+        self.list(query, Some(limit))
+    }
+    fn list(&self, query: &LibraryQuery, limit: Option<usize>) -> Result<Vec<MangaSummary>> {
         let _timer = Metric::LibraryQuery.timer();
         let seed = self.0.seed.load(Ordering::Relaxed);
-        self.read(|db| summaries(db, query, seed))
+        self.read(|db| {
+            let mut f = filter(db, query)?;
+            let order = order(query, seed, &mut f.values);
+            summaries(db, f, &order, limit)
+        })
+    }
+    /// Only the date matters here; pinning breaks ties.
+    pub fn recently_added(&self, limit: usize) -> Result<Vec<MangaSummary>> {
+        self.read(|db| {
+            summaries(
+                db,
+                filter(db, &LibraryQuery::default())?,
+                "ORDER BY m.added DESC,m.pinned DESC,m.sort_key,m.id",
+                Some(limit),
+            )
+        })
     }
     /// Another order for titles sorted at random.
     pub fn shuffle(&self) {

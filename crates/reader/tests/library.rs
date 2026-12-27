@@ -179,6 +179,8 @@ fn remember(report: &ScanReport) -> KnownFiles {
         .collect()
 }
 
+static PAGE_LISTINGS: AtomicU32 = AtomicU32::new(0);
+
 fn document_root(dir: &tempfile::TempDir) -> PathBuf {
     use std::{fs::File, io};
     use sumiya_files::{DOCUMENTS, Documents, Entry, Meta};
@@ -196,6 +198,12 @@ fn document_root(dir: &tempfile::TempDir) -> PathBuf {
             Ok(meta)
         }
         fn list(&self, path: &Path) -> io::Result<Vec<Entry>> {
+            if path.ends_with("Unavailable") {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            if path.ends_with("Counted") || path.ends_with("Counted/Extra") {
+                PAGE_LISTINGS.fetch_add(1, Ordering::Relaxed);
+            }
             Ok(sumiya_files::list(&self.real(path))?
                 .map(|mut entry| {
                     entry.meta.size = 0;
@@ -203,8 +211,8 @@ fn document_root(dir: &tempfile::TempDir) -> PathBuf {
                 })
                 .collect())
         }
-        fn open(&self, path: &Path) -> io::Result<File> {
-            File::open(self.real(path))
+        fn open(&self, path: &Path) -> io::Result<(File, Meta)> {
+            Ok((File::open(self.real(path))?, self.meta(path)?))
         }
     }
 
@@ -262,6 +270,60 @@ fn documents_without_a_listed_size_are_read_once_and_recognised_on_the_next_scan
             &Path::new("Books").join("Gone").display().to_string()
         );
     }
+}
+
+#[test]
+fn scanning_lists_each_folder_of_pages_once_even_with_extras() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = document_root(&dir);
+    for n in 0..6 {
+        put(
+            dir.path(),
+            &format!("Books/Counted/{n}.png"),
+            &png(12, 16, n),
+        );
+    }
+    put(dir.path(), "Books/Counted/Extra/7.png", &png(18, 19, 7));
+    let first = look(&root, &KnownFiles::default());
+    assert_eq!(first.books().next().unwrap().pages, 7);
+    assert_eq!(PAGE_LISTINGS.swap(0, Ordering::Relaxed), 2);
+    assert_eq!(look(&root, &remember(&first)).unchanged, 1);
+    assert_eq!(PAGE_LISTINGS.swap(0, Ordering::Relaxed), 2);
+    std::fs::rename(
+        dir.path().join("Books/Counted/Extra"),
+        dir.path().join("Books/Counted/Unavailable"),
+    )
+    .unwrap();
+    let partial = look(&root, &remember(&first));
+    assert!(partial.books().next().is_none() && partial.missing.is_empty());
+    assert!(
+        partial
+            .unreadable
+            .iter()
+            .any(|(path, _)| path.ends_with("Counted"))
+    );
+}
+
+#[test]
+fn renames_are_matched_even_when_every_name_stays_occupied() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let a = put(root, "A.cbz", &book(1, 2));
+    let b = put(root, "B.cbz", &book(2, 3));
+    let known = remember(&look(root, &KnownFiles::default()));
+    let temp = root.join("temp");
+    std::fs::rename(&a, &temp).unwrap();
+    std::fs::rename(&b, &a).unwrap();
+    std::fs::rename(&temp, &b).unwrap();
+    let report = look(root, &known);
+    assert!(report.missing.is_empty());
+    assert_eq!(
+        report
+            .books()
+            .map(|b| b.moved_from.as_deref())
+            .collect::<Vec<_>>(),
+        [Some(b.as_path()), Some(a.as_path())]
+    );
 }
 
 #[test]
@@ -423,6 +485,7 @@ fn links_between_folders_do_not_go_in_circles() {
     let root = dir.path().join("radice");
     put(&root, "Serie/v1.cbz", &book(1, 2));
     let elsewhere = put(dir.path(), "altrove/v2.cbz", &book(2, 2));
+    put(&root, ".store/Hidden/v3.cbz", &book(3, 2));
     #[cfg(unix)]
     let link = |from: &Path, to: &Path| std::os::unix::fs::symlink(to, from).unwrap();
     #[cfg(windows)]
@@ -436,13 +499,19 @@ fn links_between_folders_do_not_go_in_circles() {
         assert!(done.status.success());
     };
     link(&root.join("Serie/giro"), &root);
+    link(&root.join("Link"), &root.join("Serie"));
+    link(&root.join("Hidden"), &root.join(".store/Hidden"));
     link(&root.join("Altra"), elsewhere.parent().unwrap());
     let report = look(&root, &KnownFiles::default());
     let mut names: Vec<_> = report.books().map(|b| b.path.clone()).collect();
     names.sort();
     assert_eq!(
         names,
-        [root.join("Altra/v2.cbz"), root.join("Serie/v1.cbz")]
+        [
+            root.join("Altra/v2.cbz"),
+            root.join("Hidden/v3.cbz"),
+            root.join("Serie/v1.cbz")
+        ]
     );
     // Take the links away first, so that cleaning up does not follow them.
     let unlink = if cfg!(windows) {
@@ -451,7 +520,28 @@ fn links_between_folders_do_not_go_in_circles() {
         std::fs::remove_file
     };
     unlink(root.join("Serie/giro")).unwrap();
+    unlink(root.join("Link")).unwrap();
+    unlink(root.join("Hidden")).unwrap();
     unlink(root.join("Altra")).unwrap();
+}
+
+#[test]
+fn a_deleted_book_from_an_absorbed_document_grant_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let outer = dir.path().join("Outer");
+    let inner = dir.path().join("Separate grant");
+    let gone = put(&inner, "gone.cbz", &book(1, 2));
+    let before = put(&inner, "present.cbz", &book(2, 3));
+    let known = remember(&look(&inner, &KnownFiles::default()));
+    std::fs::create_dir_all(outer.join("Inner")).unwrap();
+    std::fs::remove_file(&gone).unwrap();
+    std::fs::rename(&before, outer.join("Inner/present.cbz")).unwrap();
+    let report = look(&outer, &known);
+    assert_eq!(report.missing, [gone]);
+    assert_eq!(
+        report.books().next().unwrap().moved_from.as_ref(),
+        Some(&before)
+    );
 }
 
 #[test]
@@ -498,6 +588,16 @@ fn written_books_read_back() -> Result<()> {
     assert!(target.as_os_str().len() > 260);
     let give = || pages.iter().map(|p| Ok(Bytes::from(p.clone())));
     let written = write_cbz(&target, give(), Some(&info), false, &ctl())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let ordinary = std::fs::File::create(deep.join("other"))?;
+        assert_eq!(
+            std::fs::metadata(&target)?.permissions().mode(),
+            ordinary.metadata()?.permissions().mode()
+        );
+        std::fs::remove_file(deep.join("other"))?;
+    }
     assert_eq!(
         (written.pages, written.bytes),
         (3, std::fs::metadata(&target)?.len())

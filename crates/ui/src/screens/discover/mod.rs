@@ -47,7 +47,7 @@ enum What {
 enum Content {
     /// Nobody has looked at it yet.
     Idle,
-    Loading(u64),
+    Loading(u64, sumiya_core::CancellationToken),
     Titles(Row),
     Suggested(Vec<(MangaSummary, String)>),
     Entries(Vec<Entry>),
@@ -58,11 +58,33 @@ struct Section {
     what: What,
     content: Content,
 }
+impl Drop for Section {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
 impl Section {
+    fn cancel(&self) {
+        if let Content::Loading(_, scope) = &self.content {
+            scope.cancel();
+        }
+    }
+    fn reset(&mut self) {
+        self.cancel();
+        self.content = Content::Idle;
+    }
+    fn problem(&self) -> Option<&Error> {
+        match &self.content {
+            Content::Failed(error) => Some(error),
+            Content::Titles(row) if row.titles.is_empty() => row.failed.first().map(|(_, e)| e),
+            _ => None,
+        }
+    }
+
     /// Resetting a row also retires its outstanding request, even if the
     /// replacement cannot run yet (for example while offline).
     fn answer(&mut self, turn: u64, result: sumiya_core::Result<Content>) {
-        if matches!(self.content, Content::Loading(n) if n == turn) {
+        if matches!(self.content, Content::Loading(n, _) if n == turn) {
             self.content = result.unwrap_or_else(Content::Failed);
         }
     }
@@ -79,6 +101,8 @@ pub struct DiscoverScreen {
     /// The reader asked for the catalogue, for this visit.
     asked: bool,
     sections: Vec<Section>,
+    /// Catalogue rows still to refresh, including those below the fold.
+    fresh: HashSet<What>,
     visible: Range<usize>,
     turn: u64,
     loading: u64,
@@ -150,6 +174,7 @@ impl DiscoverScreen {
             feeding: Vec::new(),
             asked: false,
             sections: Vec::new(),
+            fresh: HashSet::new(),
             visible: 0..0,
             turn: 0,
             loading: 0,
@@ -276,8 +301,11 @@ impl DiscoverScreen {
         self.blocked = blocked;
         if changed || catalogue != self.from_catalogue || resumed {
             self.from_catalogue = catalogue;
+            if !catalogue {
+                self.fresh.clear();
+            }
             self.genres.clear();
-            self.meet_genres(ui);
+            self.meet_genres(ui, self.who());
         }
         let mut old = std::mem::take(&mut self.sections);
         for what in plan(
@@ -294,7 +322,7 @@ impl DiscoverScreen {
             let kept = old.iter().position(|s| {
                 s.what == what
                     && !(changed && matches!(what, What::Popular | What::Latest | What::Author))
-                    && !(resumed && matches!(s.content, Content::Failed(_)))
+                    && !(resumed && s.problem().is_some())
             });
             self.sections.push(match kept {
                 Some(at) => old.swap_remove(at),
@@ -308,10 +336,10 @@ impl DiscoverScreen {
     }
     /// The genres to choose from: those the sources can filter by, or the catalogue has,
     /// with the reader's own first.
-    fn meet_genres(&mut self, ui: &mut Ui) {
+    fn meet_genres(&mut self, ui: &mut Ui, asked: Asked) {
         self.genre_request += 1;
         let request = self.genre_request;
-        let (catalogue, asked) = (self.catalogue(ui), self.who());
+        let catalogue = self.catalogue(ui);
         if !catalogue && (self.blocked || self.feeding.is_empty()) {
             return;
         }
@@ -330,18 +358,20 @@ impl DiscoverScreen {
                 }
                 s.genres = by_taste(&s.tastes, offered);
                 s.genres.truncate(CHIPS);
-                s.genre = s
-                    .genre
-                    .take()
-                    .filter(|g| s.genres.contains(g))
-                    .or_else(|| s.genres.first().cloned());
+                if !s.genre.as_ref().is_some_and(|g| s.genres.contains(g)) {
+                    s.genre = s.genres.first().cloned();
+                    s.reset(What::Genre);
+                    if asked == Asked::Refresh {
+                        s.fresh.insert(What::Genre);
+                    }
+                }
                 s.compose(ui);
             });
         });
     }
     fn reset(&mut self, what: What) {
         for s in self.sections.iter_mut().filter(|s| s.what == what) {
-            s.content = Content::Idle;
+            s.reset();
         }
     }
     fn choose(&mut self, ui: &mut Ui, what: What) {
@@ -351,6 +381,13 @@ impl DiscoverScreen {
         }
     }
 
+    fn request(&mut self, what: What) -> Asked {
+        if self.fresh.remove(&what) {
+            Asked::Refresh
+        } else {
+            self.who()
+        }
+    }
     /// Ask for a row that is about to be seen.
     fn fill(&mut self, ui: &mut Ui, at: usize) {
         let Some(section) = self
@@ -371,8 +408,9 @@ impl DiscoverScreen {
             self.blocked = true;
             return;
         }
-        let (app, page, asked) = (ui.app.clone(), self.ctx.page, self.who());
-        let ctl = Ctl::new(Priority::Visible).cancel_with(self.ctx.scope.clone());
+        let (app, page, asked) = (ui.app.clone(), self.ctx.page, self.request(what));
+        let scope = self.ctx.scope.child_token();
+        let ctl = Ctl::new(Priority::Visible).cancel_with(scope.clone());
         let (sources, genre, author) = (
             self.feeding.clone(),
             self.genre.clone(),
@@ -380,7 +418,7 @@ impl DiscoverScreen {
         );
         self.turn += 1;
         let turn = self.turn;
-        self.sections[at].content = Content::Loading(turn);
+        self.sections[at].content = Content::Loading(turn, scope.clone());
         let work = async move {
             Ok(match what {
                 What::Popular => Content::Titles(app.mixed(sources, Feed::Popular, &ctl).await?),
@@ -445,7 +483,7 @@ impl DiscoverScreen {
             })
         };
         ui.work(
-            &self.ctx.scope,
+            &scope,
             work,
             move |ui, result: sumiya_core::Result<Content>, _| {
                 ui.with_page::<Self, _>(page, |s, _| {
@@ -467,15 +505,23 @@ impl DiscoverScreen {
     }
     /// Everything again, from the network.
     fn refresh(&mut self, ui: &mut Ui) {
+        self.art.retry_missing();
         for s in &self.feeding {
             ui.app.extensions().forget_answers(Some(s.id));
         }
+        let catalogue = self.catalogue(ui);
         for s in &mut self.sections {
-            s.content = Content::Idle;
+            s.reset();
+            if catalogue
+                && matches!(
+                    s.what,
+                    What::List(_) | What::Completed | What::Because(_) | What::Genre
+                )
+            {
+                self.fresh.insert(s.what);
+            }
         }
-        if self.genres.is_empty() {
-            self.meet_genres(ui);
-        }
+        self.meet_genres(ui, Asked::Refresh);
         self.fill_seen(ui);
     }
     fn feed_from(&mut self, ui: &mut Ui, id: SourceId) {
@@ -551,6 +597,38 @@ impl DiscoverScreen {
             return invitation(g).pb(gap);
         }
         let title = Self::name(what, &s.content);
+        if frame().mobile
+            && matches!(what, What::Popular | What::Latest)
+            && let Some(error) = s.problem()
+        {
+            let both = self.sections.iter().any(|other| {
+                matches!(other.what, What::Popular | What::Latest)
+                    && other.what != what
+                    && other.problem().is_some()
+            });
+            if both && what == What::Latest {
+                return el();
+            }
+            let reason = sumiya_i18n::error(error);
+            let title = if both {
+                t("discover-unavailable").into_owned()
+            } else {
+                title.into()
+            };
+            return col().w_full().px(g).pb(22.).child(note(
+                "discover-problem",
+                &icons::WARNING,
+                format!("{title} · {reason}"),
+                Some(button("discover-retry", t("retry")).on(move |ui, _| {
+                    screen(ui, |s, ui| {
+                        s.choose(ui, what);
+                        if both {
+                            s.choose(ui, What::Latest);
+                        }
+                    });
+                })),
+            ));
+        }
         let from_catalogue = matches!(s.content, Content::Entries(_) | Content::Briefs(_));
         let tail = || {
             from_catalogue
@@ -581,7 +659,7 @@ impl DiscoverScreen {
                 )
         };
         let block = match &s.content {
-            Content::Idle | Content::Loading(_) => {
+            Content::Idle | Content::Loading(..) => {
                 faces::ghost_strip(key.clone(), title.clone(), self.head(what), w, width, g)
             }
             Content::Failed(e) => line(sumiya_i18n::error(e), true),
@@ -672,7 +750,7 @@ impl DiscoverScreen {
         })
         .on_middle_press(move |ui: &mut Ui| ui.open_tab(Route::Search(third.clone()), false))
     }
-    fn tools(&self, ui: &Ui) -> Vec<El> {
+    fn sources(&self, ui: &Ui) -> Vec<El> {
         let mut out = Vec::new();
         // The last chosen source may have been removed, leaving one unchosen.
         if self.installed.len() > 1 || self.feeding.is_empty() && !self.installed.is_empty() {
@@ -704,6 +782,39 @@ impl DiscoverScreen {
                 },
             ));
         }
+        out
+    }
+    fn tools(&self, ui: &Ui) -> Vec<El> {
+        if frame().mobile {
+            return vec![
+                tool("search-everywhere", &icons::SEARCH, t("search"), |ui, _| {
+                    ui.go(Route::Search(String::new()))
+                }),
+                crate::overlay::options(
+                    "discover-options",
+                    "discover-options",
+                    self.choice.sources.is_some(),
+                    |ui| {
+                        let mut out = ui.screen::<Self>().map_or_else(Vec::new, |s| s.sources(ui));
+                        out.push(
+                            button("discover-refresh", t("refresh"))
+                                .glyph(&icons::REFRESH)
+                                .on(|ui, _| {
+                                    ui.overlays().close_dialog();
+                                    screen(ui, |s, ui| s.refresh(ui));
+                                }),
+                        );
+                        out.push(
+                            button("to-sources", t("nav-sources"))
+                                .glyph(&icons::SOURCES)
+                                .on(|ui, _| ui.go(Route::Sources)),
+                        );
+                        out
+                    },
+                ),
+            ];
+        }
+        let mut out = self.sources(ui);
         out.push(tool(
             "discover-refresh",
             &icons::REFRESH,
@@ -1035,6 +1146,36 @@ mod tests {
     }
 
     #[test]
+    fn refresh_bypasses_the_catalogue_cache_once_even_for_rows_out_of_sight() {
+        crate::test_window(Route::Discover, |window| {
+            window.state.change(|s| s.network.offline = true);
+            window
+                .state
+                .with::<DiscoverScreen, _>(|s, ui| {
+                    s.asked = true;
+                    let rows = [
+                        What::List(Discover::Top),
+                        What::Because(0),
+                        What::Completed,
+                        What::Genre,
+                    ];
+                    s.sections = rows
+                        .map(|what| Section {
+                            what,
+                            content: Content::Idle,
+                        })
+                        .into();
+                    s.refresh(ui);
+                    for what in rows {
+                        assert_eq!(s.request(what), Asked::Refresh);
+                        assert_eq!(s.request(what), Asked::ByReader);
+                    }
+                })
+                .unwrap();
+        });
+    }
+
+    #[test]
     fn a_late_genre_does_not_replace_a_reset_or_a_newer_result() {
         let mut row = Section {
             what: What::Genre,
@@ -1042,9 +1183,13 @@ mod tests {
         };
         row.answer(1, Ok(Content::Entries(Vec::new())));
         assert!(matches!(row.content, Content::Idle));
-        row.content = Content::Loading(2);
+        let obsolete = sumiya_core::CancellationToken::new();
+        row.content = Content::Loading(1, obsolete.clone());
+        row.reset();
+        assert!(obsolete.is_cancelled());
+        row.content = Content::Loading(2, sumiya_core::CancellationToken::new());
         row.answer(1, Ok(Content::Entries(Vec::new())));
-        assert!(matches!(row.content, Content::Loading(2)));
+        assert!(matches!(row.content, Content::Loading(2, _)));
         row.answer(2, Ok(Content::Titles(Row::default())));
         row.answer(1, Ok(Content::Entries(Vec::new())));
         assert!(matches!(row.content, Content::Titles(_)));

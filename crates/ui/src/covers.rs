@@ -6,6 +6,7 @@ use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
     sync::{Arc, mpsc},
+    time::{Duration, Instant},
 };
 use sumiya_core::{Ctl, MangaId, Priority};
 use sumiya_services::App;
@@ -23,6 +24,7 @@ struct Loaded {
     /// Nothing means the title has no cover to show.
     image: Option<Image>,
     seen: u64,
+    retry: Option<Instant>,
 }
 struct Arrival {
     key: Key,
@@ -97,19 +99,30 @@ impl Covers {
         self.loaded
             .retain(|(id, _), l| l.image.is_some() || !ids.contains(id));
     }
+    pub fn retry_missing(&mut self) {
+        self.loaded.retain(|_, entry| entry.image.is_some());
+    }
     pub fn clear(&mut self) {
         self.loaded.clear();
+        for (_, ctl) in self.pending.drain() {
+            ctl.cancel.cancel();
+        }
     }
 
-    pub fn poll(&mut self) -> bool {
+    pub fn poll(&mut self, shared: bool) -> bool {
         let mut changed = false;
         while let Ok(arrival) = self.arrivals.1.try_recv() {
             self.pending.remove(&arrival.key);
-            changed |= arrival.image.is_some();
+            // A failed fetch frees a slot for a visible cover too.
+            changed = true;
             self.loaded.insert(
                 arrival.key,
                 Loaded {
                     revision: arrival.revision,
+                    retry: arrival
+                        .image
+                        .is_none()
+                        .then(|| Instant::now() + Duration::from_secs(30)),
                     image: arrival.image,
                     seen: self.clock,
                 },
@@ -120,17 +133,22 @@ impl Covers {
             return changed;
         }
         self.clock += 1;
-        let visible: HashSet<Key> = wanted.iter().map(|w| w.0).collect();
-        self.pending.retain(|key, ctl| {
-            let keep = visible.contains(key);
-            if !keep {
-                ctl.cancel.cancel();
-            }
-            keep
-        });
+        // Another window need not redraw in this frame. Let its bounded batch
+        // finish rather than repeatedly cancelling the other window's requests.
+        if !shared && !self.pending.is_empty() {
+            let visible: HashSet<Key> = wanted.iter().map(|w| w.0).collect();
+            self.pending.retain(|key, ctl| {
+                let keep = visible.contains(key);
+                if !keep {
+                    ctl.cancel.cancel();
+                }
+                keep
+            });
+        }
         for (key, revision) in wanted {
             if let Some(l) = self.loaded.get_mut(&key)
                 && l.revision == revision
+                && l.retry.is_none_or(|retry| Instant::now() < retry)
             {
                 l.seen = self.clock;
                 continue;
@@ -192,4 +210,23 @@ impl Covers {
             }
         }
     }
+}
+
+#[test]
+fn drawing_another_window_does_not_cancel_a_cover_still_on_show() {
+    use crate::Route;
+
+    crate::test_window(Route::Settings(None), |window| {
+        let ui = &mut window.state;
+        let slow = Ctl::new(Priority::Thumbnail);
+        ui.covers.pending.insert((MangaId(1), 96), slow.clone());
+        ui.add_window("other", Route::Settings(None));
+        ui.covers.get(MangaId(2), 0, 96.);
+        ui.poll(&mut rune::Tx::default());
+        assert!(!slow.cancel.is_cancelled());
+        ui.close_window("other");
+        ui.covers.get(MangaId(2), 0, 96.);
+        ui.poll(&mut rune::Tx::default());
+        assert!(slow.cancel.is_cancelled());
+    });
 }

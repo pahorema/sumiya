@@ -140,21 +140,6 @@ impl Tokens {
         }
         out
     }
-    /// A byte-level token may end partway through a character. A prompt must
-    /// stop before that character rather than feed the network a broken prefix.
-    pub fn truncate(&self, ids: &mut Vec<u32>, mut limit: usize) {
-        if ids.len() <= limit {
-            return;
-        }
-        while limit > 0
-            && self.pieces[ids[limit] as usize]
-                .first()
-                .is_some_and(|b| b & 0xc0 == 0x80)
-        {
-            limit -= 1;
-        }
-        ids.truncate(limit);
-    }
     fn words(&self, mut text: &str, out: &mut Vec<u32>, enough: usize) {
         while let Some(first) = text.chars().next() {
             let length = if let Some(found) = self.words.find(text) {
@@ -258,25 +243,6 @@ mod tests {
         });
         Tokens::parse(&serde_json::to_vec(&file).unwrap()).unwrap()
     }
-    #[test]
-    fn prompt_limits_keep_complete_characters() {
-        let t = small();
-        let text = "hello漢é!";
-        for (limit, expected) in [
-            (0, ""),
-            (2, "hello"),
-            (3, "hello"),
-            (4, "hello漢"),
-            (5, "hello漢"),
-            (6, "hello漢é"),
-            (7, text),
-        ] {
-            let mut ids = t.encode(text);
-            t.truncate(&mut ids, limit);
-            assert_eq!(t.decode(&ids), expected);
-        }
-    }
-
     #[test]
     fn joins_in_the_order_learnt() {
         let t = small();

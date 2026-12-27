@@ -22,8 +22,8 @@ use sumiya_core::{
 use sumiya_downloads::{PageData, PageProcessor, PageSupplier};
 use sumiya_inference::{
     Area, CalibrationStep, CustomModel, DirectMl, Engine, EngineStats, GpuInfo, GpuProfile,
-    OrtRuntime, Overrides, Timing, Updates, UpscaleRequest, Upscaled, Upscaler, driver_number,
-    official_models,
+    OrtRuntime, OutputLimit, Overrides, Timing, Updates, UpscaleRequest, Upscaled, Upscaler,
+    driver_number, official_models,
 };
 
 /// Results larger than this would not fit in memory next to everything else.
@@ -171,17 +171,6 @@ impl App {
         !self.is_away() && (self.settings().upscaling.on_battery || !self.is_saving())
     }
 
-    async fn request(&self, picture: &Picture, factor: u8, ctl: &Ctl) -> Result<UpscaleRequest> {
-        let size = |f: u8| picture.area() * u64::from(f) * u64::from(f);
-        let factor = if size(factor) > LARGEST { 2 } else { factor };
-        if size(factor) > LARGEST {
-            return Err(
-                Error::new(ErrorKind::Unsupported, "the page is too large to enlarge")
-                    .key("error-page-too-tall"),
-            );
-        }
-        self.make_request(picture, factor, ctl).await
-    }
     async fn make_request(
         &self,
         picture: &Picture,
@@ -218,6 +207,7 @@ impl App {
     async fn enlarge(
         &self,
         request: UpscaleRequest,
+        limit: OutputLimit,
         partial: &(dyn Fn(f32) + Send + Sync),
         ctl: &Ctl,
     ) -> Result<Arc<Upscaled>> {
@@ -234,7 +224,7 @@ impl App {
         let upscaler = gpu.upscaler.clone();
         let mut work = self.exec().spawn(async move {
             upscaler
-                .upscale(&request, &own, Updates::Progress(tell))
+                .upscale_with_limit(&request, limit, &own, Updates::Progress(tell))
                 .await
         });
         let mut told = true;
@@ -401,18 +391,13 @@ impl App {
         let app = self.clone();
         self.run_task(TaskKind::Enhance, |ctl, step| async move {
             let sizes = app.saved_pages(chapters, &ctl).await?;
-            let total = sizes.iter().map(|s| s.1).sum();
-            let mut done = 0;
-            step(0, total);
-            for (chapter, pages) in sizes {
-                for index in 0..pages {
-                    app.prepare_page(PageId::new(chapter, index), &ctl).await?;
-                    done += 1;
-                    step(done, total);
-                }
-                app.remember_prepared(chapter).await?;
-            }
-            Ok(total)
+            prepare_batch(
+                sizes,
+                |page| app.prepare_page(page, &ctl),
+                |chapter| app.remember_prepared(chapter),
+                move |done, total| step(done, total),
+            )
+            .await
         })
         .await
     }
@@ -443,11 +428,15 @@ impl App {
     }
     async fn prepare_picture(&self, picture: &Picture, ctl: &Ctl) -> Result<()> {
         let factor = self.settings().upscaling.download_factor;
-        match self.request(picture, factor, ctl).await {
-            Ok(request) => self.enlarge(request, &|_| {}, ctl).await.map(drop),
-            // A page too large to enlarge stays as it is; the others go on.
-            Err(e) if e.kind() == ErrorKind::Unsupported => Ok(()),
-            Err(e) => Err(e),
+        let request = self.make_request(picture, factor, ctl).await?;
+        // Even the smallest result cannot fit. Keep the original and continue
+        // with the next page, both on download and during preparation.
+        match self
+            .enlarge(request, OutputLimit::Fit(LARGEST), &|_| {}, ctl)
+            .await
+        {
+            Err(e) if e.message_key() == "error-page-too-tall" => Ok(()),
+            result => result.map(drop),
         }
     }
     async fn prepared(&self) -> Result<Vec<(ChapterId, String)>> {
@@ -477,28 +466,64 @@ impl App {
         Arc::new(move |page: PageId, ctl: Ctl| {
             let app = app.clone();
             Box::pin(async move {
-                let bytes = app.bytes(page, &ctl).await?;
+                let original = app.bytes(page, &ctl).await?;
+                let bytes = original.clone();
                 let picture = app
                     .exec()
                     .cpu(&ctl, move || crate::decode_picture(&bytes))
                     .await?;
                 let factor = app.settings().upscaling.download_factor;
-                let request = app.request(&picture, factor, &ctl).await?;
-                let made = app.enlarge(request, &|_| {}, &ctl).await?;
-                let whole = app.whole(made, &ctl).await?;
-                let raw = app
-                    .exec()
-                    .cpu(&ctl, move || {
-                        if whole.is_gray() || !whole.is_opaque() {
-                            crate::reading::png(&whole)
-                        } else {
-                            crate::reading::jpeg(&whole)
-                        }
-                    })
-                    .await?;
-                Ok(PageData::Bytes(raw.into()))
+                let mut request = app.make_request(&picture, factor, &ctl).await?;
+                loop {
+                    let made = match app
+                        .enlarge(request.clone(), OutputLimit::Export(LARGEST), &|_| {}, &ctl)
+                        .await
+                    {
+                        Ok(made) => made,
+                        Err(e) if e.message_key() == "error-page-too-tall" => break,
+                        Err(e) => return Err(e),
+                    };
+                    let factor = made.factor;
+                    let raw = app.export_bytes(made, &ctl).await?;
+                    if raw.len() as u64 <= sumiya_reader::MAX_PAGE_BYTES {
+                        return Ok(PageData::Bytes(raw.into()));
+                    }
+                    // CBZ limits the encoded bytes too. Try 2× before keeping
+                    // the original page rather than losing the whole chapter.
+                    if factor <= 2 {
+                        break;
+                    }
+                    request.factor = 2;
+                    request.overrides.gray_model = None;
+                    request.overrides.color_model = None;
+                }
+                Ok(PageData::Bytes(original))
             })
         })
+    }
+
+    async fn export_bytes(&self, made: Arc<Upscaled>, ctl: &Ctl) -> Result<Vec<u8>> {
+        if made.bands().is_empty() {
+            // A disk-backed result is already a PNG. Do not join its bands.
+            return self
+                .exec()
+                .disk(ctl, move || {
+                    let mut png = Vec::new();
+                    made.write_png(&mut png)?;
+                    Ok(png)
+                })
+                .await;
+        }
+        let whole = self.whole(made, ctl).await?;
+        self.exec()
+            .cpu(ctl, move || {
+                if whole.is_gray() || !whole.is_opaque() {
+                    crate::reading::png(&whole)
+                } else {
+                    crate::reading::jpeg(&whole)
+                }
+            })
+            .await
     }
 
     // ── Looking after it ─────────────────────────────────────────────────────────────
@@ -556,10 +581,14 @@ impl App {
                     continue;
                 };
                 let settings = app.settings();
-                let quiet = app.is_idle(QUIET) && app.may_enhance();
                 // Compiling takes seconds for each network, and spares them later.
-                if quiet && !compiled && settings.upscaling.mode != sumiya_core::AutoMode::Off {
+                if !compiled
+                    && settings.upscaling.mode != sumiya_core::AutoMode::Off
+                    && app.may_enhance()
+                    && app.is_idle(QUIET).await
+                {
                     compiled = true;
+                    gpu.touch();
                     match gpu.upscaler.compile_ahead(2, &ctl).await {
                         Ok(made) if made > 0 => tracing::info!(made, "graphs compiled"),
                         Ok(_) => {}
@@ -599,16 +628,17 @@ impl App {
     }
     /// Make saved chapters while the moment is good for it.
     async fn prepare_some(&self, failed: &mut Vec<ChapterId>, ctl: &Ctl) -> Result<()> {
-        let good = || {
+        let good = || async {
             let s = self.settings();
             let hours = s
                 .upscaling
                 .schedule
                 .is_some_and(|w| within(w, minute_of_day()));
-            let calm = s.upscaling.idle && self.is_idle(QUIET);
-            (hours || calm) && self.may_enhance() && self.task(TaskKind::Enhance).is_none()
+            self.may_enhance()
+                && self.task(TaskKind::Enhance).is_none()
+                && (hours || s.upscaling.idle && self.is_idle(QUIET).await)
         };
-        while good() {
+        while good().await {
             // Results beyond the limit would push each other out for ever.
             let results = self.results().clone();
             let usage = self.exec().disk(ctl, move || results.usage()).await?;
@@ -645,7 +675,7 @@ impl App {
             let Some(chapter) = next else { return Ok(()) };
             for (id, pages) in self.saved_pages(vec![chapter], ctl).await? {
                 for index in 0..pages {
-                    if !good() {
+                    if !good().await {
                         return Ok(());
                     }
                     if let Err(e) = self.prepare_page(PageId::new(id, index), ctl).await {
@@ -685,6 +715,46 @@ impl App {
     }
 }
 
+/// Finish the other pages before reporting the first failure. Only complete
+/// chapters may be skipped next time.
+async fn prepare_batch<P, R>(
+    sizes: Vec<(ChapterId, u32)>,
+    mut prepare: impl FnMut(PageId) -> P + Send,
+    mut remember: impl FnMut(ChapterId) -> R + Send,
+    step: impl Fn(u32, u32) + Send,
+) -> Result<u32>
+where
+    P: Future<Output = Result<()>> + Send,
+    R: Future<Output = Result<()>> + Send,
+{
+    let total = sizes.iter().map(|s| s.1).sum();
+    let mut done = 0;
+    let mut first = None;
+    step(0, total);
+    for (chapter, pages) in sizes {
+        let mut complete = true;
+        for index in 0..pages {
+            if let Err(e) = prepare(PageId::new(chapter, index)).await {
+                if e.is_cancelled() {
+                    return Err(e);
+                }
+                tracing::warn!(%chapter, index, "a page was not prepared: {e:#}");
+                first.get_or_insert(e);
+                complete = false;
+            }
+            done += 1;
+            step(done, total);
+        }
+        if complete && let Err(e) = remember(chapter).await {
+            if e.is_cancelled() {
+                return Err(e);
+            }
+            first.get_or_insert(e);
+        }
+    }
+    first.map_or(Ok(total), Err)
+}
+
 fn hardware(card: GpuInfo) -> Hardware {
     let driver = driver_number(&card.driver);
     Hardware {
@@ -706,7 +776,7 @@ impl Enhance for App {
         partial: &(dyn Fn(f32) + Send + Sync),
         ctl: &Ctl,
     ) -> Result<Picture> {
-        let mut request = self.request(picture, factor, ctl).await?;
+        let mut request = self.make_request(picture, factor, ctl).await?;
         let (w, h) = picture.size();
         request.focus = rows.map(|(from, to)| {
             let top = (from.clamp(0., 1.) * h as f32) as u32;
@@ -714,7 +784,9 @@ impl Enhance for App {
                 ((to.clamp(0., 1.) * h as f32).ceil() as u32).clamp(top + 1, h.max(top + 1));
             Area::new(0, top, w, bottom - top)
         });
-        let made = self.enlarge(request, partial, ctl).await?;
+        let made = self
+            .enlarge(request, OutputLimit::Fit(LARGEST), partial, ctl)
+            .await?;
         self.whole(made, ctl).await
     }
     fn models(&self, gray: bool) -> Vec<Model> {
@@ -727,10 +799,12 @@ impl Enhance for App {
         factor: u8,
         ctl: &Ctl,
     ) -> Result<Picture> {
-        let mut request = self.request(picture, factor, ctl).await?;
+        let mut request = self.make_request(picture, factor, ctl).await?;
         request.overrides.gray_model = Some(model.to_owned());
         request.overrides.color_model = Some(model.to_owned());
-        let made = self.enlarge(request, &|_| {}, ctl).await?;
+        let made = self
+            .enlarge(request, OutputLimit::Exact(LARGEST), &|_| {}, ctl)
+            .await?;
         self.whole(made, ctl).await
     }
 }
@@ -761,6 +835,62 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(needs.unmet(&card), Some("component-needs-driver"));
+    }
+
+    #[tokio::test]
+    async fn a_damaged_page_does_not_stop_the_other_pages_or_chapters() {
+        let mut attempted = Vec::new();
+        let mut complete = Vec::new();
+        let result = prepare_batch(
+            vec![(ChapterId(1), 2), (ChapterId(2), 1)],
+            |page| {
+                attempted.push(page);
+                std::future::ready(if attempted.len() == 1 {
+                    Err(Error::new(ErrorKind::Corrupt, "damaged"))
+                } else {
+                    Ok(())
+                })
+            },
+            |chapter| {
+                complete.push(chapter);
+                std::future::ready(Ok(()))
+            },
+            |_, _| {},
+        )
+        .await;
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::Corrupt);
+        assert_eq!(attempted[1], PageId::new(ChapterId(1), 1));
+        assert_eq!(attempted[2], PageId::new(ChapterId(2), 0));
+        assert_eq!(complete, [ChapterId(2)]);
+    }
+
+    #[tokio::test]
+    async fn cancellation_stops_preparation_even_after_a_damaged_page() {
+        let mut attempted = Vec::new();
+        let mut complete = Vec::new();
+        let result = prepare_batch(
+            vec![(ChapterId(1), 3), (ChapterId(2), 1)],
+            |page| {
+                attempted.push(page);
+                std::future::ready(Err(if page.index == 0 {
+                    Error::new(ErrorKind::Corrupt, "damaged")
+                } else {
+                    Error::cancelled()
+                }))
+            },
+            |chapter| {
+                complete.push(chapter);
+                std::future::ready(Ok(()))
+            },
+            |_, _| {},
+        )
+        .await;
+        assert!(result.unwrap_err().is_cancelled());
+        assert_eq!(
+            attempted,
+            [PageId::new(ChapterId(1), 0), PageId::new(ChapterId(1), 1)]
+        );
+        assert!(complete.is_empty());
     }
 
     #[test]

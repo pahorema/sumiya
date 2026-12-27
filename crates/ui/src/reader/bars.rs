@@ -204,7 +204,20 @@ impl Reader {
             return false;
         }
         if strip {
-            if camera.room(1, true) < 1. && self.goal.is_none() {
+            if camera.room(1, true) < 1. {
+                if camera.is_drifting() {
+                    camera.stop();
+                }
+                if self.goal.is_some() {
+                    return false;
+                }
+                if self.prefs.continuous
+                    && let Some(next) = self.sides().next
+                    && !self.books.contains_key(&next)
+                {
+                    self.go(ui, tx, next, Aim::First);
+                    return true;
+                }
                 self.stop_advance();
                 return true;
             }
@@ -214,6 +227,11 @@ impl Reader {
                 camera.drift([0., speed]);
                 self.moving = true;
                 tx.wake_after(Duration::ZERO);
+                // One tall page alone can take longer than the reading idle limit.
+                if advance.step(passed.min(0.25), 30.) {
+                    self.told = None;
+                    self.note();
+                }
             }
             return false;
         }
@@ -243,6 +261,7 @@ impl Reader {
     }
     pub(super) fn toggle_original(&mut self) {
         self.compare = None;
+        self.lens.made.clear();
         let Some((first, last)) = self.pages_on_screen() else {
             return;
         };
@@ -311,11 +330,13 @@ impl Reader {
             out.push(self.overview());
         }
         if bars.bottom {
-            out.push(self.dock(ui).transition(if bars.fixed {
-                rune::Transition::none()
-            } else {
-                transition(false)
-            }));
+            if !f.landscape() {
+                out.push(self.dock(ui).transition(if bars.fixed {
+                    rune::Transition::none()
+                } else {
+                    transition(false)
+                }));
+            }
             if let Some(preview) = self.preview(cx) {
                 out.push(preview);
             }
@@ -407,7 +428,8 @@ impl Reader {
             .inert()
             .a11y_hidden();
         for line in lines {
-            sheet = sheet.child(label(line, mono(11.).lh(15.), c.ink2).nowrap());
+            sheet = sheet
+                .child(label(line, mono(11.).lh((15. * frame().text).round()), c.ink2).nowrap());
         }
         sheet
     }
@@ -500,7 +522,7 @@ impl Reader {
         Some(
             row()
                 .key("page-number")
-                .pin(Some(0.), None, Some(0.), Some(10.))
+                .pin(Some(0.), None, Some(0.), Some(frame().safe[2] + 10.))
                 .justify_center()
                 .inert()
                 .transition(transition(false))
@@ -589,14 +611,24 @@ impl Reader {
             .on_press(|ui: &mut Ui, tx: &mut Tx| {
                 act(ui, |r, ui| r.set_panel(ui, tx, Some(Panel::Chapters)))
             });
-        if !slim || !reader.show_chapter || !distinct {
+        if f.mobile && reader.show_chapter && distinct {
+            names = names.child(
+                col()
+                    .grow(1.)
+                    .shrink()
+                    .min_w(0.)
+                    .gap(2.)
+                    .child(label(title.clone(), body(14., 620.), c.ink).truncate())
+                    .child(label(chapter.clone(), body(12., 500.), c.ink2).truncate()),
+            );
+        } else if !slim || !reader.show_chapter || !distinct {
             names = names.child(
                 label(title.clone(), body(13.5, 600.), c.ink)
                     .shrink()
                     .truncate(),
             );
         }
-        if reader.show_chapter && distinct {
+        if !f.mobile && reader.show_chapter && distinct {
             if !slim {
                 names = names.child(el().size(1., 14.).fill(c.line_strong).a11y_hidden());
             }
@@ -611,9 +643,13 @@ impl Reader {
             );
         }
         names = names.child(icon(&icons::DOWN, 13.).color(c.ink3));
-        bar = bar
-            .child(names)
-            .child(el().grow(1.).min_w(8.).h_full().window_drag());
+        bar = if f.landscape() {
+            bar.child(names.grow(1.).flex_basis(0.))
+                .child(self.dock(ui))
+        } else {
+            bar.child(names)
+                .child(el().grow(1.).min_w(8.).h_full().window_drag())
+        };
 
         // Facts, then things to do.
         let fact = |key: &'static str,
@@ -651,7 +687,7 @@ impl Reader {
         }
         // On a phone the names need the room, and the system shows both above.
         if reader.show_battery
-            && !f.phone()
+            && !f.mobile
             && let Some((level, plugged)) = self.chrome.battery
         {
             let ink = if level <= 15 && !plugged {
@@ -667,7 +703,7 @@ impl Reader {
                 ink,
             ));
         }
-        if reader.show_clock && !f.phone() && !self.chrome.minute.is_empty() {
+        if reader.show_clock && !f.mobile && !self.chrome.minute.is_empty() {
             bar = bar.child(fact(
                 "fact-clock",
                 None,
@@ -676,7 +712,7 @@ impl Reader {
                 c.ink2,
             ));
         }
-        if self.engine.enhances() {
+        if !f.mobile && self.engine.enhances() {
             bar = bar.child(self.enhance_button(slim));
         }
         if self.text.is_busy() {
@@ -705,7 +741,7 @@ impl Reader {
             marked,
             |ui, _| act(ui, |r, ui| r.toggle_mark(ui, MarkKind::Bookmark)),
         ));
-        if !slim {
+        if !slim || f.mobile && !f.phone() {
             bar = bar.child(tool_state(
                 "open-pages",
                 &icons::GRID,
@@ -716,16 +752,20 @@ impl Reader {
                 },
             ));
         }
-        bar = bar.child(tool_state(
-            "open-options",
-            &icons::SETTINGS,
-            t("reader-options"),
-            self.is_open(Panel::Options),
-            |ui, tx| {
-                act(ui, |r, ui| r.set_panel(ui, tx, Some(Panel::Options)));
-            },
-        ));
-        overlay::menu(ui, "reader-more", Align::End, self.more_menu(ui, slim));
+        if !f.phone() {
+            bar = bar.child(tool_state(
+                "open-options",
+                &icons::SETTINGS,
+                t("reader-options"),
+                self.is_open(Panel::Options),
+                |ui, tx| {
+                    act(ui, |r, ui| r.set_panel(ui, tx, Some(Panel::Options)));
+                },
+            ));
+        }
+        if ui.window().overlays.is_open("reader-more") {
+            overlay::menu(ui, "reader-more", Align::End, self.more_menu(ui, slim));
+        }
         bar = bar.child(
             tool_state(
                 "reader-more",
@@ -893,8 +933,33 @@ impl Reader {
                 .fill(c.rail)
                 .border_sides([1., 0., 0., 0.], c.line)
         };
-        if f.phone() {
+        if f.mobile {
             let side = touch(32., 44.);
+            if f.landscape() {
+                let available = f.w - f.safe[1] - f.safe[3];
+                let slider = (available * 0.26).min((available - 570.).max(60.));
+                return row()
+                    .key("reader-dock")
+                    .role("toolbar")
+                    .label(t("reader-page-go"))
+                    .center_y()
+                    .gap(4.)
+                    .child(leap(false))
+                    .children((pages > 1).then(|| self.scrub(slider, pages)))
+                    .child(counter.max_w(110.))
+                    .child(leap(true));
+            }
+            if !f.phone() {
+                let available = f.w - f.safe[1] - f.safe[3] - 16.;
+                let slider = (available - 2. * side - 154. * f.text).max(64.);
+                return bar(row()
+                    .center_y()
+                    .justify_between()
+                    .child(leap(false))
+                    .children((pages > 1).then(|| self.scrub(slider, pages)))
+                    .child(counter)
+                    .child(leap(true)));
+            }
             let width = f.w - f.safe[1] - f.safe[3] - 2. * (8. + side + 8.);
             let chapter = row()
                 .w_full()
@@ -913,7 +978,13 @@ impl Reader {
                 .h(48.)
                 .center_y()
                 .justify_between()
-                .child(layouts(self.prefs.layout))
+                .child(tool_state(
+                    "open-options",
+                    &icons::SETTINGS,
+                    t("reader-options"),
+                    self.is_open(Panel::Options),
+                    |ui, tx| act(ui, |r, ui| r.set_panel(ui, tx, Some(Panel::Options))),
+                ))
                 .child(counter)
                 .child(tool_state(
                     "open-pages",

@@ -78,7 +78,7 @@ fn interesting(path: &Path) -> bool {
         || is_archive_name(&name)
         || is_page_name(&name)
         || name.eq_ignore_ascii_case("ComicInfo.xml")
-        || path.is_dir()
+        || path.metadata().ok().is_none_or(|meta| meta.is_dir())
 }
 
 /// Watch folders with everything inside them. `changed` is called on a thread of its own
@@ -197,6 +197,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         std::fs::create_dir(root.join("Serie")).unwrap();
+        std::fs::create_dir(root.join("Dr. Stone")).unwrap();
         let (send, receive) = mpsc::channel();
         let gone = root.join("manca");
         let watch = watch(
@@ -223,6 +224,10 @@ mod tests {
         std::fs::rename(root.join("Serie/v01.cbz"), root.join("v01.cbz")).unwrap();
         let change = receive.recv_timeout(Duration::from_secs(20)).unwrap();
         assert!(change.paths.contains(&root.join("v01.cbz")), "{change:?}");
+        let away = tempfile::tempdir().unwrap();
+        std::fs::rename(root.join("Dr. Stone"), away.path().join("Dr. Stone")).unwrap();
+        let change = receive.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert!(change.paths.contains(&root.join("Dr. Stone")), "{change:?}");
         drop(watch);
         assert!(receive.recv_timeout(Duration::from_secs(5)).is_err());
     }

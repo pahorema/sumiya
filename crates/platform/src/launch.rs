@@ -25,6 +25,7 @@ pub enum Launch {
     Library,
     Updates,
     Downloads,
+    Settings(Option<String>),
     Manga(MangaId),
     Chapter(ChapterId),
     /// Add chapters to the download queue, without showing a window.
@@ -60,6 +61,13 @@ impl Launch {
             Self::Library => "library".to_owned(),
             Self::Updates => "updates".to_owned(),
             Self::Downloads => "downloads".to_owned(),
+            Self::Settings(None) => "settings".to_owned(),
+            Self::Settings(Some(section)) => {
+                if !section_name(section) {
+                    return None;
+                }
+                format!("settings/{section}")
+            }
             Self::Manga(id) => format!("manga/{id}"),
             Self::Chapter(id) => format!("chapter/{id}"),
             Self::Save(ids) => format!("save/{}", list(ids)?),
@@ -108,6 +116,9 @@ impl Launch {
             "library" => Self::Library,
             "updates" => Self::Updates,
             "downloads" => Self::Downloads,
+            "settings" if seal.is_none() && value.is_none_or(section_name) => {
+                Self::Settings(value.map(str::to_owned))
+            }
             "manga" => Self::Manga(MangaId(id()?)),
             "chapter" => Self::Chapter(ChapterId(id()?)),
             "save" | "read" => {
@@ -144,6 +155,10 @@ impl Launch {
             _ => return None,
         })
     }
+}
+
+fn section_name(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
 }
 
 /// Everything but letters, digits and `-_.~` as `%XX`, slashes too: a path is one part.
@@ -283,6 +298,8 @@ mod tests {
             Launch::Library,
             Launch::Updates,
             Launch::Downloads,
+            Launch::Settings(None),
+            Launch::Settings(Some("reader".into())),
             Launch::Manga(MangaId(12)),
             Launch::Chapter(ChapterId(7)),
             Launch::Save(vec![ChapterId(1), ChapterId(22)]),

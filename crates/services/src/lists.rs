@@ -3,7 +3,7 @@ use crate::App;
 use std::collections::HashMap;
 use sumiya_core::{
     Category, Chapter, Collection, CollectionId, ErrorKind, HomeSection, LibraryQuery,
-    MangaDetails, MangaId, MangaSummary, PageMark, Release, Result, Rule, SortKey, Tag, text,
+    MangaDetails, MangaId, MangaSummary, PageMark, Release, Result, SortKey, Tag, text,
 };
 use sumiya_library::{
     ActivityDay, Facets, Library, Prediction, Resume, StatsRange, Streaks, WorkTime, Zone,
@@ -109,6 +109,8 @@ pub struct TitlePage {
     pub tracked: Vec<String>,
     /// The edition that stands for the work, when there are several.
     pub preferred: Option<MangaId>,
+    /// Keep the title out of the daily sweep while any copy is on screen.
+    _visit: std::sync::Arc<MangaId>,
 }
 
 #[derive(Clone, Debug)]
@@ -163,11 +165,6 @@ const ROW: usize = 24;
 /// From this rating on, out of a hundred, a title is a favourite.
 pub const LOVED: u8 = 80;
 
-fn first(library: &Library, query: &LibraryQuery, count: usize) -> Result<Vec<MangaSummary>> {
-    let mut list = ordered(library, query)?;
-    list.truncate(count);
-    Ok(list)
-}
 fn gather(library: &Library, collection: Collection, count: usize) -> Result<Gathered> {
     let query = LibraryQuery {
         collection: Some(collection.id),
@@ -179,12 +176,12 @@ fn gather(library: &Library, collection: Collection, count: usize) -> Result<Gat
         descending: collection.rule.is_some(),
         ..LibraryQuery::default()
     };
-    let titles = match first(library, &query, count) {
+    let titles = match library.summaries_limit(&query, count) {
         Ok(titles) => titles,
-        // A collection with an unreadable rule can still be opened for editing.
+        // Keep the collection available for editing even if its rule cannot run.
         Err(e)
-            if e.kind() == ErrorKind::Corrupt
-                && matches!(&collection.rule, Some(Rule::Any(items)) if items.is_empty()) =>
+            if collection.rule.is_some()
+                && matches!(e.kind(), ErrorKind::Invalid | ErrorKind::Corrupt) =>
         {
             Vec::new()
         }
@@ -240,26 +237,17 @@ fn home(library: &Library, sections: &[HomeSection]) -> Result<HomePage> {
                     })
                     .collect();
             }
-            HomeSection::Added => {
-                let query = LibraryQuery {
-                    sort: SortKey::Added,
-                    descending: true,
-                    ..LibraryQuery::default()
-                };
-                let mut list = library.summaries(&query)?;
-                // Pinned titles come first everywhere else; here only the date counts.
-                list.sort_by_key(|m| std::cmp::Reverse(m.added));
-                list.truncate(ROW);
-                page.added = list;
-            }
+            HomeSection::Added => page.added = library.recently_added(ROW)?,
             HomeSection::Favourites => {
-                let mut list = library.summaries(&LibraryQuery {
-                    sort: SortKey::Rating,
-                    descending: true,
-                    ..LibraryQuery::default()
-                })?;
+                let mut list = library.summaries_limit(
+                    &LibraryQuery {
+                        sort: SortKey::Rating,
+                        descending: true,
+                        ..LibraryQuery::default()
+                    },
+                    ROW,
+                )?;
                 list.retain(|m| m.pinned || m.rating.is_some_and(|r| r >= LOVED));
-                list.truncate(ROW);
                 page.favourites = list;
             }
             HomeSection::Collections => {
@@ -304,28 +292,12 @@ fn home(library: &Library, sections: &[HomeSection]) -> Result<HomePage> {
     Ok(page)
 }
 
-/// The titles a question finds. The library shows pinned titles before all others, but in
-/// a collection put in order by hand a title moved before a pinned one has to stay there.
-fn ordered(library: &Library, query: &LibraryQuery) -> Result<Vec<MangaSummary>> {
-    let mut titles = library.summaries(query)?;
-    if let (SortKey::Manual, Some(id)) = (query.sort, query.collection) {
-        let places: HashMap<MangaId, i64> = library.database().read(|db| {
-            let mut stmt =
-                db.prepare_cached("SELECT manga,position FROM collection_item WHERE collection=?")?;
-            let rows = stmt.query_map([id.0], |r| Ok((MangaId(r.get(0)?), r.get(1)?)))?;
-            Ok(rows.collect::<std::result::Result<_, _>>()?)
-        })?;
-        titles.sort_by_key(|m| places.get(&m.id).copied().unwrap_or(i64::MAX));
-    }
-    Ok(titles)
-}
-
 impl App {
     /// The titles a question finds, in order. Its text is left out: use [`Shelf::find`].
     pub async fn shelf(&self, mut query: LibraryQuery) -> Result<Shelf> {
         query.text.clear();
         self.query(move |library| {
-            let titles = ordered(library, &query)?;
+            let titles = library.summaries(&query)?;
             Ok(Shelf::new(titles, &library.all_aliases()?))
         })
         .await
@@ -401,6 +373,7 @@ impl App {
         self.query(move |library| {
             let zone = Zone::local();
             let details = library.get(id)?;
+            let visit = library.visit_title(&details.manga)?;
             let tracked = library.database().read(|db| {
                 let mut stmt = db.prepare_cached(
                     "SELECT service FROM tracking WHERE manga=? ORDER BY service",
@@ -413,6 +386,7 @@ impl App {
                 None => None,
             };
             Ok(TitlePage {
+                _visit: visit,
                 preferred,
                 title: library.summary(id)?.unwrap_or_default(),
                 resume: library.resume(id)?,
@@ -448,6 +422,43 @@ mod tests {
     use super::*;
     use crate::{Change, testing::Bench};
     use sumiya_core::Alias;
+
+    #[test]
+    fn opened_and_recently_removed_titles_survive_cleanup_but_a_missing_title_cannot_be_added() {
+        let b = Bench::new(4);
+        let library = b.app.library();
+        let (open, recent, removed, gone) = (b.titles[0], b.titles[1], b.titles[2], b.titles[3]);
+        library.set_favorite(&[open, recent, gone], false).unwrap();
+        b.app
+            .database()
+            .write(|tx| {
+                tx.execute("UPDATE manga SET listed=1,refreshed=1", [])?;
+                Ok(())
+            })
+            .unwrap();
+        let page = b.run(b.app.title_page(open)).unwrap();
+        drop(b.run(b.app.title_page(recent)).unwrap());
+        library.set_favorite(&[removed], false).unwrap();
+        b.app
+            .database()
+            .write(|tx| {
+                tx.execute("UPDATE manga SET listed=1 WHERE id=?", [open.0])?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(library.sweep(30).unwrap(), 1);
+        assert_eq!(
+            b.run(b.app.change_titles(vec![gone], Change::Kept(true)))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::NotFound
+        );
+        assert!(library.manga(recent).is_ok() && library.manga(removed).is_ok());
+        library.set_favorite(&[page.title.id], true).unwrap();
+        library.set_favorite(&[page.title.id], true).unwrap();
+        assert!(library.manga(open).unwrap().favorite);
+        b.app.shutdown();
+    }
 
     #[test]
     fn a_shelf_is_searched_by_every_name() {
@@ -534,6 +545,9 @@ mod tests {
             shelf.titles.iter().map(|m| m.id).collect::<Vec<_>>()
         };
         assert_eq!(shown(SortKey::Manual), b.titles);
+        let first = &b.run(b.app.gathered(1)).unwrap()[0].titles;
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].id, b.titles[0]);
         assert_eq!(shown(SortKey::Title)[0], b.titles[2]);
         let order = [b.titles[1], b.titles[2], b.titles[0]];
         library.reorder_collection(id, &order).unwrap();
@@ -561,6 +575,51 @@ mod tests {
         assert_eq!(all[0].collection.id, unknown);
         assert!(all[0].titles.is_empty());
         assert_eq!(all[1].titles[0].id, b.titles[0]);
+        b.app.shutdown();
+    }
+
+    #[test]
+    fn an_oversized_saved_rule_does_not_hide_home() {
+        use sumiya_core::{Rule, RuleField, RuleOp};
+        let b = Bench::new(1);
+        let id = b
+            .app
+            .library()
+            .create_collection("Large", "", None)
+            .unwrap();
+        let rule = Rule::Any(vec![Rule::is(RuleField::Unread, RuleOp::AtLeast, 1); 2000]);
+        b.app
+            .database()
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE collection SET rule=? WHERE id=?",
+                    (serde_json::to_string(&rule)?, id.0),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let page = b
+            .run(b.app.home_page(vec![HomeSection::Collections]))
+            .unwrap();
+        assert_eq!(page.collections[0].collection.id, id);
+        assert!(page.collections[0].titles.is_empty());
+        b.app.shutdown();
+    }
+
+    #[test]
+    fn an_old_pin_does_not_displace_a_new_title_from_recent_additions() {
+        let b = Bench::new(ROW + 1);
+        b.app
+            .database()
+            .write(|tx| {
+                tx.execute("UPDATE manga SET pinned=id=?1,added=id", [b.titles[0].0])?;
+                Ok(())
+            })
+            .unwrap();
+        let page = b.run(b.app.home_page(vec![HomeSection::Added])).unwrap();
+        assert_eq!(page.added.len(), ROW);
+        assert_eq!(page.added[0].id, b.titles[ROW]);
+        assert!(!page.added.iter().any(|m| m.pinned));
         b.app.shutdown();
     }
 

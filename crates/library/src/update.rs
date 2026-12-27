@@ -83,15 +83,26 @@ fn plan(
     settings: &UpdateSettings,
     now: Timestamp,
 ) -> Result<Vec<DueTitle>> {
-    let titles = match scope {
-        UpdateScope::Titles(ids) => Some(row::manga_ids(ids)),
-        _ => None,
+    let due = |r: &sumiya_database::Row<'_>| {
+        Ok(DueTitle {
+            manga: MangaId(r.get(0)?),
+            source: SourceId(r.get(1)?),
+            title: r.get(2)?,
+        })
     };
+    if let UpdateScope::Titles(ids) = scope {
+        return row::collect(
+            db,
+            "SELECT id,source,title FROM manga WHERE source!=0 AND id IN (SELECT value FROM json_each(?))
+             ORDER BY coalesce(refreshed,0),id",
+            [row::manga_ids(ids)],
+            due,
+        );
+    }
     let category = match scope {
         UpdateScope::Category(name) => Some(name.as_str()),
         _ => None,
     };
-    let chosen = titles.is_some();
     // A little early is fine: the scheduler does not wake up on the second.
     let before = match scope {
         UpdateScope::Due => now.0 - i64::from(settings.library_hours) * 3600 + 600,
@@ -100,29 +111,26 @@ fn plan(
     row::collect(
         db,
         "SELECT m.id,m.source,m.title FROM manga m JOIN manga_stat t ON t.manga=m.id
-         WHERE m.source!=0 AND iif(?1 IS NULL,m.favorite=1,m.id IN (SELECT value FROM json_each(?1)))
-           AND (?2 IS NULL OR m.id IN (SELECT manga FROM membership WHERE name=?2))
-           AND (?3 OR (coalesce(m.refreshed,0)<=?4
-             AND NOT (?5 AND t.total>0 AND m.publication IN (?6,?7,?8))
-             AND NOT (?9 AND t.unread>0)
-             AND NOT (?10 AND m.state!=?11)
-             AND m.state!=?12))
+         WHERE m.source!=0 AND m.favorite=1
+           AND (?1 IS NULL OR m.id IN (SELECT manga FROM membership WHERE name=?1))
+           AND coalesce(m.refreshed,0)<=?2
+           AND NOT (?3 AND t.total>0 AND m.publication IN (?4,?5))
+           AND NOT (?6 AND t.unread>0)
+           AND NOT (?7 AND m.state!=?8)
+           AND m.state!=?9
          ORDER BY coalesce(m.refreshed,0),m.id",
         params![
-            titles,
             category,
-            chosen,
             before,
             settings.skip_completed,
             Publication::Completed.code(),
-            Publication::Finished.code(),
             Publication::Cancelled.code(),
             settings.skip_unread,
             settings.only_reading,
             ReadingState::Reading.code(),
             ReadingState::Dropped.code()
         ],
-        |r| Ok(DueTitle { manga: MangaId(r.get(0)?), source: SourceId(r.get(1)?), title: r.get(2)? }),
+        due,
     )
 }
 
@@ -152,12 +160,16 @@ impl Library {
     /// Ask the sources for new chapters. One update runs at a time; a second one fails
     /// with [`ErrorKind::Busy`]. A title that fails does not stop the others, and
     /// cancelling keeps what was already found.
-    pub async fn run_update(
+    /// `resume` waits out a temporary offline state; `release` runs before the next
+    /// request to the same source, as soon as the new chapters are committed.
+    pub async fn run_update<W: Future<Output = bool>, Q: Future<Output = ()>>(
         &self,
         gateway: Arc<dyn SourceGateway>,
         scope: UpdateScope,
         pace: UpdatePace,
         ctl: &Ctl,
+        resume: impl Fn() -> W,
+        release: impl Fn(MangaId, &[ChapterId]) -> Q,
     ) -> Result<UpdateReport> {
         ensure!(
             !self.0.updating.swap(true, Ordering::AcqRel),
@@ -207,6 +219,7 @@ impl Library {
         queues.sort_by_key(|q| (std::cmp::Reverse(q.len()), q[0].source));
         let mut parts = stream::iter(queues.into_iter().map(|queue| {
             let (gateway, done, found, announce) = (&gateway, &done, &found, &announce);
+            let (resume, release) = (&resume, &release);
             async move {
                 let mut part = UpdateReport::default();
                 let mut failures = 0;
@@ -216,12 +229,23 @@ impl Library {
                         part.cancelled = true;
                         break;
                     }
-                    match self.update_title(gateway.as_ref(), &due, ctl).await {
+                    let result = loop {
+                        let result = self.update_title(gateway.as_ref(), &due, ctl).await;
+                        if result.as_ref().is_err_and(|e| e.kind() == ErrorKind::Offline) {
+                            tokio::select! {
+                                () = ctl.cancel.cancelled() => break Err(Error::cancelled()),
+                                again = resume() => if again { continue; }
+                            }
+                        }
+                        break result;
+                    };
+                    match result {
                         Ok(chapters) => {
                             failures = 0;
                             part.checked_titles.push(due.manga);
                             if !chapters.is_empty() {
                                 found.fetch_add(chapters.len() as u32, Ordering::Relaxed);
+                                release(due.manga, &chapters).await;
                                 part.new.push(NewChapters { manga: due.manga, title: due.title, chapters });
                             }
                         }
@@ -290,9 +314,13 @@ impl Library {
         let details = gateway
             .details(due.source, &SourceManga::from(&manga), ctl)
             .await?;
+        // Once the write starts, keep its result even if the update is stopped.
+        ctl.check()?;
         let library = self.clone();
         let change = exec
-            .disk(ctl, move || library.upsert_details(id, &details))
+            .disk(&Ctl::new(ctl.priority()), move || {
+                library.upsert_details(id, &details)
+            })
             .await?;
         Ok(change.released)
     }
@@ -315,6 +343,7 @@ mod tests {
         peak: AtomicU32,
         asked: Mutex<Vec<String>>,
         stop: Option<(CancellationToken, usize)>,
+        offline_once: bool,
     }
     #[async_trait::async_trait]
     impl SourceGateway for Site {
@@ -340,6 +369,9 @@ mod tests {
             *self.running.lock().unwrap().get_mut(&source.0).unwrap() -= 1;
             let mut asked = self.asked.lock().unwrap();
             asked.push(manga.url.clone());
+            if self.offline_once && asked.len() == 1 {
+                return Err(Error::new(ErrorKind::Offline, "window hidden"));
+            }
             if let Some((stop, after)) = &self.stop
                 && asked.len() == *after
             {
@@ -381,7 +413,10 @@ mod tests {
 
     fn run(t: &Fixture, site: Arc<Site>, scope: UpdateScope, ctl: &Ctl) -> UpdateReport {
         t.exec
-            .block_on(t.lib.run_update(site, scope, FAST, ctl))
+            .block_on(
+                t.lib
+                    .run_update(site, scope, FAST, ctl, || async { false }, |_, _| async {}),
+            )
             .unwrap()
     }
 
@@ -411,6 +446,12 @@ mod tests {
             .edit(
                 ids[0],
                 vec![crate::FieldEdit::Publication(Publication::Completed)],
+            )
+            .unwrap();
+        t.lib
+            .edit(
+                ids[5],
+                vec![crate::FieldEdit::Publication(Publication::Finished)],
             )
             .unwrap();
         t.lib.set_state(&[ids[1]], ReadingState::Reading).unwrap();
@@ -452,6 +493,56 @@ mod tests {
         );
         let chosen = UpdateScope::Titles(vec![ids[2], ids[3]]);
         assert_eq!(t.lib.update_plan(&chosen, &settings).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_temporary_pause_retries_the_same_title_before_going_on() {
+        let t = Fixture::new();
+        t.title_at("/a", "A", &["1"]);
+        t.title_at("/b", "B", &["1"]);
+        let site = Arc::new(Site {
+            offline_once: true,
+            ..Site::default()
+        });
+        let report = t
+            .exec
+            .block_on(t.lib.run_update(
+                site.clone(),
+                UpdateScope::Library,
+                FAST,
+                &Ctl::new(Priority::Visible),
+                || async { true },
+                |_, _| async {},
+            ))
+            .unwrap();
+        assert_eq!(report.checked, 2);
+        assert_eq!(*site.asked.lock().unwrap(), ["/a", "/a", "/b"]);
+    }
+
+    #[test]
+    fn each_release_is_handled_before_asking_for_another_title() {
+        let t = Fixture::new();
+        let first = t.title_at("/a", "A", &["1"]);
+        let second = t.title_at("/b", "B", &["1"]);
+        let site = Arc::new(Site::default());
+        let releases = Mutex::new(Vec::new());
+        t.exec
+            .block_on(t.lib.run_update(
+                site.clone(),
+                UpdateScope::Library,
+                FAST,
+                &Ctl::new(Priority::Visible),
+                || async { false },
+                |id, _| {
+                    releases
+                        .lock()
+                        .unwrap()
+                        .push((id, site.asked.lock().unwrap().len()));
+                    std::future::ready(())
+                },
+            ))
+            .unwrap();
+        assert_eq!(*releases.lock().unwrap(), [(first, 1), (second, 2)]);
     }
 
     #[test]
@@ -525,6 +616,8 @@ mod tests {
                 UpdateScope::Library,
                 FAST,
                 &Ctl::new(Priority::Background),
+                || async { false },
+                |_, _| async {},
             ))
             .unwrap_err();
         assert_eq!(e.kind(), ErrorKind::Offline);

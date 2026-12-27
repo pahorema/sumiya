@@ -257,26 +257,44 @@ pub fn view(s: &SettingsScreen, ui: &Ui, width: f32) -> El {
             })),
         )));
     }
-    let mut kinds = row().w_full().gaps(8., 8.).flex_wrap().pb(8.);
-    for k in KINDS {
+    let kind_name = |k| {
         let own = state.all.iter().any(|x| x.0 == k && x.2);
         let name = if k == ContentKind::Unknown {
             t("settings-kind-other")
         } else {
             k.name()
         };
-        let name = if own {
+        if own {
             Cow::Owned(format!("{name} •"))
         } else {
             name
-        };
-        kinds = kinds.child(chip(
-            format!("preset-{}", k.code()),
-            name,
-            k == *kind,
-            move |ui, _| screen(ui, |s, _| s.presets.kind = k),
-        ));
-    }
+        }
+    };
+    let kinds = if frame().phone() {
+        select(
+            ui,
+            "preset-kind",
+            t("settings-presets"),
+            KINDS.map(kind_name).into(),
+            KINDS.iter().position(|k| k == kind),
+            width,
+            |ui, i| screen(ui, |s, _| s.presets.kind = KINDS[i]),
+        )
+    } else {
+        row()
+            .w_full()
+            .gaps(8., 8.)
+            .flex_wrap()
+            .pb(8.)
+            .children(KINDS.map(|k| {
+                chip(
+                    format!("preset-{}", k.code()),
+                    kind_name(k),
+                    k == *kind,
+                    move |ui, _| screen(ui, |s, _| s.presets.kind = k),
+                )
+            }))
+    };
     block = block.child(kinds);
     let named = |id: &'static str, control: El| {
         line(

@@ -77,41 +77,51 @@ impl App {
 
     /// Trackers hear about what changed here once things settle.
     pub(crate) fn follow_changes(&self) {
+        let bell = Arc::new(tokio::sync::Notify::new());
+        let ring = bell.clone();
+        self.0.tracker_events.get_or_init(|| {
+            self.exec()
+                .bus()
+                .subscribe(Some(Arc::new(move || ring.notify_one())))
+        });
         let app = self.clone();
         self.exec().service("trackers", move |stop| async move {
-            let bell = Arc::new(tokio::sync::Notify::new());
-            let ring = bell.clone();
-            let events = app
-                .exec()
-                .bus()
-                .subscribe(Some(Arc::new(move || ring.notify_one())));
             loop {
                 tokio::select! {
-                    () = stop.cancelled() => return,
+                    () = stop.cancelled() => break,
                     () = bell.notified() => {}
                 }
                 tokio::select! {
-                    () = stop.cancelled() => return,
+                    () = stop.cancelled() => break,
                     () = tokio::time::sleep(Duration::from_secs(1)) => {}
                 }
-                let mut titles: Vec<MangaId> = Vec::new();
-                for event in events.drain() {
-                    match event {
-                        Event::Manga(ids) => titles.extend(ids),
-                        Event::Chapters(id, _) => titles.push(id),
-                        Event::Settings => app.0.presence.refresh(),
-                        _ => {}
-                    }
-                }
-                titles.sort_unstable();
-                titles.dedup();
-                for id in titles {
-                    if let Err(e) = app.tracking().changed(id).await {
-                        tracing::warn!("noting a change for the trackers: {e:#}");
-                    }
-                }
+                app.note_tracker_changes().await;
             }
+            app.note_tracker_changes().await;
         });
+    }
+
+    /// Keep the queue on disk up to date even if the debounce was interrupted.
+    pub(crate) async fn note_tracker_changes(&self) {
+        let Some(events) = self.0.tracker_events.get() else {
+            return;
+        };
+        let mut titles: Vec<MangaId> = Vec::new();
+        for event in events.drain() {
+            match event {
+                Event::Manga(ids) => titles.extend(ids),
+                Event::Chapters(id, _) => titles.push(id),
+                Event::Settings => self.0.presence.refresh(),
+                _ => {}
+            }
+        }
+        titles.sort_unstable();
+        titles.dedup();
+        for id in titles {
+            if let Err(e) = self.tracking().changed(id).await {
+                tracing::warn!("noting a change for the trackers: {e:#}");
+            }
+        }
     }
     /// Wait, unless the application is closing.
     pub async fn pause_for(&self, time: Duration) {
@@ -139,6 +149,47 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_immediately_after_reading_keeps_the_tracker_change() {
+        let b = crate::testing::Bench::new(1);
+        let id = b.titles[0];
+        b.app.change_settings_here(|s| s.network.offline = true);
+        b.app
+            .database()
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO track_account(service,user,name) VALUES('anilist','1','Reader')",
+                    [],
+                )?;
+                tx.execute(
+                    "INSERT INTO tracking(manga,service,remote) VALUES(?,'anilist','2')",
+                    [id.0],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let chapter = b.app.library().chapters(id).unwrap().last().unwrap().id;
+        b.app.library().progress(sumiya_library::Progress {
+            chapter,
+            page: 4,
+            offset: 0.,
+            pages: 5,
+        });
+        assert!(b.app.shutdown());
+        let queued: bool = b
+            .app
+            .database()
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM track_queue WHERE manga=? AND service='anilist')",
+                    [id.0],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert!(queued);
+    }
 
     #[test]
     fn closing_either_reader_leaves_the_other_one_on_discord() {

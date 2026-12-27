@@ -17,7 +17,7 @@ use std::{
 };
 use sumiya_core::{
     CancellationToken, ContentKind, Context, Ctl, Error, ErrorKind, Event, MangaId, Notice,
-    Priority, Result, SecretStore, Settings, Timestamp, bail, ensure, text,
+    NoticeLevel, Priority, Result, SecretStore, Settings, Timestamp, bail, ensure, text,
 };
 use sumiya_database::{
     Connection, Database, OptionalExtension, Secrets, Transaction, params, rusqlite,
@@ -60,7 +60,65 @@ struct Login {
     pending: Mutex<Option<Pending>>,
     /// Held while tokens are renewed, so that two requests never do it twice: the
     /// second renewal would revoke what the first one obtained.
-    tokens: tokio::sync::Mutex<Option<Tokens>>,
+    tokens: Arc<tokio::sync::Mutex<Option<Tokens>>>,
+    /// One list or queue at a time for this service. Interactive operations
+    /// take only `turn`, which is released between titles and list pages.
+    batch: tokio::sync::Mutex<()>,
+    turn: tokio::sync::Mutex<()>,
+    session: Mutex<CancellationToken>,
+    wake: Notify,
+}
+impl Login {
+    fn session(&self) -> CancellationToken {
+        lock(&self.session).clone()
+    }
+
+    async fn turn(
+        &self,
+        session: &CancellationToken,
+        ctl: &Ctl,
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>> {
+        Self::wait(&self.turn, session, ctl).await
+    }
+
+    async fn batch(
+        &self,
+        session: &CancellationToken,
+        ctl: &Ctl,
+        notify: Option<&Exec>,
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>> {
+        ctl.check()?;
+        if session.is_cancelled() {
+            return Err(Error::cancelled());
+        }
+        if let Ok(guard) = self.batch.try_lock() {
+            return Ok(guard);
+        }
+        if let Some(exec) = notify {
+            exec.emit(Event::Notice(Notice::new(
+                NoticeLevel::Info,
+                "tracking-waiting-for-queue",
+            )));
+        }
+        Self::wait(&self.batch, session, ctl).await
+    }
+
+    async fn wait<'a>(
+        lock: &'a tokio::sync::Mutex<()>,
+        session: &CancellationToken,
+        ctl: &Ctl,
+    ) -> Result<tokio::sync::MutexGuard<'a, ()>> {
+        tokio::select! {
+            biased;
+            () = ctl.cancel.cancelled() => Err(Error::cancelled()),
+            () = session.cancelled() => Err(Error::cancelled()),
+            guard = lock.lock() => Ok(guard),
+        }
+    }
+
+    fn changed_account(&self) {
+        std::mem::take(&mut *lock(&self.session)).cancel();
+    }
 }
 struct Inner {
     exec: Exec,
@@ -68,11 +126,19 @@ struct Inner {
     secrets: Secrets,
     settings: SettingsSource,
     logins: HashMap<Service, Login>,
-    wake: Notify,
     port: u16,
-    /// One round of exchanges at a time.
-    round: tokio::sync::Mutex<()>,
+    /// Both services use the same return port. Release it before binding again.
+    listener: tokio::sync::Mutex<()>,
+    browser: Mutex<CancellationToken>,
 }
+impl Inner {
+    fn wake(&self) {
+        for login in self.logins.values() {
+            login.wake.notify_one();
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Tracking(Arc<Inner>);
 
@@ -106,10 +172,11 @@ impl Tracking {
         db: Database,
         store: Arc<dyn SecretStore>,
         settings: SettingsSource,
+        anilist: Arc<Mutex<Option<std::time::Instant>>>,
     ) -> Result<Self> {
         let trackers = Service::ALL
             .iter()
-            .map(|s| tracker(*s, Endpoints::official(*s)))
+            .map(|s| tracker(*s, Endpoints::official(*s), anilist.clone()))
             .collect::<Result<Vec<_>>>()?;
         Ok(Self::with(
             exec,
@@ -142,14 +209,18 @@ impl Tracking {
                         Login {
                             tracker,
                             pending: Mutex::new(None),
-                            tokens: tokio::sync::Mutex::new(None),
+                            tokens: Arc::default(),
+                            batch: tokio::sync::Mutex::new(()),
+                            turn: tokio::sync::Mutex::new(()),
+                            session: Mutex::default(),
+                            wake: Notify::new(),
                         },
                     )
                 })
                 .collect(),
-            wake: Notify::new(),
             port,
-            round: tokio::sync::Mutex::new(()),
+            listener: tokio::sync::Mutex::new(()),
+            browser: Mutex::new(CancellationToken::new()),
         }))
     }
 
@@ -172,21 +243,24 @@ impl Tracking {
 
     /// Send waiting changes and read the lists again from time to time.
     pub fn start(&self) {
-        let me = self.clone();
-        self.0
-            .exec
-            .service("tracking", move |stop| async move { me.serve(stop).await });
+        for &service in self.0.logins.keys() {
+            let me = self.clone();
+            self.0.exec.service("tracking", move |stop| async move {
+                me.serve(service, stop).await;
+            });
+        }
     }
-    async fn serve(&self, stop: CancellationToken) {
+    async fn serve(&self, service: Service, stop: CancellationToken) {
         let ctl = background().cancel_with(stop.clone());
+        let login = &self.0.logins[&service];
         loop {
             if !(self.0.settings)().network.offline {
-                if let Err(e) = self.flush(&ctl).await
+                if let Err(e) = self.flush_service(service, &ctl).await
                     && !e.is_cancelled()
                 {
                     tracing::warn!("tracking changes not sent: {e:#}");
                 }
-                if let Err(e) = self.pull_when_due(&ctl).await
+                if let Err(e) = self.pull_when_due(service, &ctl).await
                     && !e.is_cancelled()
                 {
                     tracing::warn!("tracking lists not read: {e:#}");
@@ -194,27 +268,22 @@ impl Tracking {
             }
             tokio::select! {
                 () = stop.cancelled() => return,
-                () = self.0.wake.notified() => {}
+                () = login.wake.notified() => {}
                 () = tokio::time::sleep(Duration::from_secs(60)) => {}
             }
         }
     }
-    async fn pull_when_due(&self, ctl: &Ctl) -> Result<()> {
+    async fn pull_when_due(&self, service: Service, ctl: &Ctl) -> Result<()> {
         let before = Timestamp::now().0 - PULL_EVERY;
-        let mut result = Ok(());
-        for account in self.accounts().await? {
-            if !account.expired
-                && account.synced.is_none_or(|t| t.0 < before)
-                && let Err(e) = self.pull_list(account.service, ctl, false).await
-            {
-                if e.is_cancelled() {
-                    return Err(e);
-                }
-                // A failed AniList request must not starve MyAnimeList.
-                result = Err(e);
-            }
+        if self
+            .accounts()
+            .await?
+            .iter()
+            .any(|a| a.service == service && !a.expired && a.synced.is_none_or(|t| t.0 < before))
+        {
+            self.pull_list(service, ctl, false).await?;
         }
-        result
+        Ok(())
     }
     /// The connection is back: do not wait for the next attempt.
     pub async fn reconnected(&self) -> Result<()> {
@@ -225,7 +294,7 @@ impl Tracking {
             })
         })
         .await?;
-        self.0.wake.notify_one();
+        self.0.wake();
         Ok(())
     }
 
@@ -273,7 +342,13 @@ impl Tracking {
     ) -> Result<Account> {
         self.online()?;
         let login = self.login(service)?;
+        ctl.check()?;
+        let waiting = ctl.cancel.child_token();
+        std::mem::replace(&mut *lock(&self.0.browser), waiting.clone()).cancel();
         let client = self.client(service).await?;
+        let listener = self.0.listener.lock().await;
+        let browser = ctl.clone().cancel_with(waiting);
+        browser.check()?;
         let door = Loopback::open(self.0.port, service.as_str()).await?;
         let attempt = Attempt {
             client,
@@ -283,8 +358,10 @@ impl Tracking {
         };
         open(&login.tracker.authorise(&attempt)?)?;
         *lock(&login.pending) = Some(Pending::Browser(attempt.state.clone()));
-        let grant = door.wait(&attempt.state, texts, ctl).await?;
-        self.enter(service, &attempt, grant, ctl).await
+        let grant = door.wait(&attempt.state, texts, &browser).await?;
+        drop(door);
+        drop(listener);
+        self.enter(service, &attempt, grant, &browser).await
     }
     /// Sign in without a listener: the reader copies the answer from the browser and
     /// gives it to [`Tracking::finish_paste`].
@@ -330,7 +407,7 @@ impl Tracking {
         let (user, name, scale) = login.tracker.user(&tokens.access, ctl).await?;
         // Never change whose account a running exchange is using. Nor may a
         // late browser response undo a disconnect or a newer sign-in.
-        let _round = self.0.round.lock().await;
+        let _turn = login.turn.lock().await;
         let mut held = login.tokens.lock().await;
         ctl.check()?;
         if lock(&login.pending)
@@ -381,18 +458,23 @@ impl Tracking {
             })
         })
         .await?;
+        login.changed_account();
         *held = Some(tokens);
         drop(held);
         lock(&login.pending).take_if(|p| p.state() == attempt.state);
         self.0.exec.emit(Event::Settings);
-        self.0.wake.notify_one();
+        login.wake.notify_one();
         Ok(account)
     }
     /// Forget the login and what waits to be sent. Links stay.
     pub async fn sign_out(&self, service: Service) -> Result<()> {
         let login = self.login(service)?;
-        let _round = self.0.round.lock().await;
+        // Interrupt a request waiting for the rate limit before taking the
+        // turn. A write already in progress finishes before the account goes.
+        login.session().cancel();
+        let _turn = login.turn.lock().await;
         let mut held = login.tokens.lock().await;
+        login.changed_account();
         *lock(&login.pending) = None;
         self.disk(move |i| {
             i.secrets.remove(&format!("track/{service}"))?;
@@ -431,32 +513,48 @@ impl Tracking {
     {
         self.online()?;
         let login = self.login(service)?;
-        let access = self.access(service, None, ctl).await?;
-        let answer = request(login.tracker.clone(), access.clone()).await;
-        let Err(refused) = answer else { return answer };
-        if refused.kind() != ErrorKind::Auth {
-            return Err(refused);
+        let session = login.session();
+        let send = async {
+            let access = self.access(service, None, ctl).await?;
+            let answer = request(login.tracker.clone(), access.clone()).await;
+            let Err(refused) = answer else { return answer };
+            if refused.kind() != ErrorKind::Auth {
+                return Err(refused);
+            }
+            let access = self.access(service, Some(&access), ctl).await?;
+            let answer = request(login.tracker.clone(), access).await;
+            if let Err(e) = &answer
+                && e.kind() == ErrorKind::Auth
+            {
+                self.expired(service).await?;
+            }
+            answer
+        };
+        tokio::select! {
+            biased;
+            () = session.cancelled() => Err(Error::cancelled()),
+            result = send => result,
         }
-        let access = self.access(service, Some(&access), ctl).await?;
-        let answer = request(login.tracker.clone(), access).await;
-        if let Err(e) = &answer
-            && e.kind() == ErrorKind::Auth
-        {
-            self.expired(service).await?;
-        }
-        answer
     }
     /// `refused` is a token the service has just turned down.
     async fn access(&self, service: Service, refused: Option<&str>, ctl: &Ctl) -> Result<String> {
         let login = self.login(service)?;
-        let mut held = login.tokens.lock().await;
+        let mut held = tokio::select! {
+            held = login.tokens.clone().lock_owned() => held,
+            () = ctl.cancel.cancelled() => return Err(Error::cancelled()),
+        };
         if held.is_none() {
             let saved = self
                 .disk(move |i| i.secrets.get(&format!("track/{service}")))
-                .await?;
-            *held = saved.map(|s| serde_json::from_str(&s)).transpose()?;
+                .await;
+            if let Err(e) = &saved
+                && e.kind() == ErrorKind::Auth
+            {
+                self.expired(service).await?;
+            }
+            *held = saved?.map(|s| serde_json::from_str(&s)).transpose()?;
         }
-        let Some(tokens) = held.clone() else {
+        let Some(tokens) = held.as_ref() else {
             return Err(Error::new(ErrorKind::Auth, "nobody signed in").key("error-tracking-login"));
         };
         let ending = tokens
@@ -464,24 +562,34 @@ impl Tracking {
             .is_some_and(|t| t.0 <= Timestamp::now().0 + EARLY);
         // Someone else may have renewed it while we waited for our turn.
         if refused.is_none_or(|r| r != tokens.access) && !ending {
-            return Ok(tokens.access);
+            return Ok(tokens.access.clone());
         }
         let client = self.client(service).await?;
-        match login.tracker.refresh(&client, &tokens, ctl).await {
-            Ok(next) => {
-                let saved = serde_json::to_string(&next)?;
-                self.disk(move |i| i.secrets.put(&format!("track/{service}"), &saved))
-                    .await?;
-                let access = next.access.clone();
-                *held = Some(next);
-                Ok(access)
+        ctl.check()?;
+        // A refresh can revoke the old login. Once it leaves, the page may
+        // stop waiting but the new login must still reach the vault.
+        let tracker = login.tracker.clone();
+        let tokens = tokens.clone();
+        let me = self.clone();
+        let renew = background().cancel_with(login.session());
+        let renewal = self.0.exec.vital(async move {
+            let next = tracker.refresh(&client, &tokens, &renew).await;
+            if let Err(e) = &next
+                && e.kind() == ErrorKind::Auth
+            {
+                me.expired(service).await?;
             }
-            Err(e) => {
-                if e.kind() == ErrorKind::Auth {
-                    self.expired(service).await?;
-                }
-                Err(e)
-            }
+            let next = next?;
+            let saved = serde_json::to_string(&next)?;
+            let access = next.access.clone();
+            *held = Some(next);
+            me.disk(move |i| i.secrets.put(&format!("track/{service}"), &saved))
+                .await?;
+            Ok(access)
+        });
+        tokio::select! {
+            result = renewal => result.map_err(|e| Error::from_cause(ErrorKind::Internal, e))?,
+            () = ctl.cancel.cancelled() => Err(Error::cancelled()),
         }
     }
     async fn expired(&self, service: Service) -> Result<()> {
@@ -572,8 +680,8 @@ impl Tracking {
         remote: &str,
         ctl: &Ctl,
     ) -> Result<Link> {
-        let _round = self.0.round.lock().await;
-        ctl.check()?;
+        let login = self.login(service)?;
+        let _turn = login.turn(&login.session(), ctl).await?;
         let id = remote.to_owned();
         let tracked = self
             .call(service, ctl, |t, token| {
@@ -584,7 +692,8 @@ impl Tracking {
         let title = tracked.title.clone();
         self.disk(move |i| i.db.write(|tx| tie(tx, manga, service, &title)))
             .await?;
-        self.exchange(manga, service, Some(tracked), ctl).await?;
+        self.exchange(manga, service, Some(tracked), false, ctl)
+            .await?;
         let links = self.links(manga).await?;
         links
             .into_iter()
@@ -593,7 +702,7 @@ impl Tracking {
     }
     /// The entry on the service stays as it is.
     pub async fn unlink(&self, manga: MangaId, service: Service) -> Result<()> {
-        let _round = self.0.round.lock().await;
+        let _turn = self.login(service)?.turn.lock().await;
         self.disk(move |i| {
             i.db.write(|tx| {
                 for table in ["tracking", "track_queue"] {
@@ -602,7 +711,7 @@ impl Tracking {
                         params![manga.0, service.as_str()],
                     )?;
                 }
-                Ok(())
+                touch(tx, manga)
             })
         })
         .await?;
@@ -630,43 +739,67 @@ impl Tracking {
             .await?;
         if queued {
             self.0.exec.emit(Event::Tracking(manga));
-            self.0.wake.notify_one();
+            self.0.wake();
         }
         Ok(())
     }
 
     /// Send every change whose time has come.
     pub async fn flush(&self, ctl: &Ctl) -> Result<FlushReport> {
+        let (a, b) = tokio::join!(
+            self.flush_service(Service::AniList, ctl),
+            self.flush_service(Service::MyAnimeList, ctl),
+        );
+        let (a, b) = (a?, b?);
+        Ok(FlushReport {
+            sent: a.sent + b.sent,
+            failed: a.failed + b.failed,
+            waiting: a.waiting + b.waiting,
+        })
+    }
+
+    /// Send only this service's changes, without waiting for another service.
+    pub async fn flush_service(&self, service: Service, ctl: &Ctl) -> Result<FlushReport> {
         self.online()?;
-        let _round = self.0.round.lock().await;
         let mut report = FlushReport::default();
-        let mut closed: HashSet<Service> = HashSet::new();
-        let due = self.disk(|i| i.db.read(due)).await?;
-        for (manga, service, change) in due {
-            ctl.check()?;
-            if closed.contains(&service) || !self.0.logins.contains_key(&service) {
-                continue;
-            }
-            match self.exchange(manga, service, None, ctl).await {
+        let Some(login) = self.0.logins.get(&service) else {
+            return Ok(report);
+        };
+        let session = login.session();
+        let _batch = login
+            .batch(
+                &session,
+                ctl,
+                (ctl.priority() != Priority::Background).then_some(&self.0.exec),
+            )
+            .await?;
+        let due = self.disk(move |i| i.db.read(|db| due(db, service))).await?;
+        for (manga, change) in due {
+            let _turn = login.turn(&session, ctl).await?;
+            match self.exchange(manga, service, None, true, ctl).await {
                 Ok(()) => report.sent += 1,
                 Err(e) if e.is_cancelled() => return Err(e),
                 Err(e) => {
                     report.failed += 1;
                     tracing::info!(%service, manga = manga.0, "tracking: {e:#}");
-                    if e.kind().is_transient() || e.kind() == ErrorKind::Auth {
-                        // The next title would meet the same wall.
-                        closed.insert(service);
-                    }
+                    let closed = e.kind().is_transient() || e.kind() == ErrorKind::Auth;
                     self.disk(move |i| i.db.write(|tx| postpone(tx, manga, service, &change, &e)))
                         .await?;
                     self.0.exec.emit(Event::Tracking(manga));
+                    if closed {
+                        break;
+                    }
                 }
             }
         }
         report.waiting = self
-            .disk(|i| {
+            .disk(move |i| {
                 i.db.read(|db| {
-                    Ok(db.query_row("SELECT count(*) FROM track_queue", [], |r| r.get(0))?)
+                    Ok(db.query_row(
+                        "SELECT count(*) FROM track_queue WHERE service=?",
+                        [service.as_str()],
+                        |r| r.get(0),
+                    )?)
                 })
             })
             .await?;
@@ -679,6 +812,7 @@ impl Tracking {
         manga: MangaId,
         service: Service,
         known: Option<Tracked>,
+        from_queue: bool,
         ctl: &Ctl,
     ) -> Result<()> {
         let remote: Option<String> = self
@@ -706,7 +840,6 @@ impl Tracking {
                 })
                 .await;
         };
-        let from_queue = known.is_none();
         let tracked = match known {
             Some(tracked) => tracked,
             None => {
@@ -816,7 +949,7 @@ impl Tracking {
                     let ready =
                         Timestamp::now().0 + i64::from(settings.tracking.interval_minutes) * 60;
                     if note(tx, manga, &settings, ready)? {
-                        i.wake.notify_one();
+                        i.wake();
                     }
                 }
                 Ok(Some(effects))
@@ -837,20 +970,30 @@ impl Tracking {
     // A scheduled list refresh must not bypass the reader's interval or the
     // service's backoff. The explicit “send now” action includes waiting titles.
     async fn pull_list(&self, service: Service, ctl: &Ctl, include_queued: bool) -> Result<u32> {
-        let _round = self.0.round.lock().await;
-        let list = self.whole_list(service, ctl).await?;
+        let login = self.login(service)?;
+        let session = login.session();
+        let _batch = login
+            .batch(&session, ctl, include_queued.then_some(&self.0.exec))
+            .await?;
+        let list = self.whole_list(service, &session, ctl).await?;
         let linked = self
             .disk(move |i| i.db.read(|db| linked(db, service, include_queued)))
             .await?;
         let mut compared = 0;
         for tracked in list {
-            for manga in linked.get(&tracked.title.id).into_iter().flatten() {
-                ctl.check()?;
-                self.exchange(*manga, service, Some(tracked.clone()), ctl)
+            let Some(editions) = linked.get(&tracked.title.id) else {
+                continue;
+            };
+            // The first edition may have changed the entry on the service.
+            let mut known = Some(tracked);
+            for manga in editions {
+                let _turn = login.turn(&session, ctl).await?;
+                self.exchange(*manga, service, known.take(), false, ctl)
                     .await?;
                 compared += 1;
             }
         }
+        let _turn = login.turn(&session, ctl).await?;
         self.disk(move |i| {
             i.db.write(|tx| {
                 tx.execute(
@@ -863,7 +1006,13 @@ impl Tracking {
         .await?;
         Ok(compared)
     }
-    async fn whole_list(&self, service: Service, ctl: &Ctl) -> Result<Vec<Tracked>> {
+    async fn whole_list(
+        &self,
+        service: Service,
+        session: &CancellationToken,
+        ctl: &Ctl,
+    ) -> Result<Vec<Tracked>> {
+        let login = self.login(service)?;
         let user = self
             .accounts()
             .await?
@@ -875,6 +1024,7 @@ impl Tracking {
             })?;
         let mut all: Vec<Tracked> = Vec::new();
         for part in 0..200 {
+            let _turn = login.turn(session, ctl).await?;
             let (mut found, more) = self
                 .call(service, ctl, |t, token| {
                     let user = user.clone();
@@ -894,47 +1044,63 @@ impl Tracking {
     /// Bring the whole list into the library: titles already here are linked, the
     /// others are added without a source, ready to be given one.
     pub async fn import(&self, service: Service, ctl: &Ctl) -> Result<ImportReport> {
-        let _round = self.0.round.lock().await;
-        let list = self.whole_list(service, ctl).await?;
-        let mut linked = self
+        let login = self.login(service)?;
+        let session = login.session();
+        let _batch = login.batch(&session, ctl, Some(&self.0.exec)).await?;
+        let list = self.whole_list(service, &session, ctl).await?;
+        let linked = self
             .disk(move |i| i.db.read(|db| linked(db, service, true)))
             .await?;
         let mut names = self.disk(|i| i.db.read(Catalogue::load)).await?;
         let mut report = ImportReport::default();
-        for tracked in list {
-            ctl.check()?;
-            let title = tracked.title.clone();
-            if linked.contains_key(&title.id) {
-                report.known += 1;
-                continue;
-            }
-            let (manga, created) = match names.find(&title, service) {
-                Some(manga) => (manga, false),
-                None => {
-                    let new = title.clone();
-                    let entry = tracked.entry.clone().unwrap_or_default();
-                    let manga = self
-                        .disk(move |i| i.db.write(|tx| add_title(tx, service, &new, &entry)))
-                        .await?;
-                    (manga, true)
+        let mut changed = false;
+        let result = async {
+            for tracked in list {
+                let _turn = login.turn(&session, ctl).await?;
+                if linked.contains_key(&tracked.title.id) {
+                    report.known += 1;
+                    continue;
                 }
-            };
-            names.taken.insert((manga, service));
-            linked.insert(title.id.clone(), vec![manga]);
-            self.disk(move |i| i.db.write(|tx| tie(tx, manga, service, &title)))
-                .await?;
-            match self.exchange(manga, service, Some(tracked), ctl).await {
-                Ok(()) if created => report.created += 1,
-                Ok(()) => report.linked += 1,
-                Err(e) if e.is_cancelled() || e.kind().is_transient() => return Err(e),
-                Err(e) => {
-                    tracing::warn!(%service, "title not imported: {e:#}");
-                    report.failed += 1;
+                let found = names.find(&tracked.title, service);
+                let (manga, tracked) = self
+                    .disk(move |i| {
+                        i.db.write(|tx| {
+                            let manga = match found {
+                                Some(manga) => manga,
+                                None => add_title(
+                                    tx,
+                                    service,
+                                    &tracked.title,
+                                    tracked.entry.as_ref().unwrap_or(&Entry::default()),
+                                )?,
+                            };
+                            tie(tx, manga, service, &tracked.title)?;
+                            Ok((manga, tracked))
+                        })
+                    })
+                    .await?;
+                changed = true;
+                names.taken.insert((manga, service));
+                match self
+                    .exchange(manga, service, Some(tracked), false, ctl)
+                    .await
+                {
+                    Ok(()) if found.is_none() => report.created += 1,
+                    Ok(()) => report.linked += 1,
+                    Err(e) if e.is_cancelled() || e.kind().is_transient() => return Err(e),
+                    Err(e) => {
+                        tracing::warn!(%service, "title not imported: {e:#}");
+                        report.failed += 1;
+                    }
                 }
             }
+            Ok(report)
         }
-        self.0.exec.emit(Event::Library);
-        Ok(report)
+        .await;
+        if changed {
+            self.0.exec.emit(Event::Library);
+        }
+        result
     }
 
     // ── Conflicts ─────────────────────────────────────────────────────────────────
@@ -949,7 +1115,7 @@ impl Tracking {
         field: ConflictField,
         keep: Keep,
     ) -> Result<()> {
-        let _round = self.0.round.lock().await;
+        let _turn = self.login(service)?.turn.lock().await;
         self.disk(move |i| {
             i.db.write(|tx| {
                 let mut open = pending(tx, manga, service)?;
@@ -992,7 +1158,7 @@ fn forget(tx: &Transaction<'_>, service: Service, synced_only: bool) -> Result<(
     )?;
     tx.execute(
         "UPDATE tracking SET synced=NULL,entry=NULL,conflict=NULL,state=0,score=NULL,
-            progress=0,volumes=0,started=NULL,completed=NULL,private=0
+            progress=0,local_progress=NULL,volumes=0,started=NULL,completed=NULL,private=0
          WHERE service=?1 AND (NOT ?2 OR synced IS NOT NULL)",
         params![service.as_str(), synced_only],
     )?;
@@ -1016,14 +1182,15 @@ fn compare(
     service: Service,
     here: &local::Here,
     there: Option<&Entry>,
-    base: Option<&Entry>,
+    base: Option<&local::Base>,
     scale: ScoreScale,
     settings: &Settings,
 ) -> Result<local::Agreement> {
     let mut agreed = agree(
         here,
         there,
-        base,
+        base.map(|b| &b.entry),
+        base.and_then(|b| b.local_progress),
         &pending(db, manga, service)?,
         scale,
         &settings.tracking,
@@ -1038,6 +1205,7 @@ fn compare(
         )?.query_row(params![manga.0, remote.progress], |r| r.get::<_, bool>(0))?
     {
         agreed.send.progress = None;
+        agreed.local_progress = Some(here.progress);
     }
     Ok(agreed)
 }
@@ -1085,14 +1253,7 @@ fn apply(
         "the link changed during the exchange"
     );
     let read = local::follow(tx, manga, agreed)?;
-    local::remember(
-        tx,
-        manga,
-        service,
-        entry,
-        &agreed.conflicts,
-        Timestamp::now(),
-    )?;
+    local::remember(tx, manga, service, entry, agreed, Timestamp::now())?;
     tx.prepare_cached("DELETE FROM track_queue WHERE manga=? AND service=?")?
         .execute(params![manga.0, service.as_str()])?;
     Ok(Effects {
@@ -1248,6 +1409,13 @@ fn linked(
     }
     Ok(out)
 }
+fn touch(tx: &Transaction<'_>, manga: MangaId) -> Result<()> {
+    tx.prepare_cached(
+        "UPDATE manga SET modified=CAST(unixepoch('subsec')*1000 AS INTEGER) WHERE id=?",
+    )?
+    .execute([manga.0])?;
+    Ok(())
+}
 fn tie(tx: &Transaction<'_>, manga: MangaId, service: Service, title: &RemoteTitle) -> Result<()> {
     if tx
         .prepare_cached("DELETE FROM tracking WHERE manga=? AND service=? AND remote<>?")?
@@ -1271,20 +1439,23 @@ fn tie(tx: &Transaction<'_>, manga: MangaId, service: Service, title: &RemoteTit
             title.chapters
         ],
     )?;
-    Ok(())
+    touch(tx, manga)
 }
 
 /// Write down what each service still has to hear about a title.
 fn note(tx: &Transaction<'_>, manga: MangaId, settings: &Settings, ready: i64) -> Result<bool> {
-    let Some(here) = local::here(tx, manga)? else {
-        return Ok(false);
-    };
     let services: Vec<String> = tx
         .prepare_cached(
             "SELECT t.service FROM tracking t JOIN track_account a ON a.service=t.service WHERE t.manga=?",
         )?
         .query_map([manga.0], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
+    if services.is_empty() {
+        return Ok(false);
+    }
+    let Some(here) = local::here(tx, manga)? else {
+        return Ok(false);
+    };
     let mut any = false;
     for service in services.iter().filter_map(|s| s.parse::<Service>().ok()) {
         let base = local::base(tx, manga, service)?;
@@ -1293,7 +1464,7 @@ fn note(tx: &Transaction<'_>, manga: MangaId, settings: &Settings, ready: i64) -
             manga,
             service,
             &here,
-            base.as_ref(),
+            base.as_ref().map(|b| &b.entry),
             base.as_ref(),
             scale(tx, service)?,
             settings,
@@ -1322,24 +1493,13 @@ fn note(tx: &Transaction<'_>, manga: MangaId, settings: &Settings, ready: i64) -
     }
     Ok(any)
 }
-fn due(db: &Connection) -> Result<Vec<(MangaId, Service, String)>> {
-    let rows = db
-        .prepare_cached(
-            "SELECT q.manga,q.service,q.change FROM track_queue q JOIN track_account a ON a.service=q.service
-             WHERE q.ready<=unixepoch() AND NOT a.expired ORDER BY q.created,q.manga",
+fn due(db: &Connection, service: Service) -> Result<Vec<(MangaId, String)>> {
+    Ok(db.prepare_cached(
+            "SELECT q.manga,q.change FROM track_queue q JOIN track_account a ON a.service=q.service
+             WHERE q.service=? AND q.ready<=unixepoch() AND NOT a.expired ORDER BY q.created,q.manga",
         )?
-        .query_map([], |r| {
-            Ok((
-                MangaId(r.get(0)?),
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(rows
-        .into_iter()
-        .filter_map(|(m, s, c)| Some((m, s.parse().ok()?, c)))
-        .collect())
+        .query_map([service.as_str()], |r| Ok((MangaId(r.get(0)?), r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?)
 }
 fn postpone(
     tx: &Transaction<'_>,
@@ -1444,7 +1604,7 @@ impl Identity {
 /// Names of the whole library, for recognising many titles at once. Only names that
 /// are the same but for spelling count: nobody checks these matches.
 struct Catalogue {
-    names: HashMap<String, Vec<MangaId>>,
+    names: HashMap<(String, bool), Vec<MangaId>>,
     ids: HashMap<(Service, String), MangaId>,
     taken: HashSet<(MangaId, Service)>,
 }
@@ -1456,14 +1616,20 @@ impl Catalogue {
             taken: HashSet::new(),
         };
         let mut stmt = db.prepare(
-            "SELECT id,title FROM manga WHERE favorite UNION ALL
-             SELECT a.manga,a.title FROM manga_alias a JOIN manga m ON m.id=a.manga WHERE m.favorite",
+            "SELECT id,title,kind FROM manga WHERE favorite UNION ALL
+             SELECT a.manga,a.title,m.kind FROM manga_alias a JOIN manga m ON m.id=a.manga WHERE m.favorite",
         )?;
-        for row in stmt.query_map([], |r| Ok((MangaId(r.get(0)?), r.get::<_, String>(1)?)))? {
-            let (manga, name) = row?;
+        for row in stmt.query_map([], |r| {
+            Ok((
+                MangaId(r.get(0)?),
+                r.get::<_, String>(1)?,
+                ContentKind::from_code(r.get(2)?) == ContentKind::Novel,
+            ))
+        })? {
+            let (manga, name, novel) = row?;
             let key = text::loose_romaji(&name);
             if !key.is_empty() {
-                let list = out.names.entry(key).or_default();
+                let list = out.names.entry((key, novel)).or_default();
                 if !list.contains(&manga) {
                     list.push(manga);
                 }
@@ -1509,7 +1675,11 @@ impl Catalogue {
                 .chain(&title.titles)
                 .find_map(|name| {
                     // A name shared by two titles proves nothing.
-                    match self.names.get(&text::loose_romaji(name))?.as_slice() {
+                    match self
+                        .names
+                        .get(&(text::loose_romaji(name), title.novel))?
+                        .as_slice()
+                    {
                         [one] => Some(*one).filter(free),
                         _ => None,
                     }
@@ -1558,8 +1728,8 @@ fn add_title(
 ) -> Result<MangaId> {
     let author = title.authors.first();
     let id: i64 = tx.query_row(
-        "INSERT INTO manga(package,source,url,title,sort_key,author,description,publication,kind,cover_url,year,favorite,state,rating,added)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,1,?12,?13,unixepoch())
+        "INSERT INTO manga(package,source,url,title,sort_key,author,description,publication,kind,cover_url,year,favorite,state,rating,added,id)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,1,?12,?13,unixepoch(),?14)
          ON CONFLICT(package,source,url) DO UPDATE SET favorite=1 RETURNING id",
         params![
             format!("unbound/{service}"),
@@ -1574,7 +1744,8 @@ fn add_title(
             title.cover,
             title.year,
             entry.state.code(),
-            entry.score
+            entry.score,
+            sumiya_database::next_manga_id(tx)?
         ],
         |r| r.get(0),
     )?;

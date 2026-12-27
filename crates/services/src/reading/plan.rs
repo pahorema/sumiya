@@ -72,17 +72,19 @@ impl Movement {
         if self.fast() {
             return Pace::Searching;
         }
-        let mut gaps: Vec<f64> = self
-            .turns
-            .iter()
-            .map(|t| t.0)
-            .filter(|g| *g >= FLICK.as_secs_f64())
-            .collect();
-        if gaps.is_empty() {
+        let mut gaps = [0.; MEMORY];
+        let mut count = 0;
+        for &(gap, _) in &self.turns {
+            if gap >= FLICK.as_secs_f64() {
+                gaps[count] = gap;
+                count += 1;
+            }
+        }
+        if count == 0 {
             return Pace::Unknown;
         }
-        gaps.sort_by(f64::total_cmp);
-        Pace::Steady(Duration::from_secs_f64(gaps[gaps.len() / 2]))
+        gaps[..count].sort_unstable_by(f64::total_cmp);
+        Pace::Steady(Duration::from_secs_f64(gaps[count / 2]))
     }
     fn fast(&self) -> bool {
         self.turns.len() >= 2
@@ -99,11 +101,11 @@ impl Movement {
 pub type Neighbour = Option<(ChapterId, Option<u32>)>;
 
 #[derive(Clone, Debug)]
-pub struct Situation {
+pub struct Situation<'a> {
     pub chapter: ChapterId,
     pub pages: u32,
     /// Pages on screen, in reading order. Never empty.
-    pub visible: Vec<u32>,
+    pub visible: &'a [u32],
     pub next: Neighbour,
     pub previous: Neighbour,
     pub pace: Pace,
@@ -117,14 +119,15 @@ pub struct Situation {
 }
 
 /// The pages to have, most urgent first. The visible ones always come first.
-pub fn plan(s: &Situation) -> Vec<(PageId, Priority)> {
-    let mut out: Vec<(PageId, Priority)> = s
-        .visible
-        .iter()
-        .map(|i| (PageId::new(s.chapter, *i), Priority::Visible))
-        .collect();
+pub fn plan(s: &Situation<'_>, out: &mut Vec<(PageId, Priority)>) {
+    out.clear();
+    out.extend(
+        s.visible
+            .iter()
+            .map(|i| (PageId::new(s.chapter, *i), Priority::Visible)),
+    );
     let (Some(&first), Some(&last)) = (s.visible.first(), s.visible.last()) else {
-        return out;
+        return;
     };
     let room = (s.capacity as usize).saturating_sub(out.len()).max(1);
     let (ahead, behind) = match s.pace {
@@ -185,7 +188,6 @@ pub fn plan(s: &Situation) -> Vec<(PageId, Priority)> {
         }
     }
     out.truncate(s.visible.len() + room);
-    out
 }
 
 #[cfg(test)]
@@ -193,11 +195,11 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
-    fn situation() -> Situation {
+    fn situation() -> Situation<'static> {
         Situation {
             chapter: ChapterId(1),
             pages: 20,
-            visible: vec![5],
+            visible: &[5],
             next: Some((ChapterId(2), Some(18))),
             previous: Some((ChapterId(3), Some(10))),
             pace: Pace::Unknown,
@@ -207,11 +209,10 @@ mod tests {
             capacity: 60,
         }
     }
-    fn pages(s: &Situation) -> Vec<(i64, u32)> {
-        plan(s)
-            .iter()
-            .map(|(p, _)| (p.chapter.0, p.index))
-            .collect()
+    fn pages(s: &Situation<'_>) -> Vec<(i64, u32)> {
+        let mut out = Vec::new();
+        plan(s, &mut out);
+        out.iter().map(|(p, _)| (p.chapter.0, p.index)).collect()
     }
 
     #[test]
@@ -229,7 +230,7 @@ mod tests {
     #[test]
     fn runs_on_into_the_next_chapter() {
         let end = Situation {
-            visible: vec![18, 19],
+            visible: &[18, 19],
             ..situation()
         };
         assert_eq!(
@@ -237,14 +238,14 @@ mod tests {
             [(1, 18), (1, 19), (2, 0), (1, 17), (2, 1), (2, 2)]
         );
         let unknown = Situation {
-            visible: vec![19],
+            visible: &[19],
             next: Some((ChapterId(2), None)),
             preload: 6,
             ..situation()
         };
         assert_eq!(pages(&unknown), [(1, 19), (2, 0), (1, 18), (2, 1)]);
         let start = Situation {
-            visible: vec![0],
+            visible: &[0],
             forward: false,
             ..situation()
         };
@@ -257,7 +258,7 @@ mod tests {
             cost: Duration::from_secs(5),
             ..situation()
         };
-        assert!(plan(&online).len() >= 6);
+        assert!(pages(&online).len() >= 6);
         let searching = Situation {
             pace: Pace::Searching,
             ..online
@@ -295,12 +296,13 @@ mod tests {
             let mut visible = vec![at];
             if pair && at + 1 < pages { visible.push(at + 1); }
             let s = Situation {
-                chapter: ChapterId(1), pages, visible: visible.clone(),
+                chapter: ChapterId(1), pages, visible: &visible,
                 next: next.map(|n| (ChapterId(2), n)), previous: None,
                 pace: Pace::Steady(Duration::from_secs(stay)), forward, preload,
                 cost: Duration::from_millis(cost), capacity,
             };
-            let p = plan(&s);
+            let mut p = Vec::new();
+            plan(&s, &mut p);
             let ids: std::collections::HashSet<_> = p.iter().map(|x| x.0).collect();
             prop_assert_eq!(ids.len(), p.len());
             prop_assert_eq!(p.iter().filter(|x| x.1 == Priority::Visible).count(), visible.len());
