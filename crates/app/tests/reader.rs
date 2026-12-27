@@ -22,10 +22,10 @@ fn log() -> &'static (tempfile::TempDir, LogGuard) {
         let config = LogConfig {
             dir: folder.path().to_owned(),
             level: "info".into(),
-            keep_days: 1,
             name: "journeys",
         };
         let guard = logs::init(&config).unwrap();
+        logs::set_keep_days(1);
         let program = env!("CARGO_BIN_EXE_sumiya");
         assert!(
             Command::new(program)

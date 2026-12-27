@@ -5,7 +5,6 @@ use crate::{
 };
 use sumiya_core::CancellationToken;
 
-mod blank;
 mod collections;
 mod discover;
 mod downloads;
@@ -41,9 +40,6 @@ pub fn open(
         page,
         scope: scope.clone(),
     };
-    if let Route::Read(reading) = route {
-        return Box::new(crate::reader::open(ui, reading.clone(), ctx));
-    }
     match route {
         Route::Updates => Box::new(updates::UpdatesScreen::new(ui, ctx)),
         Route::History => Box::new(history::HistoryScreen::new(ui, ctx)),
@@ -61,7 +57,7 @@ pub fn open(
         Route::Sources => Box::new(sources::SourcesScreen::new(ui, ctx)),
         Route::Source(id) => Box::new(source::SourceScreen::new(ui, ctx, *id)),
         Route::Extensions => Box::new(extensions::ExtensionsScreen::new(ui, ctx)),
-        _ => Box::new(blank::Blank(route.clone())),
+        Route::Read(reading) => Box::new(crate::reader::open(ui, reading.clone(), ctx)),
     }
 }
 
@@ -91,6 +87,23 @@ pub const SETTINGS: &[&str] = &[
     "diagnostics",
     "about",
 ];
+/// The parts about windows, keys and programs to install.
+const FOR_DESKTOPS: [&str; 6] = [
+    "upscaling",
+    "ai",
+    "windows",
+    "profiles",
+    "shortcuts",
+    "components",
+];
+/// The parts that mean something here.
+pub fn sections() -> impl DoubleEndedIterator<Item = &'static str> + Clone {
+    let mobile = crate::theme::is_mobile();
+    SETTINGS
+        .iter()
+        .copied()
+        .filter(move |s| !mobile || !FOR_DESKTOPS.contains(s))
+}
 /// What has to follow a change of the settings outside of them.
 pub fn settings_applied(ui: &Ui, before: &sumiya_core::Settings) {
     settings::applied(ui, before);
@@ -98,4 +111,39 @@ pub fn settings_applied(ui: &Ui, before: &sumiya_core::Settings) {
 /// The part with this name, if there is one.
 pub fn settings_section(name: &str) -> Option<&'static str> {
     SETTINGS.iter().copied().find(|s| *s == name)
+}
+
+#[cfg(test)]
+mod testing {
+    use super::*;
+    use rune::Runtime;
+    use std::time::{Duration, Instant};
+    use sumiya_core::MangaId;
+    use sumiya_services::App;
+
+    pub fn book(app: &App, title: &str) -> MangaId {
+        let library = app.library();
+        let id = library
+            .open_book(&sumiya_library::LocalBook {
+                path: app.paths().root().join(format!("{title}.cbz")),
+                title: title.into(),
+                ..Default::default()
+            })
+            .unwrap()
+            .manga;
+        library.set_favorite(&[id], true).unwrap();
+        id
+    }
+
+    pub fn until(window: &mut Runtime<Ui>, what: &str, holds: impl Fn(&mut Runtime<Ui>) -> bool) {
+        let start = Instant::now();
+        loop {
+            window.frame(1. / 60.);
+            if holds(window) {
+                return;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "never: {what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
 }

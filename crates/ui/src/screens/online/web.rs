@@ -11,7 +11,7 @@ use crate::{
     overlay::{Dialog, dialog, dialog_scroll},
 };
 use std::rc::Rc;
-use sumiya_core::{CancellationToken, Ctl, Error, NoticeLevel, Priority, SourceInfo};
+use sumiya_core::{CancellationToken, Ctl, Error, ErrorKind, NoticeLevel, Priority, SourceInfo};
 use sumiya_extensions::WebTexts;
 use sumiya_i18n::{t, t_args};
 
@@ -24,7 +24,7 @@ pub fn other_ways_out(e: &Error, source: &SourceInfo) -> Vec<El> {
         .copied()
         .filter(|r| *r != Remedy::Retry)
         .collect();
-    ways(&others, source, false, |_, _| {})
+    ways(e, &others, source, false, |_, _| {})
 }
 /// Buttons for the ways out of a failure, the likeliest first. It stands out when `lead`:
 /// where the failure is what the page is about.
@@ -34,9 +34,19 @@ pub fn ways_out(
     lead: bool,
     retry: impl Fn(&mut Ui, &mut Tx) + 'static,
 ) -> Vec<El> {
-    ways(remedies(e), source, lead, retry)
+    ways(e, remedies(e), source, lead, retry)
+}
+fn challenge_page(e: &Error) -> Option<&str> {
+    if e.kind() != ErrorKind::Challenge {
+        return None;
+    }
+    e.args()
+        .iter()
+        .find(|(key, value)| *key == "url" && !value.is_empty())
+        .map(|(_, url)| url.as_str())
 }
 fn ways(
+    e: &Error,
     list: &[Remedy],
     source: &SourceInfo,
     lead: bool,
@@ -56,9 +66,9 @@ fn ways(
                 face("retry", "retry", &icons::REFRESH).on(move |ui, tx| again(ui, tx))
             }
             Remedy::Check => {
+                let page = challenge_page(e).map(str::to_owned);
                 face("site-check", "sources-verify", &icons::GLOBE).on(move |ui, _| {
-                    let again = again.clone();
-                    Check::open(ui, about.clone(), move |ui, tx| again(ui, tx));
+                    Check::at(ui, about.clone(), page.clone(), again.clone());
                 })
             }
             Remedy::Preferences if source.configurable => {
@@ -115,6 +125,7 @@ pub fn trouble(
 /// window the reader alone operates, and waits.
 pub struct Check {
     source: SourceInfo,
+    page: Option<String>,
     site: Option<String>,
     open: Option<CancellationToken>,
     failed: Option<Error>,
@@ -122,13 +133,17 @@ pub struct Check {
 }
 impl Check {
     pub fn open(ui: &mut Ui, source: SourceInfo, then: impl Fn(&mut Ui, &mut Tx) + 'static) {
+        Self::at(ui, source, None, Rc::new(then));
+    }
+    fn at(ui: &mut Ui, source: SourceInfo, page: Option<String>, then: Then) {
         let id = source.id;
         ui.overlays().show(Self {
             source,
+            page,
             site: None,
             open: None,
             failed: None,
-            then: Rc::new(then),
+            then,
         });
         let app = ui.app.clone();
         ui.act(async move { app.site_of(id).await }, move |ui, site, _| {
@@ -149,16 +164,16 @@ impl Check {
         let cancel = CancellationToken::new();
         d.open = Some(cancel.clone());
         d.failed = None;
-        let (id, name) = (d.source.id, d.source.name.clone());
+        let (id, name, page) = (d.source.id, &d.source.name, d.page.clone());
         let texts = WebTexts {
             title: t("web-window-title").into_owned(),
-            question: t_args("web-window-question", &[("source", &name)]),
+            question: t_args("web-window-question", &[("source", name)]),
         };
         let app = ui.app.clone();
         let ctl = Ctl::new(Priority::Visible).cancel_with(cancel.clone());
         ui.work(
             &cancel.clone(),
-            async move { app.check_site(id, texts, &ctl).await },
+            async move { app.check_site(id, page, texts, &ctl).await },
             move |ui, result, tx| {
                 let Some(d) = ui
                     .overlays()
@@ -449,4 +464,19 @@ pub fn language(code: &str) -> El {
     };
     let name = sumiya_i18n::language_name(code);
     tag(short).help(name.clone()).label(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_site_check_uses_the_challenged_page_when_known() {
+        let url = "https://example.org/books/42?page=7";
+        let challenge = Error::new(ErrorKind::Challenge, "").arg("source", "books");
+        assert_eq!(challenge_page(&challenge), None);
+        assert_eq!(challenge_page(&challenge.arg("url", url)), Some(url));
+        let login = Error::new(ErrorKind::Auth, "").arg("url", url);
+        assert_eq!(challenge_page(&login), None);
+    }
 }

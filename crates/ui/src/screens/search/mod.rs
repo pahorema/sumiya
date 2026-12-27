@@ -20,7 +20,7 @@ use sumiya_core::{
 use sumiya_i18n::{t, t_args};
 use sumiya_library::SearchResults;
 use sumiya_metadata::{SourceState, SourceStatus};
-use sumiya_services::online::{Answer, Peek, Wanted, Work};
+use sumiya_services::online::{Answer, Footing, Peek, Wanted, Work};
 
 /// Hits of each kind the library gives.
 const OWN: usize = 60;
@@ -70,6 +70,7 @@ pub struct SearchScreen {
     sources: Vec<SourceInfo>,
     listing: CancellationToken,
     known: bool,
+    footing: Option<Footing>,
     languages: Vec<String>,
     only_favourites: bool,
     only: Option<Vec<SourceId>>,
@@ -140,6 +141,7 @@ impl SearchScreen {
             sources: Vec::new(),
             listing: CancellationToken::new(),
             known: false,
+            footing: None,
             languages,
             only_favourites: false,
             only: None,
@@ -173,15 +175,26 @@ impl SearchScreen {
         let (app, page) = (ui.app.clone(), self.ctx.page);
         ui.work(
             &self.listing,
-            async move { app.sources().await },
-            move |ui, result, _| {
+            async move {
+                let sources = app.sources().await?;
+                let footing = if sources.is_empty() {
+                    Some(app.footing().await?)
+                } else {
+                    None
+                };
+                Ok((sources, footing))
+            },
+            move |ui, result: sumiya_core::Result<_>, _| {
                 if request.is_cancelled() {
                     return;
                 }
                 ui.with_page::<Self, _>(page, |s, ui| {
                     s.known = true;
                     match result {
-                        Ok(list) => s.sources = list,
+                        Ok((sources, footing)) => {
+                            s.sources = sources;
+                            s.footing = footing;
+                        }
                         Err(e) => ui.report(&e),
                     }
                 });

@@ -179,6 +179,91 @@ fn remember(report: &ScanReport) -> KnownFiles {
         .collect()
 }
 
+fn document_root(dir: &tempfile::TempDir) -> PathBuf {
+    use std::{fs::File, io};
+    use sumiya_files::{DOCUMENTS, Documents, Entry, Meta};
+
+    struct Provider(PathBuf);
+    impl Provider {
+        fn real(&self, path: &Path) -> PathBuf {
+            self.0.join(path.strip_prefix(DOCUMENTS).unwrap())
+        }
+    }
+    impl Documents for Provider {
+        fn meta(&self, path: &Path) -> io::Result<Meta> {
+            let mut meta = sumiya_files::meta(&self.real(path))?;
+            meta.size = 0;
+            Ok(meta)
+        }
+        fn list(&self, path: &Path) -> io::Result<Vec<Entry>> {
+            Ok(sumiya_files::list(&self.real(path))?
+                .map(|mut entry| {
+                    entry.meta.size = 0;
+                    entry
+                })
+                .collect())
+        }
+        fn open(&self, path: &Path) -> io::Result<File> {
+            File::open(self.real(path))
+        }
+    }
+
+    // Each temporary folder is a separate grant from the same provider.
+    sumiya_files::provide(Box::new(Provider(std::env::temp_dir())));
+    Path::new(DOCUMENTS)
+        .join(dir.path().file_name().unwrap())
+        .join("Books")
+}
+
+#[test]
+fn a_document_with_neither_size_nor_date_cannot_reuse_an_old_page_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = document_root(&dir);
+    let replace = |pages| {
+        let path = put(dir.path(), "Books/A.cbz", &book(pages, pages));
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+    };
+    replace(3);
+    let path = root.join("A.cbz");
+    let known = remember(&look(&root, &KnownFiles::default()));
+    let index = Book::open(&path).unwrap().index();
+    assert_eq!(index.stamp, Stamp::default());
+    replace(1);
+    let again = Book::with_index(&path, index, &ctl()).unwrap();
+    assert_eq!(again.len(), 1);
+    assert_eq!(again.head(0, &ctl()).unwrap().size(), (30, 41));
+    assert_eq!(look(&root, &known).books().next().unwrap().pages, 1);
+}
+
+#[test]
+fn documents_without_a_listed_size_are_read_once_and_recognised_on_the_next_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    put(dir.path(), "Books/A.cbz", &book(1, 3));
+    let root = document_root(&dir);
+    let first = look(&root, &KnownFiles::default());
+    let found = first.books().next().unwrap();
+    assert_eq!((found.stamp.size, found.pages), (0, 3));
+    assert_eq!(look(&root, &remember(&first)).unchanged, 1);
+    let opened = Book::open(&found.path).unwrap();
+    let again = Book::with_index(&found.path, opened.index(), &ctl()).unwrap();
+    assert_eq!(again.head(2, &ctl()).unwrap().size(), (30, 41));
+
+    let gone = root.join("Gone");
+    let e = scan(&gone, &KnownFiles::default(), None, &ctl(), &|_, _| {}).unwrap_err();
+    assert_eq!(e.message_key(), "error-library-unreachable");
+    for (_, value) in e.args() {
+        assert_eq!(
+            value,
+            &Path::new("Books").join("Gone").display().to_string()
+        );
+    }
+}
+
 #[test]
 fn a_library_through_time() {
     let dir = tempfile::tempdir().unwrap();
@@ -229,7 +314,6 @@ fn a_library_through_time() {
     );
     let naruto = &first.series[3];
     assert_eq!(naruto.path, root.join("Naruto (2002)"));
-    assert_eq!(naruto.cover, Some(root.join("Naruto (2002)/cover.jpg")));
     let places: Vec<_> = naruto
         .books
         .iter()

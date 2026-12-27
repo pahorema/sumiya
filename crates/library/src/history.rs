@@ -1,7 +1,7 @@
 //! What was read, and when.
 use crate::{Library, Zone, row};
 use sumiya_core::{ChapterId, Day, Event, HistoryEntry, MangaId, Result, Timestamp};
-use sumiya_database::{params, rusqlite::ToSql};
+use sumiya_database::{Transaction, params, rusqlite::ToSql};
 
 // CROSS JOIN keeps the order written here: from the newest visit on, not title by title.
 pub(crate) const PAGE: &str =
@@ -82,18 +82,39 @@ impl Library {
         let Some(days) = self.0.db.settings()?.privacy.history_days else {
             return Ok(0);
         };
-        let limit = Timestamp::now().0 - i64::from(days) * 86_400;
-        self.clear("visited<?", &limit)
+        let through = Timestamp::now().0 - i64::from(days) * 86_400 - 1;
+        self.edit_history(|tx| {
+            tx.execute(
+                "INSERT INTO setting(key,value) VALUES('history:expired',?1)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE CAST(setting.value AS INTEGER)<?1",
+                [through],
+            )?;
+            // RETURNING sees the movement time before the trigger dates the change.
+            let mut prune = tx.prepare_cached(
+                "UPDATE chapter SET visited=NULL WHERE visited<=? RETURNING id,modified",
+            )?;
+            let mut keep = tx.prepare_cached("UPDATE chapter SET modified=?2 WHERE id=?1")?;
+            let mut rows = prune.query([through])?;
+            let mut count = 0;
+            while let Some(row) = rows.next()? {
+                keep.execute([row.get::<_, i64>(0)?, row.get::<_, i64>(1)?])?;
+                count += 1;
+            }
+            Ok(count)
+        })
     }
     fn clear(&self, filter: &str, value: &dyn ToSql) -> Result<usize> {
-        let settled = self.settle_progress()?;
-        let count = self.write(|tx| {
+        self.edit_history(|tx| {
             row::execute(
                 tx,
                 &format!("UPDATE chapter SET visited=NULL WHERE visited IS NOT NULL AND {filter}"),
                 &[value],
             )
-        })?;
+        })
+    }
+    fn edit_history(&self, edit: impl FnOnce(&Transaction<'_>) -> Result<usize>) -> Result<usize> {
+        let settled = self.settle_progress()?;
+        let count = self.write(edit)?;
         drop(settled);
         if count > 0 {
             self.emit(Event::Library);
@@ -135,6 +156,40 @@ mod tests {
             (saved.progress, saved.finished, saved.visited),
             (5, true, None)
         );
+    }
+
+    #[test]
+    fn expiry_keeps_the_movement_time_and_never_moves_backwards() {
+        let t = Fixture::new();
+        let manga = t.title(&["1"]);
+        let id = t.lib.chapters(manga).unwrap()[0].id;
+        let db = t.lib.database();
+        db.write(|tx| {
+            tx.execute(
+                "UPDATE chapter SET visited=10,progress=4,modified=100 WHERE id=?",
+                [id.0],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        t.settings(|s| s.privacy.history_days = Some(1));
+        let before = Timestamp::now().0 - 86_401;
+        assert_eq!(t.lib.prune_history().unwrap(), 1);
+        let expired = db.get::<i64>("history:expired").unwrap().unwrap();
+        assert!((before..=Timestamp::now().0 - 86_401).contains(&expired));
+        let modified: i64 = db
+            .read(|c| {
+                Ok(
+                    c.query_row("SELECT modified FROM chapter WHERE id=?", [id.0], |r| {
+                        r.get(0)
+                    })?,
+                )
+            })
+            .unwrap();
+        assert_eq!(modified, 100);
+        t.settings(|s| s.privacy.history_days = Some(30));
+        assert_eq!(t.lib.prune_history().unwrap(), 0);
+        assert_eq!(db.get("history:expired").unwrap(), Some(expired));
     }
 
     #[test]

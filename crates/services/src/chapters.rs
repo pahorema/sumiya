@@ -11,10 +11,10 @@ use std::{
 };
 use sumiya_core::{
     Chapter, ChapterId, ContentKind, Ctl, Manga, MangaId, PageId, PageMark, Picture,
-    PreferenceScope, Preferences, Priority, Result,
+    PreferenceScope, Preferences, Result,
 };
 use sumiya_downloads::Lease;
-use sumiya_reader::{Book, Bytes, DecodeOptions, Shelf, TocEntry, layout::PageShape};
+use sumiya_reader::{Book, Bytes, Shelf, TocEntry, layout::PageShape};
 
 pub struct OpenChapter {
     pub chapter: Chapter,
@@ -29,7 +29,6 @@ pub struct OpenChapter {
     pub preferences: Preferences,
     /// Where the preferences were saved; nothing when they are only a suggestion.
     pub preferences_from: Option<PreferenceScope>,
-    pub kind: ContentKind,
     /// Keeps the pages from being trimmed while the chapter is open.
     pub lease: Option<Lease>,
 }
@@ -175,7 +174,6 @@ impl App {
             marks,
             preferences,
             preferences_from,
-            kind,
             lease,
         })
     }
@@ -250,9 +248,7 @@ impl App {
     ) -> Engine<T> {
         self.warm_enhancement();
         let craft = Craft {
-            decode: Box::new(|bytes: &[u8]| {
-                sumiya_reader::decode(bytes, &DecodeOptions::default())
-            }),
+            decode: Box::new(crate::decode_picture),
             trim: Box::new(sumiya_reader::trimmed),
             resample: Box::new(resample),
             finish: Box::new(finish),
@@ -267,22 +263,6 @@ impl App {
         )
     }
 
-    pub async fn save_preferences(&self, scope: PreferenceScope, value: Preferences) -> Result<()> {
-        let app = self.clone();
-        self.exec()
-            .disk(&Ctl::new(Priority::Background), move || {
-                app.database().save_preferences(scope, &value)
-            })
-            .await
-    }
-    pub async fn forget_preferences(&self, scope: PreferenceScope) -> Result<()> {
-        let app = self.clone();
-        self.exec()
-            .disk(&Ctl::new(Priority::Background), move || {
-                app.database().forget_preferences(scope)
-            })
-            .await
-    }
     /// Page marks of a chapter, after one was added or removed.
     pub async fn chapter_marks(&self, id: ChapterId) -> Result<Vec<PageMark>> {
         self.query(move |library| library.chapter_marks(id)).await
@@ -294,7 +274,7 @@ impl App {
 }
 
 /// From the most general to the most specific.
-pub fn scopes(manga: &Manga, chapter: ChapterId) -> Vec<PreferenceScope> {
+pub(crate) fn scopes(manga: &Manga, chapter: ChapterId) -> Vec<PreferenceScope> {
     let mut scopes = vec![PreferenceScope::Global];
     if !manga.source.is_local() {
         scopes.push(PreferenceScope::Source(manga.source));

@@ -15,7 +15,7 @@ pub struct MachineMemory {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Budgets {
-    /// Decoded pages and archive bytes in system memory.
+    /// Pictures kept by the page engine. Solid archives have their own limits.
     pub ram: u64,
     /// Textures Rune may keep on the GPU.
     pub textures: u64,
@@ -27,7 +27,8 @@ pub struct Budgets {
 }
 
 impl Budgets {
-    /// `MANGA_TEXTURE_MIB` and `MANGA_CACHE_MIB` override everything, as in version 0.2.
+    /// `MANGA_TEXTURE_MIB` overrides the texture budget and `MANGA_CACHE_MIB` the budget
+    /// for enhanced pages on disk.
     pub fn new(settings: &CacheSettings, machine: MachineMemory) -> Self {
         let env = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u32>().ok());
         Self::resolve(

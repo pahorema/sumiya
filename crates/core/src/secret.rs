@@ -1,4 +1,5 @@
-//! Secrets are sealed for the current Windows account before they are written anywhere.
+//! Secrets are sealed before writing, with DPAPI on Windows or a key from the desktop
+//! keyring or the Android keystore. Without a keyring, Linux keeps the key in a private file.
 use crate::Result;
 
 /// Implemented by the platform layer.

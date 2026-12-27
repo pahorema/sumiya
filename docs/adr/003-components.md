@@ -13,7 +13,7 @@ reader and a catalogue of optional parts: Java and the bridge for extensions, gr
 - **Folders with a version.** A part is installed beside the previous one and activated by a file written last. An interruption leaves
   everything as it was.
 - **Updates of the application work the same way:** a signed manifest, only changed files are downloaded, the swap happens at the start,
-  and three failed starts bring the previous version back. No check without consent.
+  and a version that twice does not get as far as its window makes way for the previous one at the third start. No check without consent.
 - **The private key never enters the repository.** A build without `SUMIYA_PUBLIC_KEY` accepts neither signed packages nor updates.
 
 Every part says which system it is for. On Linux Java comes from Eclipse Temurin as it is: its reduced runtime is small enough, and there is

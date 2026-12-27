@@ -3,7 +3,7 @@
 //! [`Library`] is cheap to clone. Its methods block on SQLite, so they run on
 //! `Exec::disk`; the exceptions, safe to call from the interface, are
 //! [`Library::progress`] and [`Library::track`], which only take note and write later.
-//! Every command announces what it changed on the bus once the change is on disk.
+//! Commands that announce changes on the bus do so after the write succeeds.
 #![forbid(unsafe_code)]
 
 mod chapters;
@@ -43,8 +43,7 @@ pub use sessions::{Activity, SessionRecord, SessionTracker};
 pub use shelf::{Group, group};
 pub use stats::{
     ActivityDay, Binge, Completion, Goal, GoalPeriod, GoalProgress, GoalUnit, Milestone,
-    MilestoneKind, Share, Sitting, Span, Statistics, StatsRange, Streaks, TitleTime, Totals,
-    WorkTime, YearReview,
+    MilestoneKind, Share, Span, Statistics, StatsRange, Streaks, TitleTime, Totals, WorkTime,
 };
 pub use suggest::Suggestion;
 pub use titles::DetailsChange;
@@ -62,6 +61,9 @@ use std::{
 use sumiya_core::{ChapterId, Event, MangaId, Paths, Result, Settings, Timestamp};
 use sumiya_database::{Connection, Database, Transaction};
 use sumiya_exec::{Exec, Subscription};
+
+/// Pause before writing a failed batch again.
+const RETRY: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The library of one profile.
 #[derive(Clone)]

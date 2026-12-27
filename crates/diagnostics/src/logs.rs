@@ -21,7 +21,6 @@ pub struct LogConfig {
     pub dir: PathBuf,
     /// error, warn, info, debug, trace, or a full filter expression.
     pub level: String,
-    pub keep_days: u8,
     /// Distinguishes the files of worker processes.
     pub name: &'static str,
 }
@@ -39,10 +38,15 @@ struct Shared {
 struct Queue {
     pending: Vec<u8>,
     dropped: u64,
+    keep_days: Option<u8>,
     closed: bool,
 }
 
-static LEVEL: OnceLock<reload::Handle<EnvFilter, Registry>> = OnceLock::new();
+struct Active {
+    level: reload::Handle<EnvFilter, Registry>,
+    shared: Arc<Shared>,
+}
+static ACTIVE: OnceLock<Active> = OnceLock::new();
 
 fn filter(level: &str) -> EnvFilter {
     // Chatty dependencies stay quiet unless a full expression asks for them.
@@ -66,9 +70,9 @@ pub fn init(config: &LogConfig) -> Result<LogGuard> {
         .name("logs".into())
         .spawn(move || {
             loop {
-                let (batch, dropped, closed) = {
+                let (batch, dropped, keep_days, closed) = {
                     let mut queue = writer.state.lock().unwrap_or_else(PoisonError::into_inner);
-                    while queue.pending.is_empty() && !queue.closed {
+                    while queue.pending.is_empty() && queue.keep_days.is_none() && !queue.closed {
                         queue = writer
                             .wake
                             .wait(queue)
@@ -77,9 +81,13 @@ pub fn init(config: &LogConfig) -> Result<LogGuard> {
                     (
                         std::mem::take(&mut queue.pending),
                         std::mem::take(&mut queue.dropped),
+                        queue.keep_days.take(),
                         queue.closed,
                     )
                 };
+                if let Some(days) = keep_days {
+                    files.set_keep_days(days);
+                }
                 files.write(&batch);
                 if dropped > 0 {
                     files.write(
@@ -111,7 +119,10 @@ pub fn init(config: &LogConfig) -> Result<LogGuard> {
         )
         .try_init();
     if done.is_ok() {
-        let _ = LEVEL.set(handle);
+        let _ = ACTIVE.set(Active {
+            level: handle,
+            shared: shared.clone(),
+        });
     }
     Ok(LogGuard {
         shared,
@@ -121,8 +132,19 @@ pub fn init(config: &LogConfig) -> Result<LogGuard> {
 
 /// Change the level while the application runs.
 pub fn set_level(level: &str) {
-    if let Some(handle) = LEVEL.get() {
-        let _ = handle.reload(filter(level));
+    if let Some(log) = ACTIVE.get() {
+        let _ = log.level.reload(filter(level));
+    }
+}
+
+/// The writer keeps everything until the profile says how long to keep logs.
+pub fn set_keep_days(days: u8) {
+    if let Some(log) = ACTIVE.get() {
+        let shared = &log.shared;
+        let mut queue = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+        queue.keep_days = Some(days);
+        drop(queue);
+        shared.wake.notify_one();
     }
 }
 
@@ -174,6 +196,32 @@ impl Drop for Sink {
     }
 }
 
+/// A header can contain spaces, several cookies and quoted parameters. In a log
+/// message its value ends at the closing quote of the message itself.
+fn header_value(tail: &str, quoted: bool) -> Option<std::ops::Range<usize>> {
+    let after_key = tail
+        .strip_prefix(['"', '\''])
+        .filter(|s| s.trim_start_matches([' ', '\t']).starts_with([':', '=']))
+        .unwrap_or(tail);
+    let value = after_key.trim_start_matches([':', '=', ' ', '\t']);
+    if value.len() == after_key.len() && !value.starts_with("\\\"") {
+        return None;
+    }
+    let (value, quote) = match value.as_bytes().first().copied() {
+        Some(q @ (b'"' | b'\'')) => (&value[1..], Some(q)),
+        _ => (value, quoted.then_some(b'"')),
+    };
+    let start = tail.len() - value.len();
+    let mut escaped = false;
+    for (i, byte) in value.bytes().enumerate() {
+        if matches!(byte, b'\r' | b'\n') || (!escaped && Some(byte) == quote) {
+            return Some(start..start + i);
+        }
+        escaped = !escaped && byte == b'\\';
+    }
+    Some(start..tail.len())
+}
+
 /// Mask what a log must never keep: credentials, query strings and the name of the
 /// account inside paths.
 pub fn redact(line: &str) -> String {
@@ -196,8 +244,13 @@ pub fn redact(line: &str) -> String {
     }
     let mut out = String::with_capacity(text.len());
     let mut rest = text.as_str();
+    let mut quoted = false;
+    let mut checked = 0;
     'scan: while !rest.is_empty() {
-        let lower = |n: usize| rest.get(..n).map(str::to_ascii_lowercase);
+        let starts = |word: &str| {
+            rest.get(..word.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(word))
+        };
         for word in [
             "authorization",
             "access_token",
@@ -209,18 +262,42 @@ pub fn redact(line: &str) -> String {
             "bearer ",
             "code_verifier",
         ] {
-            if lower(word.len()).is_some_and(|head| head == word) {
+            if starts(word) {
                 let start = word.len();
+                if matches!(word, "authorization" | "cookie" | "set-cookie") {
+                    let at = text.len() - rest.len();
+                    let mut escaped = false;
+                    for &byte in &text.as_bytes()[checked..at] {
+                        if byte == b'"' && !escaped {
+                            quoted = !quoted;
+                        } else if matches!(byte, b'\r' | b'\n') {
+                            quoted = false;
+                        }
+                        escaped = !escaped && byte == b'\\';
+                    }
+                    checked = at;
+                    let Some(value) = header_value(&rest[start..], quoted) else {
+                        continue;
+                    };
+                    out.push_str(&rest[..start + value.start]);
+                    if !value.is_empty() {
+                        out.push_str("***");
+                    }
+                    rest = &rest[start + value.end..];
+                    continue 'scan;
+                }
                 // Skip the separator, then hide everything up to the end of the value.
                 let gap = rest[start..]
                     .find(|c: char| !matches!(c, '"' | '\'' | ':' | '=' | ' ' | '\\'))
                     .map_or(rest.len(), |n| start + n);
-                let scheme = if rest[gap..].to_ascii_lowercase().starts_with("bearer ") {
-                    7
+                let from = if rest[gap..]
+                    .get(..7)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("bearer "))
+                {
+                    gap + 7
                 } else {
-                    0
+                    gap
                 };
-                let from = gap + scheme;
                 let end = rest[from..]
                     .find(['"', '\'', '&', ' ', '\\', '\n', '}'])
                     .map_or(rest.len(), |n| from + n);
@@ -232,7 +309,7 @@ pub fn redact(line: &str) -> String {
                 continue 'scan;
             }
         }
-        if lower(4).is_some_and(|h| h == "http") {
+        if starts("http") {
             let end = rest
                 .find(['"', '\'', ' ', '\\', '\n', '<', '>'])
                 .unwrap_or(rest.len());
@@ -257,7 +334,7 @@ pub fn redact(line: &str) -> String {
 struct Files {
     dir: PathBuf,
     name: &'static str,
-    keep: Duration,
+    keep: Option<Duration>,
     open: Option<(File, i32, u64)>,
 }
 impl Files {
@@ -265,8 +342,15 @@ impl Files {
         Self {
             dir: config.dir.clone(),
             name: config.name,
-            keep: Duration::from_secs(u64::from(config.keep_days.max(1)) * 86_400),
+            keep: None,
             open: None,
+        }
+    }
+    fn set_keep_days(&mut self, days: u8) {
+        let keep = Duration::from_secs(u64::from(days.max(1)) * 86_400);
+        if self.keep != Some(keep) {
+            self.keep = Some(keep);
+            sweep(&self.dir, keep);
         }
     }
     fn write(&mut self, bytes: &[u8]) {
@@ -279,8 +363,12 @@ impl Files {
             .as_ref()
             .is_none_or(|(_, day, size)| *day != today.0 || *size >= FILE_LIMIT)
         {
+            if self.open.is_some()
+                && let Some(keep) = self.keep
+            {
+                sweep(&self.dir, keep);
+            }
             self.open = self.next(today).map(|(file, size)| (file, today.0, size));
-            sweep(&self.dir, self.keep);
         }
         if let Some((file, _, size)) = &mut self.open
             && file.write_all(bytes).is_ok()
@@ -374,7 +462,40 @@ mod tests {
             assert!(!clean.contains(secret), "{clean}");
         }
         assert!(clean.contains("https://x.org/a?***") && clean.contains("next"));
+        assert_eq!(
+            redact("Authorization: Basic abc\r\nCookie: a=1; b=2\nnext"),
+            "Authorization: ***\r\nCookie: ***\nnext"
+        );
+        assert_eq!(
+            redact(r#"[debug] Authorization: Digest username="Ada", response="abc""#),
+            "[debug] Authorization: ***"
+        );
+        let headers = r#"{"authorization":"Basic abc","Set-Cookie":"a=\"1\"; b=2","msg":"Cookie: a=1; b=2","next":1}"#;
+        assert_eq!(
+            redact(headers),
+            r#"{"authorization":"***","Set-Cookie":"***","msg":"Cookie: ***","next":1}"#
+        );
         assert_eq!(redact("città · 漫画"), "città · 漫画");
+    }
+    #[test]
+    fn old_logs_wait_for_the_profile_and_follow_its_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("sumiya-20000101-000.jsonl");
+        File::create(&old)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(30 * 86_400))
+            .unwrap();
+        let mut files = Files::new(&LogConfig {
+            dir: dir.path().into(),
+            level: "info".into(),
+            name: "sumiya",
+        });
+        files.write(b"{}\n");
+        assert!(old.exists());
+        files.set_keep_days(60);
+        assert!(old.exists());
+        files.set_keep_days(7);
+        assert!(!old.exists());
     }
     #[test]
     fn rotation_and_tail() {
@@ -382,7 +503,6 @@ mod tests {
         let config = LogConfig {
             dir: dir.path().into(),
             level: "info".into(),
-            keep_days: 3,
             name: "sumiya",
         };
         let mut files = Files::new(&config);

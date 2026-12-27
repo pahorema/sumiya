@@ -134,9 +134,6 @@ impl Engine {
     pub(crate) fn profiles(&self) -> &Profiles {
         &self.0.profiles
     }
-    pub fn runtime(&self) -> OrtRuntime {
-        self.0.loader.runtime()
-    }
     /// Tell the engine about libraries installed or removed since it was made. A
     /// different build of ONNX Runtime takes effect at the next start.
     pub fn set_runtime(&self, runtime: OrtRuntime) {

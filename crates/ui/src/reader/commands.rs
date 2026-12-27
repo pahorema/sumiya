@@ -314,11 +314,11 @@ pub static COMMANDS: &[Command] = &[
         id: "reader-present",
         keys: &["F5"],
         glyph: &icons::PRESENT,
-        when: reading,
+        when: |ui| crate::system::HAS_WINDOWS && reading(ui),
         run: |ui, tx| {
-            act(ui, |r, ui| {
+            act(ui, |r, _| {
                 let on = !r.chrome.present;
-                r.present(ui, tx, on)
+                r.present(tx, on)
             })
         },
     },
@@ -434,7 +434,7 @@ pub static COMMANDS: &[Command] = &[
         id: "reader-folder",
         keys: &[],
         glyph: &icons::FOLDER,
-        when: reading,
+        when: |ui| crate::system::SHOWS_FOLDERS && reading(ui),
         run: |ui, _| act(ui, |r, ui| r.open_folder(ui)),
     },
     Command {
@@ -455,7 +455,7 @@ pub static COMMANDS: &[Command] = &[
         id: "reader-window",
         keys: &[],
         glyph: &icons::WINDOW,
-        when: reading,
+        when: |ui| crate::system::HAS_WINDOWS && reading(ui),
         run: |ui, tx| marks::another_window(ui, tx),
     },
     Command {

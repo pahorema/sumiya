@@ -253,7 +253,7 @@ impl Library {
         sessions.resolve(Some(policy), revision);
         if before.is_some_and(Policy::measures) && !policy.measures() {
             sessions.finish(now);
-            self.schedule_sessions(&mut sessions);
+            self.schedule_sessions(&mut sessions, Duration::ZERO);
         }
     }
 
@@ -300,13 +300,13 @@ impl Library {
         if let Some(record) = ended {
             let unverified = sessions.unverified;
             sessions.pending.push((record, unverified));
-            self.schedule_sessions(&mut sessions);
+            self.schedule_sessions(&mut sessions, Duration::ZERO);
         }
     }
 
     /// A delayed write must neither drop public records on entering incognito
     /// nor resurrect records after a clear. The queue stays visible to both.
-    fn schedule_sessions(&self, sessions: &mut Sessions) {
+    fn schedule_sessions(&self, sessions: &mut Sessions, delay: Duration) {
         if sessions.pending.is_empty() || sessions.scheduled {
             return;
         }
@@ -314,6 +314,12 @@ impl Library {
         let library = self.clone();
         self.0.exec.vital(async move {
             let exec = library.0.exec.clone();
+            if !delay.is_zero() {
+                tokio::select! {
+                    () = tokio::time::sleep(delay) => {}
+                    () = exec.stopping().cancelled() => {}
+                }
+            }
             let work = move || library.flush_sessions();
             if let Err(e) = exec.disk(&Ctl::new(Priority::Background), work).await {
                 tracing::error!("saving a reading session: {e:#}");
@@ -348,7 +354,11 @@ impl Library {
             Ok(())
         });
         if let Err(e) = written {
-            lock(&self.0.sessions).pending.extend(batch);
+            let mut sessions = lock(&self.0.sessions);
+            sessions.pending.extend(batch);
+            if !self.0.exec.stopping().is_cancelled() {
+                self.schedule_sessions(&mut sessions, crate::RETRY);
+            }
             return Err(e);
         }
         touched.sort_unstable();
@@ -420,7 +430,7 @@ impl Library {
     pub fn end_session(&self) {
         let mut sessions = lock(&self.0.sessions);
         sessions.finish(millis());
-        self.schedule_sessions(&mut sessions);
+        self.schedule_sessions(&mut sessions, Duration::ZERO);
     }
 }
 
@@ -605,6 +615,17 @@ mod tests {
             pages: 0..=0,
             count: 10,
         }
+    }
+
+    #[test]
+    fn a_failed_write_is_retried_after_the_reader_closes() {
+        let t = Fixture::new();
+        let id = t.title(&["1"]);
+        t.lib.apply_settings(&Settings::default());
+        t.fail_once("INSERT ON session");
+        t.lib.track_at(1, START, reading(&t, id));
+        t.lib.track_at(1, START + 10_000, Activity::Closed);
+        t.wait(|| t.lib.get(id).unwrap().seconds == 10);
     }
 
     #[test]

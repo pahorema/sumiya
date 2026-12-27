@@ -122,9 +122,6 @@ impl OrtRuntime {
         }
         self
     }
-    pub fn is_empty(&self) -> bool {
-        !PROVIDERS.iter().any(|p| self.has(*p))
-    }
 }
 
 /// In the order they are tried when nothing has been measured. On the card used for

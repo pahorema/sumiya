@@ -15,6 +15,8 @@ pub struct Presets {
     /// Preferences saved for every title: they come before these.
     general: bool,
     kind: ContentKind,
+    pub(super) stale: bool,
+    loading: bool,
 }
 impl Default for Presets {
     fn default() -> Self {
@@ -22,6 +24,8 @@ impl Default for Presets {
             all: Vec::new(),
             general: false,
             kind: ContentKind::Manga,
+            stale: false,
+            loading: false,
         }
     }
 }
@@ -37,6 +41,12 @@ const KINDS: [ContentKind; 7] = [
 ];
 impl Presets {
     pub fn load(&mut self, ui: &Ui, ctx: &Ctx) {
+        if self.loading {
+            self.stale = true;
+            return;
+        }
+        self.stale = false;
+        self.loading = true;
         let (app, page) = (ui.app.clone(), ctx.page);
         let work = async move {
             Ok((
@@ -48,9 +58,19 @@ impl Presets {
             &ctx.scope,
             work,
             move |ui, result: sumiya_core::Result<_>, _| {
-                ui.with_page::<SettingsScreen, _>(page, |s, ui| match result {
-                    Ok((all, general)) => (s.presets.all, s.presets.general) = (all, general),
-                    Err(e) => ui.report(&e),
+                ui.with_page::<SettingsScreen, _>(page, |s, ui| {
+                    let presets = &mut s.presets;
+                    presets.loading = false;
+                    if presets.stale {
+                        return;
+                    }
+                    match result {
+                        Ok((all, general)) => (presets.all, presets.general) = (all, general),
+                        Err(e) => {
+                            presets.all.clear();
+                            ui.report(&e);
+                        }
+                    }
                 });
             },
         );
@@ -59,31 +79,29 @@ impl Presets {
         self.all.iter().find(|x| x.0 == self.kind)
     }
 }
-/// Change the preset on show and keep it.
-fn change(ui: &mut Ui, edit: impl FnOnce(&mut Preferences)) {
-    let mut kept = None;
-    screen(ui, |s, _| {
-        let kind = s.presets.kind;
-        if let Some(x) = s.presets.all.iter_mut().find(|x| x.0 == kind) {
-            edit(&mut x.1);
-            x.1 = x.1.clone().checked();
-            x.2 = x.1 != Preferences::preset(kind);
-            kept = Some((kind, x.1.clone()));
+/// Only an explicit reset follows the usual preset on each device.
+fn save(ui: &mut Ui, edit: impl FnOnce(Preferences) -> Option<Preferences>) {
+    screen(ui, |s, ui| {
+        let p = &mut s.presets;
+        if p.loading || p.stale {
+            return;
+        }
+        if let Some((kind, value, own)) = p.all.iter_mut().find(|x| x.0 == p.kind) {
+            let next = edit(std::mem::take(value));
+            *own = next.is_some();
+            *value = next.clone().unwrap_or_else(|| Preferences::preset(*kind));
+            ui.act(ui.app.save_reading_preset(*kind, next), |_, (), _| {});
         }
     });
-    if let Some((kind, value)) = kept {
-        let app = ui.app.clone();
-        ui.act(
-            async move { app.save_reading_preset(kind, Some(value)).await },
-            |_, (), _| {},
-        );
-    }
+}
+fn change(ui: &mut Ui, edit: impl FnOnce(&mut Preferences)) {
+    save(ui, |mut value| {
+        edit(&mut value);
+        Some(value.checked())
+    });
 }
 fn reset(ui: &mut Ui) {
-    let kind = ui
-        .screen::<SettingsScreen>()
-        .map_or(ContentKind::Manga, |s| s.presets.kind);
-    change(ui, move |x| *x = Preferences::preset(kind));
+    save(ui, |_| None);
 }
 
 /// A page of the reader with the areas that turn it, as wide as they really are.
@@ -204,6 +222,9 @@ pub fn view(s: &SettingsScreen, ui: &Ui, width: f32) -> El {
     let Some((kind, x, changed)) = state.now() else {
         return block.child(skeleton());
     };
+    if state.loading || state.stale {
+        block = block.inert();
+    }
     let tail = changed.then(|| {
         button("preset-reset", t("reset"))
             .quiet()
@@ -227,9 +248,8 @@ pub fn view(s: &SettingsScreen, ui: &Ui, width: f32) -> El {
             &icons::INFO,
             t("settings-presets-general"),
             Some(button("preset-general-off", t("remove")).on(|ui, _| {
-                let app = ui.app.clone();
                 ui.act(
-                    async move { app.forget_preferences(PreferenceScope::Global).await },
+                    ui.app.forget_preferences(PreferenceScope::Global),
                     |ui, (), _| {
                         screen(ui, |s, _| s.presets.general = false);
                     },
@@ -431,4 +451,67 @@ pub fn view(s: &SettingsScreen, ui: &Ui, width: f32) -> El {
                 (x.preload < 20).then(|| step(x.preload + 1)),
             ),
         ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Route, screens::testing::until};
+    use sumiya_core::Event;
+
+    fn displayed(ui: &Ui) -> Option<&Preferences> {
+        ui.screen::<SettingsScreen>()?.presets.now().map(|x| &x.1)
+    }
+    fn saved(app: &sumiya_services::App) -> Option<Preferences> {
+        app.exec()
+            .block_on(app.reading_presets())
+            .unwrap()
+            .into_iter()
+            .find(|(kind, _, own)| *kind == ContentKind::Manga && *own)
+            .map(|(_, prefs, _)| prefs)
+    }
+
+    #[test]
+    fn changing_one_control_keeps_the_rest_of_a_synced_preset() {
+        crate::test_window(Route::Settings(Some("reader")), |window| {
+            let app = window.state.app.clone();
+            let kind = ContentKind::Manga;
+            until(window, "presets", |w| displayed(&w.state).is_some());
+            for (gap, event) in [(13, Event::Sync { running: false }), (27, Event::Settings)] {
+                let value = Preferences {
+                    gap,
+                    ..Preferences::preset(kind)
+                };
+                app.exec()
+                    .block_on(app.save_reading_preset(kind, Some(value)))
+                    .unwrap();
+                app.exec().emit(event);
+                until(window, "fresh preset", |w| {
+                    displayed(&w.state).is_some_and(|p| p.gap == gap)
+                });
+                change(&mut window.state, |p| p.zones = 35);
+                until(window, "saved zones", |_| {
+                    saved(&app).is_some_and(|p| p.zones == 35)
+                });
+                assert_eq!(saved(&app).unwrap().gap, gap);
+            }
+        });
+    }
+
+    #[test]
+    fn matching_the_local_preset_keeps_the_choice_until_an_explicit_reset() {
+        crate::test_window(Route::Settings(Some("reader")), |window| {
+            let app = window.state.app.clone();
+            let kind = ContentKind::Manga;
+            until(window, "presets", |w| displayed(&w.state).is_some());
+            change(&mut window.state, |p| p.rtl = !p.rtl);
+            change(&mut window.state, |p| p.rtl = !p.rtl);
+            until(window, "own preset", |w| {
+                w.find("preset-reset").is_some() && saved(&app) == Some(Preferences::preset(kind))
+            });
+            window.click("preset-reset");
+            until(window, "usual preset", |_| saved(&app).is_none());
+            assert_eq!(displayed(&window.state), Some(&Preferences::preset(kind)));
+        });
+    }
 }

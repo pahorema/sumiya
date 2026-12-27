@@ -39,7 +39,6 @@ pub struct Sitting {
 #[derive(Clone, Debug)]
 pub struct Dashboard {
     pub range: StatsRange,
-    pub today: Day,
     /// The first day with any reading at all.
     pub first: Option<Day>,
     pub stats: Statistics,
@@ -284,7 +283,6 @@ fn dashboard(library: &Library, range: StatsRange) -> Result<Dashboard> {
     binges.truncate(6);
     Ok(Dashboard {
         range,
-        today,
         first: first.map(|t| zone.day(Timestamp(t))),
         year: library.activity(monday.plus(-52 * 7), end, &zone)?,
         hours,
@@ -558,8 +556,10 @@ impl App {
         size: (u32, u32),
         pixels: Vec<u8>,
     ) -> Result<()> {
-        self.exec()
-            .cpu(&Ctl::new(Priority::Adjacent), move || {
+        let ctl = Ctl::new(Priority::Adjacent);
+        let png = self
+            .exec()
+            .cpu(&ctl, move || {
                 let mut png = Vec::new();
                 let encoder = image::codecs::png::PngEncoder::new(&mut png);
                 image::ImageEncoder::write_image(
@@ -570,8 +570,11 @@ impl App {
                     image::ExtendedColorType::Rgba8,
                 )
                 .or_kind(ErrorKind::Internal, "writing a picture")?;
-                write_file(&path, &png)
+                Ok(png)
             })
+            .await?;
+        self.exec()
+            .disk(&ctl, move || write_file(&path, &png))
             .await
     }
 }

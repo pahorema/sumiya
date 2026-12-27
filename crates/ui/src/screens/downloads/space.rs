@@ -6,11 +6,12 @@ use crate::{
     kit::{chart::Part, *},
     overlay::{Dialog, Question, dialog},
     screens::{Ctx, library::trouble},
+    system,
 };
 use std::path::{Path, PathBuf};
 use sumiya_core::{ChapterId, Error, MangaId, NoticeLevel};
 use sumiya_downloads::{Export, SpaceUsage, Target, TitleSpace};
-use sumiya_i18n::{bytes, number, t, t_args};
+use sumiya_i18n::{bytes, message, number, t, t_args};
 use sumiya_services::{CacheKind, Damaged, Finished, SavedCheck, TaskKind};
 
 /// Titles listed before one asks for all of them.
@@ -312,7 +313,9 @@ impl Space {
                     );
                 }),
         ));
-        block = block.child(rule()).child(folder(ui));
+        if system::SHOWS_FOLDERS || ui.app.task(TaskKind::Move).is_some() {
+            block = block.child(rule()).child(folder(ui));
+        }
         if any {
             block = block
                 .child(rule())
@@ -538,24 +541,30 @@ fn repair(ui: &mut Ui, list: Vec<Damaged>) {
 fn menu(ui: &mut Ui, tx: &mut Tx, id: MangaId) {
     use crate::overlay::Item;
     let with = move |run: fn(&mut Ui, MangaId)| move |ui: &mut Ui, _: &mut Tx| run(ui, id);
-    let items = vec![
+    let mut items = vec![
         Item::new("space-open", t("title-open"), move |ui, tx| {
             feed::open(ui, tx, Route::Manga(id))
         })
         .glyph(&icons::LIBRARY),
-        Item::new(
-            "space-show",
-            t("show-in-folder"),
-            with(|ui, id| {
-                let app = ui.app.clone();
-                ui.act(async move { app.saved_of(id).await }, |ui, list, _| {
-                    if let Some(first) = list.first() {
-                        reveal_chapter(ui, *first);
-                    }
-                });
-            }),
-        )
-        .glyph(&icons::FOLDER),
+    ];
+    if system::SHOWS_FOLDERS {
+        items.push(
+            Item::new(
+                "space-show",
+                t("show-in-folder"),
+                with(|ui, id| {
+                    let app = ui.app.clone();
+                    ui.act(async move { app.saved_of(id).await }, |ui, list, _| {
+                        if let Some(first) = list.first() {
+                            reveal_chapter(ui, *first);
+                        }
+                    });
+                }),
+            )
+            .glyph(&icons::FOLDER),
+        );
+    }
+    items.extend([
         Item::rule(),
         Item::new(
             "space-check",
@@ -608,7 +617,7 @@ fn menu(ui: &mut Ui, tx: &mut Tx, id: MangaId) {
         )
         .glyph(&icons::TRASH)
         .danger(),
-    ];
+    ]);
     let at = tx.press_point().map(|e| (e.x, e.y));
     match at {
         Some((x, y)) => ui.overlays().context_menu(x, y, items),
@@ -622,6 +631,9 @@ fn menu(ui: &mut Ui, tx: &mut Tx, id: MangaId) {
 pub fn folder(ui: &Ui) -> El {
     if let Some(task) = ui.app.task(TaskKind::Move) {
         return working_on("move", t("space-moving"), task, TaskKind::Move);
+    }
+    if !system::SHOWS_FOLDERS {
+        return el();
     }
     let own = ui.settings().downloads.folder.clone();
     let shown = own.clone().unwrap_or_else(|| ui.app.paths().chapters());
@@ -653,22 +665,16 @@ pub fn folder(ui: &Ui) -> El {
 pub fn open_folder(ui: &mut Ui, tx: &mut Tx, path: &Path) {
     // Nothing was saved yet, so nobody made the folder.
     if tx.open_path(path).is_err() {
-        let text = crate::overlay::message(
+        let text = message(
             "error-file-missing",
             &[("path", path.display().to_string())],
         );
         ui.overlays().toast(NoticeLevel::Error, text);
     }
 }
-fn choose_folder(_: &mut Ui, tx: &mut Tx) {
-    tx.open_folder(
-        crate::files::options("set-downloads-folder"),
-        |ui: &mut Ui, result, _| match result {
-            Ok(Some(path)) => set_folder(ui, Some(path)),
-            Ok(None) => {}
-            Err(e) => tracing::warn!("folder dialog: {e:?}"),
-        },
-    );
+fn choose_folder(ui: &mut Ui, tx: &mut Tx) {
+    let options = crate::files::options("set-downloads-folder");
+    crate::system::ask_folder(ui, tx, options, |ui, path, _| set_folder(ui, Some(path)));
 }
 fn set_folder(ui: &mut Ui, path: Option<PathBuf>) {
     if ui.settings().downloads.folder == path {
@@ -757,35 +763,34 @@ impl Dialog for Exporting {
             Some(name) => t_args("export-title-of", &[("title", name)]).into(),
             None => t("space-export"),
         };
-        let place = match &self.folder {
-            Some(path) => path.display().to_string(),
-            None => t("export-no-folder").into_owned(),
-        };
-        dialog(
-            "export",
-            title,
-            520.,
-            col()
-                .w_full()
+        let mut content = col().w_full();
+        if system::SHOWS_FOLDERS {
+            let place = match &self.folder {
+                Some(path) => path.display().to_string(),
+                None => t("export-no-folder").into_owned(),
+            };
+            content = content
                 .child(option(
                     t("export-where"),
                     place,
                     button("export-folder", t("choose-folder"))
                         .glyph(&icons::FOLDER)
-                        .on(|_, tx| {
-                            tx.open_folder(
-                                crate::files::options("export-where"),
-                                |ui: &mut Ui, result, _| {
-                                    if let (Ok(Some(path)), Some(d)) =
-                                        (result, ui.overlays().dialog_mut::<Self>())
-                                    {
-                                        d.folder = Some(path);
-                                    }
-                                },
-                            );
+                        .on(|ui, tx| {
+                            let options = crate::files::options("export-where");
+                            system::ask_save_folder(ui, tx, options, |ui, path, _| {
+                                if let Some(d) = ui.overlays().dialog_mut::<Self>() {
+                                    d.folder = Some(path);
+                                }
+                            });
                         }),
                 ))
-                .child(rule())
+                .child(rule());
+        }
+        dialog(
+            "export",
+            title,
+            520.,
+            content
                 .child(option(
                     t("export-per-volume"),
                     t("export-per-volume-hint"),
@@ -829,53 +834,52 @@ impl Dialog for Exporting {
                 button("export-go", t("export"))
                     .primary()
                     .glyph(&icons::EXPORT)
-                    .disabled(self.folder.is_none())
-                    .on(|ui, _| {
-                        let supplier = ui.app.enhanced_pages();
-                        let Some(d) = ui.overlays().dialog_mut::<Self>() else {
-                            return;
-                        };
-                        let Some(folder) = d.folder.clone() else {
-                            return;
-                        };
-                        let job = Export {
-                            targets: std::mem::take(&mut d.targets),
-                            folder: folder.clone(),
-                            per_volume: d.per_volume,
-                            pages: d.enhanced.then_some(supplier),
-                        };
-                        ui.overlays().close_dialog();
-                        let app = ui.app.clone();
-                        ui.act(
-                            async move { app.export_saved(job).await },
-                            move |ui, report, _| {
-                                let text = t_args(
-                                    "export-done",
-                                    &[("count", &report.files.len().to_string())],
-                                );
-                                if let Some((_, e)) = report.failed.first() {
-                                    let more = t_args(
-                                        "export-failed",
-                                        &[("count", &report.failed.len().to_string())],
-                                    );
-                                    ui.overlays().toast(
-                                        NoticeLevel::Error,
-                                        format!("{text}. {more} {}", sumiya_i18n::error(e)),
-                                    );
-                                } else {
-                                    ui.overlays().toast_with(
-                                        NoticeLevel::Success,
-                                        text,
-                                        t("open-folder"),
-                                        move |ui, tx| {
-                                            open_folder(ui, tx, &folder);
-                                        },
-                                    );
-                                }
-                            },
-                        );
-                    }),
+                    .disabled(system::SHOWS_FOLDERS && self.folder.is_none())
+                    .on(write_export),
             ],
         )
+    }
+}
+fn write_export(ui: &mut Ui, tx: &mut Tx) {
+    let Some(d) = ui.overlays().dialog_mut::<Exporting>() else {
+        return;
+    };
+    let folder = d.folder.take();
+    let targets = std::mem::take(&mut d.targets);
+    let (per_volume, enhanced) = (d.per_volume, d.enhanced);
+    ui.overlays().close_dialog();
+    let write = move |ui: &mut Ui, folder: PathBuf, _: &mut Tx| {
+        let app = ui.app.clone();
+        let job = Export {
+            targets,
+            folder: folder.clone(),
+            per_volume,
+            pages: enhanced.then(|| app.enhanced_pages()),
+        };
+        ui.act(
+            async move { app.export_saved(job).await },
+            move |ui, report, _| {
+                if let Some((_, e)) = report.failed.first() {
+                    let more = t_args(
+                        "export-failed",
+                        &[("count", &report.failed.len().to_string())],
+                    );
+                    ui.overlays().toast(
+                        NoticeLevel::Error,
+                        format!("{more} {}", sumiya_i18n::error(e)),
+                    );
+                }
+                let text = t_args("export-done", &[("count", &report.files.len().to_string())]);
+                if !report.files.is_empty() {
+                    system::saved(ui, folder, |ui, folder| system::written(ui, text, folder));
+                } else if report.failed.is_empty() {
+                    ui.overlays().toast(NoticeLevel::Info, text);
+                }
+            },
+        );
+    };
+    match folder {
+        Some(folder) => write(ui, folder, tx),
+        None => system::ask_save_folder(ui, tx, crate::files::options("export-where"), write),
     }
 }

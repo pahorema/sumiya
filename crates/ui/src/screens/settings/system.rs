@@ -104,6 +104,7 @@ impl System {
 /// Windows shows the notifications of programs it knows, and a click on one comes back
 /// through a link. Both are registered when the reader asks for notifications.
 pub fn introduce(ui: &Ui, done: impl FnOnce(&mut Ui) + Send + 'static) {
+    crate::system::ask_notifications();
     let exec = ui.app.exec().clone();
     let work = async move {
         exec.disk(&Ctl::new(Priority::Visible), || {
@@ -298,7 +299,7 @@ fn tie(ui: &mut Ui, what: Tie, on: bool) {
         }
     });
 }
-pub fn shell(s: &SettingsScreen, _: &Ui) -> El {
+pub fn shell(s: &SettingsScreen) -> El {
     let mut block = col().w_full().child(heading(
         t("explorer-title"),
         Some(
@@ -369,7 +370,7 @@ fn empty_caches(ui: &mut Ui, kinds: Vec<CacheKind>) {
         });
     });
 }
-pub fn caches(s: &SettingsScreen, _: &Ui) -> El {
+pub fn caches(s: &SettingsScreen) -> El {
     let c = p();
     let block = col().w_full();
     let Some(list) = &s.system.caches else {
@@ -548,15 +549,9 @@ pub fn cache_folder(ui: &Ui) -> El {
             .then(|| -> crate::kit::chart::Press { Box::new(|ui, _| choose(ui, None)) }),
         button("cache-folder", t("choose-folder"))
             .glyph(&icons::FOLDER)
-            .on(|_, tx| {
-                tx.open_folder(
-                    crate::files::options("set-cache-folder"),
-                    |ui: &mut Ui, answer, _| {
-                        if let Ok(Some(path)) = answer {
-                            choose(ui, Some(path));
-                        }
-                    },
-                );
+            .on(|ui, tx| {
+                let options = crate::files::options("set-cache-folder");
+                crate::system::ask_folder(ui, tx, options, |ui, path, _| choose(ui, Some(path)));
             }),
     )
 }

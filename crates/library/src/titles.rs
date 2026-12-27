@@ -294,14 +294,6 @@ impl Library {
         Ok(change)
     }
 
-    pub fn find(
-        &self,
-        package: &PackageName,
-        source: SourceId,
-        url: &str,
-    ) -> Result<Option<MangaId>> {
-        self.0.db.read(|db| find(db, package, source, url))
-    }
     pub fn manga(&self, id: MangaId) -> Result<Manga> {
         self.0.db.read(|db| row::load_manga(db, id))
     }
@@ -384,7 +376,13 @@ impl Library {
         self.set_all(ids, "pinned", &pinned)
     }
     pub fn set_notes(&self, id: MangaId, notes: &str) -> Result<()> {
-        self.set_all(&[id], "notes", &clip(notes, 100_000).unwrap_or_default())
+        let end = notes
+            .char_indices()
+            .nth(100_000)
+            .map_or(notes.len(), |(i, _)| i);
+        let notes = &notes[..end];
+        let notes = if notes.trim().is_empty() { "" } else { notes };
+        self.set_all(&[id], "notes", &notes)
     }
     fn set_all(
         &self,
@@ -405,24 +403,6 @@ impl Library {
         })?;
         self.changed(done);
         Ok(())
-    }
-
-    /// The source was installed again: titles restored from a backup, or left behind by
-    /// another package, belong to it.
-    pub fn bind_source(&self, source: SourceId, package: &PackageName) -> Result<usize> {
-        let done = self.write(|tx| {
-            row::execute(
-                tx,
-                "UPDATE OR IGNORE manga SET package=?1 WHERE source=?2 AND package!=?1
-                 AND NOT EXISTS(SELECT 1 FROM source s JOIN install i ON i.package=s.package
-                                WHERE s.id=manga.source AND s.package=manga.package)",
-                &[&package.as_str(), &source.0],
-            )
-        })?;
-        if done > 0 {
-            self.emit(Event::Library);
-        }
-        Ok(done)
     }
 
     /// Remove titles with their chapters and everything the reader did to them. Reading
@@ -927,8 +907,10 @@ mod tests {
         let m = t.lib.manga(a).unwrap();
         assert_eq!(
             (m.rating, m.notes.as_str(), m.pinned),
-            (Some(100), "good", true)
+            (Some(100), " good ", true)
         );
+        t.lib.set_notes(a, " \n ").unwrap();
+        assert!(t.lib.manga(a).unwrap().notes.is_empty());
         t.lib
             .add_aliases(
                 a,

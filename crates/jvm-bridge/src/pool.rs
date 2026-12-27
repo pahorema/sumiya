@@ -6,7 +6,7 @@ use crate::{
     lease::Lease,
     os::{self, Isolation, Spawn},
     process::{Answer, Pages, Worker},
-    protocol::{self, Checked, Loaded, LoadedSource, Op, Origin, Vitals, WebCookie},
+    protocol::{self, Loaded, LoadedSource, Op, Origin, Vitals, WebCookie},
     queue::Queue,
     runtime::{JvmRuntime, Prepared},
 };
@@ -75,7 +75,7 @@ pub struct Limits {
     /// For a request that brings its own none. Pages count from the last piece received.
     pub timeout: Duration,
     pub heap_mib: u32,
-    /// The strongest confinement to try. Weaker ones follow if it does not work here.
+    /// The strongest confinement to try. On computers weaker ones may follow.
     pub isolation: Isolation,
 }
 impl Default for Limits {
@@ -142,7 +142,7 @@ pub struct WorkerStatus {
     pub package: String,
     pub state: WorkerState,
     pub isolation: Isolation,
-    /// Bytes in memory now, and bytes asked from Windows.
+    /// Resident and private bytes, or zero when the system does not report them.
     pub working_set: u64,
     pub private: u64,
     /// Bytes of the Java heap in use, as of the last heartbeat.
@@ -490,7 +490,14 @@ impl Pool {
             .prefix("package-")
             .tempdir_in(parent)?)
     }
+    /// Check the signature of a package. Runs none of it.
+    #[cfg(target_os = "android")]
+    pub async fn verify(&self, candidate: &Candidate, ctl: &Ctl) -> Result<Verified> {
+        let candidate = candidate.clone();
+        self.0.exec.disk(ctl, move || os::verify(&candidate)).await
+    }
     /// Check the signatures of a package, converting its code if needed. Runs none of it.
+    #[cfg(not(target_os = "android"))]
     pub async fn verify(&self, candidate: &Candidate, ctl: &Ctl) -> Result<Verified> {
         // The verifier may write in the folder these files are in, but not to them.
         let held = [Some(&candidate.apk), candidate.jar.as_ref()]
@@ -510,7 +517,7 @@ impl Pool {
             most: Isolation::Container,
         };
         let (answer, _) = self.run(VERIFIER, &purpose, &op, None, ctl).await?;
-        let Checked { classes } = protocol::parse(&answer)?;
+        let protocol::Checked { classes } = protocol::parse(&answer)?;
         held.iter().try_for_each(Held::check)?;
         if let Some(jar) = &candidate.jar {
             return Ok(Verified {
@@ -799,14 +806,7 @@ impl Pool {
         let asked = *lock(&self.0.isolation);
         let most = asked.min(purpose.most);
         let mut last = Error::new(ErrorKind::Worker, "no way to start a process");
-        for isolation in [
-            Isolation::Container,
-            Isolation::LowIntegrity,
-            Isolation::Job,
-        ] {
-            if isolation > most {
-                continue;
-            }
+        for isolation in os::levels(most) {
             let (pool, ready, place) = (self.0.clone(), prepared.clone(), home.to_owned());
             let package = seat.package.clone();
             let jar = purpose.artifact.as_ref().map(|a| a.jar.clone());
@@ -825,7 +825,7 @@ impl Pool {
                     let env = ready.environment(&place)?;
                     let memory = u64::from(heap) * MIB + OUTSIDE_HEAP;
                     let readable = ready.places()?.into_iter().map(Path::to_owned);
-                    let readable = readable.chain(jar).collect();
+                    let readable = readable.chain(jar.clone()).collect();
                     let fence = Spawn::fence(isolation, &place, readable, memory);
                     let setup = ready.setup(&place, heap, isolation, fence);
                     Worker::start(&package, &setup, |pipes| {
@@ -834,6 +834,7 @@ impl Pool {
                             args: &pool.config.args,
                             env: &env,
                             folder: &place,
+                            code: jar.as_deref(),
                             pipes,
                             isolation,
                             container: &container,
@@ -1150,8 +1151,7 @@ impl Pool {
                 self.check(&seat).await;
             }
         }
-        // One that is still starting holds its seat. Windows ends it together with us, as
-        // everything in the same job.
+        // A worker still starting holds its seat. The system ends it together with us.
         if tokio::time::timeout(FAREWELL, self.retire_all())
             .await
             .is_err()
@@ -1313,12 +1313,14 @@ fn unchangeable(path: &Path) -> Result<File> {
     Ok(options.open(path)?)
 }
 /// A file that has to be the same after somebody was near it.
+#[cfg(not(target_os = "android"))]
 struct Held {
     _file: File,
     path: PathBuf,
     /// Only where nothing keeps others from changing it.
     hash: Option<ContentHash>,
 }
+#[cfg(not(target_os = "android"))]
 impl Held {
     fn new(path: &Path) -> Result<Self> {
         Ok(Self {

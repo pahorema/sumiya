@@ -56,6 +56,15 @@ struct Inner {
     size: (u32, u32),
     opaque: bool,
     pieces: Vec<Piece>,
+    /// What was counted when the page became ready, once per distinct piece.
+    bytes: i64,
+    textures: i64,
+}
+impl Drop for Inner {
+    fn drop(&mut self) {
+        Gauge::TextureBytes.add(-self.bytes);
+        Gauge::TextureCount.add(-self.textures);
+    }
 }
 
 /// A page ready to be drawn at any size. Cloning shares the textures.
@@ -89,14 +98,11 @@ impl Textures {
     }
     pub fn stats() -> TextureStats {
         let gpu = ImageCache::gpu_stats();
-        let stats = TextureStats {
+        TextureStats {
             resident_bytes: gpu.resident_bytes,
             resident: gpu.textures,
             budget: ImageCache::gpu_budget().map_or(0, |b| b.resident),
-        };
-        Gauge::TextureBytes.set(stats.resident_bytes as i64);
-        Gauge::TextureCount.set(stats.resident as i64);
-        stats
+        }
     }
 
     /// Prepare a picture and start sending it to the GPU. Blocks while the levels are
@@ -122,6 +128,7 @@ impl Textures {
                 pieces.push(Piece { image, x, y, first });
             }
         }
+        let (mut bytes, mut textures) = (0, 0);
         for piece in pieces.iter().filter(|p| p.first) {
             piece
                 .image
@@ -132,11 +139,17 @@ impl Textures {
                         .then_some(())
                         .or_kind(ErrorKind::Internal, "texture of an unexpected size")
                 })?;
+            bytes += piece.image.decoded_bytes() as i64;
+            textures += 1;
         }
+        Gauge::TextureBytes.add(bytes);
+        Gauge::TextureCount.add(textures);
         Ok(PageTexture(Arc::new(Inner {
             size: (width, height),
             opaque: picture.is_opaque(),
             pieces,
+            bytes,
+            textures,
         })))
     }
 }
@@ -157,16 +170,6 @@ impl PageTexture {
         self.images()
             .map(|image| image.decoded_bytes() as u64)
             .sum()
-    }
-    /// Already on the GPU: drawing it costs nothing but the draw.
-    pub fn is_resident(&self) -> bool {
-        self.images().all(Image::is_resident)
-    }
-    /// Ask for the GPU copy ahead of time, or keep it from being given up.
-    pub fn warm(&self) {
-        for image in self.images() {
-            image.warm();
-        }
     }
 
     /// The page filling `width` × `height` points on a screen with `scale` pixels per
@@ -244,8 +247,30 @@ mod tests {
         }
     }
 
+    // Both tests use the process-wide texture gauges.
+    static LOADING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn textures_are_counted_until_the_last_copy_goes_away() {
+        let _turn = LOADING.lock().unwrap();
+        let textures = Textures::new(Arc::new(|| {}));
+        let gauges = || (Gauge::TextureCount.get(), Gauge::TextureBytes.get());
+        let before = gauges();
+        let page = textures
+            .load(&Picture::solid(64, 13_000, [9, 9, 9, 255]).unwrap())
+            .unwrap();
+        let copy = page.clone();
+        let bytes = page.bytes() as i64;
+        drop(page);
+        // Two identical middle pieces share one texture.
+        assert_eq!(gauges(), (before.0 + 3, before.1 + bytes));
+        drop(copy);
+        assert_eq!(gauges(), before);
+    }
+
     #[test]
     fn long_strips_are_cut_and_small_pages_shared() {
+        let _turn = LOADING.lock().unwrap();
         let textures = Textures::new(Arc::new(|| {}));
         let strip = textures
             .load(&Picture::solid(64, 13_000, [9, 9, 9, 255]).unwrap())

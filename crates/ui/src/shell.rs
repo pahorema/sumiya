@@ -3,7 +3,7 @@
 use crate::{Route, Ui, kit::*, overlay, state::MAIN};
 use rune::{DragPayload, WindowBackdrop};
 use std::cell::Cell;
-use sumiya_core::{Appearance, Theme};
+use sumiya_core::{Appearance, Settings, Theme};
 use sumiya_i18n::{number, t, t_args};
 
 /// Destinations of the sidebar, in groups.
@@ -52,8 +52,33 @@ pub fn places() -> impl Iterator<Item = (&'static str, &'static str)> {
         .flat_map(|g| g.iter())
         .map(|(key, title, _, _)| (*key, *title))
 }
+/// The places that are not hidden, by group.
+fn groups(
+    ui: &Ui,
+) -> impl Iterator<Item = Vec<&'static (&'static str, &'static str, &'static Icon, Route)>> {
+    let hidden = &ui.settings().appearance.sidebar_hidden;
+    PLACES
+        .iter()
+        .map(move |group| {
+            let shown = |key: &str| !hidden.iter().any(|h| h == key);
+            group.iter().filter(|(key, ..)| shown(key)).collect()
+        })
+        .filter(|group: &Vec<_>| !group.is_empty())
+}
+/// What waits to be looked at in a place.
+fn news(ui: &Ui, key: &str) -> u32 {
+    let status = ui.app.status();
+    match key {
+        "updates" => status.new_releases,
+        "extensions" => status.extension_updates,
+        "downloads" => status.queued_downloads,
+        _ => 0,
+    }
+}
 
-const ITEM: f32 = 36.;
+fn item_height() -> f32 {
+    (touch(36., 46.) * frame().text).round()
+}
 
 fn place(
     ui: &Ui,
@@ -74,7 +99,7 @@ fn place(
         .focusable(true)
         .no_window_drag()
         .w_full()
-        .h((ITEM * frame().text).round())
+        .h(item_height())
         .px(if slim { 0. } else { 10. })
         .gap(11.)
         .center_y()
@@ -87,21 +112,18 @@ fn place(
     if active {
         // One stroke for the whole sidebar: it glides from place to place.
         item = item.child(
-            el().absolute(
-                if slim { -10. } else { -12. },
-                (ITEM * frame().text - 20.) / 2.,
-            )
-            .size(3., 20.)
-            .fill(c.accent)
-            .matched("nav-marker")
-            .a11y_hidden(),
+            el().absolute(if slim { -10. } else { -12. }, (item_height() - 20.) / 2.)
+                .size(3., 20.)
+                .fill(c.accent)
+                .matched("nav-marker")
+                .a11y_hidden(),
         );
     }
     if slim {
         item = item.justify_center().help(title).help_side(Side::Right);
         if count > 0 {
             item = item.child(
-                el().absolute(25., 6.)
+                el().absolute(25., item_height() / 2. - 12.)
                     .size(7., 7.)
                     .radius(3.5)
                     .fill(c.accent)
@@ -144,28 +166,13 @@ fn sidebar(ui: &Ui, mica: bool) -> El {
     let width = frame().sidebar;
     // The viewport reaches the edge of the window, where the marker is drawn.
     let inset = if slim { 10. } else { 12. };
-    let hidden = &ui.settings().appearance.sidebar_hidden;
-    let status = ui.app.status();
     let mut nav = col().key("nav").w_full().gap(2.);
-    for (i, places) in PLACES.iter().enumerate() {
-        let shown: Vec<_> = places
-            .iter()
-            .filter(|(key, ..)| !hidden.iter().any(|h| h == key))
-            .collect();
-        if shown.is_empty() {
-            continue;
-        }
+    for (i, shown) in groups(ui).enumerate() {
         if i > 0 {
             nav = nav.child(el().w_full().h(1.).my(9.).fill(c.line).a11y_hidden());
         }
         for (key, title, glyph, route) in shown {
-            let count = match *key {
-                "updates" => status.new_releases,
-                "extensions" => status.extension_updates,
-                "downloads" => status.queued_downloads,
-                _ => 0,
-            };
-            let mut entry = place(ui, key, t(title), glyph, route.clone(), count);
+            let mut entry = place(ui, key, t(title), glyph, route.clone(), news(ui, key));
             if let Some((done, total)) = ui.updating.filter(|_| *key == "updates") {
                 let words = t_args(
                     "of-total",
@@ -175,7 +182,7 @@ fn sidebar(ui: &Ui, mica: bool) -> El {
                     ],
                 );
                 entry = entry.help(words).child(
-                    el().absolute(0., 34.)
+                    el().absolute(0., item_height() - 2.)
                         .size((width - inset * 2.) * done as f32 / total.max(1) as f32, 2.)
                         .fill(c.accent)
                         .a11y_hidden(),
@@ -262,10 +269,230 @@ fn sidebar(ui: &Ui, mica: bool) -> El {
             .min_h(0.),
         )
         .child(foot.px(inset));
-    if !ui.settings().appearance.sidebar_collapsed {
+    if !ui.settings().appearance.sidebar_collapsed && !frame().mobile {
         side = side.child(handle(width));
     }
     side
+}
+
+// ── The frame of a phone ─────────────────────────────────────────────────────────────
+/// Places always in sight at the bottom. The others are behind the last button.
+const CLOSEST: [&str; 4] = ["home", "library", "updates", "discover"];
+
+fn is_close(key: &str) -> bool {
+    CLOSEST.contains(&key)
+}
+/// The band at the top: where one is, or the way back from there, and search.
+fn phone_band(ui: &Ui) -> El {
+    let c = p();
+    let settings = ui.settings();
+    let deep = ui.can_go(false)
+        && !matches!(ui.route(), Route::Home)
+        && !PLACES
+            .iter()
+            .flat_map(|g| g.iter())
+            .any(|x| x.3 == *ui.route());
+    let mut band = row()
+        .key("band")
+        .w_full()
+        .h(BAR)
+        .pl(if deep { 4. } else { 16. })
+        .pr(4.)
+        .gap(2.)
+        .center_y()
+        .fill(c.rail)
+        .child(if deep {
+            tool("go-back", &icons::BACK, t("command-back"), |ui, _| {
+                ui.step(false)
+            })
+        } else {
+            row()
+                .key("brand")
+                .gap(9.)
+                .center_y()
+                .child(ui.brand(28.))
+                .child(label("Sumiya", display(20., 700.), c.ink).mt(1.))
+        })
+        .child(el().grow(1.));
+    for (on, key, glyph, tip) in [
+        (
+            settings.network.offline,
+            "offline",
+            &icons::CLOUD_OFF,
+            "offline-mode-on",
+        ),
+        (
+            settings.privacy.incognito,
+            "incognito",
+            &icons::INCOGNITO,
+            "incognito-on",
+        ),
+    ] {
+        if on {
+            let mark = tool_state(format!("state-{key}"), glyph, t(tip), true, |ui, _| {
+                ui.overlays().show(More)
+            });
+            band = band.child(mark);
+        }
+    }
+    band.child(tool(
+        "palette-button",
+        &icons::SEARCH,
+        t("search"),
+        crate::palette::open,
+    ))
+}
+fn spot(
+    key: &str,
+    title: Cow<'static, str>,
+    glyph: &'static Icon,
+    on: bool,
+    news: bool,
+    press: impl Fn(&mut Ui, &mut Tx) + 'static,
+) -> El {
+    let c = p();
+    let mut face = el().size(56., 28.).radius(5.).fill(if on {
+        c.accent_soft
+    } else {
+        Color::TRANSPARENT
+    });
+    face = face.child(
+        icon(glyph, 20.)
+            .color(if on { c.accent_ink } else { c.ink2 })
+            .absolute(18., 4.),
+    );
+    if news {
+        face = face.child(
+            el().absolute(36., 3.)
+                .size(7., 7.)
+                .radius(3.5)
+                .fill(c.accent)
+                .a11y_hidden(),
+        );
+    }
+    col()
+        .key(format!("nav-{key}"))
+        .role("link")
+        .label(title.clone())
+        .a11y_selected(on)
+        .focusable(true)
+        .grow(1.)
+        .shrink()
+        .flex_basis(0.)
+        .min_w(0.)
+        .h_full()
+        .gap(3.)
+        .center()
+        .press(c.press)
+        .cursor(Cursor::Pointer)
+        .child(face)
+        .child(
+            label(
+                title,
+                // The bar has one height, whatever the size of the texts.
+                body(11. / frame().text, if on { 640. } else { 520. }),
+                if on { c.ink } else { c.ink2 },
+            )
+            .truncate(),
+        )
+        .on_press(press)
+}
+/// The places at the bottom, where the thumb is.
+fn bottom(ui: &Ui) -> El {
+    let c = p();
+    let section = ui.route().section();
+    let mut bar = row()
+        .key("bottom")
+        .role("navigation")
+        .w_full()
+        .h(frame().nav)
+        .px(4.)
+        .fill(c.rail)
+        .border_sides([1., 0., 0., 0.], c.line);
+    let mut others = 0;
+    for (key, title, glyph, route) in groups(ui).flatten() {
+        if is_close(key) {
+            bar = bar.child(spot(
+                key,
+                t(title),
+                glyph,
+                section == *key,
+                false,
+                |ui, _| ui.start(route.clone()),
+            ));
+        } else {
+            others += news(ui, key);
+        }
+    }
+    bar.child(spot(
+        "more",
+        t("nav-more"),
+        &icons::MORE,
+        !is_close(section),
+        others > 0,
+        |ui, _| ui.overlays().show(More),
+    ))
+}
+/// Something to turn on and off, in a line like those of the places.
+fn turned(title: &'static str, glyph: &'static Icon, on: bool, set: fn(&mut Settings, bool)) -> El {
+    let c = p();
+    let flip = move |ui: &mut Ui, on| ui.change(|s| set(s, on));
+    row()
+        .w_full()
+        .h(item_height())
+        .px(10.)
+        .gap(11.)
+        .center_y()
+        .child(icon(glyph, 18.).color(c.ink2))
+        .child(
+            label(t(title), body(13.5, 520.), c.ink2)
+                .grow(1.)
+                .shrink()
+                .truncate(),
+        )
+        .child(switch(format!("more-{title}"), t(title), on, flip))
+}
+/// The other places, and what one turns on and off on the way.
+struct More;
+impl overlay::Dialog for More {
+    fn view(&self, ui: &Ui, _: &mut Cx<Ui>) -> El {
+        let c = p();
+        let settings = ui.settings();
+        let mut list = col().w_full().px(12.);
+        for (key, title, glyph, route) in groups(ui).flatten().filter(|x| !is_close(x.0)) {
+            list = list.child(place(
+                ui,
+                key,
+                t(title),
+                glyph,
+                route.clone(),
+                news(ui, key),
+            ));
+        }
+        list = list.child(place(
+            ui,
+            "settings",
+            t("nav-settings"),
+            &icons::SETTINGS,
+            Route::Settings(None),
+            0,
+        ));
+        list = list.child(el().w_full().h(1.).my(8.).fill(c.line).a11y_hidden());
+        list = list
+            .child(turned(
+                "set-privacy-incognito",
+                &icons::INCOGNITO,
+                settings.privacy.incognito,
+                |s, on| s.privacy.incognito = on,
+            ))
+            .child(turned(
+                "set-network-offline",
+                &icons::CLOUD_OFF,
+                settings.network.offline,
+                |s, on| s.network.offline = on,
+            ));
+        overlay::from_below("more", t("nav-more"), list)
+    }
 }
 /// The edge of the sidebar can be dragged; dragged far enough it folds into icons.
 fn handle(width: f32) -> El {
@@ -309,6 +536,11 @@ fn band(ui: &Ui) -> El {
         .items_end();
     let count = window.tabs.len();
     let search = if f.w < 900. { 34. } else { 190. };
+    let shortcut = if f.w >= 900. && !f.mobile {
+        crate::commands::keys(ui, "palette").into_iter().next()
+    } else {
+        None
+    };
     // What is left between the arrows on one side and the search on the other.
     let room = f.w - f.sidebar - 72. - 60. - search - f.trailing - 8.;
     let width = (room / count as f32).clamp(84., 220.);
@@ -430,10 +662,13 @@ fn band(ui: &Ui) -> El {
                 .hover(c.hover)
                 .cursor(Cursor::Pointer)
                 .child(icon(&icons::SEARCH, 14.).color(c.ink3))
-                .children(
-                    (f.w >= 900.).then(|| label(t("search"), body(12.5, 480.), c.ink3).grow(1.)),
-                )
-                .children((f.w >= 900.).then(|| label("Ctrl K", body(11., 560.), c.ink3)))
+                .children((f.w >= 900.).then(|| {
+                    label(t("search"), body(12.5, 480.), c.ink3)
+                        .grow(1.)
+                        .shrink()
+                        .truncate()
+                }))
+                .children(shortcut.map(|key| label(key, body(11., 560.), c.ink3).nowrap()))
                 .on_press(crate::palette::open),
         )
 }
@@ -443,18 +678,24 @@ fn tab_menu(ui: &Ui, i: usize) -> Vec<overlay::Item> {
     let many = window.tabs.len() > 1;
     let route = window.tabs[i].page.route.clone();
     let again = route.clone();
-    vec![
+    let mut items = vec![
         Item::new("tab-duplicate", t("duplicate-tab"), move |ui, _| {
             ui.open_tab(again.clone(), true)
         })
         .glyph(&icons::COPY),
-        Item::new("tab-window", t("move-to-new-window"), move |ui, tx| {
-            open_window(ui, tx, route.clone());
-            if many {
-                ui.close_tab(i);
-            }
-        })
-        .glyph(&icons::WINDOW),
+    ];
+    if crate::system::HAS_WINDOWS {
+        items.push(
+            Item::new("tab-window", t("move-to-new-window"), move |ui, tx| {
+                open_window(ui, tx, route.clone());
+                if many {
+                    ui.close_tab(i);
+                }
+            })
+            .glyph(&icons::WINDOW),
+        );
+    }
+    items.extend([
         Item::rule(),
         Item::new("tab-close", t("close-tab"), move |ui, _| ui.close_tab(i))
             .glyph(&icons::CLOSE)
@@ -470,7 +711,8 @@ fn tab_menu(ui: &Ui, i: usize) -> Vec<overlay::Item> {
             }
         })
         .enabled(many),
-    ]
+    ]);
+    items
 }
 
 thread_local! {
@@ -486,7 +728,7 @@ pub const MATERIAL: WindowBackdrop = if cfg!(windows) {
     WindowBackdrop::Blur
 };
 pub fn is_clear(appearance: &Appearance) -> bool {
-    appearance.mica && appearance.theme != Theme::Amoled
+    appearance.mica && appearance.theme != Theme::Amoled && crate::system::HAS_WINDOWS
 }
 fn mica_on(ui: &Ui) -> bool {
     MICA.get() && is_clear(&ui.settings().appearance)
@@ -503,8 +745,25 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
         .screen_view(cx)
         .key(format!("page-{}", page.key))
         .transition(transition(false));
+    let f = frame();
     let mut root = if immersive {
         el().w_full().h_full().child(content)
+    } else if f.phone() {
+        col()
+            .w_full()
+            .h_full()
+            .child(phone_band(ui))
+            .child(
+                el().key("stage")
+                    .role("main")
+                    .w_full()
+                    .grow(1.)
+                    .shrink()
+                    .min_h(0.)
+                    .fill(c.bg)
+                    .child(content.w_full().h_full()),
+            )
+            .children((f.nav > 0.).then(|| bottom(ui)))
     } else {
         col().w_full().h_full().child(band(ui)).child(
             row()
@@ -527,6 +786,22 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
     };
     for layer in overlay::layers(ui, cx) {
         root = root.child(layer);
+    }
+    if f.mobile {
+        // Under the bars of the system and around the camera there is only the colour.
+        let [x, y, ..] = f.whole;
+        root = el()
+            .w_full()
+            .h_full()
+            .fill(c.rail)
+            .child(root.absolute(-x, -y).size(f.w, f.h));
+        if ui.can_go(false) || ui.window().overlays.busy() {
+            // With somebody to hear it Android leaves the gesture to us, which then comes
+            // as Escape. Without, it shows the way out of the application by itself.
+            root = root.on_back_gesture(|_: &mut Ui, e, _| {
+                !matches!(e, rune::BackGestureEvent::Committed)
+            });
+        }
     }
     root.on_key_up(|ui: &mut Ui, key, tx| {
         ui.with_current(|screen, ui| screen.key_up(ui, key, tx))
@@ -557,4 +832,38 @@ pub fn open_window(ui: &mut Ui, tx: &mut Tx, route: Route) {
             })
             .titlebar(crate::theme::titlebar()),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_palette_shows_its_first_shortcut_or_none() {
+        crate::test_window(Route::Settings(None), |window| {
+            let shown = |window: &rune::Runtime<Ui>, text| {
+                window
+                    .elements()
+                    .iter()
+                    .any(|e| e.text.as_deref() == Some(text))
+            };
+            window.state.change(|s| {
+                s.shortcuts
+                    .0
+                    .insert("palette".into(), vec!["F8".into(), "F9".into()]);
+            });
+            window.frame(1. / 60.);
+            assert!(shown(window, "F8"));
+            assert!(!shown(window, "F9"));
+            window.update(|ui, _| {
+                ui.change(|s| s.shortcuts.0.get_mut("palette").unwrap().clear());
+            });
+            window.frame(1. / 60.);
+            // Rune keeps the outgoing label in the tree until its exit finishes.
+            window.settle_all();
+            window.frame(1. / 60.);
+            assert!(!shown(window, "F8"));
+            assert!(!shown(window, "Ctrl+K"));
+        });
+    }
 }

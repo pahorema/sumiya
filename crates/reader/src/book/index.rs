@@ -50,8 +50,8 @@ pub(crate) enum Place {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "PageRow", into = "PageRow")]
 pub struct PageEntry {
-    /// The path inside the book, with `/` between folders. Only for showing and
-    /// sorting: nothing is ever written under this name.
+    /// The path inside the book, with `/` between folders. Used for showing and sorting,
+    /// and in a folder to open the page. Nothing is written under this name.
     pub name: String,
     /// Bytes, as declared.
     pub size: u64,

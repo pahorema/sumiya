@@ -15,7 +15,7 @@ mod presets;
 mod system;
 mod table;
 
-use super::{Ctx, SETTINGS};
+use super::{Ctx, SETTINGS, sections};
 use crate::{
     Ui,
     kit::{chart::Press, *},
@@ -58,6 +58,9 @@ pub fn applied(ui: &Ui, before: &Settings) {
     let now = ui.settings();
     if now.diagnostics.level != before.diagnostics.level {
         sumiya_diagnostics::logs::set_level(&now.diagnostics.level);
+    }
+    if now.diagnostics.keep_days != before.diagnostics.keep_days {
+        sumiya_diagnostics::logs::set_keep_days(now.diagnostics.keep_days);
     }
     if now.notifications.enabled && !before.notifications.enabled && !ui.headless {
         system::introduce(ui, |_| {});
@@ -257,7 +260,9 @@ impl SettingsScreen {
     pub fn new(ui: &mut Ui, ctx: Ctx, section: Option<&'static str>) -> Self {
         let mut s = Self {
             ctx,
-            section: section.unwrap_or(SETTINGS[0]),
+            section: section
+                .filter(|wanted| sections().any(|s| s == *wanted))
+                .unwrap_or(SETTINGS[0]),
             search: TextEdit::new(""),
             place: Place::default(),
             folders: folders::Folders::default(),
@@ -351,11 +356,7 @@ impl SettingsScreen {
         let c = p();
         let usual = Settings::default();
         let list = table::parts(self.section);
-        let changed = list.iter().any(|x| match x {
-            Part::Row(r) => (r.changed)(ui.settings(), &usual),
-            Part::Own(own) => own.changed(ui.settings(), &usual),
-            Part::Title(_) => false,
-        });
+        let changed = list.iter().any(|part| part.changed(ui.settings(), &usual));
         let section = self.section;
         let mut page = col().w(width).pb(64.).children((named || changed).then(|| {
             row()
@@ -395,7 +396,7 @@ impl SettingsScreen {
         let usual = Settings::default();
         let mut page = col().w(width).pb(64.);
         let mut any = false;
-        for &section in SETTINGS {
+        for section in sections() {
             let head = name(section);
             let mut block = Vec::new();
             for part in table::parts(section) {
@@ -482,7 +483,8 @@ impl SettingsScreen {
             .gap(1.)
             .focus_group()
             .focus_group_axis(rune::FocusGroupAxis::Vertical);
-        for &section in SETTINGS {
+        let height = (touch(34., 44.) * frame().text).round();
+        for section in sections() {
             let on = !searching && self.section == section;
             let title = name(section);
             let mut item = row()
@@ -492,7 +494,7 @@ impl SettingsScreen {
                 .a11y_selected(on)
                 .focusable(true)
                 .w_full()
-                .h((34. * frame().text).round())
+                .h(height)
                 .px(10.)
                 .gap(11.)
                 .center_y()
@@ -514,7 +516,7 @@ impl SettingsScreen {
             if on {
                 item = item.child(
                     el().absolute(-1., 8.)
-                        .size(3., (34. * frame().text).round() - 16.)
+                        .size(3., height - 16.)
                         .fill(c.accent)
                         .matched("settings-marker")
                         .a11y_hidden(),
@@ -529,15 +531,16 @@ impl SettingsScreen {
 
 /// Take a section, or everything, back to how the application comes. It can be undone.
 fn reset(ui: &mut Ui, section: Option<&'static str>) {
-    let before = ui.settings().clone();
     let usual = Settings::default();
+    let mut before = Settings::default();
+    let mut changed = Vec::new();
     ui.change(|s| {
         for &name in SETTINGS.iter().filter(|n| section.is_none_or(|s| s == **n)) {
             for part in table::parts(name) {
-                match part {
-                    Part::Row(r) => (r.reset)(s, &usual),
-                    Part::Own(own) => own.reset(s, &usual),
-                    Part::Title(_) => {}
+                if part.changed(s, &usual) {
+                    part.reset(&mut before, s);
+                    part.reset(s, &usual);
+                    changed.push(part);
                 }
             }
         }
@@ -548,8 +551,14 @@ fn reset(ui: &mut Ui, section: Option<&'static str>) {
         t("settings-restored"),
         t("undo"),
         move |ui, _| {
-            let before = before.clone();
-            ui.change(move |s| *s = before);
+            ui.change(|s| {
+                for part in &changed {
+                    // A choice made since the reset takes precedence.
+                    if !part.changed(s, &usual) {
+                        part.reset(s, &before);
+                    }
+                }
+            });
             screen(ui, |s, ui| s.enter(ui));
         },
     );
@@ -639,8 +648,8 @@ impl Screen for SettingsScreen {
                 )
                 .child(col().grow(1.).shrink().min_w(0.).h_full().child(content))
         } else {
-            let names = SETTINGS.iter().map(|s| name(s)).collect();
-            let current = SETTINGS.iter().position(|s| *s == self.section);
+            let names = sections().map(name).collect();
+            let current = sections().position(|s| s == self.section);
             let pick = select(
                 ui,
                 "settings-section",
@@ -649,7 +658,9 @@ impl Screen for SettingsScreen {
                 current,
                 inside.min(360.),
                 |ui, i| {
-                    screen(ui, |s, ui| s.go(ui, SETTINGS[i]));
+                    if let Some(section) = sections().nth(i) {
+                        screen(ui, |s, ui| s.go(ui, section));
+                    }
                 },
             );
             col()
@@ -664,6 +675,14 @@ impl Screen for SettingsScreen {
     }
     fn event(&mut self, ui: &mut Ui, event: &Event) {
         let ctx = &self.ctx;
+        if matches!(
+            event,
+            Event::Settings | Event::Sync { running: false } | Event::Library
+        ) && self.section == "reader"
+            && self.search.text.trim().is_empty()
+        {
+            self.presets.stale = true;
+        }
         match event {
             Event::Library | Event::Scan { .. } => self.folders.event(ui, ctx, event),
             Event::Settings | Event::Tracking(_)
@@ -693,6 +712,9 @@ impl Screen for SettingsScreen {
     }
     fn tick(&mut self, ui: &mut Ui, tx: &mut Tx) -> bool {
         let searching = !self.search.text.trim().is_empty();
+        if self.section == "reader" && !searching && self.presets.stale {
+            self.presets.load(ui, &self.ctx);
+        }
         if std::mem::take(&mut self.components_changed) {
             if searching || matches!(self.section, "upscaling" | "ai") {
                 self.graphics.load(ui, &self.ctx);
@@ -707,6 +729,12 @@ impl Screen for SettingsScreen {
     }
     fn shown(&mut self, ui: &mut Ui) {
         self.enter(ui);
+    }
+    fn focus(&mut self, ui: &mut Ui, on: bool) {
+        // Notifications are allowed and forbidden in the system's own settings.
+        if on && (self.section == "notifications" || !self.search.text.trim().is_empty()) {
+            self.system.load_toasts(ui, &self.ctx);
+        }
     }
     fn hidden(&mut self, _: &mut Ui) {
         self.keys.stop();
@@ -732,6 +760,28 @@ impl Screen for SettingsScreen {
 mod tests {
     use super::*;
 
+    #[test]
+    fn undoing_a_reset_keeps_later_choices_even_on_the_same_page() {
+        crate::test_window(crate::Route::Settings(Some("appearance")), |window| {
+            let ui = &mut window.state;
+            ui.change(|s| {
+                s.appearance.theme = sumiya_core::Theme::Light;
+                s.appearance.text_scale = 130;
+            });
+            reset(ui, Some("appearance"));
+            ui.change(|s| {
+                s.appearance.text_scale = 115;
+                s.appearance.cover_width = 220;
+                s.privacy.incognito = true;
+            });
+            window.click("toast-1-act");
+            let s = window.state.settings();
+            assert_eq!(s.appearance.theme, sumiya_core::Theme::Light);
+            assert_eq!(s.appearance.text_scale, 115);
+            assert_eq!(s.appearance.cover_width, 220);
+            assert!(s.privacy.incognito);
+        });
+    }
     #[test]
     fn words_are_found_whatever_their_accents() {
         let n = needles("  VELOCITÀ dei ");

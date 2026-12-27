@@ -180,6 +180,8 @@ pub enum Hold {
     Metered,
     /// The disk is nearly full.
     Space,
+    /// Android may stop the network and freeze the application out of sight.
+    Away,
 }
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct QueueProgress {

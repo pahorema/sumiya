@@ -1,4 +1,4 @@
-//! Before anything can be read online three things are needed, one after the other. This
+//! Before anything can be read online a few things are needed, one after the other. This
 //! says which are there, what the next one is, and why.
 use super::{super::extensions, Barrier, barrier, install_component};
 use crate::{Route, Ui, kit::*};
@@ -16,22 +16,23 @@ struct Step {
 pub fn begin(ui: &Ui, footing: Footing) -> El {
     let c = p();
     let ready = barrier(ui) != Some(Barrier::Component);
-    let size = bytes(ui.app.online_size());
-    let steps = [
-        Step {
-            title: "start-component",
-            text: t_args("start-component-text", &[("size", &size)]).into(),
-            done: ready,
-            action: button("start-component", t("install"))
-                .primary()
-                .glyph(&icons::DOWNLOAD)
-                .busy(ui.app.online_install().is_some())
-                .on(|ui, _| {
-                    if ui.app.online_install().is_none() {
-                        install_component(ui);
-                    }
-                }),
-        },
+    let size = ui.app.online_size();
+    // Where the application brings it there is nothing to install.
+    let component = (size > 0).then(|| Step {
+        title: "start-component",
+        text: t_args("start-component-text", &[("size", &bytes(size))]).into(),
+        done: ready,
+        action: button("start-component", t("install"))
+            .primary()
+            .glyph(&icons::DOWNLOAD)
+            .busy(ui.app.online_install().is_some())
+            .on(|ui, _| {
+                if ui.app.online_install().is_none() {
+                    install_component(ui);
+                }
+            }),
+    });
+    let others = [
         Step {
             title: "start-repository",
             text: t("start-repository-text"),
@@ -51,6 +52,7 @@ pub fn begin(ui: &Ui, footing: Footing) -> El {
                 .on(|ui, _| ui.start(Route::Extensions)),
         },
     ];
+    let steps: Vec<Step> = component.into_iter().chain(others).collect();
     let now = steps.iter().position(|s| !s.done).unwrap_or(steps.len());
     let mut list = col().w_full().role("list");
     let last = steps.len() - 1;

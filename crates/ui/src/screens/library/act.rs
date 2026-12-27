@@ -3,14 +3,14 @@ use super::assign::{Assign, Kind};
 use crate::{
     Reading, Route, Ui,
     kit::*,
-    overlay::{Dialog, Item, dialog, message},
+    overlay::{Dialog, Item, dialog},
     state::At,
 };
 use sumiya_core::{
     ChapterId, Ctl, MangaId, MangaSummary, NoticeLevel, Priority, ReadingState, SortKey,
 };
 use sumiya_downloads::{Pick, Place as QueuePlace};
-use sumiya_i18n::{Named, bytes, number, t, t_args};
+use sumiya_i18n::{Named, bytes, message, number, t, t_args};
 use sumiya_library::{Mark, UpdateScope};
 use sumiya_services::{Change, Undo, lists::Selected};
 
@@ -309,7 +309,7 @@ pub fn delete_files(ui: &mut Ui, chapters: Vec<ChapterId>) {
         },
     );
 }
-pub fn show_folder(ui: &mut Ui, tx: &mut Tx, m: &MangaSummary) {
+fn show_folder(ui: &mut Ui, tx: &mut Tx, m: &MangaSummary) {
     if let Some(path) = &m.path
         && let Err(e) = tx.reveal_path(path)
     {
@@ -497,14 +497,15 @@ fn items(facts: &Selected, from: From) -> Vec<Item> {
                 Item::new("title-tab", t("open-in-new-tab"), move |ui, _| {
                     ui.open_tab(Route::Manga(id), false)
                 })
-                .glyph(&icons::TAB_NEW),
+                .in_tab(),
             );
         }
         menu.push(
             Item::new("title-window", t("open-in-new-window"), move |ui, tx| {
                 crate::shell::open_window(ui, tx, Route::Manga(id));
             })
-            .glyph(&icons::WINDOW),
+            .glyph(&icons::WINDOW)
+            .when(crate::system::HAS_WINDOWS),
         );
         menu.push(Item::rule());
     }
@@ -607,7 +608,8 @@ fn items(facts: &Selected, from: From) -> Vec<Item> {
             Item::new("title-folder", t("show-in-folder"), move |ui, tx| {
                 show_folder(ui, tx, &m)
             })
-            .glyph(&icons::FOLDER),
+            .glyph(&icons::FOLDER)
+            .when(crate::system::SHOWS_FOLDERS),
         );
     }
     if all(|m| m.favorite) {
@@ -624,7 +626,7 @@ fn items(facts: &Selected, from: From) -> Vec<Item> {
     menu
 }
 
-/// The order a shelf can have; the last two only make sense in some places.
+/// Manual order only makes sense in a collection filled by hand.
 pub fn sorts(manual: bool) -> Vec<SortKey> {
     SortKey::CHOICES
         .iter()

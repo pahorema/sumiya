@@ -16,7 +16,7 @@ use super::{
 use crate::{Route, Ui, kit::*, state::Screen};
 use std::{collections::HashSet, ops::Range};
 use sumiya_core::{
-    Ctl, Error, Event, Feed, MangaSummary, Priority, Publication, SourceId, SourceInfo,
+    Ctl, Error, Event, Feed, MangaId, MangaSummary, Priority, Publication, SourceId, SourceInfo,
     text::title_key,
 };
 use sumiya_i18n::{language_name, t, t_args};
@@ -91,8 +91,8 @@ pub struct DiscoverScreen {
     genre: Option<String>,
     authors: Vec<String>,
     author: Option<String>,
-    /// Names of the titles of the library, to recognise them in the catalogue.
-    own: HashSet<String>,
+    stale: bool,
+    own: Kept,
     /// How many titles read lately the catalogue may know.
     because: usize,
     slides: Slides,
@@ -103,13 +103,39 @@ fn screen(ui: &mut Ui, f: impl FnOnce(&mut DiscoverScreen, &mut Ui)) {
     ui.with::<DiscoverScreen, _>(f);
 }
 
+/// Names also recognise a work in another source or in the public catalogue.
+#[derive(Default)]
+struct Kept {
+    ids: HashSet<MangaId>,
+    names: HashSet<String>,
+}
+impl Kept {
+    fn read(library: &sumiya_library::Library) -> sumiya_core::Result<Self> {
+        let titles = library.summaries(&Default::default())?;
+        let ids: HashSet<_> = titles.iter().map(|m| m.id).collect();
+        let mut names: HashSet<_> = titles.iter().map(|m| title_key(&m.title)).collect();
+        for (id, aliases) in library.all_aliases()? {
+            if ids.contains(&id) {
+                names.extend(aliases.iter().map(|a| title_key(a)));
+            }
+        }
+        Ok(Self { ids, names })
+    }
+    fn mark(&self, row: &mut Row) {
+        for m in &mut row.titles {
+            m.title.favorite = self.ids.contains(&m.title.id);
+            m.kept = m.title.favorite || self.names.contains(&title_key(&m.title.title));
+        }
+    }
+}
+
 struct Facts {
     footing: Footing,
     installed: Vec<SourceInfo>,
     choice: Option<DiscoverChoice>,
     genres: Vec<String>,
     authors: Vec<String>,
-    own: HashSet<String>,
+    own: Kept,
     because: usize,
 }
 
@@ -135,7 +161,8 @@ impl DiscoverScreen {
             genre: None,
             authors: Vec::new(),
             author: None,
-            own: HashSet::new(),
+            stale: false,
+            own: Kept::default(),
             because: 0,
             slides: Slides::default(),
             art: Art::default(),
@@ -161,18 +188,7 @@ impl DiscoverScreen {
             let (genres, authors, own, because) = app
                 .query(|library| {
                     let facets = library.facets()?;
-                    let mut own: HashSet<String> = library
-                        .summaries(&Default::default())?
-                        .iter()
-                        .map(|m| title_key(&m.title))
-                        .collect();
-                    own.extend(
-                        library
-                            .all_aliases()?
-                            .values()
-                            .flatten()
-                            .map(|a| title_key(a)),
-                    );
+                    let own = Kept::read(library)?;
                     let names = |list: Vec<sumiya_library::Facet>, n: usize| {
                         list.into_iter()
                             .take(n)
@@ -225,6 +241,11 @@ impl DiscoverScreen {
                         s.reset(What::Author);
                     }
                     s.own = f.own;
+                    for section in &mut s.sections {
+                        if let Content::Titles(row) = &mut section.content {
+                            s.own.mark(row);
+                        }
+                    }
                     s.because = f.because;
                     s.compose(ui);
                 });
@@ -430,6 +451,9 @@ impl DiscoverScreen {
                 ui.with_page::<Self, _>(page, |s, _| {
                     if let Some(section) = s.sections.iter_mut().find(|x| x.what == what) {
                         section.answer(turn, result);
+                        if let Content::Titles(row) = &mut section.content {
+                            s.own.mark(row);
+                        }
                     }
                 });
             },
@@ -625,7 +649,7 @@ impl DiscoverScreen {
         [&b.titles.english, &b.titles.romaji, &b.titles.native]
             .into_iter()
             .flatten()
-            .any(|t| self.own.contains(&title_key(t)))
+            .any(|t| self.own.names.contains(&title_key(t)))
     }
     fn entry_tile(&self, at: usize, b: &Brief, w: f32) -> El {
         let kept = self.is_own(b);
@@ -643,7 +667,7 @@ impl DiscoverScreen {
             if tx.mods().cmd {
                 ui.open_tab(Route::Search(second.clone()), false);
             } else {
-                entry::open(ui, first.clone(), kept);
+                entry::open(ui, first.clone());
             }
         })
         .on_middle_press(move |ui: &mut Ui| ui.open_tab(Route::Search(third.clone()), false))
@@ -954,6 +978,7 @@ impl Screen for DiscoverScreen {
     }
     fn event(&mut self, ui: &mut Ui, event: &Event) {
         match event {
+            Event::Library => self.stale = true,
             Event::Extensions => self.load(ui),
             // The way may be free again, or the catalogue allowed.
             Event::Settings => self.compose(ui),
@@ -961,6 +986,10 @@ impl Screen for DiscoverScreen {
         }
     }
     fn tick(&mut self, ui: &mut Ui, _: &mut Tx) -> bool {
+        if std::mem::take(&mut self.stale) {
+            self.reset(What::ForYou);
+            self.load(ui);
+        }
         let ctx = self.ctx.clone();
         self.art.fetch::<Self>(ui, &ctx);
         if self.blocked && barrier(ui).is_none() {
@@ -974,6 +1003,36 @@ impl Screen for DiscoverScreen {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removing_a_title_removes_its_catalogue_mark_even_under_another_name() {
+        use crate::screens::testing::{book, until};
+        crate::test_window(Route::Library, |window| {
+            let app = window.state.app.clone();
+            let id = book(&app, "Spring");
+            app.library()
+                .add_aliases(
+                    id,
+                    &[sumiya_core::Alias {
+                        title: "Primavera".into(),
+                        language: None,
+                    }],
+                )
+                .unwrap();
+            window.state.replace(Route::Discover);
+            let brief = Brief {
+                titles: sumiya_metadata::Titles {
+                    english: Some("Primavera".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let marked = |ui: &Ui| ui.screen::<DiscoverScreen>().unwrap().is_own(&brief);
+            until(window, "kept", |w| marked(&w.state));
+            app.library().set_favorite(&[id], false).unwrap();
+            until(window, "removed", |w| !marked(&w.state));
+        });
+    }
 
     #[test]
     fn a_late_genre_does_not_replace_a_reset_or_a_newer_result() {

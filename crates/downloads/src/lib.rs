@@ -39,6 +39,15 @@ use tokio::sync::Notify;
 /// Gives the settings in force right now.
 pub type SettingsSource = Arc<dyn Fn() -> Arc<Settings> + Send + Sync>;
 
+#[derive(Default)]
+struct Pauses {
+    reason: Option<Hold>,
+    /// Shared page requests can also have a reader waiting for them.
+    away: CancellationToken,
+    /// Without a window only requests belonging to the queue may stay in flight.
+    readers: CancellationToken,
+}
+
 pub(crate) struct Inner {
     exec: Exec,
     db: Database,
@@ -56,7 +65,7 @@ pub(crate) struct Inner {
     jobs: Mutex<HashMap<ChapterId, CancellationToken>>,
     processor: Mutex<Option<Arc<dyn PageProcessor>>>,
     /// What the caller asked for, and what is in force.
-    asked: Mutex<Option<Hold>>,
+    asked: Mutex<Pauses>,
     hold: Mutex<Option<Hold>>,
     forced: AtomicBool,
     started: AtomicBool,

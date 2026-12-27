@@ -1,10 +1,11 @@
 //! Every setting: where it is, what sets it, and how it goes back to where it started.
 use super::{controls::*, graphics, look, own::Own};
-use crate::{Ui, kit::*};
+use crate::{Ui, kit::*, screens::feed};
 use sumiya_core::{
     AiSettings, AutoMode, GroupBy, LibraryView, Noise, Profile, Provider, Settings, SortKey, Theme,
 };
 use sumiya_i18n::{Named, bytes, language_name, number, t, t_args};
+use sumiya_services::Language;
 
 pub struct Row {
     /// Section and field, as in the saved settings.
@@ -20,6 +21,23 @@ pub enum Part {
     Row(Row),
     /// Something with a shape of its own.
     Own(Own),
+}
+
+impl Part {
+    pub(super) fn changed(&self, s: &Settings, usual: &Settings) -> bool {
+        match self {
+            Self::Row(r) => (r.changed)(s, usual),
+            Self::Own(own) => own.changed(s, usual),
+            Self::Title(_) => false,
+        }
+    }
+    pub(super) fn reset(&self, s: &mut Settings, to: &Settings) {
+        match self {
+            Self::Row(r) => (r.reset)(s, to),
+            Self::Own(own) => own.reset(s, to),
+            Self::Title(_) => {}
+        }
+    }
 }
 
 macro_rules! row {
@@ -101,37 +119,17 @@ fn minutes(n: u32) -> String {
     t_args("duration-minutes", &[("count", &plain(n))])
 }
 /// Languages a page can be in or be translated to.
-const TONGUES: [&str; 12] = [
-    "", "ja", "ko", "zh-Hans", "zh-Hant", "en", "it", "fr", "de", "es", "pt-BR", "ru",
-];
 fn tongue(ui: &Ui, id: &'static str, now: &str, set: fn(&mut AiSettings, String)) -> El {
-    let mut codes: Vec<String> = TONGUES.iter().map(|c| (*c).to_owned()).collect();
-    if !codes.iter().any(|c| c == now) {
-        codes.push(now.to_owned());
-    }
-    let names = codes
-        .iter()
-        .map(|c| {
-            if c.is_empty() {
-                t("auto")
-            } else {
-                look::capital(&language_name(c)).into()
-            }
-        })
+    let options = std::iter::once((None, t("auto")))
+        .chain(Language::ALL.into_iter().map(|language| {
+            let name = feed::capital(&language_name(language.code()));
+            (Some(language), name.into())
+        }))
         .collect();
-    let current = codes.iter().position(|c| c == now);
-    select(
-        ui,
-        &format!("set-{}", id.replace('.', "-")),
-        title(id),
-        names,
-        current,
-        210.,
-        move |ui, i| {
-            let code = codes[i].clone();
-            ui.change(|s| set(&mut s.ai, code));
-        },
-    )
+    named(ui, id, options, now.parse().ok(), move |ui, language| {
+        let code = language.map_or("", Language::code);
+        ui.change(|s| set(&mut s.ai, code.to_owned()));
+    })
 }
 /// Fonts that suit balloons and come with the system, or are easily had; empty lets each
 /// script have its own.
@@ -212,7 +210,7 @@ fn limit(
     let current = values.iter().position(|v| *v == now);
     select(
         ui,
-        &format!("set-{}", id.replace(['.', '_'], "-")),
+        &key(id),
         title(id),
         names,
         current,
@@ -237,8 +235,59 @@ fn or_variable(name: &str, control: El) -> El {
 
 const SIZES: [u32; 9] = [128, 256, 512, 1024, 2048, 4096, 8192, 16_384, 32_768];
 
+/// What needs windows, a pointer, a pad, a way out, or folders to write in.
+const DESKTOP_ROWS: [&str; 14] = [
+    "appearance.mica",
+    "appearance.sidebar_collapsed",
+    "appearance.hover_preview",
+    "reader.wheel",
+    "reader.zoom_at_pointer",
+    "reader.controller",
+    "reader.immersive",
+    "downloads.as_cbz",
+    "privacy.clear_cache_on_exit",
+    "privacy.discord",
+    "privacy.discord_title",
+    "windows.close",
+    "windows.taskbar_progress",
+    "windows.jump_list",
+];
+const DESKTOP_PARTS: [Own; 5] = [
+    Own::BackupFolder,
+    Own::CacheFolder,
+    Own::DownloadFolder,
+    Own::NamePattern,
+    Own::Discord,
+];
 /// What a section shows, in order.
 pub fn parts(section: &str) -> Vec<Part> {
+    let all = everything(section);
+    if !is_mobile() {
+        return all;
+    }
+    let mut parts: Vec<Part> = Vec::with_capacity(all.len());
+    for part in all {
+        let here = match &part {
+            Part::Row(r) => !DESKTOP_ROWS.contains(&r.id),
+            Part::Own(own) => !DESKTOP_PARTS.contains(own),
+            Part::Title(_) => {
+                // A heading with nothing under it goes too.
+                if matches!(parts.last(), Some(Part::Title(_))) {
+                    parts.pop();
+                }
+                true
+            }
+        };
+        if here {
+            parts.push(part);
+        }
+    }
+    if matches!(parts.last(), Some(Part::Title(_))) {
+        parts.pop();
+    }
+    parts
+}
+fn everything(section: &str) -> Vec<Part> {
     match section {
         "general" => vec![
             Part::Own(Own::Language),
@@ -551,7 +600,6 @@ pub fn parts(section: &str) -> Vec<Part> {
             )),
             row!(ai.font, |ui| font(ui)),
             flag!(ai.index_saved),
-            flag!(ai.furigana),
             Part::Title("settings-components"),
             Part::Own(Own::TextParts),
         ],
@@ -935,6 +983,31 @@ mod tests {
             .flat_map(|s| parts(s))
             .filter_map(|x| if let Part::Row(r) = x { Some(r) } else { None })
             .collect()
+    }
+    #[test]
+    fn an_unknown_translation_language_reads_as_automatic() {
+        crate::test_window(crate::Route::Settings(Some("ai")), |window| {
+            window.state.change(|s| {
+                s.ai.from = "zh-Hans".into();
+                s.ai.to = "fr".into();
+            });
+            window.frame(1. / 60.);
+            let caption = |id: &str, value: &str| format!("{}: {value}", title(id));
+            let chinese = feed::capital(&language_name("zh"));
+            assert!(
+                window
+                    .find_by_role("combobox", &caption("ai.from", &chinese))
+                    .is_ok()
+            );
+            assert!(
+                window
+                    .find_by_role("combobox", &caption("ai.to", &t("auto")))
+                    .is_ok()
+            );
+            window.click("set-ai-to");
+            let french = feed::capital(&language_name("fr"));
+            assert!(window.find_all_by_role("option", &french).is_empty());
+        });
     }
     #[test]
     fn every_section_has_something_in_it() {

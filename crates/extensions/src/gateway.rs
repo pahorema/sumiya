@@ -67,8 +67,13 @@ fn again(e: &Error, attempt: u32, retries: u32, ctl: &Ctl) -> Option<Duration> {
 }
 
 impl Extensions {
-    fn online(&self) -> Result<()> {
-        ensure!(!self.0.http.is_offline(), Offline, "offline mode is on");
+    fn online(&self, pages: bool) -> Result<()> {
+        ensure!(
+            !self.0.http.is_offline()
+                || pages && self.0.downloads.load(std::sync::atomic::Ordering::Acquire),
+            Offline,
+            "offline mode is on"
+        );
         Ok(())
     }
 
@@ -117,6 +122,23 @@ impl Extensions {
         }
     }
 
+    fn record_request(
+        &self,
+        source: SourceId,
+        error: Option<&Error>,
+        time: Option<Duration>,
+        ctl: &Ctl,
+        pages: bool,
+    ) -> Result<()> {
+        // A worker can report a network error as its request is being stopped.
+        if error.is_some() {
+            ctl.check()?;
+            self.online(pages)?;
+        }
+        self.note_result(source, error, time);
+        Ok(())
+    }
+
     /// `with`, for requests over the network that may be repeated. `timed` ones count
     /// for the average time the source takes.
     async fn request<T, Fut>(
@@ -133,11 +155,11 @@ impl Extensions {
         let retries = u32::from(lock(&self.0.settings).network.retries);
         let mut attempt = 0;
         loop {
-            self.online()?;
+            self.online(false)?;
             let start = Instant::now();
             let result = self.with(source, ctl, &ask).await;
             let time = timed.then(|| start.elapsed());
-            self.note_result(source, result.as_ref().err(), time);
+            self.record_request(source, result.as_ref().err(), time, ctl, false)?;
             let wait = match &result {
                 Err(e) => again(e, attempt, retries, ctl),
                 Ok(_) => None,
@@ -320,7 +342,7 @@ impl SourceGateway for Extensions {
         let mut attempt = 0;
         let mut before = 0;
         loop {
-            self.online()?;
+            self.online(true)?;
             let from = {
                 let seen = lock(&arrived);
                 (first..end).find(|i| !seen.1.contains(i)).unwrap_or(end)
@@ -334,7 +356,7 @@ impl SourceGateway for Extensions {
                     }
                 })
                 .await;
-            self.note_result(source, result.as_ref().err(), None);
+            self.record_request(source, result.as_ref().err(), None, ctl, true)?;
             let have = lock(&arrived).1.len();
             if have > before {
                 attempt = 0;
@@ -456,6 +478,54 @@ mod tests {
             x.forget_answers(None);
             save(pending, "removed");
             assert!(x.remembered(&question(id)).is_none());
+        });
+    }
+
+    #[test]
+    fn keeping_downloads_online_does_not_allow_other_extension_requests() {
+        crate::with_profile(|x| {
+            let mut quiet = sumiya_core::Settings::default();
+            quiet.network.offline = true;
+            x.configure_downloads(&quiet, true);
+            assert!(x.online(true).is_ok());
+            assert_eq!(x.online(false).unwrap_err().kind(), ErrorKind::Offline);
+            assert!(x.http().is_offline());
+            x.configure(&quiet);
+            assert_eq!(x.online(true).unwrap_err().kind(), ErrorKind::Offline);
+        });
+    }
+
+    #[test]
+    fn losing_the_network_during_cancellation_does_not_count_against_the_source() {
+        crate::with_profile(|x| {
+            let source = SourceId(7);
+            let error = Error::new(ErrorKind::Network, "name lookup failed");
+            let cancelled = Ctl::new(Priority::Background);
+            cancelled.cancel.cancel();
+            let failed = |ctl: &Ctl| x.record_request(source, Some(&error), None, ctl, false);
+            assert!(failed(&cancelled).unwrap_err().is_cancelled());
+            x.0.http.configure(&sumiya_core::NetworkSettings {
+                offline: true,
+                ..Default::default()
+            });
+            assert_eq!(
+                failed(&Ctl::new(Priority::Background)).unwrap_err().kind(),
+                ErrorKind::Offline
+            );
+            x.record_request(source, None, None, &cancelled, false)
+                .unwrap();
+            x.0.exec.shutdown(Duration::from_secs(5));
+            let counts =
+                x.0.db
+                    .read(|db| {
+                        Ok(db.query_row(
+                            "SELECT successes,failures FROM source_state WHERE source=?",
+                            [source.0],
+                            |r| Ok((r.get::<_, u32>(0)?, r.get::<_, u32>(1)?)),
+                        )?)
+                    })
+                    .unwrap();
+            assert_eq!(counts, (1, 0));
         });
     }
 

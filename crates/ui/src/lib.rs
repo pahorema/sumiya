@@ -5,7 +5,7 @@
 #![forbid(unsafe_code)]
 
 mod brand;
-pub mod commands;
+mod commands;
 mod covers;
 mod desktop;
 mod files;
@@ -17,6 +17,7 @@ mod reader;
 mod screens;
 mod shell;
 mod state;
+mod system;
 mod theme;
 
 pub use rune::{release_instance, single_instance};
@@ -24,11 +25,21 @@ pub use screens::settings_section;
 pub use state::{At, Reading, Route, Ui};
 
 use rune::{AppSpec, Key, KeyEvent, Tx};
+use sumiya_core::Settings;
 use sumiya_platform::Request;
 use sumiya_services::App;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "android")))]
 const ICON: &[u8] = include_bytes!("../../app/assets/sumiya-256.png");
+
+/// Where to start when nothing else was requested.
+pub fn usual_route(settings: &Settings) -> Route {
+    if settings.library.start_home {
+        Route::Home
+    } else {
+        Route::Library
+    }
+}
 
 /// How the application starts.
 pub struct Start {
@@ -38,7 +49,7 @@ pub struct Start {
     /// Draw to a file instead of a window; the flags come from the command line.
     pub headless: bool,
     /// Runs once every window has closed. The process ends right after it: with a window
-    /// [`run`] never returns.
+    /// [`run`] never returns. Android ends processes by itself, and there it does.
     pub last: fn(),
 }
 
@@ -53,6 +64,11 @@ fn key(ui: &mut Ui, e: &KeyEvent, tx: &mut Tx) -> bool {
     if ui.with_current(|screen, ui| screen.key(ui, e, tx)) == Some(true) {
         return true;
     }
+    // Android's Back.
+    if e.key == Key::Escape && theme::is_mobile() && ui.can_go(false) {
+        ui.step(false);
+        return true;
+    }
     if tx.text_focused() && !(e.mods.cmd || e.mods.alt || matches!(e.key, Key::Function(_))) {
         return false;
     }
@@ -64,12 +80,13 @@ fn poll(ui: &mut Ui, _now: f64, tx: &mut Tx) -> bool {
 fn focus(ui: &mut Ui, on: bool, tx: &mut Tx) {
     ui.enter(tx.window_key());
     ui.window_mut().focused = on;
+    ui.with_current(|screen, ui| screen.focus(ui, on));
 }
 
 /// Runs until the last window closes, and then ends the process: see [`Start::last`].
 pub fn run(app: App, start: Start) {
     let budget = app.budgets().textures;
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "android")))]
     let exec = app.exec().clone();
     sumiya_renderer::Textures::set_budget(budget);
     let Start {
@@ -78,14 +95,14 @@ pub fn run(app: App, start: Start) {
         headless,
         last,
     } = start;
-    if !headless {
+    if !headless && system::HAS_WINDOWS {
         rune::fast_exit(last);
     }
     // The one Explorer shows, from the resources of the executable.
     #[cfg(windows)]
     rune::set_app_icon_resource(1);
     // The desktop entry has the same one; it need not be registered.
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "android")))]
     {
         rune::set_app_id(sumiya_platform::APP_ID);
         if let Err(e) = rune::set_app_icon(ICON) {
@@ -118,6 +135,7 @@ pub fn run(app: App, start: Start) {
             ui.requested(Request::parse(start.args(), start.cwd()), tx);
         })
         .on_close(|ui: &mut Ui, tx| ui.closed(tx))
+        .on_quit(|ui: &mut Ui, _| ui.quitting())
         .on_frame_encoded(|frame| {
             if frame.outcome() == rune::FrameOutcome::Drawn
                 && let (Some(update), Some(encode)) = (frame.update_ms(), frame.encode_ms())
@@ -150,12 +168,13 @@ pub fn run(app: App, start: Start) {
     } else {
         window
     };
+    let window = system::window(window);
     let window = if headless {
         window
     } else {
         reader::measure::attach(window)
     };
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "android")))]
     if !headless {
         let handle = window.handle();
         exec.spawn(async move {
@@ -167,6 +186,7 @@ pub fn run(app: App, start: Start) {
     }
     if !headless {
         let handle = window.handle();
+        system::follow(handle.clone());
         handle.clone().update(move |ui, tx| {
             ui.desktop.handle = Some(handle);
             ui.opened();
@@ -188,4 +208,38 @@ pub(crate) fn speak(tag: &str) -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     sumiya_i18n::set_language(tag);
     turn
+}
+
+#[cfg(test)]
+pub(crate) fn test_window(first: Route, test: impl FnOnce(&mut rune::Runtime<Ui>)) {
+    let _turn = speak("en");
+    let dir = tempfile::tempdir().unwrap();
+    let app = App::open_quietly(sumiya_core::Paths::single(dir.path())).unwrap();
+    app.change_settings(|s| {
+        s.language = "en".into();
+        s.appearance.motion = sumiya_core::Motion::Reduced;
+    });
+    let mut window = rune::Runtime::new(
+        Ui::new(app.clone(), first, true),
+        shell::view,
+        (1440., 960.),
+        rune::Env::new(true, 1.),
+    );
+    window.poll = Some(poll);
+    test(&mut window);
+    app.shutdown();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_library_can_be_the_first_page() {
+        let mut settings = Settings::default();
+        settings.library.start_home = false;
+        assert_eq!(usual_route(&settings), Route::Library);
+        settings.library.start_home = true;
+        assert_eq!(usual_route(&settings), Route::Home);
+    }
 }

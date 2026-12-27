@@ -125,7 +125,8 @@ impl Library {
         self.read(|db| {
             row::count(
                 db,
-                "SELECT count(*) FROM release r JOIN manga m ON m.id=r.manga WHERE NOT r.seen AND m.favorite",
+                "SELECT count(*) FROM release r JOIN manga m ON m.id=r.manga JOIN chapter c ON c.id=r.chapter
+                 WHERE NOT r.seen AND m.favorite AND NOT c.hidden",
                 [],
             )
         })
@@ -293,6 +294,23 @@ mod tests {
         assert_eq!(expected(&weekly, Day(1040)), None);
         assert_eq!(cadence(&days(&[1000, 999, 950, 700, 698])), None);
         assert_eq!(cadence(&days(&[1000, 993, 986])), None);
+    }
+
+    #[test]
+    fn hidden_groups_do_not_add_to_the_unseen_count() {
+        let t = Fixture::new();
+        let id = t.title(&["1"]);
+        let mut next = chapter("/2", "Ch. 2", 2.);
+        next.scanlator = Some("Other".into());
+        let details = SourceDetails {
+            manga: item("/t", "T"),
+            chapters: vec![next, chapter("/1", "Ch. 1", 1.)],
+        };
+        t.lib.upsert_details(id, &details).unwrap();
+        t.lib.hide_group(id, "Other", true).unwrap();
+        assert_eq!(t.lib.unseen_releases().unwrap(), 0);
+        t.lib.hide_group(id, "Other", false).unwrap();
+        assert_eq!(t.lib.unseen_releases().unwrap(), 1);
     }
 
     #[test]

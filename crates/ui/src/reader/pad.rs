@@ -122,7 +122,7 @@ impl Reader {
                             }
                         }),
                         Wish::Close => {
-                            if !self.close_something(ui, tx) && ui.can_go(false) {
+                            if !self.close_something(tx) && ui.can_go(false) {
                                 ui.desk().put(|ui, _| ui.step(false));
                             }
                         }

@@ -30,9 +30,10 @@ mod thumbs;
 pub use commands::COMMANDS;
 
 use crate::{
-    At, Reading, Ui,
+    At, Reading, Route, Ui,
     screens::Ctx,
     state::{Desk, Screen},
+    theme::{frame, touch},
 };
 use flow::Section;
 use gesture::{Advance, Wheel};
@@ -59,8 +60,16 @@ use sumiya_services::{
 
 /// Height of the reader's own band at the top.
 pub const TOP: f32 = 46.;
-/// And of the one at the bottom.
-pub const DOCK: f32 = 52.;
+/// The same, with what the system covers of it.
+pub fn top() -> f32 {
+    touch(TOP, 52.) + frame().safe[0]
+}
+/// And of the one at the bottom. A phone has the slider on a line of its own.
+pub fn dock() -> f32 {
+    let f = frame();
+    let height = if f.phone() { 104. } else { touch(52., 60.) };
+    height + f.safe[2]
+}
 /// How long a zoom or a new window size has to rest before pages are made for it.
 const SETTLE: f64 = 0.12;
 /// Pages this close to the one on screen are not let go once they are ready.
@@ -402,6 +411,19 @@ impl Reader {
     fn is_strip(&self) -> bool {
         self.prefs.layout == Mode::Strip
     }
+    /// A copy of the tab or a return on Android opens the chapter now on screen.
+    fn show_chapter(&mut self, ui: &mut Ui, chapter: ChapterId) {
+        if self.chapter != chapter {
+            self.chapter = chapter;
+            ui.reroute(
+                self.ctx.page,
+                Route::Read(Reading {
+                    chapter,
+                    at: At::Resume,
+                }),
+            );
+        }
+    }
     /// Get a chapter ready. Does nothing when it is here or on its way.
     fn fetch(&mut self, ui: &Ui, id: ChapterId, priority: Priority) {
         if self.books.contains_key(&id) || self.broken.contains_key(&id) || !self.loading.insert(id)
@@ -446,7 +468,7 @@ impl Reader {
             && (self.books.is_empty()
                 || matches!(open.preferences_from, Some(PreferenceScope::Chapter(_))))
         {
-            self.prefs = open.preferences.clone();
+            self.swap_preferences(open.preferences.clone());
             self.prefs_from = open.preferences_from;
             self.scope = self
                 .prefs_from
@@ -619,16 +641,16 @@ impl Reader {
     /// Lay out what is on screen again.
     fn lay(&mut self, keep: Option<Keep>) {
         let mut stage = self.stage.borrow_mut();
-        self.lay_on(&mut stage, keep.unwrap_or(Keep::Place), None);
+        self.lay_on(&mut stage, keep.unwrap_or(Keep::Place));
         drop(stage);
         self.stale = true;
     }
-    fn lay_on(&self, stage: &mut Stage, keep: Keep, to: Option<f64>) {
+    fn lay_on(&self, stage: &mut Stage, keep: Keep) {
         if stage.room.area[0] <= 1. {
             return;
         }
         if self.is_strip() {
-            self.lay_strip(stage, to);
+            self.lay_strip(stage);
             return;
         }
         let Some(book) = self.book() else { return };
@@ -698,7 +720,7 @@ impl Reader {
             })
             .collect()
     }
-    fn lay_strip(&self, stage: &mut Stage, to: Option<f64>) {
+    fn lay_strip(&self, stage: &mut Stage) {
         let sections = self.sections();
         if sections.is_empty() {
             return;
@@ -715,7 +737,7 @@ impl Reader {
             between,
             END_CARD,
         );
-        stage.lay_flow(sections, measures, to);
+        stage.lay_flow(sections, measures, None);
     }
     /// The window changed: lay everything out for it before it is drawn.
     fn fit_window(&self, room: Room) {
@@ -727,7 +749,7 @@ impl Reader {
         stage.room = room;
         self.laid_for.set(room);
         let keep = if first { Keep::Start } else { Keep::Place };
-        self.lay_on(&mut stage, keep, None);
+        self.lay_on(&mut stage, keep);
         // What was asked of the engine depends on the window; the next tick sees to it.
         self.desk.wake();
     }
@@ -854,7 +876,7 @@ impl Reader {
                 priority: Priority::Visible,
                 trim,
                 target,
-                rows: self.goal_rows(&stage, target),
+                rows: self.goal_rows(&stage, page, target),
                 full: false,
                 factor: self.factor(ui, page, target),
             });
@@ -969,6 +991,11 @@ impl Reader {
             capacity: capacity as u32,
         })
     }
+    #[cfg(target_os = "android")]
+    pub(crate) fn resume_pages(&self) {
+        self.engine.resume_loading();
+    }
+
     /// Tell the engine what is wanted, when that has changed.
     fn ask(&mut self, ui: &Ui) {
         self.stale = false;
@@ -1055,12 +1082,7 @@ impl Reader {
             && self.noted != Some(spot)
         {
             self.noted = Some(spot);
-            self.app.library().progress(Progress {
-                chapter: spot.chapter,
-                page: spot.page,
-                offset: spot.offset,
-                pages,
-            });
+            self.remember(spot);
         }
         if let Some((first, last)) = self.pages_on_screen()
             && self.told != Some((self.chapter, first, last))
@@ -1076,6 +1098,26 @@ impl Reader {
                 },
             );
         }
+    }
+    /// A neighbour can be opened again without asking the library for it.
+    fn remember(&mut self, spot: Spot) {
+        let Some(book) = self.books.get_mut(&spot.chapter) else {
+            return;
+        };
+        let pages = book.pages();
+        if self.app.settings().privacy.incognito {
+            return;
+        }
+        let saved = &mut book.open.chapter;
+        saved.progress = spot.page + 1;
+        saved.offset = spot.offset;
+        saved.finished |= saved.progress == pages;
+        self.app.library().progress(Progress {
+            chapter: spot.chapter,
+            page: spot.page,
+            offset: spot.offset,
+            pages,
+        });
     }
     /// The reader did something: they are still there.
     fn touch(&mut self) {
@@ -1102,7 +1144,7 @@ impl Reader {
         if let Some((page, _)) = at {
             if page.chapter != self.chapter {
                 self.leave_chapter(page.chapter);
-                self.chapter = page.chapter;
+                self.show_chapter(ui, page.chapter);
                 self.entered(ui);
                 self.lay(None);
                 dirty = true;
@@ -1151,13 +1193,16 @@ impl Reader {
     }
     /// The chapter on screen changed.
     fn entered(&mut self, ui: &mut Ui) {
+        if self.closed {
+            return;
+        }
         let Some(book) = self.book() else { return };
         let names = (
             book.open.manga.title.clone(),
             book.open.chapter.title.clone(),
         );
         self.announced = Some(self.chapter);
-        self.app.reading_now(Some(names));
+        self.app.reading_now(self.ctx.page, Some(names));
         self.broken.retain(|id, _| *id == self.chapter);
         self.told = None;
         self.picked.clear();
@@ -1185,11 +1230,10 @@ impl Reader {
     fn leave_chapter(&mut self, to: ChapterId) {
         let Some(book) = self.book() else { return };
         if book.open.next.as_ref().is_some_and(|c| c.id == to) && book.pages() > 0 {
-            self.app.library().progress(Progress {
+            self.remember(Spot {
                 chapter: self.chapter,
                 page: book.pages() - 1,
                 offset: 1.,
-                pages: book.pages(),
             });
         }
     }
@@ -1202,6 +1246,9 @@ impl Screen for Reader {
     }
     fn immersive(&self) -> bool {
         true
+    }
+    fn is_bare(&self, ui: &Ui) -> bool {
+        !self.bars(ui).top
     }
     fn keeps_awake(&self, ui: &Ui) -> bool {
         ui.settings().reader.keep_awake && self.focused && self.book().is_some()
@@ -1234,8 +1281,8 @@ impl Screen for Reader {
     fn key(&mut self, ui: &mut Ui, key: &KeyEvent, tx: &mut Tx) -> bool {
         self.pressed_key(ui, key, tx)
     }
-    fn key_up(&mut self, _: &mut Ui, key: &KeyEvent, tx: &mut Tx) -> bool {
-        self.released_key(key, tx)
+    fn key_up(&mut self, _: &mut Ui, _: &KeyEvent, tx: &mut Tx) -> bool {
+        self.released_key(tx)
     }
 
     fn tick(&mut self, ui: &mut Ui, tx: &mut Tx) -> bool {
@@ -1257,26 +1304,14 @@ impl Screen for Reader {
             self.stale = true;
         }
 
-        let focused = ui.window().focused && tx.window_visible();
-        if focused != self.focused {
-            self.focused = focused;
-            self.app.library().track(
-                self.ctx.page,
-                if focused {
-                    Activity::Visible
-                } else {
-                    Activity::Hidden
-                },
-            );
-            self.pad.set_active(focused);
-        }
+        self.attend(ui.window().focused && tx.window_visible());
         self.pad.start(ui);
-        self.away = ui.settings().reader.immersive;
+        self.away = ui.settings().reader.immersive || frame().mobile;
 
         let version = self.engine.version();
         if version != self.version {
             self.version = version;
-            dirty |= self.news(ui);
+            dirty |= self.news();
         }
         let previews = self.chrome.panel == Some(Panel::Pages) || self.chrome.slider.is_some();
         dirty |= self
@@ -1375,9 +1410,36 @@ impl Screen for Reader {
     fn hidden(&mut self, _: &mut Ui) {
         self.close();
     }
+    fn focus(&mut self, _: &mut Ui, on: bool) {
+        if !on {
+            self.attend(false);
+        }
+    }
+    fn put_away(&mut self, _: &mut Ui) {
+        // As when closing: a strip that still moves counts, a page not reached yet does not.
+        if self.noted.is_some() {
+            self.note();
+        }
+    }
 }
 
 impl Reader {
+    /// Time counts as reading, and controllers are heard, only while someone looks.
+    fn attend(&mut self, focused: bool) {
+        if focused == self.focused {
+            return;
+        }
+        self.focused = focused;
+        self.app.library().track(
+            self.ctx.page,
+            if focused {
+                Activity::Visible
+            } else {
+                Activity::Hidden
+            },
+        );
+        self.pad.set_active(focused);
+    }
     fn close(&mut self) {
         if std::mem::replace(&mut self.closed, true) {
             return;
@@ -1388,8 +1450,9 @@ impl Reader {
             self.write_place();
         }
         self.app.library().track(self.ctx.page, Activity::Closed);
-        self.announced = None;
-        self.app.reading_now(None);
+        if self.announced.take().is_some() {
+            self.app.reading_now(self.ctx.page, None);
+        }
         self.pad.set_active(false);
         self.advance = None;
         self.text.forget(|_| false);
@@ -1398,7 +1461,7 @@ impl Reader {
         self.wanted.clear();
     }
     /// The engine has something new. True when that shows.
-    fn news(&mut self, _: &mut Ui) -> bool {
+    fn news(&mut self) -> bool {
         let trimmed = self.prefs.style.crop;
         let mut sizes = Vec::new();
         for want in &self.wanted {

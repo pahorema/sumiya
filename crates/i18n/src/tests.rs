@@ -1,5 +1,5 @@
 //! The language files against each other and against the code of every crate.
-use super::{locale::VARIANT, *};
+use super::{locale::VARIANTS, *};
 use fluent_syntax::ast;
 use std::collections::{BTreeMap, BTreeSet};
 use sumiya_core::{ErrorKind, Preferences, Settings};
@@ -20,7 +20,9 @@ fn files_are_read_without_a_complaint() {
             .body
             .iter()
             .filter_map(|entry| match entry {
-                ast::Entry::Message(m) => Some(m.id.name).filter(|n| !n.ends_with(VARIANT)),
+                ast::Entry::Message(m) => {
+                    Some(m.id.name).filter(|n| !VARIANTS.iter().any(|v| n.ends_with(v)))
+                }
                 ast::Entry::Junk { content } => panic!("{tag}.ftl: {content}"),
                 _ => None,
             })
@@ -60,8 +62,8 @@ fn languages_say_the_same_things() {
     assert!(wrong.is_empty(), "different values:\n{}", wrong.join("\n"));
 }
 
-/// The words for Linux stand beside those for Windows, in both languages, and use the same
-/// values.
+/// The words for Linux and Android stand beside those for Windows, in both languages, and use
+/// the same values.
 #[test]
 fn variants_have_a_message_to_replace() {
     let read = |tag| crate::ftl::parse(source(tag)).messages;
@@ -75,7 +77,7 @@ fn variants_have_a_message_to_replace() {
     };
     let mut count = 0;
     for key in it.keys().chain(en.keys()) {
-        let Some(base) = key.strip_suffix(VARIANT) else {
+        let Some(base) = VARIANTS.iter().find_map(|v| key.strip_suffix(v)) else {
             continue;
         };
         count += 1;
@@ -387,6 +389,7 @@ fn unused_messages() {
         .iter()
         .filter_map(|f| std::fs::read_to_string(f).ok())
         .collect();
+    let used = used();
     let mut keys: Vec<&str> = embedded(EN)
         .keys()
         .filter(|key| {
@@ -400,10 +403,13 @@ fn unused_messages() {
                 "pref-",
                 "adjust-",
                 "size-",
-                "command-",
                 "key-",
+                "metric-",
+                "log-",
             ];
-            !made.iter().any(|m| key.starts_with(m)) && !code.contains(&format!("\"{key}\""))
+            !made.iter().any(|m| key.starts_with(m))
+                && !used.contains_key(*key)
+                && !code.contains(&format!("\"{key}\""))
         })
         .collect();
     keys.sort_unstable();

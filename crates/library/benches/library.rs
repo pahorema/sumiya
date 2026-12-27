@@ -145,14 +145,12 @@ fn library(c: &mut Criterion) {
     g.sample_size(10)
         .warm_up_time(Duration::from_millis(300))
         .measurement_time(Duration::from_secs(2));
-    let (year, ..) = today.civil();
     g.bench_function("all_time", |b| {
         b.iter(|| lib.statistics(StatsRange::default(), &zone))
     });
     g.bench_function("month", |b| {
         b.iter(|| lib.statistics(StatsRange::days(today.plus(-30), today), &zone))
     });
-    g.bench_function("year_review", |b| b.iter(|| lib.year_review(year, &zone)));
     g.bench_function("milestones", |b| b.iter(|| lib.milestones(&zone)));
     g.bench_function("title_time", |b| {
         b.iter(|| lib.title_time(black_box(longest), &zone))

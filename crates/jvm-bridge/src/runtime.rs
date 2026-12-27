@@ -293,6 +293,7 @@ impl Prepared {
                 args,
                 env: &self.environment(work)?,
                 folder: work,
+                code: None,
                 pipes: [&their_input, &their_output],
                 isolation: Isolation::Job,
                 container: "",

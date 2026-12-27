@@ -369,7 +369,7 @@ fn command(s: &SettingsScreen, ui: &Ui, one: &'static Command, words: &[String])
     block
 }
 
-pub fn view(s: &SettingsScreen, ui: &Ui, _: f32) -> El {
+pub fn view(s: &SettingsScreen, ui: &Ui) -> El {
     let c = p();
     let words = needles(&s.keys.filter.text);
     let mut block = col().w_full().child(

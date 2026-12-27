@@ -12,8 +12,22 @@ use sumiya_i18n::{number, t, t_args};
 
 /// The entry whose name is being written.
 pub struct Naming {
-    pub key: String,
-    pub edit: TextEdit,
+    target: Target,
+    edit: TextEdit,
+}
+#[derive(Clone, PartialEq, Eq)]
+enum Target {
+    Category(String),
+    Tag(TagId),
+}
+impl Target {
+    fn matches(&self, name: &str, tag: Option<&Tag>) -> bool {
+        match (self, tag) {
+            (Self::Category(old), None) => old.eq_ignore_ascii_case(name),
+            (Self::Tag(id), Some(tag)) => *id == tag.id,
+            _ => false,
+        }
+    }
 }
 struct MovedCategory(String);
 
@@ -162,7 +176,7 @@ impl CollectionsScreen {
             .focusable(true)
             .role("listitem")
             .label(format!("{name}, {count}"));
-        if let Some(naming) = self.naming.as_ref().filter(|n| n.key == key) {
+        if let Some(naming) = self.naming.as_ref().filter(|n| n.target.matches(name, tag)) {
             return entry
                 .child(field(
                     Field {
@@ -208,7 +222,7 @@ impl CollectionsScreen {
             }
         });
         let value = name.to_owned();
-        let edit = (key.to_owned(), name.to_owned());
+        let edit = (tag.map(|t| t.id), name.to_owned());
         let actions = vec![
             tool(
                 format!("{key}-open"),
@@ -220,7 +234,7 @@ impl CollectionsScreen {
                 format!("{key}-rename"),
                 &icons::EDIT,
                 t("rename"),
-                move |ui, tx| start(ui, tx, &edit.0, &edit.1),
+                move |ui, tx| start(ui, tx, edit.0, &edit.1),
             ),
             match tag {
                 None => {
@@ -287,7 +301,7 @@ impl CollectionsScreen {
                     arrange_in(self, ui, &name, i + 2);
                     tx.focus_when_shown(format!("category-{}", (i + 1).min(last)), true);
                 }
-                Key::Function(2) => self.name(tx, &key, &name),
+                Key::Function(2) => self.name(tx, None, &name),
                 Key::Delete => delete_category(ui, &name),
                 _ => return false,
             }
@@ -302,7 +316,7 @@ impl CollectionsScreen {
                 return false;
             };
             match e.key {
-                Key::Function(2) => self.name(tx, &key, &tag.name),
+                Key::Function(2) => self.name(tx, Some(id), &tag.name),
                 Key::Delete => delete_tag(ui, &tag),
                 _ => return false,
             }
@@ -310,17 +324,17 @@ impl CollectionsScreen {
         }
         false
     }
-    fn name(&mut self, tx: &mut Tx, key: &str, name: &str) {
+    fn name(&mut self, tx: &mut Tx, tag: Option<TagId>, name: &str) {
         self.naming = Some(Naming {
-            key: key.to_owned(),
+            target: tag.map_or_else(|| Target::Category(name.to_owned()), Target::Tag),
             edit: TextEdit::new(name),
         });
         tx.focus_when_shown("group-name", true);
     }
 }
 
-fn start(ui: &mut Ui, tx: &mut Tx, key: &str, name: &str) {
-    ui.with::<CollectionsScreen, _>(|s, _| s.name(tx, key, name));
+fn start(ui: &mut Ui, tx: &mut Tx, tag: Option<TagId>, name: &str) {
+    ui.with::<CollectionsScreen, _>(|s, _| s.name(tx, tag, name));
 }
 fn create(ui: &mut Ui) {
     screen(ui, |s, ui| {
@@ -356,35 +370,34 @@ fn rename(ui: &mut Ui) {
             return;
         }
         let app = ui.app.clone();
-        let done = |ui: &mut Ui, (): (), _: &mut Tx| screen(ui, |s, _| s.naming = None);
-        if let Some(category) = naming
-            .key
-            .strip_prefix("category-")
-            .and_then(|i| i.parse::<usize>().ok())
-            .and_then(|i| shelves.categories.get(i))
-        {
-            let old = category.name.clone();
-            ui.act(
-                async move {
-                    app.query(move |library| library.rename_category(&old, &name))
-                        .await
-                },
-                done,
-            );
-        } else if let Some(tag) = shelves
-            .tags
-            .iter()
-            .find(|t| naming.key == format!("tag-{}", t.id))
-        {
-            let (id, color) = (tag.id, tag.color);
-            ui.act(
-                async move {
-                    app.query(move |library| library.edit_tag(id, &name, color))
-                        .await
-                },
-                done,
-            );
-        }
+        let target = naming.target.clone();
+        let page = s.ctx.page;
+        let color = match &target {
+            Target::Category(_) => None,
+            Target::Tag(id) => {
+                let Some(tag) = shelves.tags.iter().find(|t| t.id == *id) else {
+                    return;
+                };
+                tag.color
+            }
+        };
+        ui.act(
+            async move {
+                app.query(move |library| {
+                    match &target {
+                        Target::Category(old) => library.rename_category(old, &name)?,
+                        Target::Tag(id) => library.edit_tag(*id, &name, color)?,
+                    }
+                    Ok(target)
+                })
+                .await
+            },
+            move |ui, target, _| {
+                ui.with_page::<CollectionsScreen, _>(page, |s, _| {
+                    s.naming.take_if(|n| n.target == target);
+                });
+            },
+        );
     });
 }
 fn arrange(ui: &mut Ui, name: &str, to: usize) {
@@ -439,7 +452,7 @@ fn category_menu(name: &str, i: usize, count: usize) -> Vec<Item> {
         Item::new(
             "group-edit",
             t("rename"),
-            with(|ui, tx, name, i| start(ui, tx, &format!("category-{i}"), name)),
+            with(|ui, tx, name, _| start(ui, tx, None, name)),
         )
         .glyph(&icons::EDIT)
         .hint("F2"),
@@ -482,7 +495,7 @@ fn tag_menu(tag: &Tag) -> Vec<Item> {
         Item::new(
             "group-edit",
             t("rename"),
-            with(|ui, tx, tag| start(ui, tx, &format!("tag-{}", tag.id), &tag.name)),
+            with(|ui, tx, tag| start(ui, tx, Some(tag.id), &tag.name)),
         )
         .glyph(&icons::EDIT)
         .hint("F2"),
@@ -536,4 +549,48 @@ fn colors(tag: &Tag) -> El {
                     })
             }),
         ))
+}
+
+#[test]
+fn the_name_being_edited_follows_the_category_when_the_list_is_reordered() {
+    use crate::{Route, screens::testing::until};
+
+    crate::test_window(Route::Library, |window| {
+        let app = window.state.app.clone();
+        let library = app.library();
+        library.create_category("Spring").unwrap();
+        library.create_category("Autumn").unwrap();
+        window.state.replace(Route::Collections);
+        until(window, "categories", |w| {
+            w.state
+                .screen::<CollectionsScreen>()
+                .unwrap()
+                .shelves
+                .is_some()
+        });
+        window.click("collections-tab-1");
+        window.click("category-0-rename");
+        window.update(|ui, _| {
+            let screen = ui.screen_mut::<CollectionsScreen>().unwrap();
+            screen.naming.as_mut().unwrap().edit = TextEdit::new("Summer");
+        });
+        library
+            .reorder_categories(&["Autumn".into(), "Spring".into()])
+            .unwrap();
+        until(window, "reordered categories", |w| {
+            let screen = w.state.screen::<CollectionsScreen>().unwrap();
+            screen.shelves.as_ref().unwrap().categories[0].name == "Autumn"
+        });
+        window.click("group-rename");
+        until(window, "renamed", |w| {
+            w.state
+                .screen::<CollectionsScreen>()
+                .unwrap()
+                .naming
+                .is_none()
+        });
+        let list = library.categories().unwrap();
+        assert_eq!(list[0].name, "Autumn");
+        assert_eq!(list[1].name, "Summer");
+    });
 }

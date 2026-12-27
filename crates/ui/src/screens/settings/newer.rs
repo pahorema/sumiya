@@ -1,7 +1,6 @@
 //! A newer version of Sumiya.
 use super::line;
-use crate::{Ui, kit::*};
-use rune::Tx;
+use crate::{Ui, kit::*, system};
 use sumiya_i18n::{bytes, t, t_args};
 use sumiya_services::{RELEASES, Update};
 
@@ -12,9 +11,6 @@ fn check(ui: &mut Ui) {
 fn download(ui: &mut Ui) {
     let app = ui.app.clone();
     ui.act(async move { app.download_update().await }, |_, (), _| {});
-}
-fn restart(_: &mut Ui, tx: &mut Tx) {
-    tx.relaunch();
 }
 
 pub fn view(ui: &Ui) -> El {
@@ -70,7 +66,7 @@ pub fn view(ui: &Ui) -> El {
             t("app-update-ready").into_owned(),
             button("app-update-restart", t("app-update-restart"))
                 .primary()
-                .on(restart),
+                .on(system::apply_update),
         ),
     };
     let mut block = col().w_full().child(line(
@@ -102,6 +98,9 @@ pub fn view(ui: &Ui) -> El {
                     .wrap(),
                 ),
         );
+    }
+    if !system::KEEPS_VERSIONS {
+        return block;
     }
     block.child(line(
         "app-update-back",

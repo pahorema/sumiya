@@ -13,7 +13,7 @@ mod repos;
 mod sources;
 pub mod webview;
 
-pub use ext_repo::http::{Cached, Http};
+pub use ext_repo::http::Http;
 pub use install::{Installed, Phase, Previous, Removal};
 pub use repos::{Available, CatalogQuery, CatalogSource, ContentWarning, RepoPreview};
 pub use sumiya_jvm::WebCookie;
@@ -24,7 +24,7 @@ use std::{
     collections::{HashMap, HashSet},
     ffi::OsString,
     path::PathBuf,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, atomic::AtomicBool},
     time::Duration,
 };
 use sumiya_cache::RamCache;
@@ -47,6 +47,8 @@ struct Inner {
     paths: Paths,
     pool: Pool,
     http: Http,
+    /// The download queue can keep asking for pages while all other requests wait.
+    downloads: AtomicBool,
     settings: Mutex<Settings>,
     /// Shown to the reader and waiting for their consent, by address.
     previews: Mutex<HashMap<String, Store>>,
@@ -105,6 +107,7 @@ impl Extensions {
             paths: paths.clone(),
             pool: pool.clone(),
             http: http.clone(),
+            downloads: AtomicBool::default(),
             settings: Mutex::default(),
             previews: Mutex::default(),
             catalog: Mutex::default(),
@@ -127,7 +130,19 @@ impl Extensions {
 
     /// Follow a change of the settings, here and in the pool and the client.
     pub fn configure(&self, settings: &Settings) {
+        self.configure_downloads(settings, false);
+    }
+
+    /// `downloads` permits just the queue through an otherwise offline gateway.
+    pub fn configure_downloads(&self, settings: &Settings, downloads: bool) {
+        use std::sync::atomic::Ordering;
+        if downloads {
+            self.0.downloads.store(true, Ordering::Release);
+        }
         self.0.http.configure(&settings.network);
+        if !downloads {
+            self.0.downloads.store(false, Ordering::Release);
+        }
         self.0.pool.configure(Limits::from(&settings.network));
         *lock(&self.0.settings) = settings.clone();
     }

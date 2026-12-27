@@ -1,5 +1,5 @@
 //! Adds made-up repositories, extensions and sources to a profile, to try the online
-//! screens without a network. Start the application with `MANGA_FAKE=1` on it.
+//! screens without a network. Start the application with `MANGA_FAKE=usual` on it.
 //! `cargo run -p sumiya-services --features fake-sources --example online -- FOLDER CATALOGUE SOURCES`
 use sumiya_core::{Paths, Result};
 use sumiya_database::Database;

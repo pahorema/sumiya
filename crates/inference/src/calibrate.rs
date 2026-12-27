@@ -13,9 +13,6 @@ use std::{
 };
 use sumiya_core::{Ctl, Error, Picture, Provider, Result, Timestamp};
 
-/// Seconds after the start by which each provider has to be done, in the order they are
-/// measured. What is left by then is estimated from the rest.
-const LIMITS: [u64; 3] = [28, 42, 55];
 const RUNS: usize = 5;
 
 /// What calibration is doing.
@@ -81,6 +78,23 @@ fn representatives() -> impl Iterator<Item = (&'static Model, &'static [u32])> {
     .flatten()
 }
 
+/// One provider after the other, each with a deadline in seconds from the start.
+fn jobs(providers: &[Provider]) -> Vec<(&'static Model, Provider, u32, u64)> {
+    let mut jobs = Vec::new();
+    for (i, &provider) in providers.iter().enumerate() {
+        let limit = match i {
+            0 => 28,
+            1 => 42,
+            // Share the remaining seconds between all the other providers.
+            _ => 42 + (13 * (i - 1)).div_ceil(providers.len() - 2) as u64,
+        };
+        for (model, sizes) in representatives() {
+            jobs.extend(sizes.iter().map(|s| (model, provider, *s, limit)));
+        }
+    }
+    jobs
+}
+
 impl Upscaler {
     /// Measure every provider with the installed networks, most useful combinations
     /// first, for less than a minute. Replaces what was known, remembered failures
@@ -94,13 +108,7 @@ impl Upscaler {
         engine.prepare(ctl).await?;
         let providers = engine.available()?;
         let device = engine.profiles().device()?;
-        let mut jobs = Vec::new();
-        // One provider after the other: they do not like to share the card.
-        for (provider, limit) in providers.iter().zip(LIMITS) {
-            for (model, sizes) in representatives() {
-                jobs.extend(sizes.iter().map(|s| (model, *provider, *s, limit)));
-            }
-        }
+        let jobs = jobs(&providers);
         let start = Instant::now();
         let total = jobs.len() as u32;
         let mut missing: Option<Error> = None;
@@ -285,5 +293,31 @@ impl Upscaler {
             saved_bytes,
             load_ms,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::PROVIDERS;
+
+    #[test]
+    fn every_available_provider_gets_time_to_measure_the_same_tiles() {
+        let plan = jobs(&PROVIDERS);
+        let tiles = |provider| {
+            plan.iter()
+                .filter(|(_, p, ..)| *p == provider)
+                .map(|(model, _, side, _)| (&model.name, *side))
+                .collect::<Vec<_>>()
+        };
+        let expected = tiles(PROVIDERS[0]);
+        assert!(!expected.is_empty());
+        let mut previous = 0;
+        for provider in PROVIDERS {
+            assert_eq!(tiles(provider), expected);
+            let deadline = plan.iter().find(|job| job.1 == provider).unwrap().3;
+            assert!(deadline > previous && deadline < 60);
+            previous = deadline;
+        }
     }
 }

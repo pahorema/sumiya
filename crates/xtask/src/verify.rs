@@ -1,146 +1,285 @@
 //! An archive as whoever downloads it finds it: another folder, no development runtime, no
 //! variables.
 use crate::{
-    VERSION,
-    dist::{FORBIDDEN, PROGRAMS},
+    Update, VERSION,
+    dist::{self, CHANGELOG, FORBIDDEN, PORTABLE, PROGRAMS, SUMS, Target},
 };
-use std::{collections::BTreeMap, fs, path::Path, process::Command};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs,
+    io::{BufReader, Cursor, Read, Seek},
+    path::Path,
+    process::Command,
+};
+use sumiya_components::{SecretKey, UpdateManifest};
 use sumiya_core::{ContentHash, Context, Error, ErrorKind, Result, ensure};
 
 fn bad(e: zip::result::ZipError) -> Error {
     Error::from_cause(ErrorKind::Corrupt, e)
 }
-/// Extract the archive, and say what is in it.
-#[cfg(windows)]
-fn unpack(archive: &Path, folder: &Path) -> Result<Vec<String>> {
-    let mut zip = zip::ZipArchive::new(fs::File::open(archive)?).map_err(bad)?;
-    let names = (0..zip.len())
-        .map(|i| {
-            Ok(zip
-                .by_index_raw(i)
-                .map_err(bad)?
-                .name()
-                .map_err(bad)?
-                .into_owned())
-        })
-        .collect::<Result<Vec<String>>>()?;
-    zip.extract(folder).map_err(bad)?;
-    Ok(names)
-}
-#[cfg(not(windows))]
-fn unpack(archive: &Path, folder: &Path) -> Result<Vec<String>> {
-    use std::os::unix::fs::PermissionsExt;
-    let open = || -> Result<_> {
-        let file = std::io::BufReader::new(fs::File::open(archive)?);
-        Ok(tar::Archive::new(flate2::read::GzDecoder::new(file)))
-    };
-    let mut names = Vec::new();
-    for entry in open()?.entries()? {
-        let entry = entry?;
+/// Extract regular files only. The mode in a tar belongs to the target, not this computer.
+fn unpack(
+    file: impl Read + Seek,
+    target: &Target,
+    root: &Path,
+    full: bool,
+) -> Result<BTreeMap<String, u32>> {
+    let mut files = BTreeMap::new();
+    let mut names = HashSet::new();
+    let mut left = 4_u64 << 30;
+    let mut take = |name: &str, mode: u32, input: &mut dyn Read| -> Result<()> {
         ensure!(
-            entry.header().entry_type().is_file(),
+            files.len() < 100_000 && name.len() <= 4096,
             Integrity,
-            "not a file"
+            "archive too large"
         );
-        names.push(entry.path()?.to_string_lossy().into_owned());
-    }
-    // With the tool everybody has.
-    let done = Command::new("tar")
-        .arg("-xzf")
-        .arg(archive)
-        .arg("-C")
-        .arg(folder)
-        .status()?;
-    ensure!(done.success(), Corrupt, "tar cannot read it");
-    for program in PROGRAMS {
-        let mode = fs::metadata(folder.join("Sumiya").join(program))?.permissions();
-        ensure!(
-            mode.mode() & 0o111 == 0o111,
-            Integrity,
-            "{program} cannot be started"
-        );
-    }
-    Ok(names)
-}
-
-pub fn verify(archive: &Path) -> Result<()> {
-    let folder = tempfile::tempdir()?;
-    let mut names = unpack(archive, folder.path())?;
-    let mut sorted = names.clone();
-    sorted.sort();
-    names.sort();
-    sorted.dedup();
-    ensure!(
-        sorted.len() == names.len(),
-        Integrity,
-        "a name appears twice"
-    );
-    for name in &names {
+        let name = name
+            .strip_prefix("Sumiya/")
+            .or_kind(ErrorKind::Integrity, "file outside Sumiya")?;
+        let path = root.join(UpdateManifest::file_path(name)?);
         let lower = name.to_ascii_lowercase();
-        ensure!(
-            name.starts_with("Sumiya/") && !name.contains(['\\', ':']),
-            Integrity,
-            "{name}"
-        );
         ensure!(
             !FORBIDDEN.iter().any(|f| lower.ends_with(f)),
             Integrity,
             "{name} does not belong here"
         );
         ensure!(
-            !lower.starts_with("sumiya/data/"),
+            !lower.starts_with("data/"),
             Integrity,
             "a profile is in the archive"
         );
-    }
-    let root = folder.path().join("Sumiya");
-    for needed in ["portable.flag", "README.txt", "licenses/CRATES.txt"]
-        .into_iter()
-        .chain(PROGRAMS)
-    {
         ensure!(
-            root.join(needed).is_file(),
+            full || !lower.starts_with("runtime/"),
             Integrity,
-            "{needed} is missing"
+            "a runtime in a small archive"
         );
+        if target.windows() {
+            ensure!(names.insert(lower), Integrity, "{name} appears twice");
+        }
+        fs::create_dir_all(path.parent().unwrap())?;
+        let mut file = fs::File::create_new(&path)?;
+        let limit = left.min(if name == SUMS { 16 << 20 } else { 1 << 30 });
+        let written = std::io::copy(&mut input.take(limit + 1), &mut file)?;
+        ensure!(written <= limit, Integrity, "archive too large");
+        left -= written;
+        #[cfg(unix)]
+        if mode & 0o111 != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o755))?;
+        }
+        files.insert(name.to_owned(), mode);
+        Ok(())
+    };
+    if target.windows() {
+        let mut zip = zip::ZipArchive::new(file).map_err(bad)?;
+        for i in 0..zip.len() {
+            let mut item = zip.by_index(i).map_err(bad)?;
+            ensure!(item.is_file(), Integrity, "not a file");
+            let name = item.name().map_err(bad)?.into_owned();
+            take(&name, item.unix_mode().unwrap_or_default(), &mut item)?;
+        }
+    } else {
+        let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(file));
+        for entry in tar.entries()? {
+            let mut item = entry?;
+            ensure!(
+                item.header().entry_type().is_file(),
+                Integrity,
+                "not a file"
+            );
+            let name = String::from_utf8(item.path_bytes().into_owned())
+                .or_kind(ErrorKind::Corrupt, "file name in archive")?;
+            take(&name, item.header().mode()?, &mut item)?;
+        }
     }
-    // Every file is listed with its digest, and nothing else is there.
-    let list = fs::read_to_string(root.join("SHA256SUMS"))?;
+    Ok(files)
+}
+
+/// The home folder must be a whole directory name, not the beginning of another.
+fn mentions_home(bytes: &[u8], home: &Path) -> bool {
+    if home.parent().is_none() {
+        return false;
+    }
+    let separator = |b: &u8| std::path::is_separator(char::from(*b));
+    let mut path = home.as_os_str().as_encoded_bytes();
+    while path.last().is_some_and(separator) {
+        path = &path[..path.len() - 1];
+    }
+    let same = |(a, b): (&u8, &u8)| a.eq_ignore_ascii_case(b) || (separator(a) && separator(b));
+    bytes
+        .windows(path.len() + 1)
+        .any(|window| separator(&window[path.len()]) && path.iter().zip(window).all(same))
+}
+
+fn checked(
+    archive: impl Read + Seek,
+    target: &Target,
+    root: &Path,
+    full: bool,
+    public: Option<&str>,
+) -> Result<BTreeMap<String, u32>> {
+    let files = unpack(archive, target, root, full)?;
+    let programs = target.programs();
+    for needed in target.required() {
+        ensure!(files.contains_key(needed), Integrity, "{needed} is missing");
+    }
+    let list = fs::read_to_string(root.join(SUMS))?;
     let sums: BTreeMap<&str, &str> = list
         .lines()
         .filter_map(|l| l.split_once("  "))
         .map(|(h, n)| (n, h))
         .collect();
     ensure!(
-        sums.len() + 1 == names.len(),
+        sums.len() + 1 == files.len() && sums.len() == list.lines().count(),
         Integrity,
         "{} files, {} digests",
-        names.len(),
+        files.len(),
         sums.len()
     );
-    for (name, wanted) in &sums {
-        let found = ContentHash::of(&fs::read(root.join(name))?).to_string();
-        ensure!(found == *wanted, Integrity, "{name} changed");
-    }
-    // Traces of the computer it was built on.
-    let home = if cfg!(windows) {
-        let user = std::env::var("USERNAME").unwrap_or_default();
-        format!("Users\\{user}")
-    } else {
-        std::env::var("HOME").unwrap_or_default()
-    };
-    if home.len() > 9 {
-        for file in PROGRAMS {
-            let raw = fs::read(root.join(file))?;
-            let found = raw
-                .windows(home.len())
-                .any(|w| w.eq_ignore_ascii_case(home.as_bytes()));
+    let home = std::env::home_dir();
+    // Only the names we extracted, never a path taken from the list of digests.
+    for (name, mode) in &files {
+        if name == SUMS {
+            continue;
+        }
+        let licence = name.starts_with("licenses/");
+        if public.is_some() {
             ensure!(
-                !found,
+                target.required().any(|required| name == required)
+                    || (licence && (name.ends_with(".txt") || name.ends_with(".md"))),
                 Integrity,
-                "{file} contains the path of the home folder"
+                "{name} does not belong in an update"
+            );
+            ensure!(
+                mode & 0o111 == 0 || programs.contains(&name.as_str()),
+                Integrity,
+                "{name} must not be executable"
             );
         }
+        let bytes = fs::read(root.join(name))?;
+        if licence && public.is_some() {
+            ensure!(
+                !bytes.contains(&0) && std::str::from_utf8(&bytes).is_ok(),
+                Integrity,
+                "{name} is not a licence text"
+            );
+        }
+        let digest = ContentHash::of(&bytes).to_string();
+        ensure!(
+            sums.get(name.as_str()).copied() == Some(digest.as_str()),
+            Integrity,
+            "{name} changed"
+        );
+        if name == CHANGELOG && public.is_some() {
+            let text = std::str::from_utf8(&bytes).or_kind(ErrorKind::Corrupt, "changelog")?;
+            let first = text
+                .lines()
+                .filter_map(|line| line.strip_prefix("## "))
+                .map(str::trim)
+                .find(|heading| *heading != "Unreleased");
+            ensure!(
+                first == Some(VERSION),
+                Integrity,
+                "expected Sumiya {VERSION} in the changelog"
+            );
+        }
+        if programs.contains(&name.as_str()) {
+            ensure!(
+                target.windows() || mode & 0o111 == 0o111,
+                Integrity,
+                "{name} cannot be started"
+            );
+            if let Some(home) = &home {
+                ensure!(
+                    !mentions_home(&bytes, home),
+                    Integrity,
+                    "{name} contains the path of the home folder"
+                );
+            }
+        }
+        // Only the application checks for updates. The helper has no release key.
+        if name == programs[0]
+            && let Some(key) = public
+        {
+            ensure!(
+                bytes.windows(key.len()).any(|part| part == key.as_bytes()),
+                Integrity,
+                "{name} was not built with this release key"
+            );
+        }
+    }
+    Ok(files)
+}
+
+pub fn sign(archive: &Path, sha256: ContentHash, update: Update) -> Result<()> {
+    let archive = ForSigning::open(archive, sha256)?;
+    archive.publish(update, &dist::output()?.join("update"), &dist::key()?)?;
+    Ok(())
+}
+
+/// Keep the exact bytes checked against the digest from the build.
+pub struct ForSigning {
+    target: Target,
+    bytes: Vec<u8>,
+}
+
+impl ForSigning {
+    pub fn open(path: &Path, sha256: ContentHash) -> Result<Self> {
+        let (target, full) = Target::archive(path)?;
+        ensure!(!full, Invalid, "sign the small archive, not the full one");
+        let file = fs::File::open(path)?;
+        let meta = file.metadata()?;
+        ensure!(
+            meta.is_file() && meta.len() <= 512 << 20,
+            Invalid,
+            "expected a small archive"
+        );
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        file.take(meta.len() + 1).read_to_end(&mut bytes)?;
+        ensure!(
+            ContentHash::of(&bytes) == sha256,
+            Integrity,
+            "the archive does not match the SHA-256 from the build"
+        );
+        Ok(Self { target, bytes })
+    }
+
+    pub fn publish(self, update: Update, out: &Path, key: &SecretKey) -> Result<UpdateManifest> {
+        // Never run a downloaded program on the computer that holds the signing key.
+        let folder = tempfile::tempdir()?;
+        let root = folder.path().join("Sumiya");
+        let files = checked(
+            Cursor::new(self.bytes),
+            &self.target,
+            &root,
+            false,
+            Some(&key.public().to_string()),
+        )?;
+        let programs = files
+            .into_iter()
+            .filter_map(|(name, mode)| {
+                (!self.target.windows() && mode & 0o111 != 0).then_some(name)
+            })
+            .collect();
+        fs::remove_file(root.join(PORTABLE))?;
+        fs::remove_file(root.join(SUMS))?;
+        update.publish(self.target.platform, &root, out, key, Some(&programs))
+    }
+}
+
+pub fn verify(archive: &Path) -> Result<()> {
+    let (target, full) = Target::archive(archive)?;
+    let folder = tempfile::tempdir()?;
+    let root = folder.path().join("Sumiya");
+    let file = BufReader::new(fs::File::open(archive)?);
+    let files = checked(file, &target, &root, full, None)?;
+    if target.foreign {
+        println!(
+            "{}: {} files, checked without running",
+            archive.display(),
+            files.len()
+        );
+        return Ok(());
     }
     // It runs, keeps its data beside itself, and answers.
     let run = |args: &[&str]| -> Result<String> {
@@ -205,7 +344,34 @@ pub fn verify(archive: &Path) -> Result<()> {
     println!(
         "{}: {} files, parts inside: {here:?}",
         archive.display(),
-        names.len()
+        files.len()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_home_folders_are_private_too() {
+        assert!(mentions_home(
+            b"file: /home/ada/src",
+            Path::new("/home/ada")
+        ));
+        assert!(mentions_home(b"/root/.cargo", Path::new("/root/")));
+        #[cfg(windows)]
+        assert!(mentions_home(
+            br"C:/Users/Ada\app",
+            Path::new(r"C:\Users\ada")
+        ));
+    }
+
+    #[test]
+    fn another_home_with_the_same_beginning_does_not_count() {
+        let path = b"/home/adam/src";
+        assert!(!mentions_home(path, Path::new("/home/ada")));
+        assert!(!mentions_home(path, Path::new("/")));
+        assert!(!mentions_home(path, Path::new("")));
+    }
 }

@@ -313,7 +313,7 @@ pub fn live(s: &SettingsScreen, ui: &Ui, width: f32) -> El {
                 button("report-save", t("diagnostics-export"))
                     .quiet()
                     .glyph(&icons::EXPORT)
-                    .on(|_, tx| save_report(tx))
+                    .on(save_report)
                     .help(t("diagnostics-export-hint")),
             )
             .child(
@@ -540,27 +540,24 @@ fn timings(measured: &Snapshot, width: f32) -> El {
     table
 }
 /// Ask where the report goes and write it there.
-fn save_report(tx: &mut Tx) {
+fn save_report(ui: &mut Ui, tx: &mut Tx) {
     let mut options = crate::files::options("diagnostics-export");
     options.file_name = Some("sumiya-report.txt".into());
-    tx.save_file(
-        options.filter("TXT", &["txt"]),
-        |ui: &mut Ui, result, _| match result {
-            Ok(Some(path)) => {
-                let app = ui.app.clone();
-                let work = async move {
-                    let text = app.technical_report().await?;
-                    app.save_text(path, text).await
-                };
-                ui.act(work, |ui, (), _| {
-                    ui.overlays()
-                        .toast(NoticeLevel::Success, t("diagnostics-saved"))
-                });
-            }
-            Ok(None) => {}
-            Err(e) => tracing::warn!("save dialog: {e:?}"),
-        },
-    );
+    let options = options.filter("TXT", &["txt"]);
+    crate::system::ask_save(ui, tx, options, |ui, path, _| {
+        let app = ui.app.clone();
+        let place = path.clone();
+        let work = async move {
+            let text = app.technical_report().await?;
+            app.save_text(path, text).await
+        };
+        ui.act(work, |ui, (), _| {
+            crate::system::saved(ui, place, |ui, _| {
+                ui.overlays()
+                    .toast(NoticeLevel::Success, t("diagnostics-saved"))
+            });
+        });
+    });
 }
 
 // ── The database ─────────────────────────────────────────────────────────────────────
@@ -655,14 +652,14 @@ pub fn database(s: &SettingsScreen, ui: &Ui) -> El {
                     .disabled(busy || x.free_bytes == 0)
                     .on(|ui, _| compact(ui)),
             )
-            .child(
+            .children(crate::system::SHOWS_FOLDERS.then(|| {
                 button("database-folder", t("open-folder"))
                     .quiet()
                     .glyph(&icons::OPEN)
                     .on(move |ui, tx| {
                         crate::screens::downloads::space::open_folder(ui, tx, &folder);
-                    }),
-            ),
+                    })
+            })),
     )
 }
 
@@ -729,15 +726,17 @@ pub fn logs(s: &SettingsScreen, width: f32) -> El {
             .focusable(total > 0)
             .opacity(if total == 0 { 0.45 } else { 1. }),
         )
-        .child(tool(
-            "logs-folder",
-            &icons::OPEN,
-            t("diagnostics-open-logs"),
-            |ui, tx| {
-                let folder = ui.app.paths().logs();
-                crate::screens::downloads::space::open_folder(ui, tx, &folder);
-            },
-        ));
+        .children(crate::system::SHOWS_FOLDERS.then(|| {
+            tool(
+                "logs-folder",
+                &icons::OPEN,
+                t("diagnostics-open-logs"),
+                |ui, tx| {
+                    let folder = ui.app.paths().logs();
+                    crate::screens::downloads::space::open_folder(ui, tx, &folder);
+                },
+            )
+        }));
     let block = col().w_full().child(tools);
     let Some(lines) = &m.logs else {
         return block.child(skeleton());

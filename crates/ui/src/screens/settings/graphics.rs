@@ -4,7 +4,7 @@ use crate::{Ui, kit::*, overlay::Question, screens::Ctx};
 use sumiya_core::{NoticeLevel, Settings};
 use sumiya_i18n::{bytes, number, t, t_args};
 use sumiya_inference::{CustomModel, GpuInfo, GpuProfile};
-use sumiya_services::{PartState, PartStatus, TaskKind};
+use sumiya_services::{App, PartState, PartStatus, TaskKind};
 
 #[derive(Default)]
 pub struct Graphics {
@@ -46,10 +46,10 @@ fn reload(ui: &mut Ui) {
     });
 }
 /// What the first press on the button should bring: an engine and the usual networks.
-fn wanted(parts: &[PartStatus]) -> Vec<&PartStatus> {
+fn wanted<'a>(app: &App, parts: &'a [PartStatus]) -> Vec<&'a PartStatus> {
     parts
         .iter()
-        .filter(|x| x.recommended && !matches!(x.id.as_str(), "java" | "suwayomi" | "bridge"))
+        .filter(|x| x.recommended && !app.is_online_part(&x.id))
         .collect()
 }
 /// Install several parts one after the other.
@@ -100,7 +100,7 @@ pub fn engine(s: &SettingsScreen, ui: &Ui) -> El {
             )
             .children(ready.then(|| tag(t("graphics-ready")))),
     );
-    let missing = wanted(&g.parts);
+    let missing = wanted(&ui.app, &g.parts);
     let running = missing.iter().find_map(|x| {
         let phase = ui.app.component_phase(&x.id)?;
         parts::progress(&phase).map(|progress| (&x.title, progress))
@@ -260,10 +260,11 @@ pub fn models(s: &SettingsScreen, ui: &Ui) -> El {
             .disabled(g.adding || !ui.app.can_enhance())
             .on(|ui, tx| {
                 let page = ui.page().key;
-                tx.open_file(
+                crate::system::ask_copy(
+                    ui,
+                    tx,
                     crate::files::options("model-add").filter("ONNX", &["onnx"]),
-                    move |ui: &mut Ui, answer: rune::FileDialogResult, _| {
-                        let Ok(Some(path)) = answer else { return };
+                    move |ui, path, _| {
                         ui.with_page::<SettingsScreen, _>(page, |s, _| s.graphics.adding = true);
                         let (app, desk) = (ui.app.clone(), ui.desk());
                         ui.app.exec().spawn(async move {

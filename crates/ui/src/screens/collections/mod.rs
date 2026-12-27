@@ -325,7 +325,7 @@ fn card(ui: &Ui, g: &Gathered, i: usize, w: f32, landing: bool) -> El {
             Item::new("open-tab", t("open-in-new-tab"), move |ui, _| {
                 ui.open_tab(Route::Collection(id), false)
             })
-            .glyph(&icons::TAB_NEW),
+            .in_tab(),
             Item::rule(),
             Item::new("edit", t(title), move |ui, tx| {
                 editor::open(ui, tx, Some(edit.clone()), None)

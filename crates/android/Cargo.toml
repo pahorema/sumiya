@@ -1,0 +1,32 @@
+[package]
+name = "sumiya-android"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Sumiya on Android: entry point, activity and package"
+
+[lib]
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+# Elsewhere this crate is empty: the workspace still builds in one go.
+[target.'cfg(target_os = "android")'.dependencies]
+rune.workspace = true
+sumiya-core.workspace = true
+sumiya-diagnostics.workspace = true
+sumiya-i18n.workspace = true
+sumiya-platform.workspace = true
+sumiya-services.workspace = true
+sumiya-ui.workspace = true
+tracing.workspace = true
+
+[package.metadata.rune.android]
+abis = ["arm64-v8a"]
+manifest = "AndroidManifest.xml"
+res = "res"
+sources = ["java"]
+min_sdk = 29
+
+[lints]
+workspace = true

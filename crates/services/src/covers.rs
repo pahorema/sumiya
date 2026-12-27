@@ -4,12 +4,12 @@
 //! still has, the first page of something saved. Whatever is found is kept, at a size
 //! that is enough for the largest place covers are shown in.
 use crate::{App, palette};
-use std::path::PathBuf;
+use std::{io::Write, path::PathBuf};
 use sumiya_cache::DiskCache;
 use sumiya_core::{
     ChapterId, Context, Ctl, Error, ErrorKind, MangaId, Picture, Priority, Result, SourceId, ensure,
 };
-use sumiya_database::OptionalExtension;
+use sumiya_database::{OptionalExtension, params};
 use sumiya_diagnostics::Metric;
 
 /// Longest side of a cover kept on disk.
@@ -31,13 +31,6 @@ struct Facts {
 impl App {
     pub(crate) fn cover_cache(&self) -> &DiskCache {
         &self.0.covers
-    }
-    fn custom_cover(&self, id: MangaId, revision: i64) -> PathBuf {
-        // Outside the cache folder proper: trimming must never reach it.
-        self.paths()
-            .covers()
-            .join("custom")
-            .join(format!("{id}-{revision}.img"))
     }
 
     /// The cover of a title, about `width` pixels wide.
@@ -115,7 +108,9 @@ impl App {
         let key = format!("{id}-{}", facts.revision);
         let kept = {
             let (cache, key) = (self.cover_cache().clone(), key.clone());
-            let custom = facts.custom.then(|| self.custom_cover(id, facts.revision));
+            let custom = facts
+                .custom
+                .then(|| self.paths().custom_cover(id, facts.revision));
             self.exec()
                 .disk(ctl, move || match custom {
                     Some(file) => Ok(Some(std::fs::read(file)?)),
@@ -172,16 +167,21 @@ impl App {
             .covers()
             .join("square")
             .join(format!("{id}.jpg"));
-        self.exec()
-            .disk(ctl, move || {
+        let bytes = self
+            .exec()
+            .cpu(ctl, move || {
                 let (w, h) = picture.size();
                 let side = w.min(h);
                 // Faces and titles are in the upper part of a cover.
-                let square = picture.crop((w - side) / 2, 0, side, side)?;
+                encode(&picture.crop((w - side) / 2, 0, side, side)?)
+            })
+            .await?;
+        self.exec()
+            .disk(ctl, move || {
                 std::fs::create_dir_all(
                     file.parent().or_kind(ErrorKind::Internal, "cover folder")?,
                 )?;
-                std::fs::write(&file, encode(&square)?)?;
+                std::fs::write(&file, bytes)?;
                 Ok(file)
             })
             .await
@@ -189,17 +189,22 @@ impl App {
 
     /// Store a cover and give back what was stored.
     async fn keep_cover(&self, key: String, bytes: Vec<u8>, ctl: &Ctl) -> Result<Vec<u8>> {
-        let app = self.clone();
-        self.exec()
+        let bytes = self
+            .exec()
             .cpu(ctl, move || {
                 let head = sumiya_reader::probe(&bytes)?;
                 let (w, h) = head.size();
-                let bytes = if bytes.len() <= SMALL && w.max(h) <= KEEP * 2 {
-                    bytes
+                if bytes.len() <= SMALL && w.max(h) <= KEEP * 2 {
+                    Ok(bytes)
                 } else {
-                    encode(&sumiya_reader::decode_scaled(&bytes, KEEP)?)?
-                };
-                app.cover_cache().put(&key, &bytes)?;
+                    encode(&sumiya_reader::decode_scaled(&bytes, KEEP)?)
+                }
+            })
+            .await?;
+        let cache = self.cover_cache().clone();
+        self.exec()
+            .disk(ctl, move || {
+                cache.put(&key, &bytes)?;
                 Ok(bytes)
             })
             .await
@@ -207,20 +212,46 @@ impl App {
 
     /// Use a picture from the disk, or a page of the title, as its cover.
     pub async fn set_cover(&self, id: MangaId, bytes: Vec<u8>) -> Result<()> {
-        let app = self.clone();
         let ctl = Ctl::new(Priority::Visible);
-        self.exec()
+        let (encoded, tint) = self
+            .exec()
             .cpu(&ctl, move || {
                 let picture = sumiya_reader::decode_scaled(&bytes, KEEP)?;
-                let encoded = encode(&picture)?;
-                let revision = app.library().set_custom_cover(id, true)?;
-                let file = app.custom_cover(id, revision);
-                std::fs::create_dir_all(
-                    file.parent().or_kind(ErrorKind::Internal, "cover folder")?,
-                )?;
-                std::fs::write(&file, encoded)?;
-                app.library()
-                    .set_tint(id, revision, palette::tint(&picture))?;
+                Ok((encode(&picture)?, palette::tint(&picture)))
+            })
+            .await?;
+        let app = self.clone();
+        self.exec()
+            .disk(&ctl, move || {
+                let folder = app.paths().covers().join("custom");
+                std::fs::create_dir_all(&folder)?;
+                let mut staged = tempfile::NamedTempFile::new_in(&folder)?;
+                staged.write_all(&encoded)?;
+                let mut placed = None;
+                // The next file name belongs to us only once we have the write turn.
+                app.database()
+                    .write(|tx| {
+                        let revision: i64 = tx.query_row(
+                            "SELECT cover_revision+1 FROM manga WHERE id=?",
+                            [id.0],
+                            |r| r.get(0),
+                        )?;
+                        let file = app.paths().custom_cover(id, revision);
+                        staged.persist(&file).map_err(|e| e.error)?;
+                        placed = Some(file);
+                        tx.query_row(
+                            "UPDATE manga SET custom_cover=1,cover_revision=?,tint=? WHERE id=?
+                             RETURNING id",
+                            params![revision, tint, id.0],
+                            |_| Ok(()),
+                        )?;
+                        Ok(())
+                    })
+                    .inspect_err(|_| {
+                        if let Some(file) = placed {
+                            let _ = std::fs::remove_file(file);
+                        }
+                    })?;
                 app.exec().emit(sumiya_core::Event::Manga(vec![id]));
                 Ok(())
             })
@@ -260,6 +291,56 @@ fn encode(picture: &Picture) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_failed_cover_write_keeps_the_chosen_picture_and_revision() {
+        let b = crate::testing::Bench::new(1);
+        let id = b.titles[0];
+        let image = |color| encode(&Picture::solid(16, 24, color).unwrap()).unwrap();
+        b.run(b.app.set_cover(id, image([50, 20, 10, 255])))
+            .unwrap();
+        let revision = b.app.library().manga(id).unwrap().cover_revision;
+        let next = b.app.paths().custom_cover(id, revision + 1);
+        std::fs::create_dir(&next).unwrap();
+        let events = b.app.exec().bus().subscribe(None);
+        assert!(
+            b.run(b.app.set_cover(id, image([20, 50, 10, 255])))
+                .is_err()
+        );
+        assert_eq!(b.app.library().manga(id).unwrap().cover_revision, revision);
+        assert!(
+            !events
+                .drain()
+                .contains(&sumiya_core::Event::Manga(vec![id]))
+        );
+        let ctl = Ctl::new(Priority::Visible);
+        let kept = b.run(b.app.cover(id, 32, &ctl)).unwrap();
+        let pixel = kept.quads()[0];
+        assert!(pixel[0] > pixel[1]);
+        b.app.shutdown();
+    }
+
+    #[test]
+    fn a_rejected_cover_leaves_no_new_file() {
+        let b = crate::testing::Bench::new(1);
+        let id = b.titles[0];
+        let revision = b.app.library().manga(id).unwrap().cover_revision;
+        b.app
+            .database()
+            .write(|tx| {
+                tx.execute_batch(
+                    "CREATE TRIGGER reject BEFORE UPDATE OF custom_cover ON manga
+                     BEGIN SELECT RAISE(ABORT,'no cover'); END;",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let image = encode(&Picture::solid(16, 24, [0, 0, 0, 255]).unwrap()).unwrap();
+        assert!(b.run(b.app.set_cover(id, image)).is_err());
+        assert!(!b.app.paths().custom_cover(id, revision + 1).exists());
+        assert!(!b.app.library().has_custom_cover(id).unwrap());
+        b.app.shutdown();
+    }
+
     #[test]
     fn covers_are_encoded_by_need() {
         let solid = encode(&Picture::solid(60, 90, [200, 30, 40, 255]).unwrap()).unwrap();

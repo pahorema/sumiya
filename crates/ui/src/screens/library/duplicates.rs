@@ -6,7 +6,7 @@ use crate::{
     kit::*,
     overlay::{Dialog, dialog, dialog_scroll},
 };
-use sumiya_core::{Error, MangaId, MangaSummary, NoticeLevel};
+use sumiya_core::{CancellationToken, Error, MangaId, MangaSummary, NoticeLevel};
 use sumiya_i18n::{number, percent, relative, t, t_args};
 use sumiya_library::DuplicateReason;
 
@@ -14,6 +14,7 @@ struct Twins {
     titles: Vec<MangaSummary>,
     reason: DuplicateReason,
     confidence: f32,
+    busy: bool,
 }
 #[derive(Default)]
 pub struct Duplicates {
@@ -37,6 +38,7 @@ fn load(ui: &mut Ui) {
                         titles: library.summaries_of(&g.titles)?,
                         reason: g.reason,
                         confidence: g.confidence,
+                        busy: false,
                     })
                 })
                 .collect::<sumiya_core::Result<Vec<Twins>>>()
@@ -49,18 +51,11 @@ fn load(ui: &mut Ui) {
         }
     });
 }
-/// A decision about a group: it leaves the list at once.
-fn settle(ui: &mut Ui, i: usize) -> Vec<MangaId> {
-    let Some(Duplicates {
-        found: Some(Ok(list)),
-    }) = ui.overlays().dialog_mut::<Duplicates>()
-    else {
-        return Vec::new();
-    };
-    if i >= list.len() {
-        return Vec::new();
-    }
-    list.remove(i).titles.iter().map(|m| m.id).collect()
+#[derive(Clone, Copy)]
+enum Decision {
+    Join,
+    Part,
+    Keep(MangaId),
 }
 
 impl Dialog for Duplicates {
@@ -115,6 +110,9 @@ impl Dialog for Duplicates {
 }
 
 fn group_of(ui: &Ui, i: usize, g: &Twins) -> El {
+    let Some(first) = g.titles.first().map(|m| m.id) else {
+        return el();
+    };
     let c = p();
     let reason = match g.reason {
         DuplicateReason::SameTitle => "duplicate-same-title",
@@ -197,14 +195,15 @@ fn group_of(ui: &Ui, i: usize, g: &Twins) -> El {
                         .child(
                             button(format!("twin-keep-{id}"), t("duplicate-keep"))
                                 .quiet()
-                                .on(move |ui, _| keep(ui, i, id))
+                                .disabled(g.busy)
+                                .on(move |ui, _| settle(ui, first, Decision::Keep(id)))
                                 .self_start()
                                 .ml(-13.),
                         ),
                 )
         }));
     col()
-        .key(format!("twins-{}", g.titles.first().map_or(0, |m| m.id.0)))
+        .key(format!("twins-{first}"))
         .w_full()
         .py(16.)
         .gap(14.)
@@ -220,70 +219,119 @@ fn group_of(ui: &Ui, i: usize, g: &Twins) -> El {
                 .child(
                     button(format!("twins-join-{i}"), t("duplicate-join"))
                         .glyph(&icons::MERGE)
-                        .on(move |ui, _| join(ui, i)),
+                        .disabled(g.busy)
+                        .on(move |ui, _| settle(ui, first, Decision::Join)),
                 )
                 .child(
                     button(format!("twins-part-{i}"), t("library-duplicates-ignore"))
                         .quiet()
-                        .on(move |ui, _| part(ui, i)),
+                        .disabled(g.busy)
+                        .on(move |ui, _| settle(ui, first, Decision::Part)),
                 ),
         )
         .child(books)
 }
-/// Editions of one work: each stays in the library, and every page leads to the others.
-fn join(ui: &mut Ui, i: usize) {
-    let ids = settle(ui, i);
+/// Other groups can be settled while this one is being written.
+fn settle(ui: &mut Ui, first: MangaId, decision: Decision) {
+    let Some(Duplicates {
+        found: Some(Ok(list)),
+    }) = ui.overlays().dialog_mut::<Duplicates>()
+    else {
+        return;
+    };
+    let same = move |g: &Twins| g.titles.first().is_some_and(|m| m.id == first);
+    let Some(group) = list.iter_mut().find(|g| same(g) && !g.busy) else {
+        return;
+    };
+    group.busy = true;
+    let ids: Vec<_> = group.titles.iter().map(|m| m.id).collect();
+    let count = ids.len() - 1;
     let app = ui.app.clone();
-    ui.act(
+    ui.work(
+        &CancellationToken::new(),
         async move {
-            app.query(move |library| library.group_editions(&ids, true))
-                .await
-        },
-        |ui, _, _| {
-            ui.overlays()
-                .toast(NoticeLevel::Success, t("notice-editions-joined"));
-        },
-    );
-}
-fn part(ui: &mut Ui, i: usize) {
-    let ids = settle(ui, i);
-    let app = ui.app.clone();
-    ui.act(
-        async move {
-            app.query(move |library| ids.iter().try_for_each(|id| library.separate_edition(*id)))
-                .await
-        },
-        |_, (), _| {},
-    );
-}
-/// Keep one: what was read of the others goes over to it, and they leave the library.
-fn keep(ui: &mut Ui, i: usize, id: MangaId) {
-    let others: Vec<MangaId> = settle(ui, i)
-        .into_iter()
-        .filter(|other| *other != id)
-        .collect();
-    let app = ui.app.clone();
-    let count = others.len();
-    ui.act(
-        async move {
-            app.query(move |library| {
-                library.group_editions(
-                    &others.iter().copied().chain([id]).collect::<Vec<_>>(),
-                    true,
-                )?;
-                for other in &others {
-                    library.migrate(*other, id)?;
+            app.query(move |library| match decision {
+                Decision::Join => library.group_editions(&ids, true).map(|_| ()),
+                Decision::Part => ids.iter().try_for_each(|id| library.separate_edition(*id)),
+                Decision::Keep(id) => {
+                    let mut editions = ids;
+                    editions.retain(|other| *other != id);
+                    editions.push(id);
+                    library.group_editions(&editions, true)?;
+                    for other in &editions[..count] {
+                        library.migrate(*other, id)?;
+                    }
+                    library.set_favorite(&[id], true)?;
+                    library.prefer_edition(id)
                 }
-                library.set_favorite(&[id], true)?;
-                library.prefer_edition(id)
             })
             .await
         },
-        move |ui, (), _| {
-            ui.overlays().toast(
-                NoticeLevel::Success,
-                t_args("notice-editions-kept", &[("count", &count.to_string())]),
-            );
+        move |ui, result, _| {
+            if let Some(Duplicates {
+                found: Some(Ok(list)),
+            }) = ui.overlays().dialog_mut::<Duplicates>()
+                && let Some(at) = list.iter().position(|g| g.busy && same(g))
+            {
+                if result.is_ok() {
+                    list.remove(at);
+                } else {
+                    list[at].busy = false;
+                }
+            }
+            if let Err(e) = result {
+                return ui.report(&e);
+            }
+            match decision {
+                Decision::Join => ui
+                    .overlays()
+                    .toast(NoticeLevel::Success, t("notice-editions-joined")),
+                Decision::Keep(_) => ui.overlays().toast(
+                    NoticeLevel::Success,
+                    t_args("notice-editions-kept", &[("count", &count.to_string())]),
+                ),
+                Decision::Part => {}
+            }
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::screens::testing::{book, until};
+
+    #[test]
+    fn a_group_is_still_available_after_keeping_one_edition_fails() {
+        crate::test_window(Route::Library, |window| {
+            let app = window.state.app.clone();
+            let keep = book(&app, "Spring");
+            let other = book(&app, "Winter");
+            let library = app.library();
+            let titles = library.summaries_of(&[keep, other]).unwrap();
+            library.set_favorite(&[other], false).unwrap();
+            window.state.overlays().show(Duplicates {
+                found: Some(Ok(vec![Twins {
+                    titles,
+                    reason: DuplicateReason::SameTitle,
+                    confidence: 1.,
+                    busy: false,
+                }])),
+            });
+            settle(&mut window.state, keep, Decision::Keep(keep));
+            until(window, "ready to decide", |w| {
+                let d = w.state.window().overlays.dialog::<Duplicates>().unwrap();
+                let list = d.found.as_ref().unwrap().as_ref().unwrap();
+                assert_eq!(list.len(), 1);
+                !list[0].busy
+            });
+            library.set_favorite(&[other], true).unwrap();
+            settle(&mut window.state, keep, Decision::Keep(keep));
+            until(window, "kept", |w| {
+                let d = w.state.window().overlays.dialog::<Duplicates>().unwrap();
+                d.found.as_ref().unwrap().as_ref().unwrap().is_empty()
+            });
+            assert!(!library.manga(other).unwrap().favorite);
+        });
+    }
 }

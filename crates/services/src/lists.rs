@@ -2,12 +2,11 @@
 use crate::App;
 use std::collections::HashMap;
 use sumiya_core::{
-    Category, Chapter, Collection, CollectionId, HomeSection, LibraryQuery, MangaDetails, MangaId,
-    MangaSummary, PageMark, Release, Result, SortKey, Tag, text,
+    Category, Chapter, Collection, CollectionId, ErrorKind, HomeSection, LibraryQuery,
+    MangaDetails, MangaId, MangaSummary, PageMark, Release, Result, Rule, SortKey, Tag, text,
 };
 use sumiya_library::{
-    ActivityDay, Facets, Library, MangaField, Prediction, Resume, StatsRange, Streaks, WorkTime,
-    Zone,
+    ActivityDay, Facets, Library, Prediction, Resume, StatsRange, Streaks, WorkTime, Zone,
 };
 
 /// The titles of a shelf, ready to be narrowed while someone types.
@@ -104,9 +103,6 @@ pub struct TitlePage {
     pub time: WorkTime,
     pub marks: Vec<PageMark>,
     pub next: Option<Prediction>,
-    /// Fields the reader wrote.
-    pub edited: Vec<MangaField>,
-    pub custom_cover: bool,
     /// Groups whose chapters the reader hid.
     pub hidden_groups: Vec<String>,
     /// Services that follow this title.
@@ -183,10 +179,18 @@ fn gather(library: &Library, collection: Collection, count: usize) -> Result<Gat
         descending: collection.rule.is_some(),
         ..LibraryQuery::default()
     };
-    Ok(Gathered {
-        titles: first(library, &query, count)?,
-        collection,
-    })
+    let titles = match first(library, &query, count) {
+        Ok(titles) => titles,
+        // A collection with an unreadable rule can still be opened for editing.
+        Err(e)
+            if e.kind() == ErrorKind::Corrupt
+                && matches!(&collection.rule, Some(Rule::Any(items)) if items.is_empty()) =>
+        {
+            Vec::new()
+        }
+        Err(e) => return Err(e),
+    };
+    Ok(Gathered { collection, titles })
 }
 
 fn home(library: &Library, sections: &[HomeSection]) -> Result<HomePage> {
@@ -415,8 +419,6 @@ impl App {
                 time: library.title_time(id, &zone)?,
                 marks: library.page_marks(Some(id), None)?,
                 next: library.next_release(id, &zone)?,
-                edited: library.edited(id)?,
-                custom_cover: library.has_custom_cover(id)?,
                 hidden_groups: library.hidden_groups(id)?,
                 tracked,
                 details,
@@ -536,6 +538,30 @@ mod tests {
         let order = [b.titles[1], b.titles[2], b.titles[0]];
         library.reorder_collection(id, &order).unwrap();
         assert_eq!(shown(SortKey::Manual), order);
+    }
+
+    #[test]
+    fn an_unknown_rule_leaves_its_collection_and_the_other_covers_in_sight() {
+        let b = Bench::new(1);
+        let library = b.app.library();
+        let unknown = library.create_collection("Unknown", "", None).unwrap();
+        let hand = library.create_collection("Hand", "", None).unwrap();
+        library.add_to_collection(hand, &b.titles).unwrap();
+        b.app
+            .database()
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE collection SET rule='{\"Future\":true}' WHERE id=?",
+                    [unknown.0],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let all = b.run(b.app.gathered(4)).unwrap();
+        assert_eq!(all[0].collection.id, unknown);
+        assert!(all[0].titles.is_empty());
+        assert_eq!(all[1].titles[0].id, b.titles[0]);
+        b.app.shutdown();
     }
 
     #[test]

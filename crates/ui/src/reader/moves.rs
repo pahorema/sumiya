@@ -194,15 +194,20 @@ impl Reader {
         }
         pages
     }
-    /// The rows of the first page of the goal that will be seen.
+    /// Only the page being resumed starts partway down.
     pub(super) fn goal_rows(
         &self,
         stage: &super::Stage,
+        page: PageId,
         target: Option<(u32, u32)>,
     ) -> Option<(u32, u32)> {
         let (_, h) = target?;
         let (_, _, spot) = self.resolve(self.goal?)?;
-        let at = f64::from(spot.offset) * f64::from(h);
+        let at = if page == PageId::new(spot.chapter, spot.page) {
+            f64::from(spot.offset) * f64::from(h)
+        } else {
+            0.
+        };
         let view = stage.room.area[1];
         Some(((at - view).max(0.) as u32, ((at + 2. * view) as u32).min(h)))
     }
@@ -216,7 +221,7 @@ impl Reader {
         if self.broken.contains_key(&goal.chapter) {
             // The chapter cannot be opened: that is what there is to show.
             self.goal = None;
-            self.chapter = goal.chapter;
+            self.show_chapter(ui, goal.chapter);
             self.leaf = Leaf::Unit(0);
             self.stage
                 .get_mut()
@@ -234,7 +239,7 @@ impl Reader {
                 goal.chapter,
                 sumiya_core::Error::new(ErrorKind::NotFound, "no pages").key("error-chapter-empty"),
             );
-            self.chapter = goal.chapter;
+            self.show_chapter(ui, goal.chapter);
             return true;
         };
         let pages = self.goal_pages();
@@ -282,8 +287,7 @@ impl Reader {
         };
         if chapter != from.0 {
             self.leave_chapter(chapter);
-            self.chapter = chapter;
-            self.guided.forget();
+            self.show_chapter(ui, chapter);
             self.adopt_preferences();
         }
         if let (true, Leaf::Unit(a), Leaf::Unit(b)) = (chapter == from.0, from.1, leaf) {
@@ -313,7 +317,7 @@ impl Reader {
             if stage.flow.as_ref().is_some_and(|f| !f.has(chapter)) {
                 stage.flow = None;
             }
-            self.lay_strip(&mut stage, None);
+            self.lay_strip(&mut stage);
             let area = stage.room.area[1];
             let to = stage.flow.as_ref().and_then(|flow| {
                 let page = PageId::new(chapter, spot.page);
@@ -344,7 +348,7 @@ impl Reader {
                 fraction: spot.offset,
             });
         } else {
-            self.lay_on(&mut stage, keep, None);
+            self.lay_on(&mut stage, keep);
         }
         drop(stage);
         self.settle = None;
@@ -620,7 +624,7 @@ impl Reader {
             return;
         }
         self.apply(ui, next.clone());
-        let (app, scope) = (self.app.clone(), self.scope);
+        let scope = self.scope;
         self.prefs_from = Some(scope);
         for book in self.books.values_mut() {
             if rank(book.open.preferences_from) <= rank(Some(scope))
@@ -630,18 +634,22 @@ impl Reader {
                 book.open.preferences_from = Some(scope);
             }
         }
-        ui.act(
-            async move { app.save_preferences(scope, next).await },
-            |_, (), _| {},
-        );
+        ui.act(self.app.save_preferences(scope, next), |_, (), _| {});
     }
     /// Other preferences for a while, without saving them.
     pub(super) fn measured(&mut self, ui: &mut Ui, prefs: Preferences) {
         self.apply(ui, prefs);
     }
+    pub(super) fn swap_preferences(&mut self, next: Preferences) -> Preferences {
+        let before = std::mem::replace(&mut self.prefs, next);
+        if before.rtl != self.prefs.rtl || before.style.crop != self.prefs.style.crop {
+            self.guided_again();
+        }
+        before
+    }
     fn apply(&mut self, ui: &mut Ui, next: Preferences) {
         let spot = self.spot();
-        let before = std::mem::replace(&mut self.prefs, next);
+        let before = self.swap_preferences(next);
         let now = &self.prefs;
         let arranged = (
             before.layout,
@@ -667,19 +675,16 @@ impl Reader {
         if before.layout != now.layout || before.fit != now.fit || guided {
             self.stage.get_mut().camera.set_zoom(1.);
         }
-        let (layout, prefs) = (now.layout, now.clone());
         if arranged || guided {
             for book in self.books.values_mut() {
-                book.replan(&prefs);
+                book.replan(now);
             }
             self.turn = None;
-            self.place(spot, before.layout != layout);
+            self.place(spot, before.layout != now.layout);
         }
         if guided {
-            self.guided.forget();
             self.guided_landed(true);
         }
-        self.settle = None;
         self.stale = true;
         self.load_neighbours(ui);
     }
@@ -707,7 +712,7 @@ impl Reader {
         if self.is_strip() {
             self.leaf = Leaf::Unit(spot.page);
             stage.flow = None;
-            self.lay_strip(&mut stage, None);
+            self.lay_strip(&mut stage);
             let area = stage.room.area[1];
             let mark = super::flow::Mark {
                 part: super::flow::Part::Page(PageId::new(spot.chapter, spot.page)),
@@ -727,7 +732,7 @@ impl Reader {
                 stage.publish();
             }
         } else {
-            self.lay_on(&mut stage, keep, None);
+            self.lay_on(&mut stage, keep);
         }
         drop(stage);
         self.stale = true;
@@ -752,24 +757,21 @@ impl Reader {
         if !own && !had {
             return;
         }
-        self.prefs = book.open.preferences.clone();
         self.prefs_from = book.open.preferences_from;
         self.scope = self
             .prefs_from
             .unwrap_or(PreferenceScope::Manga(book.open.manga.id));
-        let prefs = self.prefs.clone();
+        self.swap_preferences(book.open.preferences.clone());
         for book in self.books.values_mut() {
-            book.replan(&prefs);
+            book.replan(&self.prefs);
         }
     }
     /// Save the present preferences somewhere else from now on.
     pub(super) fn set_scope(&mut self, ui: &mut Ui, scope: PreferenceScope) {
         self.scope = scope;
-        let prefs = self.prefs.clone();
         self.prefs_from = Some(scope);
-        let app = self.app.clone();
         ui.act(
-            async move { app.save_preferences(scope, prefs).await },
+            self.app.save_preferences(scope, self.prefs.clone()),
             |_, (), _| {},
         );
     }
@@ -779,9 +781,10 @@ impl Reader {
             return;
         };
         let (app, chapter, page) = (self.app.clone(), self.chapter, self.ctx.page);
+        let forget = app.forget_preferences(from);
         ui.act(
             async move {
-                app.forget_preferences(from).await?;
+                forget.await?;
                 app.open_chapter(chapter, &sumiya_core::Ctl::new(Priority::Visible))
                     .await
             },

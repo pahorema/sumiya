@@ -22,14 +22,15 @@ use sumiya_core::{
 use sumiya_downloads::{PageData, PageProcessor, PageSupplier};
 use sumiya_inference::{
     Area, CalibrationStep, CustomModel, DirectMl, Engine, EngineStats, GpuInfo, GpuProfile,
-    OrtRuntime, Overrides, Timing, Updates, UpscaleRequest, Upscaled, Upscaler, official_models,
+    OrtRuntime, Overrides, Timing, Updates, UpscaleRequest, Upscaled, Upscaler, driver_number,
+    official_models,
 };
 
 /// Results larger than this would not fit in memory next to everything else.
 const LARGEST: u64 = 64_000_000;
 /// Work goes on this long after the page let go of it: a strip that moves asks again.
 const LINGER: Duration = Duration::from_millis(700);
-/// Graphics memory is given back when no page was made for this long.
+/// Graphics memory is given back when no network was used for this long.
 const REST: i64 = 300;
 /// How long nobody may have touched the computer before saved chapters are prepared.
 const QUIET: Duration = Duration::from_secs(120);
@@ -117,7 +118,7 @@ impl Gpu {
         *lock(&self.models) = [list(true), list(false)];
         self.upscaler.set_folders(folders);
     }
-    fn touch(&self) {
+    pub(crate) fn touch(&self) {
         self.used.store(Timestamp::now().0, Ordering::Relaxed);
     }
 }
@@ -167,7 +168,7 @@ impl App {
     }
     /// Whether a page may be made better without being asked, as things stand now.
     pub fn may_enhance(&self) -> bool {
-        self.settings().upscaling.on_battery || !self.is_saving()
+        !self.is_away() && (self.settings().upscaling.on_battery || !self.is_saving())
     }
 
     async fn request(&self, picture: &Picture, factor: u8, ctl: &Ctl) -> Result<UpscaleRequest> {
@@ -572,11 +573,15 @@ impl App {
                     tracing::warn!("preparing saved chapters: {e:#}");
                 }
                 let used = gpu.used.load(Ordering::Relaxed);
-                if used > 0 && Timestamp::now().0 - used > REST {
-                    gpu.used.store(0, Ordering::Relaxed);
-                    if let Err(e) = gpu.engine.release(&ctl).await {
-                        tracing::debug!("giving back graphics memory: {e:#}");
-                    }
+                if used > 0
+                    && Timestamp::now().0 - used >= REST
+                    && gpu
+                        .used
+                        .compare_exchange(used, 0, Ordering::Relaxed, Ordering::Relaxed)
+                        .is_ok()
+                    && let Err(e) = gpu.engine.release(&ctl).await
+                {
+                    tracing::debug!("giving back graphics memory: {e:#}");
                 }
             }
         });
@@ -586,16 +591,8 @@ impl App {
         let _ = self
             .exec()
             .disk(&Ctl::new(Priority::Adjacent), move || {
-                let hardware = match app.graphics_card() {
-                    Some(card) => Hardware {
-                        gpu: true,
-                        nvidia: card.cuda,
-                        driver: version(&card.driver),
-                        compute: card.compute,
-                    },
-                    None => Hardware::default(),
-                };
-                app.components().set_hardware(hardware);
+                let found = app.graphics_card().map(hardware).unwrap_or_default();
+                app.components().set_hardware(found);
                 Ok(())
             })
             .await;
@@ -613,7 +610,8 @@ impl App {
         };
         while good() {
             // Results beyond the limit would push each other out for ever.
-            let usage = self.results().usage()?;
+            let results = self.results().clone();
+            let usage = self.exec().disk(ctl, move || results.usage()).await?;
             if usage.bytes > self.budgets().results / 10 * 9 {
                 return Ok(());
             }
@@ -686,10 +684,15 @@ impl App {
         });
     }
 }
-/// `621.47` as two numbers.
-fn version(driver: &str) -> Option<(u32, u32)> {
-    let (major, minor) = driver.split_once('.')?;
-    Some((major.trim().parse().ok()?, minor.trim().parse().ok()?))
+
+fn hardware(card: GpuInfo) -> Hardware {
+    let driver = driver_number(&card.driver);
+    Hardware {
+        gpu: true,
+        nvidia: card.cuda,
+        driver: (driver.0 != 0).then_some(driver),
+        compute: card.compute,
+    }
 }
 
 #[async_trait]
@@ -743,13 +746,29 @@ impl PageProcessor for App {
 mod tests {
     use super::*;
     #[test]
-    fn names_versions_and_hours() {
+    fn a_linux_driver_with_a_patch_number_must_still_meet_the_minimum() {
+        let card = hardware(GpuInfo {
+            name: String::new(),
+            vendor: sumiya_inference::Vendor::Nvidia,
+            vram_total: 0,
+            vram_free: 0,
+            driver: "580.95.05".into(),
+            cuda: true,
+            compute: None,
+        });
+        let needs = sumiya_components::Needs {
+            driver: Some("580.96".into()),
+            ..Default::default()
+        };
+        assert_eq!(needs.unmet(&card), Some("component-needs-driver"));
+    }
+
+    #[test]
+    fn names_and_hours() {
         assert_eq!(
             readable("2x_Illustration_V3_SPAN_S_fp16.onnx"),
             "2x Illustration V3 SPAN S"
         );
-        assert_eq!(version("621.47"), Some((621, 47)));
-        assert_eq!(version("?"), None);
         assert!(within((1380, 360), 10) && !within((1380, 360), 700) && within((60, 120), 60));
         assert!(minute_of_day() < 1440);
     }

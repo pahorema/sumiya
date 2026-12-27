@@ -7,7 +7,7 @@ use sumiya_core::Settings;
 use sumiya_i18n::{Named, t};
 
 /// The name of a setting's control, from the name of the setting.
-fn key(id: &str) -> String {
+pub(super) fn key(id: &str) -> String {
     format!("set-{}", id.replace(['.', '_'], "-"))
 }
 pub fn title(id: &str) -> Cow<'static, str> {

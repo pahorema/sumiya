@@ -120,13 +120,26 @@ impl Reader {
         let Some(manga) = self.book().map(|b| b.open.manga.id) else {
             return;
         };
-        let (app, page) = (self.app.clone(), self.ctx.page);
+        let (app, page, here) = (self.app.clone(), self.ctx.page, self.chapter);
         ui.work(
             &self.ctx.scope,
             async move { app.chapter_list(manga).await },
             move |ui, list, tx| {
                 ui.with_page::<Self, _>(page, |r, ui| match list {
                     Ok(list) => {
+                        // Another window may have moved on in a chapter kept nearby.
+                        if r.chapter == here {
+                            for chapter in &list {
+                                if chapter.id != here
+                                    && let Some(book) = r.books.get_mut(&chapter.id)
+                                {
+                                    let saved = &mut book.open.chapter;
+                                    saved.progress = chapter.progress;
+                                    saved.offset = chapter.offset;
+                                    saved.finished = chapter.finished;
+                                }
+                            }
+                        }
                         if r.list.replace(list).is_none() {
                             tx.scroll_to_instant("chapters-scroll", 0., r.list_place());
                         }
@@ -207,16 +220,16 @@ impl Reader {
                     app.page_extension(page).await
                 }
             },
-            move |_, ending, tx| {
+            move |ui, ending, tx| {
                 let mut options = crate::files::options("command-reader-save");
                 options.file_name = Some(format!("{name}.{ending}"));
                 let mut options = options.filter(ending.to_uppercase(), &[ending]);
                 if ending != "png" {
                     options = options.filter("PNG", &["png"]);
                 }
-                tx.save_file(options, move |ui: &mut Ui, answer, _| {
-                    let Ok(Some(path)) = answer else { return };
+                crate::system::ask_save(ui, tx, options, move |ui, path, _| {
                     let app = ui.app.clone();
+                    let place = path.clone();
                     ui.act(
                         async move {
                             let picture = if changed {
@@ -227,8 +240,10 @@ impl Reader {
                             app.export_page(page, picture, path).await
                         },
                         |ui, (), _| {
-                            ui.overlays()
-                                .toast(NoticeLevel::Success, t("reader-image-saved"))
+                            crate::system::saved(ui, place, |ui, _| {
+                                ui.overlays()
+                                    .toast(NoticeLevel::Success, t("reader-image-saved"))
+                            });
                         },
                     );
                 });
@@ -448,7 +463,7 @@ impl Reader {
             command("reader-copy"),
             command("reader-save"),
             command("reader-cover"),
-            command("reader-folder"),
+            command("reader-folder").when(crate::system::SHOWS_FOLDERS),
             Item::rule(),
             command("reader-lens"),
             command("reader-compare-pages"),
@@ -464,7 +479,7 @@ impl Reader {
         items.extend([
             Item::rule(),
             command("reader-pages"),
-            command("reader-window"),
+            command("reader-window").when(crate::system::HAS_WINDOWS),
         ]);
         if self.engine.view(page).is_some_and(|v| v.failed.is_some()) {
             items.insert(0, Item::rule());
@@ -503,7 +518,7 @@ impl Reader {
             command("reader-advance").checked(self.advance.is_some()),
             command("reader-lens").checked(self.lens.on),
             command("reader-guided").checked(self.prefs.guided),
-            command("reader-present"),
+            command("reader-present").when(crate::system::HAS_WINDOWS),
             Item::rule(),
         ]);
         if self.engine.enhances() {
@@ -527,8 +542,8 @@ impl Reader {
         }
         items.extend([
             command("reader-mark-read"),
-            command("reader-folder"),
-            command("reader-window"),
+            command("reader-folder").when(crate::system::SHOWS_FOLDERS),
+            command("reader-window").when(crate::system::HAS_WINDOWS),
             command("reader-title"),
         ]);
         items

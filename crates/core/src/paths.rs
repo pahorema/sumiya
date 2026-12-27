@@ -1,5 +1,5 @@
 //! Where everything lives on disk. Only names: nothing here creates a folder.
-use crate::{ChapterId, ContentHash, MangaId};
+use crate::{ChapterId, MangaId};
 use std::path::{Path, PathBuf};
 
 /// `base` belongs to the installation and holds what profiles share. `root` belongs to
@@ -51,6 +51,12 @@ impl Paths {
     pub fn cover(&self, id: MangaId, revision: i64) -> PathBuf {
         self.covers().join(format!("{id}-{revision}.img"))
     }
+    /// Outside the cache folder proper: trimming must never reach it.
+    pub fn custom_cover(&self, id: MangaId, revision: i64) -> PathBuf {
+        self.covers()
+            .join("custom")
+            .join(format!("{id}-{revision}.img"))
+    }
     pub fn extensions(&self) -> PathBuf {
         self.root.join("extensions")
     }
@@ -60,9 +66,6 @@ impl Paths {
     }
     pub fn upscaled(&self) -> PathBuf {
         self.root.join("upscaled")
-    }
-    pub fn upscaled_result(&self, key: ContentHash, extension: &str) -> PathBuf {
-        self.upscaled().join(format!("{key}.{extension}"))
     }
     pub fn backups(&self) -> PathBuf {
         self.root.join("backups")

@@ -1,5 +1,11 @@
 [graph]
-targets = ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+targets = [
+    "x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu",
+    "aarch64-linux-android"
+]
+# Only wry on Android needs it, and there Sumiya opens a window of the system instead. All
+# the targets are one graph here, so it would seem to be part of the program.
+exclude = ["dom_query"]
 
 [licenses]
 allow = [

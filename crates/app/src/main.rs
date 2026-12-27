@@ -6,7 +6,7 @@ use std::{
     sync::{Mutex, MutexGuard, PoisonError},
     time::Instant,
 };
-use sumiya_core::{ChapterId, CollectionId, Error, MangaId, Result, SourceId};
+use sumiya_core::{ChapterId, CollectionId, Error, MangaId, Result, Settings, SourceId};
 use sumiya_diagnostics::{LogConfig, LogGuard, logs};
 use sumiya_platform::{APP_ID, Request};
 use sumiya_services::App;
@@ -99,12 +99,12 @@ fn window(args: &[String]) -> Result<()> {
     let log = logs::init(&LogConfig {
         dir: paths.logs(),
         level: "info".to_owned(),
-        keep_days: 14,
         name: "sumiya",
     })?;
     let app = App::open(paths)?;
-    let diagnostics = &app.settings().diagnostics;
-    logs::set_level(&diagnostics.level);
+    let settings = app.settings();
+    logs::set_level(&settings.diagnostics.level);
+    logs::set_keep_days(settings.diagnostics.keep_days);
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         opened_ms = sumiya_platform::uptime().as_millis() as u64,
@@ -114,7 +114,7 @@ fn window(args: &[String]) -> Result<()> {
     sumiya_ui::run(
         app,
         Start {
-            first: first_route(),
+            first: first_route(&settings),
             request: if headless {
                 Request::default()
             } else {
@@ -156,11 +156,12 @@ fn leave() {
 }
 
 /// `MANGA_SCREEN` chooses the first screen: tests, screenshots and measures use it.
-fn first_route() -> Route {
+fn first_route(settings: &Settings) -> Route {
     let wanted = std::env::var("MANGA_SCREEN").unwrap_or_default();
     let (name, value) = wanted.split_once('/').unwrap_or((&wanted, ""));
     let id = value.parse::<i64>().unwrap_or(0);
     match name {
+        "home" => Route::Home,
         "library" => Route::Library,
         "manga" => Route::Manga(MangaId(id)),
         "read" => Route::Read(Reading {
@@ -180,6 +181,6 @@ fn first_route() -> Route {
         "collection" => Route::Collection(CollectionId(id)),
         "marks" => Route::Marks,
         "settings" => Route::Settings(sumiya_ui::settings_section(value)),
-        _ => Route::Home,
+        _ => sumiya_ui::usual_route(settings),
     }
 }

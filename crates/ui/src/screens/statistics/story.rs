@@ -149,6 +149,23 @@ impl Area {
             40. * self.u
         }
     }
+    fn headline(&self, text: &str, yearly: bool) -> TextStyle {
+        let size = match (yearly, self.wide) {
+            (true, true) => 330.,
+            (true, false) => 236.,
+            (false, true) => 170.,
+            (false, false) => 104.,
+        } * self.u;
+        // The month and year may wrap, but each must fit in the font on this device.
+        let width = rune::text::measure(text, &[], face(size, 700.), Some(0.)).0;
+        let room = self.w - 2. * self.margin() - 2.;
+        let size = if width > room {
+            (size * room / width).floor().max(1.)
+        } else {
+            size
+        };
+        face(size, 700.).lh((size * 0.92).round())
+    }
 }
 fn face(size: f32, weight: f32) -> TextStyle {
     TextStyle::new(size, weight)
@@ -245,21 +262,23 @@ fn columns_up(
     }
     area
 }
-/// The hours of the day around a clock.
-fn dial(hours: &[u64; 24], side: f32, inks: Inks) -> El {
+/// The quarter of the day with the most reading, how much of it, and its fullest hour.
+fn best_part(hours: &[u64; 24]) -> (usize, u64, usize) {
+    let sum = |part: usize| hours[part * 6..part * 6 + 6].iter().sum::<u64>();
+    let part = (0..4).rev().max_by_key(|i| sum(*i)).unwrap_or(3);
+    let hour = (part * 6..part * 6 + 6).rev().max_by_key(|h| hours[*h]);
+    (part, sum(part), hour.unwrap_or(part * 6))
+}
+/// The hours of the day around a clock, with one of them in evidence.
+fn dial(hours: &[u64; 24], best: usize, side: f32, inks: Inks) -> El {
     let most = hours.iter().copied().max().unwrap_or(0).max(1) as f32;
-    let best = (0..24).rev().max_by_key(|h| hours[*h]);
     let (middle, inner, outer) = (side / 2., side * 0.20, side * 0.47);
     let mut shape = Shape::new();
     for (h, value) in hours.iter().enumerate() {
         let angle = (h as f32 + 0.5) / 24. * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
         let (sin, cos) = angle.sin_cos();
         let reach = inner + (outer - inner) * (*value as f32 / most).max(0.02);
-        let ink = if Some(h) == best {
-            inks.spot
-        } else {
-            inks.soft
-        };
+        let ink = if h == best { inks.spot } else { inks.soft };
         let thick = side * 0.045;
         shape = shape
             .line(
@@ -417,13 +436,6 @@ impl Drawing<'_> {
 
     fn opening(&self) -> El {
         let (a, k, r) = (self.a, self.k, self.r);
-        let size = if self.yearly() {
-            if a.wide { 330. } else { 236. }
-        } else if a.wide {
-            170.
-        } else {
-            104.
-        };
         let (first, large) = match r.period {
             Period::Year(y) => (t("story-your-year"), y.to_string()),
             Period::Month(y, m) => (
@@ -431,6 +443,7 @@ impl Drawing<'_> {
                 format!("{} {y}", feed::capital(&sumiya_i18n::month_name(m))),
             ),
         };
+        let style = a.headline(&large, self.yearly());
         // The dots keep clear of the controls above and of the lines below.
         let free = a.h - a.top - 112. * a.u;
         el().size(a.w, a.h)
@@ -443,15 +456,7 @@ impl Drawing<'_> {
                     .pb(70. * a.u)
                     .justify_end()
                     .child(write(first, face(40. * a.u, 600.), k.ink).nowrap())
-                    .child(
-                        write(
-                            large,
-                            face(size * a.u, 700.).lh((size * 0.92 * a.u).round()),
-                            k.ink,
-                        )
-                        .w_full()
-                        .wrap(),
-                    )
+                    .child(write(large, style, k.ink).w_full().wrap())
                     .child(
                         write(
                             t(if self.yearly() {
@@ -664,11 +669,9 @@ impl Drawing<'_> {
     }
     fn rhythm(&self) -> El {
         let (a, k, r) = (self.a, self.k, self.r);
-        let parts: [u64; 4] = [0, 6, 12, 18].map(|h| r.hours[h..h + 6].iter().sum());
-        let part = (0..4).rev().max_by_key(|i| parts[*i]).unwrap_or(3);
-        let share = parts[part] as f64 / r.totals.seconds.max(1) as f64;
+        let (part, seconds, hour) = best_part(&r.hours);
+        let share = seconds as f64 / r.totals.seconds.max(1) as f64;
         let day = (0..7).rev().max_by_key(|i| r.weekdays[*i]).unwrap_or(0);
-        let hour = (0..24).rev().max_by_key(|i| r.hours[*i]).unwrap_or(0);
         let words = col()
             .gap(8. * a.u)
             .child(self.lead("story-rhythm-lead"))
@@ -699,7 +702,7 @@ impl Drawing<'_> {
                 &[("weekday", &sumiya_i18n::weekday_name(day as u32))],
             )));
         let side = if a.wide { 430. } else { 350. } * a.u;
-        self.split(words, dial(&r.hours, side, k), 0.48)
+        self.split(words, dial(&r.hours, hour, side, k), 0.48)
     }
     fn days(&self) -> El {
         let (a, k, r) = (self.a, self.k, self.r);
@@ -733,8 +736,7 @@ impl Drawing<'_> {
         }
         self.split(words, self.grid(a.room(224., 0.52)), 0.52)
     }
-    /// The days of the period in weeks, those of the longest run in the spot colour.
-    /// The days of the period in a calendar that fits in this much room.
+    /// A calendar that fits the room, with the longest run in the spot colour.
     fn grid(&self, room: (f32, f32)) -> El {
         let (k, r) = (self.k, self.r);
         let Some(first) = r.days.first().map(|d| d.day) else {
@@ -1104,6 +1106,14 @@ impl Story {
         };
         self.review = Some(review);
     }
+    pub(super) fn bar_scheme(&self) -> Option<rune::ColorScheme> {
+        let ground = inks(*self.deck.get(self.at)?).ground;
+        Some(if ground.luminance() > 0.18 {
+            rune::ColorScheme::Light
+        } else {
+            rune::ColorScheme::Dark
+        })
+    }
     fn go(&mut self, to: usize) {
         if to < self.deck.len() {
             self.ahead = to >= self.at;
@@ -1115,7 +1125,7 @@ impl Story {
             self.go(to);
         }
     }
-    pub fn key(&mut self, e: &KeyEvent, _: &mut Tx) -> Used {
+    pub fn key(&mut self, e: &KeyEvent) -> Used {
         match &e.key {
             Key::Escape => return Used::Close,
             Key::Right | Key::PageDown | Key::Down => self.step(1),
@@ -1204,7 +1214,7 @@ impl Story {
     // ── On screen ────────────────────────────────────────────────────────────────────
     pub fn view(&self, ui: &Ui, cx: &mut Cx<Ui>) -> El {
         let f = frame();
-        let bar = crate::reader::TOP;
+        let bar = crate::reader::top();
         let Some(review) = &self.review else {
             let c = p();
             return el()
@@ -1234,7 +1244,7 @@ impl Story {
         };
         let k = inks(card);
         cx.caption_color(k.ink);
-        let area = Area::new(f.w, f.h, bar + 26.);
+        let area = Area::new(f.w, f.h - f.safe[2], bar + 26.);
         let face = draw(ui, review, card, area)
             .key(format!("card-{}", self.at))
             .role("img")
@@ -1247,8 +1257,8 @@ impl Story {
         let zone = |key: &'static str, name: &str, from: f32, width: f32, by: isize, on: bool| {
             let area = el()
                 .key(key)
-                .absolute(from, bar + 26.)
-                .size(width, f.h - bar - 26.);
+                .absolute(from, area.top)
+                .size(width, area.h - area.top);
             if on {
                 area.role("button")
                     .label(t(name))
@@ -1359,16 +1369,15 @@ impl Story {
                 })
                 .glyph(&icons::COPY),
                 Item::rule(),
-                Item::new("story-save-each", t("story-save-each"), |_, tx| {
-                    ask_folder(tx)
-                })
-                .glyph(&icons::FOLDER),
+                Item::new("story-save-each", t("story-save-each"), ask_folder)
+                    .glyph(&icons::FOLDER),
                 Item::new("story-save-tall", t("story-save-tall"), |ui, tx| {
                     ask_file(ui, tx, true)
                 })
                 .glyph(&icons::PAGE_STRIP),
             ],
         );
+        let height = touch(34., 44.);
         row()
             .key("story-save")
             .role("button")
@@ -1376,8 +1385,8 @@ impl Story {
             .has_popup(rune::HasPopup::Menu)
             .focusable(true)
             .no_window_drag()
-            .absolute(56., 8.)
-            .h(34.)
+            .absolute(14. + height + 8., 8. + frame().safe[0])
+            .h(height)
             .px(12.)
             .gap(8.)
             .center_y()
@@ -1448,8 +1457,8 @@ fn leave(ink: Color) -> El {
         .help(t("close"))
         .focusable(true)
         .no_window_drag()
-        .absolute(14., 8.)
-        .size(34., 34.)
+        .absolute(14., 8. + frame().safe[0])
+        .size(touch(34., 44.), touch(34., 44.))
         .center()
         .radius(4.)
         .hover(ink.alpha(0.12))
@@ -1481,35 +1490,29 @@ fn ask_file(ui: &mut Ui, tx: &mut Tx, tall: bool) {
         file_name: Some(name),
         ..crate::files::options("year-save")
     };
-    tx.save_file(
-        options.filter("PNG", &["png"]),
-        move |ui: &mut Ui, result, _| {
-            let Ok(Some(path)) = result else { return };
-            screen(ui, |s, _| {
-                if let Some(story) = &mut s.story {
-                    let card = story.deck.get(at).copied();
-                    match card.filter(|_| !tall) {
-                        Some(card) => story.make(Job::One(card, Some(path))),
-                        None => story.make(Job::Tall(path)),
-                    }
+    let options = options.filter("PNG", &["png"]);
+    crate::system::ask_save(ui, tx, options, move |ui, path, _| {
+        screen(ui, |s, _| {
+            if let Some(story) = &mut s.story {
+                let card = story.deck.get(at).copied();
+                match card.filter(|_| !tall) {
+                    Some(card) => story.make(Job::One(card, Some(path))),
+                    None => story.make(Job::Tall(path)),
                 }
-            });
-        },
-    );
+            }
+        });
+    });
 }
-fn ask_folder(tx: &mut Tx) {
-    tx.open_folder(
-        crate::files::options("story-save-each"),
-        |ui: &mut Ui, result, _| {
-            let Ok(Some(folder)) = result else { return };
-            screen(ui, |s, _| {
-                if let Some(story) = &mut s.story {
-                    let deck = story.deck.clone();
-                    story.make(Job::Each(deck, folder, 0));
-                }
-            });
-        },
-    );
+fn ask_folder(ui: &mut Ui, tx: &mut Tx) {
+    let options = crate::files::options("story-save-each");
+    crate::system::ask_save_folder(ui, tx, options, |ui, folder, _| {
+        screen(ui, |s, _| {
+            if let Some(story) = &mut s.story {
+                let deck = story.deck.clone();
+                story.make(Job::Each(deck, folder, 0));
+            }
+        });
+    });
 }
 /// A picture is here: put it where it was wanted, and go on with the next one.
 fn finish(ui: &mut Ui, tx: &mut Tx, job: Job, pixels: &rune::Pixels) {
@@ -1546,17 +1549,9 @@ fn finish(ui: &mut Ui, tx: &mut Tx, job: Job, pixels: &rune::Pixels) {
                     if left.is_empty() {
                         let text =
                             t_args("story-saved-each", &[("count", &(done + 1).to_string())]);
-                        ui.overlays().toast_with(
-                            NoticeLevel::Success,
-                            text,
-                            t("open-folder"),
-                            move |_, tx| {
-                                if let Err(e) = tx.open_path(&folder) {
-                                    tracing::warn!("opening a folder: {e:?}");
-                                }
-                            },
-                        );
-                        return;
+                        return crate::system::saved(ui, folder, |ui, folder| {
+                            crate::system::written(ui, text, folder)
+                        });
                     }
                     screen(ui, |s, _| {
                         if let Some(story) = &mut s.story {
@@ -1604,6 +1599,121 @@ mod tests {
             streak: Streaks::default(),
             discovered: 0,
             completed: Vec::new(),
+        }
+    }
+    fn phone_story(test: impl FnOnce(&mut rune::Runtime<Ui>)) {
+        let _turn = crate::speak("en");
+        let dir = tempfile::tempdir().unwrap();
+        let app =
+            sumiya_services::App::open_quietly(sumiya_core::Paths::single(dir.path())).unwrap();
+        let mut phone = rune::Runtime::new(
+            Ui::new(app.clone(), crate::Route::Settings(None), true),
+            |ui, cx| {
+                crate::theme::set(ui, cx, true);
+                on_phone([32., 0., 48., 0.], || {
+                    let mut story = Story::new(Period::Year(2026));
+                    story.fill(review());
+                    story.view(ui, cx).children(crate::overlay::layers(ui, cx))
+                })
+            },
+            (412., 915.),
+            rune::Env::new(true, 1.),
+        );
+        phone.frame(1. / 60.);
+        test(&mut phone);
+        app.shutdown();
+    }
+    #[test]
+    fn save_and_close_sit_side_by_side_below_the_phone_status_bar() {
+        phone_story(|phone| {
+            let elements = phone.elements();
+            let rect = |key| {
+                elements
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .unwrap()
+                    .rect
+            };
+            let [left, top, width, height] = rect("story-close");
+            let [x, y, _, h] = rect("story-save");
+            assert!(x > left + width);
+            assert!(y >= 32. && y == top);
+            assert!(h >= 44. && h == height);
+        });
+    }
+    #[test]
+    fn the_signature_and_last_save_option_clear_the_navigation_bar() {
+        phone_story(|phone| {
+            let signature = phone
+                .elements()
+                .into_iter()
+                .find(|e| e.text.as_deref() == Some("Sumiya"))
+                .unwrap();
+            assert!(signature.rect[1] + signature.rect[3] <= 915. - 48.);
+            phone.click("story-save");
+            phone.settle_all();
+            phone.frame(1. / 60.);
+            let last = phone
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("story-save-tall"))
+                .unwrap();
+            assert!(last.rect[1] + last.rect[3] <= 915. - 48.);
+        });
+    }
+    #[test]
+    fn the_fullest_hour_belongs_to_the_part_of_the_day_that_is_named() {
+        let mut hours = [0; 24];
+        hours[6] = 50;
+        hours[19] = 40;
+        hours[21] = 30;
+        assert_eq!(best_part(&hours), (3, 70, 19));
+    }
+    #[test]
+    fn system_bars_follow_the_card_then_return_to_the_theme() {
+        use crate::state::Screen;
+        use rune::ColorScheme;
+
+        crate::test_window(crate::Route::Statistics, |window| {
+            let mut story = Story::new(Period::Year(2026));
+            story.fill(review());
+            story.go(1);
+            let page = window.state.screen_mut::<StatisticsScreen>().unwrap();
+            page.story = Some(story);
+            assert_eq!(page.bar_scheme(), Some(ColorScheme::Dark));
+            let press = |key| KeyEvent {
+                key,
+                mods: rune::Mods::NONE,
+            };
+            window.update(|ui, tx| {
+                crate::key(ui, &press(Key::Right), tx);
+                let page = ui.screen::<StatisticsScreen>().unwrap();
+                assert_eq!(page.bar_scheme(), Some(ColorScheme::Light));
+                crate::key(ui, &press(Key::Escape), tx);
+                let page = ui.screen::<StatisticsScreen>().unwrap();
+                assert_eq!(page.bar_scheme(), None);
+            });
+        });
+    }
+    #[test]
+    fn every_month_and_year_fit_between_the_margins_on_screen_and_on_paper() {
+        for tag in ["en", "it"] {
+            let _turn = crate::speak(tag);
+            for area in [Area::new(412., 867., 110.), Area::new(SHEET.0, SHEET.1, 0.)] {
+                let room = area.w - 2. * area.margin();
+                for month in 0..=12 {
+                    let text = if month == 0 {
+                        "2026".to_owned()
+                    } else {
+                        format!("{} 2026", feed::capital(&sumiya_i18n::month_name(month)))
+                    };
+                    let style = area.headline(&text, month == 0);
+                    for word in text.split_whitespace() {
+                        let width = rune::text::measure(word, &[], style, None).0;
+                        assert!(width <= room, "{word}: {width} exceeds {room}");
+                    }
+                }
+            }
         }
     }
     #[test]

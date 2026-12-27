@@ -169,20 +169,18 @@ fn done(ui: &mut Ui, text: String) {
 fn create(ui: &mut Ui, tx: &mut Tx) {
     let mut options = crate::files::options("backup-create");
     options.file_name = Some(ui.app.backups().suggest_name());
-    tx.save_file(options, |ui: &mut Ui, answer, _| {
-        let Ok(Some(path)) = answer else { return };
+    crate::system::ask_save(ui, tx, options, |ui, path, _| {
         let app = ui.app.clone();
         let what = BackupOptions {
             covers: true,
             ..BackupOptions::default()
         };
+        let place = path.clone();
         ui.act(
             async move { app.make_backup(path, what).await },
             |ui, made, _| {
-                done(
-                    ui,
-                    format!("{}, {}", t("backup-created"), bytes(made.bytes)),
-                );
+                let text = format!("{}, {}", t("backup-created"), bytes(made.bytes));
+                crate::system::saved(ui, place, |ui, _| done(ui, text));
             },
         );
     });
@@ -190,10 +188,7 @@ fn create(ui: &mut Ui, tx: &mut Tx) {
 fn open(ui: &mut Ui, tx: &mut Tx) {
     let mut options = crate::files::options("backup-restore");
     options.directory = Some(ui.app.backups().folder());
-    tx.open_file(options, |ui: &mut Ui, answer, _| {
-        let Ok(Some(path)) = answer else { return };
-        look(ui, path);
-    });
+    crate::system::ask_copy(ui, tx, options, |ui, path, _| look(ui, path));
 }
 fn look(ui: &mut Ui, path: PathBuf) {
     let app = ui.app.clone();
@@ -240,7 +235,7 @@ impl Dialog for Restore {
                     "backup-rule",
                     &[t("backup-merge"), t("backup-replace")],
                     Some(usize::from(replace)),
-                    210.,
+                    dialog_segment(210., 2),
                     |ui: &mut Ui, i| {
                         if let Some(d) = ui.overlays().dialog_mut::<Self>() {
                             d.rule = if i == 1 { Rule::Replace } else { Rule::Combine };
@@ -404,16 +399,12 @@ pub fn backup_folder(ui: &Ui) -> El {
         }),
         button("backup-folder", t("choose-folder"))
             .glyph(&icons::FOLDER)
-            .on(|_, tx| {
-                tx.open_folder(
-                    crate::files::options("set-backup-folder"),
-                    |ui: &mut Ui, answer, _| {
-                        if let Ok(Some(path)) = answer {
-                            ui.change(|s| s.backup.folder = Some(path));
-                            reload(ui);
-                        }
-                    },
-                );
+            .on(|ui, tx| {
+                let options = crate::files::options("set-backup-folder");
+                crate::system::ask_folder(ui, tx, options, |ui, path, _| {
+                    ui.change(|s| s.backup.folder = Some(path));
+                    reload(ui);
+                });
             }),
     )
 }
@@ -487,9 +478,12 @@ impl Dialog for Mihon {
                     };
                     ui.overlays().close_dialog();
                     let app = ui.app.clone();
-                    ui.act(async move { app.import_mihon(path).await }, |ui, r, _| {
-                        restored(ui, r.titles_added + r.titles_changed, r.without_source);
-                    });
+                    ui.act(
+                        async move { app.import_mihon(path, Choice::default()).await },
+                        |ui, r, _| {
+                            restored(ui, r.titles_added + r.titles_changed, r.without_source);
+                        },
+                    );
                 }),
             ],
         )
@@ -512,22 +506,18 @@ pub fn mihon(ui: &Ui) -> El {
                     .quiet()
                     .busy(busy)
                     .disabled(busy)
-                    .on(|_, tx| {
+                    .on(|ui, tx| {
                         let mut options = crate::files::options("backup-mihon-export");
                         options.file_name = Some("sumiya.tachibk".into());
-                        tx.save_file(options, |ui: &mut Ui, answer, _| {
-                            let Ok(Some(path)) = answer else { return };
+                        crate::system::ask_save(ui, tx, options, |ui, path, _| {
                             let app = ui.app.clone();
+                            let place = path.clone();
                             ui.act(
                                 async move { app.export_mihon(path).await },
                                 |ui, made, _| {
-                                    done(
-                                        ui,
-                                        t_args(
-                                            "backup-exported",
-                                            &[("count", &made.titles.to_string())],
-                                        ),
-                                    );
+                                    let count = made.titles.to_string();
+                                    let text = t_args("backup-exported", &[("count", &count)]);
+                                    crate::system::saved(ui, place, |ui, _| done(ui, text));
                                 },
                             );
                         });
@@ -537,11 +527,10 @@ pub fn mihon(ui: &Ui) -> El {
                 button("mihon-import", t("backup-mihon-import"))
                     .busy(busy)
                     .disabled(busy)
-                    .on(|_, tx| {
+                    .on(|ui, tx| {
                         let options = crate::files::options("backup-mihon-import")
                             .filter("Mihon", &["tachibk", "gz", "proto"]);
-                        tx.open_file(options, |ui: &mut Ui, answer, _| {
-                            let Ok(Some(path)) = answer else { return };
+                        crate::system::ask_copy(ui, tx, options, |ui, path, _| {
                             let app = ui.app.clone();
                             let file = path.clone();
                             ui.act(
@@ -734,24 +723,18 @@ pub fn meeting(s: &SettingsScreen, ui: &Ui) -> El {
                     |d| &mut d.target,
                     false,
                 ))
-                .child(tool(
-                    "sync-folder",
-                    &icons::FOLDER,
-                    t("sync-folder"),
-                    |_, tx| {
-                        tx.open_folder(
-                            crate::files::options("sync-folder"),
-                            |ui: &mut Ui, answer, _| {
-                                if let Ok(Some(path)) = answer {
-                                    screen(ui, |s, _| {
-                                        s.data.clear_login();
-                                        s.data.target = TextEdit::new(path.display().to_string());
-                                    });
-                                }
-                            },
-                        );
-                    },
-                )),
+                // Files are written there: a folder of documents will not do.
+                .children(crate::system::SHOWS_FOLDERS.then(|| {
+                    tool("sync-folder", &icons::FOLDER, t("sync-folder"), |ui, tx| {
+                        let options = crate::files::options("sync-folder");
+                        crate::system::ask_folder(ui, tx, options, |ui, path, _| {
+                            screen(ui, |s, _| {
+                                s.data.clear_login();
+                                s.data.target = TextEdit::new(path.display().to_string());
+                            });
+                        });
+                    })
+                })),
         ));
     if address {
         block = block

@@ -3,8 +3,8 @@
 //! Messages live in `locales/*.ftl`, a small part of [Fluent](https://projectfluent.org).
 //! Italian and English are inside the program; a file called after its language, such as
 //! `fr.ftl`, in the folder given to [`set_folder`] adds one, and what it lacks is shown in
-//! English. Where Linux needs other words than Windows, the message is there twice, the
-//! second time with `-linux` after its name.
+//! English. On Linux and Android a message with `-linux` after its name takes the place
+//! of the plain one. On Android a message with `-android` takes precedence over both.
 //!
 //! ```
 //! use sumiya_i18n::{set_language, t, t_args, tr};
@@ -27,6 +27,8 @@ mod system;
 pub use format::*;
 pub use locale::{Args, Fallback, Locale};
 pub use names::Named;
+#[cfg(target_os = "android")]
+pub use system::set_system_languages;
 pub use system::{local_offset, system_languages};
 
 use std::{

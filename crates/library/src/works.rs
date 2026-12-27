@@ -126,7 +126,8 @@ fn group<'a>(
     map
 }
 
-/// Everything the reader attached to a title goes over to another one.
+/// Move library membership, tracking and reading history to another title.
+/// Field edits, other names, hidden groups and a custom cover stay with the old title.
 pub(crate) fn hand_over(tx: &Transaction<'_>, from: MangaId, to: MangaId) -> Result<()> {
     for sql in [
         "UPDATE OR IGNORE membership SET manga=?2 WHERE manga=?1",
@@ -165,7 +166,7 @@ fn clean_works(db: &Connection) -> Result<()> {
     row::execute(
         db,
         "DELETE FROM work WHERE anilist IS NULL AND myanimelist IS NULL
-         AND (SELECT count(*) FROM (SELECT 1 FROM manga WHERE manga.work=work.id LIMIT 2))<2",
+        AND (SELECT count(*) FROM (SELECT 1 FROM manga WHERE manga.work=work.id LIMIT 2))<iif(fixed,1,2)",
         &[],
     )?;
     Ok(())
@@ -739,6 +740,18 @@ mod tests {
         assert_eq!(t.lib.editions(hand).unwrap().len(), 2);
         t.lib.link_work(ids[3], Some(30), None).unwrap();
         assert_eq!(t.lib.work_links(ids[3]).unwrap(), (Some(30), None));
+    }
+
+    #[test]
+    fn separated_titles_are_not_suggested_again() {
+        let t = Fixture::new();
+        let a = t.title_of(7, "/a", "Moonlight", &["1"]);
+        let b = t.title_of(8, "/b", "Moonlight", &["1"]);
+        assert_eq!(t.lib.find_duplicates().unwrap()[0].titles, [a, b]);
+        t.lib.separate_edition(a).unwrap();
+        t.lib.separate_edition(b).unwrap();
+        assert!(t.lib.find_duplicates().unwrap().is_empty());
+        assert_eq!(t.lib.group_editions(&[a, b], false).unwrap(), None);
     }
 
     #[test]

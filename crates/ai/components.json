@@ -109,6 +109,16 @@
     ]
    }
   ],
+  "key": [
+   "models-ai/text/lines.onnx",
+   "models-ai/text/letters-east.onnx",
+   "models-ai/text/letters-east.txt",
+   "models-ai/text/letters-latin.onnx",
+   "models-ai/text/letters-latin.yml",
+   "models-ai/text/letters-korean.onnx",
+   "models-ai/text/letters-korean.yml",
+   "models-ai/text/balloons.onnx"
+  ],
   "needs": {
    "gpu": true
   },

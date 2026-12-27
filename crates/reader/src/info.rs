@@ -1,6 +1,5 @@
 //! ComicInfo.xml, the description comic archives carry inside themselves. Version 2.1
-//! of the schema, read with tolerance and written back without losing what we do not
-//! understand.
+//! of the schema, read with tolerance. Writing drops elements outside `ORDER`.
 use crate::limits::{MAX_PAGES, MAX_XML};
 use roxmltree::{Document, Node};
 use serde::{Deserialize, Serialize};

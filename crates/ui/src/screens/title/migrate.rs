@@ -5,7 +5,7 @@ use crate::{
     overlay::{Dialog, dialog, dialog_scroll},
     screens::library::tiles,
 };
-use sumiya_core::{Ctl, Error, MangaId, MangaSummary, NoticeLevel, Priority};
+use sumiya_core::{CancellationToken, Ctl, Error, MangaId, MangaSummary, NoticeLevel, Priority};
 use sumiya_i18n::{language_name, t, t_args};
 
 /// What moving to the chosen edition would do.
@@ -17,7 +17,7 @@ struct Outlook {
 pub struct Migrate {
     from: MangaId,
     title: String,
-    editions: Option<Vec<MangaSummary>>,
+    editions: Vec<MangaSummary>,
     chosen: Option<MangaId>,
     outlook: Option<Result<Outlook, Error>>,
     moving: bool,
@@ -37,7 +37,7 @@ fn start(ui: &mut Ui, from: MangaId, to: Option<MangaId>) {
             ui.overlays().show(Migrate {
                 from,
                 title: details.manga.title,
-                editions: Some(details.editions),
+                editions: details.editions,
                 chosen: None,
                 outlook: None,
                 moving: false,
@@ -52,6 +52,9 @@ fn choose(ui: &mut Ui, to: MangaId) {
     let Some(d) = ui.overlays().dialog_mut::<Migrate>() else {
         return;
     };
+    if d.moving {
+        return;
+    }
     d.chosen = Some(to);
     d.outlook = None;
     let from = d.from;
@@ -94,19 +97,34 @@ fn go(ui: &mut Ui) {
     let (from, Some(to)) = (d.from, d.chosen) else {
         return;
     };
+    if d.moving {
+        return;
+    }
     d.moving = true;
     let name = d
         .editions
         .iter()
-        .flatten()
         .find(|m| m.id == to)
         .map(tiles::source)
         .unwrap_or_default();
     let app = ui.app.clone();
-    ui.act(
+    ui.work(
+        &CancellationToken::new(),
         async move { app.query(move |library| library.migrate(from, to)).await },
-        move |ui, _, _| {
-            ui.overlays().close_dialog();
+        move |ui, result, _| {
+            let open = ui
+                .overlays()
+                .dialog_mut::<Migrate>()
+                .filter(|d| d.moving && d.from == from && d.chosen == Some(to));
+            if let Err(e) = result {
+                if let Some(d) = open {
+                    d.moving = false;
+                }
+                return ui.report(&e);
+            }
+            if open.is_some() {
+                ui.overlays().close_dialog();
+            }
             ui.overlays().toast(
                 NoticeLevel::Success,
                 t_args("title-migrated", &[("source", &name)]),
@@ -122,8 +140,7 @@ impl Dialog for Migrate {
     fn view(&self, ui: &Ui, _: &mut Cx<Ui>) -> El {
         let c = p();
         let mut list = col().w_full().gap(4.);
-        let editions = self.editions.as_deref().unwrap_or_default();
-        for m in editions {
+        for m in &self.editions {
             let id = m.id;
             let on = self.chosen == Some(id);
             let mut facts = Vec::new();
@@ -165,7 +182,8 @@ impl Dialog for Migrate {
             );
         }
         let mut content = col().w_full().shrink().min_h(0.).gap(14.);
-        if editions.is_empty() {
+        let none = self.editions.is_empty();
+        if none {
             content = content.child(
                 label(t("migrate-none"), body(13.5, 450.).lh(20.), c.ink2)
                     .w_full()
@@ -251,7 +269,6 @@ impl Dialog for Migrate {
         }
         let ready = matches!(self.outlook, Some(Ok(_))) && !self.moving;
         let name = self.title.clone();
-        let none = editions.is_empty();
         let find = button("migrate-search", t("title-editions-find"))
             .tone(if none { Tone::Primary } else { Tone::Quiet })
             .glyph(&icons::SEARCH)
@@ -272,5 +289,45 @@ impl Dialog for Migrate {
             vec![find, leave, confirm.on(|ui, _| go(ui))]
         };
         dialog("migrate", t("title-migrate"), 520., content, actions)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::screens::testing::{book, until};
+
+    #[test]
+    fn a_failed_move_can_be_tried_again_without_selecting_the_edition_again() {
+        crate::test_window(Route::Library, |window| {
+            let app = window.state.app.clone();
+            let from = book(&app, "Spring");
+            let to = book(&app, "Autumn");
+            let library = app.library();
+            library.set_favorite(&[from], false).unwrap();
+            window.state.overlays().show(Migrate {
+                from,
+                title: "Spring".into(),
+                editions: library.summaries_of(&[to]).unwrap(),
+                chosen: Some(to),
+                outlook: Some(Ok(Outlook {
+                    matched: 0,
+                    left: Vec::new(),
+                })),
+                moving: false,
+            });
+            go(&mut window.state);
+            until(window, "ready to try again", |w| {
+                w.state
+                    .window()
+                    .overlays
+                    .dialog::<Migrate>()
+                    .is_some_and(|d| !d.moving)
+            });
+            library.set_favorite(&[from], true).unwrap();
+            go(&mut window.state);
+            until(window, "moved", |w| !w.state.window().overlays.has_dialog());
+            assert!(!library.manga(from).unwrap().favorite);
+        });
     }
 }

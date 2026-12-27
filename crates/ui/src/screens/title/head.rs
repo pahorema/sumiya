@@ -422,6 +422,7 @@ impl TitleScreen {
             ));
         }
         if roomy
+            && m.favorite
             && (!local
                 || self
                     .page

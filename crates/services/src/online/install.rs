@@ -61,9 +61,6 @@ impl App {
     pub fn installing(&self, package: &PackageName) -> Option<Installing> {
         lock(&self.0.online.installs).get(package).map(|r| r.now)
     }
-    pub fn is_installing(&self) -> bool {
-        !lock(&self.0.online.installs).is_empty()
-    }
     pub fn stop_install(&self, package: &PackageName) {
         if let Some(running) = lock(&self.0.online.installs).get(package) {
             running.cancel.cancel();
@@ -181,26 +178,51 @@ impl App {
     pub async fn remove_repository(&self, repo: RepoId) -> Result<()> {
         let ctl = Ctl::new(Priority::Visible);
         let extensions = self.extensions().clone();
-        let own: Vec<PackageName> = self
+        let own: Vec<_> = self
             .exec()
             .disk(&ctl, move || {
                 Ok(extensions
                     .installed()?
                     .into_iter()
                     .filter(|i| i.repo == repo)
-                    .map(|i| i.package)
+                    .map(|i| (i.package, i.name))
                     .collect())
             })
             .await?;
-        for package in own {
+        let partial = |error: Error, removed: usize| {
+            if removed == 0 {
+                return error;
+            }
+            let names: Vec<_> = own
+                .iter()
+                .take(removed.min(3))
+                .map(|(_, n)| n.as_str())
+                .collect();
+            let list = names.join(", ");
+            let names = if removed > names.len() {
+                sumiya_i18n::t_args(
+                    "list-and-more",
+                    &[
+                        ("list", &list),
+                        ("count", &(removed - names.len()).to_string()),
+                    ],
+                )
+            } else {
+                list
+            };
+            error.key("error-repository-partial").arg("names", names)
+        };
+        for (removed, (package, _)) in own.iter().enumerate() {
             self.extensions()
-                .uninstall(&package, Removal::KeepSettings, &ctl)
-                .await?;
+                .uninstall(package, Removal::KeepSettings, &ctl)
+                .await
+                .map_err(|e| partial(e, removed))?;
         }
         let extensions = self.extensions().clone();
         self.exec()
             .disk(&ctl, move || extensions.remove_repository(repo))
             .await
+            .map_err(|e| partial(e, own.len()))
     }
     /// Bring several extensions up to date, one after the other. A failure does not stop
     /// the rest.
@@ -231,6 +253,27 @@ impl App {
 mod tests {
     use super::*;
     use crate::testing::Bench;
+
+    #[test]
+    fn a_failed_repository_removal_names_the_extensions_already_uninstalled() {
+        let b = Bench::new(0);
+        b.app
+            .database()
+            .write(|tx| {
+                tx.execute("UPDATE install SET name='First' WHERE package='pkg'", [])?;
+                tx.execute_batch(
+                    "CREATE TRIGGER keep_repo BEFORE DELETE ON repo
+                     BEGIN SELECT RAISE(ABORT,'keep repository'); END;",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let err = b.run(b.app.remove_repository(RepoId(1))).unwrap_err();
+        assert_eq!(err.message_key(), "error-repository-partial");
+        assert!(err.args().contains(&("names", "First".into())));
+        assert!(b.app.extensions().installed().unwrap().is_empty());
+        b.app.shutdown();
+    }
 
     #[test]
     fn updates_skip_removed_packages_and_distinguish_the_installed_interface() {

@@ -28,10 +28,8 @@ pub use analysis::{Analysis, analyse};
 pub use calibrate::{BenchReport, CalibrationStep};
 pub use custom::{CustomModel, CustomModels};
 pub use engine::{DirectMl, OrtRuntime};
-pub use gpu::Vendor;
-pub use models::{
-    Arch, LICENCE, Model, ModelChoice, Overrides, Use, bucket, official_models, select,
-};
+pub use gpu::{Vendor, driver_number};
+pub use models::{Arch, Model, ModelChoice, Overrides, Use, bucket, official_models, select};
 pub use network::{Network, NetworkOptions, Tensor, TensorData};
 pub use onnx::{Dimension, Element, Port};
 pub use profiles::GpuProfile;

@@ -1,8 +1,9 @@
-//! The application without a window: every service wired together. The interface and the
-//! command line both stand on this and on nothing below it.
+//! The application services shared by the interface and the command line.
 #![forbid(unsafe_code)]
 
 mod account;
+#[cfg(target_os = "android")]
+mod activity;
 mod bulk;
 mod chapters;
 mod conditions;
@@ -12,6 +13,7 @@ mod enhance;
 pub mod feed;
 pub mod lists;
 mod local;
+mod notifications;
 pub mod online;
 mod palette;
 mod pictures;
@@ -31,15 +33,15 @@ mod upkeep;
 mod version;
 
 pub use bulk::{Change, Undo};
-pub use chapters::{OpenChapter, scopes};
+pub use chapters::OpenChapter;
 pub use conditions::Conditions;
 pub use enhance::Enlarged;
 pub use local::FolderScan;
-pub use palette::{edge_color, tint};
-pub use pictures::{Backdrop, backdrop};
+pub use pictures::Backdrop;
 pub use report::LogLine;
 pub use space::{CacheKind, CacheUse, Damaged, Finished, SavedCheck};
 pub use status::Status;
+pub use sumiya_ai::Language;
 pub use sumiya_components::{PartState, PartStatus};
 pub use sumiya_database::Health;
 pub use sumiya_library::Opened;
@@ -49,18 +51,16 @@ pub use sumiya_sync::{
 };
 pub use tasks::{Task, TaskKind};
 pub use trackers::Unsent;
-pub use version::{RELEASES, Update, installation, swap_pending};
+pub use version::{RELEASES, Update, swap_pending};
 
-use chapters::Pages;
+use chapters::{Pages, scopes};
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex, PoisonError, RwLock},
     time::Duration,
 };
 use sumiya_cache::{Budgets, DiskCache, MachineMemory};
-use sumiya_core::{
-    Context, Ctl, ErrorKind, Event, MangaSummary, Paths, Priority, Result, Settings, SourceGateway,
-};
+use sumiya_core::{Ctl, Event, MangaSummary, Paths, Priority, Result, Settings, SourceGateway};
 use sumiya_database::Database;
 use sumiya_downloads::Downloads;
 use sumiya_exec::{Exec, ExecConfig};
@@ -73,7 +73,48 @@ use sumiya_tracking::{Presence, Tracking};
 #[derive(Clone)]
 pub struct App(Arc<Inner>);
 
-type SharedSettings = Arc<RwLock<Arc<Settings>>>;
+type SharedSettings = Arc<RwLock<CurrentSettings>>;
+
+struct CurrentSettings {
+    now: Arc<Settings>,
+    /// Changes for this run alone never go here.
+    pending: Option<Arc<Settings>>,
+    /// Automatic work sees offline mode whenever the window is gone.
+    away: Option<Arc<Settings>>,
+    /// Only the download queue can keep using the real settings out of sight.
+    foreground: bool,
+}
+
+impl CurrentSettings {
+    fn services(&self) -> &Arc<Settings> {
+        self.away.as_ref().unwrap_or(&self.now)
+    }
+
+    fn downloads(&self) -> &Arc<Settings> {
+        if self.foreground {
+            &self.now
+        } else {
+            self.services()
+        }
+    }
+
+    fn set_away(&mut self, away: bool) {
+        self.away = away.then(|| {
+            let mut quiet = Settings::clone(&self.now);
+            quiet.network.offline = true;
+            quiet.power.always_save = true;
+            Arc::new(quiet)
+        });
+    }
+
+    fn replace(&mut self, next: Settings) -> Arc<Settings> {
+        let before = std::mem::replace(&mut self.now, Arc::new(next));
+        if self.away.is_some() {
+            self.set_away(true);
+        }
+        before
+    }
+}
 
 struct Inner {
     exec: Exec,
@@ -82,12 +123,14 @@ struct Inner {
     settings: SharedSettings,
     /// The reader plans on the window thread. Never enumerate adapters or displays there.
     memory: Mutex<MachineMemory>,
-    /// Settings reach the disk in the order they were changed.
-    saving: Mutex<()>,
+    /// The last settings read or written, in the same turn as the disk access.
+    saving: Mutex<Arc<Settings>>,
+    preferences: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     library: Library,
     downloads: Downloads,
     tracking: Tracking,
     presence: Presence,
+    readers: Mutex<account::Readers>,
     gateway: Arc<dyn SourceGateway>,
     online: online::Online,
     gpu: Option<enhance::Gpu>,
@@ -101,6 +144,7 @@ struct Inner {
     /// Pages made better on the graphics card.
     results: DiskCache,
     status: Mutex<Status>,
+    notifications: std::sync::OnceLock<notifications::Following>,
     /// The list of followed folders changed.
     folders: tokio::sync::Notify,
     scanning: local::Turn,
@@ -117,7 +161,7 @@ pub fn jvm_worker() -> Result<()> {
     sumiya_jvm::worker_main()
 }
 
-/// Decode a picture that comes with the application.
+/// Decode a picture with the default options.
 pub fn decode_picture(bytes: &[u8]) -> Result<sumiya_core::Picture> {
     sumiya_reader::decode(bytes, &sumiya_reader::DecodeOptions::default())
 }
@@ -150,6 +194,14 @@ pub fn locate() -> Result<PathBuf> {
     if let Some(chosen) = std::env::var_os("MANGA_DATA") {
         return Ok(std::path::absolute(chosen)?);
     }
+    #[cfg(target_os = "android")]
+    return sumiya_platform::activity::files_folder();
+    #[cfg(not(target_os = "android"))]
+    on_disk()
+}
+#[cfg(not(target_os = "android"))]
+fn on_disk() -> Result<PathBuf> {
+    use sumiya_core::{Context, ErrorKind};
     let flag = std::env::current_exe()?.with_file_name("portable.flag");
     if flag.is_file() {
         return Ok(flag.with_file_name("data"));
@@ -177,6 +229,7 @@ fn read(settings: &SharedSettings) -> Arc<Settings> {
     settings
         .read()
         .unwrap_or_else(PoisonError::into_inner)
+        .services()
         .clone()
 }
 
@@ -189,6 +242,10 @@ impl App {
         app.watch_folders();
         app.follow_reading();
         app.follow_changes();
+        app.follow_sync();
+        #[cfg(target_os = "android")]
+        app.follow_activity();
+        app.follow_downloads();
         app.tracking().start();
         app.downloads().start();
         app.start_upkeep();
@@ -206,7 +263,12 @@ impl App {
         sumiya_i18n::set_language(&settings.language);
         let memory = machine_memory();
         let budgets = Budgets::new(&settings.cache, memory);
-        let settings: SharedSettings = Arc::new(RwLock::new(settings));
+        let settings = Arc::new(RwLock::new(CurrentSettings {
+            now: settings,
+            pending: None,
+            away: None,
+            foreground: false,
+        }));
         let exec = Exec::new(ExecConfig::default())?;
         let library = Library::new(db.clone(), exec.clone(), paths.clone());
         library.apply_settings(&read(&settings));
@@ -257,13 +319,16 @@ impl App {
             ),
             profiles: Profiles::new(paths.base()),
             updates: version::Updates::default(),
-            downloads: Downloads::new(
-                exec.clone(),
-                db.clone(),
-                paths.clone(),
-                gateway.clone(),
-                current.clone(),
-            ),
+            downloads: Downloads::new(exec.clone(), db.clone(), paths.clone(), gateway.clone(), {
+                let source = settings.clone();
+                Arc::new(move || {
+                    source
+                        .read()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .downloads()
+                        .clone()
+                })
+            }),
             tracking: Tracking::new(
                 exec.clone(),
                 db.clone(),
@@ -271,11 +336,13 @@ impl App {
                 current.clone(),
             )?,
             presence: Presence::start(&exec, current),
+            readers: Mutex::default(),
             gateway,
             online,
             pages: Pages::new(Shelf::new(Some(db.clone()), 6)),
             covers: DiskCache::new(db.clone(), "covers", paths.covers(), "img", budgets.covers),
             status: Mutex::default(),
+            notifications: std::sync::OnceLock::new(),
             folders: tokio::sync::Notify::new(),
             scanning: local::Turn::default(),
             conditions: Mutex::default(),
@@ -285,9 +352,10 @@ impl App {
             exec,
             db,
             paths,
+            saving: Mutex::new(read(&settings)),
+            preferences: Mutex::default(),
             settings,
             memory: Mutex::new(memory),
-            saving: Mutex::new(()),
         })))
     }
 
@@ -330,50 +398,145 @@ impl App {
     }
 
     pub fn settings(&self) -> Arc<Settings> {
-        read(&self.0.settings)
+        self.0
+            .settings
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .now
+            .clone()
+    }
+
+    fn configure_extensions(&self) {
+        let settings = self
+            .0
+            .settings
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.extensions().configure_downloads(
+            settings.services(),
+            settings.away.is_some() && !settings.downloads().network.offline,
+        );
     }
     /// Change the settings. They apply at once and are saved in the background.
     pub fn change_settings(&self, edit: impl FnOnce(&mut Settings)) {
+        let changed = self.apply_settings(true, |current| {
+            let mut next = Settings::clone(current);
+            edit(&mut next);
+            Some(next.checked())
+        });
+        if changed.is_some() {
+            self.schedule_settings_save();
+        }
+    }
+
+    fn schedule_settings_save(&self) {
+        let app = self.clone();
+        let exec = self.exec().clone();
+        self.exec().vital(async move {
+            let saved = exec
+                .disk(&Ctl::new(Priority::Visible), move || {
+                    let mut saved = app.0.saving.lock().unwrap_or_else(PoisonError::into_inner);
+                    app.save_settings(&mut saved)
+                })
+                .await;
+            if let Err(e) = saved {
+                tracing::error!("saving settings: {e:#}");
+            }
+        });
+    }
+
+    fn apply_settings(
+        &self,
+        save: bool,
+        change: impl FnOnce(&Arc<Settings>) -> Option<Settings>,
+    ) -> Option<Arc<Settings>> {
         let (before, after) = {
             let mut guard = self
                 .0
                 .settings
                 .write()
                 .unwrap_or_else(PoisonError::into_inner);
-            let mut next = Settings::clone(&guard);
-            edit(&mut next);
-            let next = next.checked();
-            if next == **guard {
-                return;
+            let next = change(&guard.now)?;
+            if next == *guard.now {
+                return None;
             }
-            if next.language != guard.language {
+            if next.language != guard.now.language {
                 sumiya_i18n::set_language(&next.language);
             }
             self.library().apply_settings(&next);
-            let before = std::mem::replace(&mut *guard, Arc::new(next));
-            (before, guard.clone())
+            let before = guard.replace(next);
+            if save {
+                guard.pending = Some(guard.now.clone());
+            }
+            (before, guard.now.clone())
         };
         if before.cache != after.cache {
             let limits = self.budgets();
             self.0.covers.set_limit(limits.covers);
             self.0.results.set_limit(limits.results);
         }
-        self.extensions().configure(&after);
+        self.configure_extensions();
         self.folders_follow(&before, &after);
         self.conditions_changed();
-        let app = self.clone();
-        self.0.exec.vital(async move {
-            let saved = tokio_blocking(move || {
-                let _turn = app.0.saving.lock().unwrap_or_else(PoisonError::into_inner);
-                // Read inside the turn: the last writer always writes the latest value.
-                app.0.db.save_settings(&app.settings())
-            })
-            .await;
-            if let Err(e) = saved {
-                tracing::error!("saving settings: {e:#}");
+        self.exec().emit(Event::Settings);
+        Some(after)
+    }
+
+    fn pending_settings(&self) -> Option<Arc<Settings>> {
+        self.0
+            .settings
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pending
+            .clone()
+    }
+
+    fn save_settings(&self, saved: &mut Arc<Settings>) -> Result<()> {
+        let Some(current) = self.pending_settings() else {
+            return Ok(());
+        };
+        let before = serde_json::to_value(&**saved)?;
+        let mut next = serde_json::to_value(&*current)?;
+        let mut received = None;
+        self.database()
+            .change_setting("settings", |row: &mut serde_json::Value| {
+                // Sync writes one section at a time. Keep any that arrived while
+                // this edit waited, unless the reader changed them here.
+                if *row != before
+                    && let Some(remote) = row.as_object_mut()
+                    && let Some(local) = next.as_object_mut()
+                {
+                    for (key, value) in local {
+                        if before[key] == *value
+                            && let Some(incoming) = remote.remove(key)
+                        {
+                            *value = incoming;
+                        }
+                    }
+                    received = Some(Settings::from_saved(&next));
+                }
+                *row = next;
+                true
+            })?;
+        *saved = current;
+        {
+            let mut state = self
+                .0
+                .settings
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            if state
+                .pending
+                .as_ref()
+                .is_some_and(|p| Arc::ptr_eq(p, saved))
+            {
+                state.pending = None;
             }
-        });
-        self.0.exec.emit(Event::Settings);
+        }
+        if let Some(fresh) = received {
+            self.receive_settings(saved, fresh);
+        }
+        Ok(())
     }
     /// Change the settings for this run only.
     pub fn change_settings_here(&self, edit: impl FnOnce(&mut Settings)) {
@@ -382,23 +545,35 @@ impl App {
             .settings
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        let mut next = Settings::clone(&guard);
+        let mut next = Settings::clone(&guard.now);
         edit(&mut next);
         let next = next.checked();
         self.library().apply_settings(&next);
-        *guard = Arc::new(next);
+        guard.replace(next);
     }
 
     /// The settings in the database changed under us: a backup, or another computer.
     pub(crate) async fn reload_settings(&self) -> Result<()> {
-        let db = self.0.db.clone();
-        let fresh = self
-            .0
-            .exec
-            .disk(&Ctl::new(Priority::Visible), move || db.settings())
-            .await?;
-        self.change_settings(|s| *s = fresh);
-        Ok(())
+        let app = self.clone();
+        self.exec()
+            .disk(&Ctl::new(Priority::Visible), move || {
+                let mut saved = app.0.saving.lock().unwrap_or_else(PoisonError::into_inner);
+                app.save_settings(&mut saved)?;
+                app.receive_settings(&mut saved, app.database().settings()?);
+                Ok(())
+            })
+            .await
+    }
+
+    fn receive_settings(&self, saved: &mut Arc<Settings>, fresh: Settings) {
+        // If a local edit is pending, its save will pick up the incoming sections.
+        if **saved != fresh
+            && let Some(after) = self.apply_settings(false, |current| {
+                Arc::ptr_eq(current, saved).then_some(fresh)
+            })
+        {
+            *saved = after;
+        }
     }
 
     /// Room for each cache, from the settings and from this machine.
@@ -416,6 +591,19 @@ impl App {
         if after.ram != before.ram {
             self.exec().emit(Event::Memory);
         }
+    }
+    /// The system is short of memory. Half of what is left now is all the pages may count on:
+    /// the regular look at the machine gives the rest back when things are better.
+    #[cfg(target_os = "android")]
+    pub fn spare_memory(&self) {
+        let app = self.clone();
+        self.exec().spawn(async move {
+            let ctl = Ctl::new(Priority::Visible);
+            let seen = app.exec().disk(&ctl, sumiya_platform::system_memory).await;
+            if let Ok((total, free)) = seen {
+                app.update_ram(total, free / 2);
+            }
+        });
     }
     pub(crate) async fn extension_updates(&self) -> Result<u32> {
         let extensions = self.extensions().clone();
@@ -440,6 +628,9 @@ impl App {
     }
     /// Close everything in order. Returns whether nothing had to be cut short.
     pub fn shutdown(&self) -> bool {
+        if self.pending_settings().is_some() {
+            self.schedule_settings_save();
+        }
         self.library().end_session();
         if let Err(e) = self.library().flush_progress() {
             tracing::error!("saving the last position: {e:#}");
@@ -453,12 +644,4 @@ impl App {
         let card = self.0.gpu.as_ref();
         card.is_none_or(|g| g.engine.close(Duration::from_secs(40)))
     }
-}
-
-async fn tokio_blocking<T: Send + 'static>(
-    f: impl FnOnce() -> Result<T> + Send + 'static,
-) -> Result<T> {
-    tokio::task::spawn_blocking(f)
-        .await
-        .or_kind(ErrorKind::Internal, "background task")?
 }

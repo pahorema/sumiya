@@ -55,6 +55,7 @@ your computer.
 
 1. Download **`Sumiya-…-win-x64.zip`**, or **`Sumiya-…-linux-x64.tar.gz`** (`linux-aarch64` for ARM), from the
    [latest release](https://github.com/pahorema/sumiya/releases/latest), extract the folder, open `sumiya.exe` or `sumiya`.
+   On Android open **`Sumiya-…-android-arm64.apk`** and allow the installation.
 2. Drop a comic on the window, or add a folder in the settings.
 3. Add the rest when you need it, from **Settings → Components**: online sources, graphics card, text and translation. Every part
    comes from whoever publishes it and is verified before use.
@@ -71,7 +72,9 @@ always a separate download, because their licence forbids commercial use.
 
 - **Windows:** 64-bit Windows 11 24H2 or later. A DirectX 12 card to enhance pages.
 - **Linux:** 64-bit with glibc 2.35 or later. A card with Vulkan 1.1 to enhance pages, kernel 5.13 to isolate extensions. If they are there Sumiya uses libheif for AVIF and
-  HEIC, WebKitGTK 4.1 to pass the check of a site by hand, and the keyring of the desktop.
+  HEIC, WebKitGTK 4.1 (2.40 or later) to pass the check of a site by hand, and the keyring of the desktop.
+- **Android:** version 10 or later on ARM64, with Vulkan 1.1. A first version: it reads your own comics and online sources, without
+  enhancement. See [ANDROID](ANDROID.md).
 
 Translating takes at least 5 GB of graphics memory. Tested on an RTX 5070 with Windows and on an Apple M5 Pro with Linux: other cards go through the same
 libraries, but were not tried. [STATUS](STATUS.md) says exactly what was.
@@ -82,8 +85,9 @@ libraries, but were not tried. [STATUS](STATUS.md) says exactly what was.
 cargo run -p sumiya
 ```
 
-That is enough for the local reader. [Building and publishing](docs/BUILD.md) · [Architecture](docs/ARCHITECTURE.md) ·
-[Benchmarks](docs/BENCHMARKS.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
+That is enough for the local reader. [Contributing](CONTRIBUTING.md) · [Developing](docs/DEVELOPMENT.md) · [Architecture](docs/ARCHITECTURE.md) ·
+[Flows](docs/FLOWS.md) · [How to](docs/HOWTO.md) · [Building and publishing](docs/BUILD.md) · [Android](ANDROID.md) · [Benchmarks](docs/BENCHMARKS.md) ·
+[Security](SECURITY.md)
 
 ## Licences and content
 

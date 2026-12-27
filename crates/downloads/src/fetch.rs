@@ -188,17 +188,23 @@ impl Downloads {
             t.last = Some(index);
             (t.changed.subscribe(), backwards)
         };
+        // Keep this window's token even if it is replaced while a shared request ends.
+        let readers = lock(&self.0.asked).readers.clone();
         let mut failure = None;
         for _ in 0..3 {
             let run = match self.find(chapter, index, ctl).await? {
                 Found::Here(page) => return Ok(page),
                 Found::Absent { run } => run,
             };
+            let offline = (self.0.settings)().network.offline;
+            if readers.is_cancelled() {
+                return Err(Error::cancelled());
+            }
             if let Some(e) = failure.take() {
                 return Err(e);
             }
             ensure!(
-                !(self.0.settings)().network.offline,
+                !offline,
                 Offline,
                 "page {index} of chapter {chapter} is not saved"
             );
@@ -230,9 +236,11 @@ impl Downloads {
             loop {
                 tokio::select! {
                     biased;
+                    // Drop just the reader's seat, even if the queue owns this flight.
+                    () = readers.cancelled() => return Err(Error::cancelled()),
                     done = &mut request => {
                         if let Err(e) = done {
-                            if e.is_cancelled() && ctl.cancel.is_cancelled() {
+                            if e.is_cancelled() && (ctl.cancel.is_cancelled() || readers.is_cancelled()) {
                                 return Err(e);
                             }
                             // Someone else's request may have failed on another page.
@@ -252,6 +260,7 @@ impl Downloads {
         }
         match self.find(chapter, index, ctl).await? {
             Found::Here(page) => Ok(page),
+            Found::Absent { .. } if readers.is_cancelled() => Err(Error::cancelled()),
             Found::Absent { .. } => Err(failure.unwrap_or_else(|| {
                 Error::new(
                     ErrorKind::NotFound,
@@ -329,13 +338,28 @@ impl Downloads {
             let ctl = Ctl::new(Priority::Prefetch).cancel_with(cancel);
             for batch in batches {
                 let (first, limit) = batch.span;
-                if let Err(e) = me.bring(chapter, first, limit, &ctl).await
+                if let Err(e) = me.read_batch(chapter, first, limit, &ctl).await
                     && !e.is_cancelled()
                 {
                     tracing::debug!(chapter = chapter.0, "pages ahead: {e:#}");
                 }
             }
         });
+    }
+
+    async fn read_batch(
+        &self,
+        chapter: ChapterId,
+        first: u32,
+        limit: u32,
+        ctl: &Ctl,
+    ) -> Result<()> {
+        let away = lock(&self.0.asked).readers.clone();
+        tokio::select! {
+            biased;
+            () = away.cancelled() => Err(Error::cancelled()),
+            result = self.bring(chapter, first, limit, ctl) => result,
+        }
     }
 
     /// Make sure page `first` is on its way together with up to `limit - 1` after it,
@@ -426,6 +450,14 @@ impl Downloads {
         };
         let mut total = None;
         let mut clock = Instant::now();
+        let away = {
+            let asked = lock(&self.0.asked);
+            if item.repair {
+                asked.readers.clone()
+            } else {
+                asked.away.clone()
+            }
+        };
         let request = self.0.gateway.pages(
             item.source,
             &item.chapter,
@@ -439,6 +471,7 @@ impl Downloads {
         let result = loop {
             tokio::select! {
                 biased;
+                () = away.cancelled() => break Err(Error::cancelled()),
                 Some(a) = rx.recv() => self.receive(chapter, item, a, &mut total, &mut clock).await?,
                 result = &mut request => break result,
             }

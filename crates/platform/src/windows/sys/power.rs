@@ -10,13 +10,6 @@ use windows::{
             },
             SystemInformation::GetTickCount,
             SystemServices::{GUID_ACDC_POWER_SOURCE, GUID_BATTERY_PERCENTAGE_REMAINING},
-            Threading::{
-                GetCurrentThread, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-                PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
-                ProcessPowerThrottling, SetProcessInformation, SetThreadInformation,
-                THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED,
-                THREAD_POWER_THROTTLING_STATE, ThreadPowerThrottling,
-            },
         },
         UI::{
             Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO},
@@ -48,50 +41,6 @@ pub fn idle() -> Option<Duration> {
     // SAFETY: no arguments. The counter wraps every 49 days, and so does the subtraction.
     let now = unsafe { GetTickCount() };
     known.then(|| Duration::from_millis(u64::from(now.wrapping_sub(info.dwTime))))
-}
-
-/// Let Windows run this thread on the most frugal cores and clocks.
-pub fn throttle_thread(on: bool) -> Result<()> {
-    let state = THREAD_POWER_THROTTLING_STATE {
-        Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
-        StateMask: if on {
-            THREAD_POWER_THROTTLING_EXECUTION_SPEED
-        } else {
-            0
-        },
-    };
-    // SAFETY: the structure matches the information class and its size is given.
-    unsafe {
-        SetThreadInformation(
-            GetCurrentThread(),
-            ThreadPowerThrottling,
-            (&raw const state).cast(),
-            super::size::<THREAD_POWER_THROTTLING_STATE>(),
-        )
-    }
-}
-
-pub fn throttle_process(process: HANDLE, on: bool) -> Result<()> {
-    let state = PROCESS_POWER_THROTTLING_STATE {
-        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-        StateMask: if on {
-            PROCESS_POWER_THROTTLING_EXECUTION_SPEED
-        } else {
-            0
-        },
-    };
-    // SAFETY: the structure matches the information class and its size is given. A handle
-    // that is not a process makes the call fail.
-    unsafe {
-        SetProcessInformation(
-            process,
-            ProcessPowerThrottling,
-            (&raw const state).cast(),
-            super::size::<PROCESS_POWER_THROTTLING_STATE>(),
-        )
-    }
 }
 
 /// Told that something changed; `Some` carries the level of the energy saver.

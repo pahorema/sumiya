@@ -34,14 +34,25 @@ impl Updates {
     }
 }
 
-/// This copy of the application: the folder of the executable and its version.
-pub fn installation() -> Result<Installation> {
+/// Where new versions are prepared: beside the executable, to take its place.
+#[cfg(not(target_os = "android"))]
+fn folder() -> Result<PathBuf> {
     let program = std::env::current_exe()?;
+    Ok(program
+        .parent()
+        .or_kind(ErrorKind::Internal, "folder of the program")?
+        .to_owned())
+}
+/// The system keeps the application where nobody else writes: a new version only waits here
+/// to be handed over.
+#[cfg(target_os = "android")]
+fn folder() -> Result<PathBuf> {
+    Ok(sumiya_platform::activity::cache_folder()?.join("update"))
+}
+/// This copy of the application: its folder and its version.
+pub(crate) fn installation() -> Result<Installation> {
     Ok(Installation {
-        folder: program
-            .parent()
-            .or_kind(ErrorKind::Internal, "folder of the program")?
-            .to_owned(),
+        folder: folder()?,
         version: env!("CARGO_PKG_VERSION")
             .parse()
             .or_kind(ErrorKind::Internal, "own version")?,
@@ -62,7 +73,7 @@ impl App {
     /// put in place belongs to the administrator, and is updated with everything else.
     pub fn can_update(&self) -> bool {
         static OURS: LazyLock<bool> = LazyLock::new(|| {
-            cfg!(windows)
+            cfg!(any(windows, target_os = "android"))
                 || installation().is_ok_and(|copy| tempfile::tempfile_in(copy.folder).is_ok())
         });
         PublicKey::built_in().is_some() && *OURS
@@ -144,6 +155,28 @@ impl App {
             }
         }
     }
+    /// Hand the downloaded version over to the system, which asks the person first. When
+    /// they agree it ends this process: what comes back is a refusal, or a change of mind.
+    #[cfg(target_os = "android")]
+    pub async fn install_update(&self) -> Result<()> {
+        let package = self
+            .exec()
+            .disk(&Ctl::new(Priority::Visible), || {
+                installation()?.package(PublicKey::built_in().as_ref())
+            })
+            .await
+            // The system may have emptied the cache meanwhile: it can be downloaded again.
+            .inspect_err(|e| self.say_update(Update::Failed(e.clone())))?;
+        self.save_reading_places();
+        let (say, hear) = tokio::sync::oneshot::channel();
+        sumiya_platform::activity::install(&package, move |refused| {
+            let _ = say.send(refused);
+        })?;
+        match hear.await {
+            Ok(Some(why)) => Err(Error::new(ErrorKind::Unsupported, why).key("error-update-swap")),
+            _ => Ok(()),
+        }
+    }
     /// Go back to the version before the last update, at the next start.
     pub async fn return_to_previous(&self) -> Result<Applied> {
         self.exec()
@@ -158,8 +191,12 @@ impl App {
         self.exec().spawn(async move {
             let done = exec
                 .disk(&Ctl::new(Priority::Background), || {
-                    let folder: PathBuf = installation()?.folder;
-                    sumiya_components::confirm(&folder)
+                    let here = installation()?;
+                    if cfg!(target_os = "android") {
+                        here.tidy()
+                    } else {
+                        sumiya_components::confirm(&here.folder)
+                    }
                 })
                 .await;
             if let Err(e) = done {

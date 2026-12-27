@@ -12,8 +12,6 @@ pub struct TextRegion {
     pub area: Area,
     pub text: String,
     pub translation: Option<String>,
-    /// Written in columns, from right to left.
-    pub vertical: bool,
 }
 /// The translation as it looks on the page.
 #[derive(Clone, Debug, PartialEq)]

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use sumiya_core::{
     Context, Ctl, Error, ErrorKind, PackageName, RepoId, Repository, Result, SourceId, Timestamp,
-    ensure, text,
+    text,
 };
 use sumiya_database::{Connection, OptionalExtension, Transaction, params};
 
@@ -172,33 +172,32 @@ impl Extensions {
         if !store.signing_key.eq_ignore_ascii_case(fingerprint.trim()) {
             return Err(key_changed());
         }
-        let id = self
-            .disk(ctl, move |this| {
-                this.0.db.write(|tx| {
-                    let id = tx
-                        .query_row(
-                            "INSERT INTO repo(url,fingerprint,validators,catalog,name,refreshed)
-                             VALUES(?1,?2,?3,'{}',?4,unixepoch())
-                             ON CONFLICT(url) DO UPDATE SET validators=excluded.validators,
-                                name=excluded.name,refreshed=excluded.refreshed
-                             WHERE lower(fingerprint)=excluded.fingerprint RETURNING id",
-                            params![
-                                url,
-                                store.signing_key.to_lowercase(),
-                                serde_json::to_string(&validators)?,
-                                store.name
-                            ],
-                            |r| r.get(0),
-                        )
-                        .optional()?
-                        .ok_or_else(key_changed)?;
-                    fill(tx, id, &store)?;
-                    Ok(RepoId(id))
-                })
-            })
-            .await?;
-        self.catalog_changed();
-        self.disk(ctl, move |this| this.repository(id)).await
+        self.disk(ctl, move |this| {
+            let id = this.0.db.write(|tx| {
+                let id = tx
+                    .query_row(
+                        "INSERT INTO repo(url,fingerprint,validators,catalog,name,refreshed)
+                         VALUES(?1,?2,?3,'{}',?4,unixepoch())
+                         ON CONFLICT(url) DO UPDATE SET validators=excluded.validators,
+                            name=excluded.name,refreshed=excluded.refreshed
+                         WHERE lower(fingerprint)=excluded.fingerprint RETURNING id",
+                        params![
+                            url,
+                            store.signing_key.to_lowercase(),
+                            serde_json::to_string(&validators)?,
+                            store.name
+                        ],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .ok_or_else(key_changed)?;
+                fill(tx, id, &store)?;
+                Ok(RepoId(id))
+            })?;
+            this.catalog_changed();
+            this.repository(id)
+        })
+        .await
     }
 
     /// Ask a repository for news. Costs next to nothing if there are none.
@@ -221,41 +220,38 @@ impl Extensions {
         {
             return Err(key_changed());
         }
-        let changed = news.is_some();
-        let repository = self
-            .disk(ctl, move |this| {
-                this.0.db.write(|tx| {
-                    // SQLite may have reused the id after this repository was removed
-                    // while we were waiting for the network.
-                    let same: bool = tx.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM repo WHERE id=? AND url=? AND fingerprint=?)",
-                        params![id.get(), url, key],
-                        |r| r.get(0),
+        self.disk(ctl, move |this| {
+            this.0.db.write(|tx| {
+                // SQLite may have reused the id after this repository was removed
+                // while we were waiting for the network.
+                let same: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM repo WHERE id=? AND url=? AND fingerprint=?)",
+                    params![id.get(), url, key],
+                    |r| r.get(0),
+                )?;
+                if !same {
+                    return Err(key_changed());
+                }
+                if let Some((store, validators)) = &news {
+                    tx.execute(
+                        "UPDATE repo SET validators=?,name=?,refreshed=unixepoch() WHERE id=?",
+                        params![serde_json::to_string(validators)?, store.name, id.get()],
                     )?;
-                    if !same {
-                        return Err(key_changed());
-                    }
-                    if let Some((store, validators)) = &news {
-                        tx.execute(
-                            "UPDATE repo SET validators=?,name=?,refreshed=unixepoch() WHERE id=?",
-                            params![serde_json::to_string(validators)?, store.name, id.get()],
-                        )?;
-                        fill(tx, id.get(), store)?;
-                    } else {
-                        tx.execute(
-                            "UPDATE repo SET refreshed=unixepoch() WHERE id=?",
-                            [id.get()],
-                        )?;
-                    }
-                    Ok(())
-                })?;
-                this.repository(id)
-            })
-            .await?;
-        if changed {
-            self.catalog_changed();
-        }
-        Ok(repository)
+                    fill(tx, id.get(), store)?;
+                } else {
+                    tx.execute(
+                        "UPDATE repo SET refreshed=unixepoch() WHERE id=?",
+                        [id.get()],
+                    )?;
+                }
+                Ok(())
+            })?;
+            if news.is_some() {
+                this.catalog_changed();
+            }
+            this.repository(id)
+        })
+        .await
     }
     /// Refresh every repository. One that fails does not stop the others.
     pub async fn refresh_all(&self, ctl: &Ctl) -> Vec<(RepoId, Result<Repository>)> {
@@ -286,31 +282,14 @@ impl Extensions {
         validators: &Validators,
         ctl: &Ctl,
     ) -> Result<Option<(Store, Validators)>> {
-        let retries = lock(&self.0.settings).network.retries;
-        let mut attempt = 0;
-        loop {
-            ctl.check()?;
-            ensure!(!self.0.http.is_offline(), Offline, "offline mode is on");
-            let work = ext_repo::fetch(self.0.http.client(), url, validators);
-            let result = tokio::select! {
-                result = work => result.map_err(Error::from),
-                () = ctl.cancel.cancelled() => return Err(Error::cancelled()),
-            };
-            match result {
-                Err(e) if e.kind().is_transient() && attempt < retries => {
-                    tokio::select! {
-                        () = ctl.cancel.cancelled() => return Err(Error::cancelled()),
-                        () = tokio::time::sleep(std::time::Duration::from_millis(500 << attempt)) => {}
-                    }
-                    attempt += 1;
-                }
-                Ok(Some((store, _))) if !usable(&store) => {
-                    return Err(Error::new(ErrorKind::Unsupported, "too many extensions")
-                        .key("error-repository-format"));
-                }
-                other => return other,
-            }
+        let news = ext_repo::fetch(&self.0.http, url, validators, ctl).await?;
+        if let Some((store, _)) = &news
+            && !usable(store)
+        {
+            return Err(Error::new(ErrorKind::Unsupported, "too many extensions")
+                .key("error-repository-format"));
         }
+        Ok(news)
     }
 
     /// The added repositories, oldest first.
@@ -633,5 +612,45 @@ impl Extensions {
             )?)
         })?;
         number(found)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::task::{Context as TaskContext, Waker};
+    use sumiya_core::{Event, Priority};
+
+    #[test]
+    fn a_repository_is_announced_even_if_nobody_collects_the_answer() {
+        crate::with_profile(|x| {
+            let url = "https://example.org/index.pb";
+            let key = "a".repeat(64);
+            let store = Store {
+                name: "Books".into(),
+                signing_key: key.clone(),
+                extension_list: Some(ext_repo::List::default()),
+                ..Store::default()
+            };
+            lock(&x.0.previews).insert(url.into(), store);
+            let ctl = Ctl::new(Priority::Visible);
+            let events = x.0.exec.bus().subscribe(None);
+            let mut add = std::pin::pin!(x.add_repository(url, &key, &ctl));
+            // Queue the write while the writer is busy, then never poll the caller again.
+            x.0.db
+                .write(|_| {
+                    let mut cx = TaskContext::from_waker(Waker::noop());
+                    assert!(add.as_mut().poll(&mut cx).is_pending());
+                    Ok(())
+                })
+                .unwrap();
+            // The profile has one disk thread, so this read follows the write.
+            let rows =
+                x.0.exec
+                    .block_on(x.disk(&ctl, Extensions::repositories))
+                    .unwrap();
+            assert_eq!(rows[0].url, url);
+            assert_eq!(events.drain(), [Event::Extensions]);
+        });
     }
 }

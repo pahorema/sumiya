@@ -4,6 +4,9 @@
 //! Windows allows renaming a program that runs, but not replacing it. So nothing is
 //! ever overwritten: the old file moves away, the new one takes its name.
 //!
+//! Android replaces an application itself: there the only file is its package, and the
+//! system is asked to install it.
+//!
 //! Every system has a manifest of its own, so that none is offered the programs of another.
 use crate::{
     catalogue::PLATFORM,
@@ -30,6 +33,7 @@ const fn manifest_of(platform: &str) -> &'static str {
     match platform.as_bytes() {
         b"linux-x64" => "update-linux-x64.json",
         b"linux-aarch64" => "update-linux-aarch64.json",
+        b"android-arm64" => "update-android-arm64.json",
         _ => "update.json",
     }
 }
@@ -39,7 +43,7 @@ const MAX_MANIFEST: usize = 8 << 20;
 const FOLDER: &str = ".update";
 const STATE: &str = "state.json";
 const MAX_STATE: usize = 32 << 20;
-/// Starts a new version gets to prove itself.
+/// A new version gets two starts to prove itself. The third goes back to the old one.
 const TRIES: u32 = 3;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -68,6 +72,20 @@ pub struct UpdateFile {
     pub program: bool,
 }
 impl UpdateManifest {
+    /// A published update and the signature beside it, for the same target.
+    pub fn published(platform: &str, path: &Path, key: &PublicKey) -> Result<Self> {
+        let name = manifest_of(platform);
+        ensure!(
+            path.file_name().is_some_and(|file| file == name),
+            Invalid,
+            "the manifest for {platform} is named {name}"
+        );
+        let raw = document(path, MAX_MANIFEST)?;
+        let signature = document(&path.with_added_extension("sig"), 1024)?;
+        key.verify(&raw, &String::from_utf8_lossy(&signature))?;
+        Self::parse(&raw)
+    }
+
     fn parse(raw: &[u8]) -> Result<Self> {
         let manifest: Self = serde_json::from_slice(raw)?;
         ensure!(
@@ -84,27 +102,28 @@ impl UpdateManifest {
         let names = manifest.files.iter().map(|f| &f.path);
         let mut seen = HashSet::new();
         for name in names.chain(&manifest.remove) {
-            application_path(name)?;
+            Self::file_path(name)?;
             #[cfg(windows)]
             let name = name.to_lowercase();
             ensure!(seen.insert(name), Integrity, "a file is listed twice");
         }
         Ok(manifest)
     }
-}
 
-fn application_path(name: &str) -> Result<PathBuf> {
-    let path = safe(name)?;
-    ensure!(
-        !name.ends_with('/')
-            && !name
-                .split('/')
-                .next()
-                .is_some_and(|p| p.eq_ignore_ascii_case(FOLDER)),
-        Integrity,
-        "{name} is not part of the application"
-    );
-    Ok(path)
+    /// The same names are safe in a release archive and in a signed update.
+    pub fn file_path(name: &str) -> Result<PathBuf> {
+        let path = safe(name)?;
+        ensure!(
+            !name.ends_with('/')
+                && !name
+                    .split('/')
+                    .next()
+                    .is_some_and(|p| p.eq_ignore_ascii_case(FOLDER)),
+            Integrity,
+            "{name} is not part of the application"
+        );
+        Ok(path)
+    }
 }
 /// The application on this computer.
 #[derive(Clone, Debug)]
@@ -282,6 +301,45 @@ impl Installation {
         })
         .await
     }
+
+    /// Where the system installs programs: the package that was downloaded, checked again.
+    pub fn package(&self, key: Option<&PublicKey>) -> Result<PathBuf> {
+        let swap = Swap::new(&self.folder);
+        directory(&swap.root)?;
+        let raw = document(&swap.root.join(MANIFEST), MAX_MANIFEST)?;
+        let manifest = swap.trusted(key, &raw)?;
+        ensure!(
+            manifest.version > self.version,
+            Conflict,
+            "{} is not newer",
+            manifest.version
+        );
+        let [file] = manifest.files.as_slice() else {
+            return Err(Error::new(ErrorKind::Corrupt, "more than a package"));
+        };
+        let store = swap.root.join("files");
+        directory(&store)?;
+        let staged = PathBuf::from(file.sha256.to_string());
+        ensure!(
+            same(&store, &staged, file, &Ctl::new(Priority::Visible))?,
+            Integrity,
+            "{} was not downloaded completely",
+            file.path
+        );
+        Ok(store.join(staged))
+    }
+    /// Drop the package this version came from, or one it has overtaken.
+    pub fn tidy(&self) -> Result<()> {
+        let root = self.folder.join(FOLDER);
+        if !directory(&root)? {
+            return Ok(());
+        }
+        match document(&root.join(MANIFEST), MAX_MANIFEST) {
+            Ok(raw) if UpdateManifest::parse(&raw)?.version <= self.version => clear(&root),
+            Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
 }
 
 fn same(root: &Path, path: &Path, file: &UpdateFile, ctl: &Ctl) -> Result<bool> {
@@ -349,6 +407,13 @@ impl Swap {
             root: folder.join(FOLDER),
         }
     }
+    /// The folder may be writable by others, so nothing in it is trusted blindly.
+    fn trusted(&self, key: Option<&PublicKey>, raw: &[u8]) -> Result<UpdateManifest> {
+        let signature = document(&self.root.join(format!("{MANIFEST}.sig")), 1024)?;
+        key.or_kind(ErrorKind::Integrity, "no key to check updates with")?
+            .verify(raw, &String::from_utf8_lossy(&signature))?;
+        UpdateManifest::parse(raw)
+    }
     fn state(&self) -> Option<State> {
         serde_json::from_slice(&document(&self.root.join(STATE), MAX_STATE).ok()?).ok()
     }
@@ -372,7 +437,7 @@ impl Swap {
         let interrupted = matches!(state.step, Step::Swapping | Step::RollingBack);
         let ctl = Ctl::new(Priority::Visible);
         for file in &state.files {
-            let path = application_path(&file.path)?;
+            let path = UpdateManifest::file_path(&file.path)?;
             let current = regular(&self.folder, &path)?.is_some();
             if file.old {
                 let saved = regular(&backup, &path)?.is_some();
@@ -402,7 +467,7 @@ impl Swap {
         clear(&undone)?;
         let backup = self.backup(state);
         for file in state.files.iter().rev() {
-            let path = application_path(&file.path)?;
+            let path = UpdateManifest::file_path(&file.path)?;
             let current = self.folder.join(&path);
             let old = backup.join(&path);
             // An old file that never moved is still in place, and must stay there.
@@ -519,11 +584,7 @@ fn exchange(
     raw: &[u8],
     previous: Option<State>,
 ) -> Result<Option<Applied>> {
-    // The folder may be writable by others, so nothing in it is trusted blindly.
-    let signature = document(&swap.root.join(format!("{MANIFEST}.sig")), 1024)?;
-    key.or_kind(ErrorKind::Integrity, "no key to check updates with")?
-        .verify(raw, &String::from_utf8_lossy(&signature))?;
-    let manifest = UpdateManifest::parse(raw)?;
+    let manifest = swap.trusted(key, raw)?;
     if manifest.version <= installation.version {
         swap.forget_pending();
         return Ok(None);
@@ -702,49 +763,73 @@ pub fn pack_update(
     out: &Path,
     key: &SecretKey,
 ) -> Result<UpdateManifest> {
-    let store = out.to_owned();
-    fs::create_dir_all(&store)?;
-    let ctl = Ctl::new(Priority::Background);
-    let mut files = Vec::new();
-    for (path, _) in files_below(folder)? {
-        let source = folder.join(&path);
-        let (sha256, size) = digest_file(&source, &ctl)?;
-        let target = store.join(sha256.to_string());
-        if !target.is_file() {
-            let temp = tempfile::NamedTempFile::new_in(&store)?;
-            fs::copy(&source, temp.path())?;
-            temp.persist(&target).map_err(|e| e.error)?;
-        }
-        files.push(UpdateFile {
-            program: is_program(&source)?,
-            path,
-            size,
-            sha256,
-        });
-    }
-    let remove = earlier
-        .map(|e| {
-            e.files
-                .iter()
-                .map(|f| &f.path)
-                .chain(&e.remove)
-                .filter(|p| !files.iter().any(|f| f.path.eq_ignore_ascii_case(p)))
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default();
-    let manifest = UpdateManifest {
-        format: 1,
+    UpdateManifest::pack(
+        platform,
+        folder,
         version,
-        published: Timestamp::now(),
         notes,
-        files,
-        remove,
-    };
-    let raw = serde_json::to_vec_pretty(&manifest)?;
-    UpdateManifest::parse(&raw)?;
-    let name = manifest_of(platform);
-    write(&out.join(format!("{name}.sig")), key.sign(&raw).as_bytes())?;
-    write(&out.join(name), &raw)?;
-    Ok(manifest)
+        earlier,
+        out,
+        key,
+        |_, path| is_program(path),
+    )
+}
+
+impl UpdateManifest {
+    /// An archive can carry executable bits that the signing computer cannot store.
+    pub fn pack(
+        platform: &str,
+        folder: &Path,
+        version: Version,
+        notes: Option<String>,
+        earlier: Option<&Self>,
+        out: &Path,
+        key: &SecretKey,
+        program: impl Fn(&str, &Path) -> Result<bool>,
+    ) -> Result<Self> {
+        fs::create_dir_all(out)?;
+        let ctl = Ctl::new(Priority::Background);
+        let mut files = Vec::new();
+        for (path, _) in files_below(folder)? {
+            let source = folder.join(&path);
+            let (sha256, size) = digest_file(&source, &ctl)?;
+            let target = out.join(sha256.to_string());
+            if !target.is_file() {
+                let temp = tempfile::NamedTempFile::new_in(out)?;
+                fs::copy(&source, temp.path())?;
+                temp.persist(&target).map_err(|e| e.error)?;
+            }
+            files.push(UpdateFile {
+                program: program(&path, &source)?,
+                path,
+                size,
+                sha256,
+            });
+        }
+        let remove = earlier
+            .map(|e| {
+                e.files
+                    .iter()
+                    .map(|f| &f.path)
+                    .chain(&e.remove)
+                    .filter(|p| !files.iter().any(|f| f.path.eq_ignore_ascii_case(p)))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let manifest = UpdateManifest {
+            format: 1,
+            version,
+            published: Timestamp::now(),
+            notes,
+            files,
+            remove,
+        };
+        let raw = serde_json::to_vec_pretty(&manifest)?;
+        UpdateManifest::parse(&raw)?;
+        let name = manifest_of(platform);
+        write(&out.join(format!("{name}.sig")), key.sign(&raw).as_bytes())?;
+        write(&out.join(name), &raw)?;
+        Ok(manifest)
+    }
 }

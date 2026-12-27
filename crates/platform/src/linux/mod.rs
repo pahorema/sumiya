@@ -19,4 +19,4 @@ pub mod toast;
 mod wayland;
 mod x11;
 
-pub use sys::{heif, vulkan};
+pub use sys::heif;

@@ -25,6 +25,7 @@ sumiya-diagnostics.workspace = true
 sumiya-downloads.workspace = true
 sumiya-exec.workspace = true
 sumiya-extensions.workspace = true
+sumiya-files.workspace = true
 sumiya-i18n.workspace = true
 sumiya-inference.workspace = true
 sumiya-jvm.workspace = true

@@ -72,7 +72,7 @@ impl LocalBook {
     /// What can be told from the name and the size of a file or folder.
     pub fn from_path(path: &Path) -> Result<Self> {
         let path = std::path::absolute(path)?;
-        let meta = std::fs::metadata(&path).map_err(|e| {
+        let meta = sumiya_files::meta(&path).map_err(|e| {
             Error::from(e)
                 .key("error-file-missing")
                 .arg("path", path.display())
@@ -87,12 +87,8 @@ impl LocalBook {
             .filter(|n| !n.is_empty());
         let title = title.unwrap_or_else(|| path.display().to_string());
         Ok(Self {
-            size: if meta.is_dir() { 0 } else { meta.len() },
-            modified: meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX)),
+            size: if meta.is_dir() { 0 } else { meta.size },
+            modified: meta.modified.max(0),
             number: text::chapter_number(&title),
             volume: text::volume_number(&title),
             title,
@@ -223,7 +219,9 @@ fn recognise(db: &Connection, book: &LocalBook, path: &str) -> Result<Option<(Ch
         |r| Ok((ChapterId(r.get(0)?), r.get(1)?)),
     )?;
     // The same content somewhere else is a copy while the other one is still there.
-    Ok(twins.into_iter().find(|(_, old)| !Path::new(old).exists()))
+    Ok(twins
+        .into_iter()
+        .find(|(_, old)| !sumiya_files::exists(Path::new(old))))
 }
 
 fn details(book: &LocalBook) -> Vec<FieldEdit> {
@@ -289,7 +287,7 @@ fn place(
             let others = row::load_chapters(tx, title.id)?;
             let alone = others
                 .iter()
-                .all(|c| c.id == *id || !Path::new(&c.url).exists());
+                .all(|c| c.id == *id || !sumiya_files::exists(Path::new(&c.url)));
             if manga.is_none() && alone {
                 row::execute(
                     tx,
@@ -447,8 +445,8 @@ fn place(
     })
 }
 fn file_time(path: &Path) -> Option<i64> {
-    let time = std::fs::metadata(path).ok()?.modified().ok()?;
-    i64::try_from(time.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs()).ok()
+    let meta = sumiya_files::meta(path).ok()?;
+    (meta.modified > 0).then_some(meta.modified / 1000)
 }
 
 /// Put the chapters of a local title in order, and take its description from the first.
@@ -541,7 +539,7 @@ impl Library {
     pub fn add_root(&self, path: &Path) -> Result<RootId> {
         let path = normal(path)?;
         ensure!(
-            path.is_dir(),
+            sumiya_files::is_dir(&path),
             NotFound,
             "{} is not a folder",
             path.display()
@@ -699,7 +697,7 @@ impl Library {
                 .prepare_cached("SELECT path FROM library_root WHERE id=?")?
                 .query_row([root.0], |r| r.get(0))?)
         })?;
-        let there = std::fs::read_dir(&path).is_ok();
+        let there = sumiya_files::list(Path::new(&path)).is_ok();
         if !there {
             let before = self
                 .roots()?

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Only what Android shows before the application runs: every other text is in crates/i18n. -->
+<resources>
+    <string name="app_name" translatable="false">Sumiya</string>
+    <string name="open_with">Read with Sumiya</string>
+</resources>

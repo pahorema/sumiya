@@ -24,8 +24,8 @@ use std::{
     time::{Duration, Instant},
 };
 use sumiya_core::{
-    Chapter, ChapterId, Ctl, DownloadState, Error, ErrorKind, Event, MangaId, MangaSummary,
-    Priority, text::fold,
+    CancellationToken, Chapter, ChapterId, Ctl, DownloadState, Error, ErrorKind, Event, MangaId,
+    MangaSummary, Priority, text::fold,
 };
 use sumiya_i18n::{t, t_args};
 use sumiya_services::{Backdrop, lists::TitlePage};
@@ -118,8 +118,11 @@ pub struct TitleScreen {
     /// On narrow windows: the facts instead of the chapters.
     details: bool,
     notes: TextEdit,
+    notes_focused: bool,
     /// When the note was last touched, until it is saved.
     noted: Option<Instant>,
+    /// The latest write and the signal it gives the next one when it finishes.
+    writing: Option<(Instant, CancellationToken)>,
     place: Place,
     /// Height of the head, above the chapters.
     above: Rc<Cell<f32>>,
@@ -150,7 +153,9 @@ impl TitleScreen {
             told: false,
             details: false,
             notes: TextEdit::new(""),
+            notes_focused: false,
             noted: None,
+            writing: None,
             place: Place::default(),
             above: Rc::default(),
         };
@@ -186,7 +191,11 @@ impl TitleScreen {
         if ui.page().key == self.ctx.page {
             ui.use_tint(found.title.tint);
         }
-        if self.noted.is_none() {
+        if !self.notes_focused
+            && self.noted.is_none()
+            && self.writing.is_none()
+            && self.notes.text != found.details.manga.notes
+        {
             self.notes = TextEdit::new(&found.details.manga.notes);
         }
         if let Some(text) = &mut found.details.manga.description {
@@ -298,14 +307,33 @@ impl TitleScreen {
     }
 
     fn save_notes(&mut self, ui: &mut Ui) {
-        if self.noted.take().is_none() {
-            return;
-        }
+        let Some(at) = self.noted.take() else { return };
+        let done = CancellationToken::new();
+        let previous = self.writing.replace((at, done.clone()));
         let (id, text, app) = (self.id, self.notes.text.clone(), ui.app.clone());
-        ui.act(
-            async move { app.query(move |library| library.set_notes(id, &text)).await },
-            |_, (), _| {},
-        );
+        let (page, desk) = (self.ctx.page, ui.desk());
+        ui.app.exec().vital(async move {
+            let _finished = done.drop_guard();
+            if let Some((_, previous)) = previous {
+                previous.cancelled().await;
+            }
+            let result = app.query(move |library| library.set_notes(id, &text)).await;
+            desk.put(move |ui, _| {
+                ui.with_page::<Self, _>(page, |s, _| {
+                    if s.writing.as_ref().is_some_and(|(when, _)| *when == at) {
+                        if result.is_ok() {
+                            s.writing = None;
+                        } else {
+                            // Try again when leaving, without replacing a newer edit.
+                            s.noted.get_or_insert(at);
+                        }
+                    }
+                });
+                if let Err(e) = result {
+                    ui.report(&e);
+                }
+            });
+        });
     }
 
     /// Have the wash painted for the size and the colours there are now.
@@ -460,7 +488,7 @@ impl Screen for TitleScreen {
                     col()
                         .key("aside")
                         .w(side)
-                        .max_h(frame().h - crate::theme::BAR)
+                        .max_h(frame().page())
                         .scroll(rune::ScrollSpec::default())
                         .child(self.aside(ui, side)),
                 )
@@ -562,12 +590,13 @@ impl Screen for TitleScreen {
             self.load(ui);
         }
         self.paint(ui);
-        if let Some(at) = self.noted {
+        if let Some(at) = self.noted
+            && self.writing.as_ref().is_none_or(|(when, _)| *when != at)
+        {
             const REST: Duration = Duration::from_millis(900);
-            if at.elapsed() >= REST {
-                self.save_notes(ui);
-            } else {
-                tx.wake_after(REST - at.elapsed());
+            match REST.checked_sub(at.elapsed()) {
+                Some(wait) if !wait.is_zero() => tx.wake_after(wait),
+                _ => self.save_notes(ui),
             }
         }
         false
@@ -581,6 +610,10 @@ impl Screen for TitleScreen {
         self.load_jobs(ui);
     }
     fn hidden(&mut self, ui: &mut Ui) {
+        self.notes_focused = false;
+        self.save_notes(ui);
+    }
+    fn put_away(&mut self, ui: &mut Ui) {
         self.save_notes(ui);
     }
 }
@@ -604,7 +637,101 @@ impl TitleScreen {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::screens::testing::{book, until};
     use chapters::Show;
+
+    #[test]
+    fn only_a_title_in_the_library_can_move_to_another_edition() {
+        crate::test_window(Route::Library, |window| {
+            let app = window.state.app.clone();
+            let from = book(&app, "Spring");
+            let to = book(&app, "Autumn");
+            app.library().group_editions(&[from, to], true).unwrap();
+            window.state.replace(Route::Manga(from));
+            let edition = format!("edition-move-{to}");
+            until(window, "edition", |w| w.find(&edition).is_some());
+            assert!(window.find("title-migrate-open").is_some());
+            app.library().set_favorite(&[from], false).unwrap();
+            until(window, "removed", |w| w.find("title-keep").is_some());
+            assert!(window.find("title-migrate-open").is_none());
+            assert!(window.find(&edition).is_none());
+        });
+    }
+
+    #[test]
+    fn a_note_put_away_before_the_pause_is_on_disk_when_the_program_closes() {
+        let _turn = crate::speak("en");
+        let dir = tempfile::tempdir().unwrap();
+        let app =
+            sumiya_services::App::open_quietly(sumiya_core::Paths::single(dir.path())).unwrap();
+        let id = book(&app, "Winter");
+        let mut ui = Ui::new(app.clone(), Route::Manga(id), true);
+        ui.with::<TitleScreen, _>(|s, ui| {
+            s.notes = TextEdit::new("Just before closing");
+            s.noted = Some(Instant::now());
+            s.put_away(ui);
+        })
+        .unwrap();
+        drop(ui);
+        app.shutdown();
+        assert_eq!(
+            app.library().manga(id).unwrap().notes,
+            "Just before closing"
+        );
+    }
+
+    #[test]
+    fn closing_a_hidden_page_does_not_overwrite_a_newer_note_from_another_window() {
+        let _turn = crate::speak("en");
+        let dir = tempfile::tempdir().unwrap();
+        let app =
+            sumiya_services::App::open_quietly(sumiya_core::Paths::single(dir.path())).unwrap();
+        let id = book(&app, "Spring");
+        let mut ui = Ui::new(app.clone(), Route::Manga(id), true);
+        let done = ui
+            .with::<TitleScreen, _>(|s, ui| {
+                s.notes = TextEdit::new("Older");
+                s.noted = Some(Instant::now());
+                s.hidden(ui);
+                s.writing.as_ref().unwrap().1.clone()
+            })
+            .unwrap();
+        app.exec().block_on(done.cancelled());
+        assert_eq!(app.library().manga(id).unwrap().notes, "Older");
+        app.library().set_notes(id, "Newer").unwrap();
+        // The hidden window has not polled its desk since the first save.
+        ui.with_current(|screen, ui| screen.hidden(ui));
+        drop(ui);
+        app.shutdown();
+        assert_eq!(app.library().manga(id).unwrap().notes, "Newer");
+    }
+
+    #[test]
+    fn a_refresh_leaves_the_note_being_written_alone() {
+        crate::test_window(Route::Library, |window| {
+            let id = book(&window.state.app, "Winter");
+            window.state.replace(Route::Manga(id));
+            until(window, "title", |w| {
+                w.state.screen::<TitleScreen>().unwrap().page.is_some()
+            });
+            let app = &window.state.app;
+            let old = app.exec().block_on(app.title_page(id)).unwrap();
+            window
+                .state
+                .with::<TitleScreen, _>(|s, ui| {
+                    s.notes_focused = true;
+                    s.notes = TextEdit::new("One ");
+                    s.arrived(ui, old.clone());
+                    assert_eq!(s.notes.text, "One ");
+                    s.notes_focused = false;
+                    s.noted = Some(Instant::now());
+                    s.save_notes(ui);
+                    s.arrived(ui, old);
+                    assert_eq!(s.notes.text, "One ");
+                })
+                .unwrap();
+        });
+    }
 
     #[test]
     fn volume_actions_exclude_other_groups_and_filtered_chapters() {

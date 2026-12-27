@@ -6,13 +6,13 @@ mod segment;
 
 pub use build::build;
 pub use deinflect::{Change, Class};
-pub use segment::{Ruby, Segment};
+pub use segment::Segment;
 
 use deinflect::candidates;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 use sumiya_core::{Context, ErrorKind, Result, text::is_kana};
@@ -172,7 +172,7 @@ impl Dictionary {
         db: &Connection,
         piece: &str,
         known: &mut HashMap<String, Vec<Hit>>,
-    ) -> Result<Vec<(Hit, String, Vec<Change>)>> {
+    ) -> Result<Vec<(Hit, Vec<Change>)>> {
         let mut out = Vec::new();
         for candidate in candidates(piece) {
             for text in spellings(&candidate.base) {
@@ -186,8 +186,8 @@ impl Dictionary {
                 };
                 for hit in hits {
                     let fits = candidate.class.is_none_or(|c| c.meets(hit.class));
-                    if fits && !out.iter().any(|(h, ..): &(Hit, _, _)| h.word == hit.word) {
-                        out.push((hit, text.clone(), candidate.changes.clone()));
+                    if fits && !out.iter().any(|(h, _): &(Hit, _)| h.word == hit.word) {
+                        out.push((hit, candidate.changes.clone()));
                     }
                 }
             }
@@ -217,8 +217,8 @@ impl Dictionary {
             for length in (1..=most).rev().filter(|l| from + l > at) {
                 let piece: String = letters[from..from + length].iter().collect();
                 let mut found = Self::entries(&db, &piece, &mut known)?;
-                found.sort_by_key(|(hit, _, changes)| (hit.rank, changes.len()));
-                for (hit, _, changes) in found {
+                found.sort_by_key(|(hit, changes)| (hit.rank, changes.len()));
+                for (hit, changes) in found {
                     if words.len() < 12 && !seen.contains(&hit.word) {
                         seen.push(hit.word);
                         words.push(Match {
@@ -296,8 +296,4 @@ fn hiragana(text: &str) -> String {
             _ => c,
         })
         .collect()
-}
-/// Where the dictionary of a part is, once it was made.
-pub fn made(folder: &Path) -> PathBuf {
-    folder.join(FILE)
 }

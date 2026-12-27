@@ -4,7 +4,7 @@ use crate::record::{INFO, Kind, Section};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use sumiya_core::{Preferences, Result, Settings, digest, text};
+use sumiya_core::{ContentKind, Preferences, Result, Settings, digest, text};
 use sumiya_database::{
     Connection, OptionalExtension, Row as SqlRow, params, rusqlite, types::Value as Sql,
 };
@@ -899,7 +899,45 @@ impl<'a> Tables<'a> {
         )
     }
 
+    fn presets(&self) -> Result<BTreeMap<i64, Preferences>> {
+        let raw: Option<String> = one(
+            self.db,
+            "SELECT value FROM setting WHERE key='presets'",
+            [],
+            |r| r.get(0),
+        )?;
+        match raw {
+            Some(s) => Ok(serde_json::from_str(&s)?),
+            None => Ok(BTreeMap::new()),
+        }
+    }
+
     fn settings(&self, want: &Want<'_>) -> Result<Vec<Row>> {
+        let mut out = Vec::new();
+        // One document on disk, but changing how comics are read leaves manga alone.
+        let (presets, settings) = match want {
+            Want::Keys(keys) => {
+                let n = keys.iter().filter(|k| k.starts_with("preset ")).count();
+                (n > 0, n < keys.len())
+            }
+            _ => (true, true),
+        };
+        if presets {
+            for (code, prefs) in self.presets()? {
+                let preset = ContentKind::from_code(code);
+                if preset.code() == code {
+                    let value = serde_json::to_value(Preferences { preset, ..prefs }.checked())?;
+                    out.push(Row {
+                        key: format!("preset {code}"),
+                        fields: [("value".to_owned(), value)].into(),
+                        ..Row::default()
+                    });
+                }
+            }
+        }
+        if !settings {
+            return Ok(chosen(out, want));
+        }
         let raw: Option<String> = one(
             self.db,
             "SELECT value FROM setting WHERE key='settings'",
@@ -907,11 +945,10 @@ impl<'a> Tables<'a> {
             |r| r.get(0),
         )?;
         let Some(raw) = raw else {
-            return Ok(Vec::new());
+            return Ok(chosen(out, want));
         };
         let now = serde_json::to_value(Settings::from_saved(&serde_json::from_str(&raw)?))?;
         let usual = serde_json::to_value(Settings::default())?;
-        let mut out = Vec::new();
         for (key, value) in now.as_object().into_iter().flatten() {
             if !self.scope.files && !PORTABLE.contains(&key.as_str()) {
                 continue;
@@ -1613,10 +1650,37 @@ impl<'a> Tables<'a> {
         Ok(true)
     }
 
+    fn write_preset(&self, name: &str, value: &Value) -> Result<bool> {
+        let Some(preset) = preset_kind(name) else {
+            return Ok(false);
+        };
+        let mut saved = self.presets()?;
+        if value.is_null() {
+            saved.remove(&preset.code());
+        } else {
+            let Some(prefs) = read_preset(preset, value) else {
+                return Ok(false);
+            };
+            saved.insert(preset.code(), prefs);
+        }
+        if saved.is_empty() {
+            self.run("DELETE FROM setting WHERE key='presets'", [])?;
+        } else {
+            self.run(
+                "INSERT INTO setting(key,value) VALUES('presets',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [serde_json::to_string(&saved)?],
+            )?;
+        }
+        Ok(true)
+    }
+
     fn write_setting(&self, key: &str, values: &Values) -> Result<bool> {
         let Some(value) = values.get("value") else {
             return Ok(false);
         };
+        if let Some(name) = key.strip_prefix("preset ") {
+            return self.write_preset(name, value);
+        }
         if !self.scope.files && !PORTABLE.contains(&key) {
             return Ok(false);
         }
@@ -1679,6 +1743,33 @@ impl<'a> Tables<'a> {
         )?;
         Ok(true)
     }
+}
+
+fn preset_kind(name: &str) -> Option<ContentKind> {
+    let code = name.parse::<i64>().ok()?;
+    let preset = ContentKind::from_code(code);
+    (preset.code() == code && code.to_string() == name).then_some(preset)
+}
+
+fn read_preset(preset: ContentKind, value: &Value) -> Option<Preferences> {
+    let prefs = serde_json::from_value::<Preferences>(value.clone()).ok()?;
+    Some(Preferences { preset, ..prefs }.checked())
+}
+
+/// Compare with what this version can read, keeping the original record for others.
+pub(crate) fn same_setting(key: &str, here: &Value, before: &Value) -> Result<bool> {
+    if let Some(name) = key.strip_prefix("preset ") {
+        let Some(prefs) = preset_kind(name).and_then(|kind| read_preset(kind, before)) else {
+            return Ok(false);
+        };
+        return Ok(serde_json::to_value(prefs)? == *here);
+    }
+    let saved = Settings::from_saved(&json!({ (key): before }));
+    let document = serde_json::to_value(saved)?;
+    if here.is_null() {
+        return Ok(document.get(key) == serde_json::to_value(Settings::default())?.get(key));
+    }
+    Ok(document.get(key) == Some(here))
 }
 
 fn nonzero(n: i64) -> Value {

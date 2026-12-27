@@ -45,7 +45,6 @@ id! {
     TagId,
     /// A bookmarked or favourite page.
     MarkId,
-    SessionId,
     RootId,
 }
 
@@ -76,9 +75,6 @@ impl PackageName {
     }
     pub fn is_local(&self) -> bool {
         self.0 == Self::LOCAL
-    }
-    pub fn is_bound(&self) -> bool {
-        !self.0.starts_with("unbound/")
     }
 }
 impl fmt::Display for PackageName {

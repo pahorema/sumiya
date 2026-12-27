@@ -7,9 +7,7 @@ mod seven;
 mod solid;
 mod span;
 
-pub(crate) use folder::{
-    Child, Node, Visit, is_cover_name, is_junk_path, list, stamp as folder_stamp,
-};
+pub(crate) use folder::{Child, Node, Visit, is_junk_path, stamp as folder_stamp};
 pub use folder::{Classified, classify, is_archive_name};
 pub(crate) use index::Place;
 pub use index::{BookFormat, BookIndex, INDEX_VERSION, PageEntry, TocEntry};
@@ -23,7 +21,7 @@ use crate::{
     source::{Source, Stamp, lock, unreachable},
 };
 use bytes::Bytes;
-use folder::is_info_name;
+use folder::{is_cover_name, is_info_name};
 use rar::Rar;
 use seven::Seven;
 use span::Spans;
@@ -169,16 +167,25 @@ impl Book {
     /// Open a book whose index was saved. The file is looked at only to make sure that
     /// it did not change; if it did, it is analysed again.
     pub fn with_index(path: &Path, index: BookIndex, ctl: &Ctl) -> Result<Self> {
-        let meta = std::fs::metadata(path).map_err(|e| unreachable(path, e))?;
+        // With neither size nor date there is no way to recognise a saved page table.
+        if index.stamp == Stamp::default()
+            || index.pages.is_empty()
+            || index.pages.len() > MAX_PAGES
+        {
+            return Self::open_with(path, ctl);
+        }
+        let meta = sumiya_files::meta(path).map_err(|e| unreachable(path, e))?;
         let same = if meta.is_dir() {
             index.format == BookFormat::Folder && folder::stamp(path, ctl)? == index.stamp
         } else {
             index.format != BookFormat::Folder && Stamp::of(&meta) == index.stamp
         };
-        if !same || index.pages.is_empty() || index.pages.len() > MAX_PAGES {
+        if !same {
             return Self::open_with(path, ctl);
         }
-        let source = (!meta.is_dir()).then(|| Source::known(path, index.stamp));
+        let source = (!meta.is_dir())
+            .then(|| Source::known(path, index.stamp))
+            .transpose()?;
         Ok(Self::new(path, index, source, OnceLock::new()))
     }
 
@@ -205,7 +212,7 @@ impl Book {
     }
 
     fn analyse(path: &Path, ctl: &Ctl) -> Result<Self> {
-        let meta = std::fs::metadata(path).map_err(|e| unreachable(path, e))?;
+        let meta = sumiya_files::meta(path).map_err(|e| unreachable(path, e))?;
         if meta.is_dir() {
             if let Classified::Series(_) = classify(path)? {
                 return Err(
@@ -215,8 +222,8 @@ impl Book {
             }
             let (entries, stamp) = folder::pages(path, ctl)?;
             let read = |entry: &FoundEntry| {
-                Source::open(&path.join(&entry.name))?
-                    .bytes(0, entry.size.min(MAX_XML + 1) as usize)
+                let source = Source::open(&path.join(&entry.name))?;
+                source.bytes(0, source.size().min(MAX_XML + 1) as usize)
             };
             let index = plain_index(BookFormat::Folder, stamp, &entries, false, |e| {
                 read(e).map(Bytes::from)
@@ -238,7 +245,7 @@ impl Book {
                         .unwrap_or_default()
                         .to_string_lossy()
                         .into_owned(),
-                    size: stamp.size,
+                    size: source.size(),
                     place: Place::File,
                 };
                 let index = BookIndex {
@@ -543,7 +550,7 @@ fn clarify(path: &Path, known: Option<Stamp>, e: Error) -> Error {
     if !vague {
         return e;
     }
-    match std::fs::metadata(path) {
+    match sumiya_files::meta(path) {
         Err(io) => unreachable(path, io),
         Ok(meta) if known.is_some_and(|known| Stamp::of(&meta) != known) => {
             e.with_kind(ErrorKind::Conflict).key("error-book-changed")

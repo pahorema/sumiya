@@ -55,11 +55,15 @@ pub struct LibraryScreen {
     collection: Option<CollectionId>,
     /// The collection itself, once it is known.
     about: Option<Collection>,
+    /// The order last requested here, independent of changes in another window.
     order: Option<Order>,
     shelf: Option<Shelf>,
     /// Titles of the whole library: tells an empty library from a narrow filter.
     kept: u32,
     failed: Option<Error>,
+    filters_failed: Option<Error>,
+    filters_asked: u64,
+    filters_stale: bool,
     busy: bool,
     /// Counts the questions asked: only the last answer matters.
     asked: u64,
@@ -111,6 +115,9 @@ impl LibraryScreen {
             shelf: None,
             kept: 0,
             failed: None,
+            filters_failed: None,
+            filters_asked: 0,
+            filters_stale: false,
             busy: false,
             asked: 0,
             stale: false,
@@ -180,9 +187,8 @@ impl LibraryScreen {
         let mut order = self.order(ui);
         let before = order;
         edit(&mut order);
-        if self.collection.is_some() {
-            self.order = Some(order);
-        } else {
+        self.order = Some(order);
+        if self.collection.is_none() {
             ui.change(|s| {
                 s.library.sort = order.sort;
                 s.library.descending = order.descending;
@@ -210,12 +216,18 @@ impl LibraryScreen {
     }
 
     fn load(&mut self, ui: &mut Ui) {
+        if self.collection.is_some() && self.about.is_none() {
+            return;
+        }
         self.busy = true;
         self.stale = false;
         self.last = Instant::now();
         self.asked += 1;
         let asked = self.asked;
         let order = self.order(ui);
+        if self.collection.is_none() {
+            self.order = Some(order);
+        }
         let query = LibraryQuery {
             rule: self.filters.rule(),
             collection: self.collection,
@@ -261,6 +273,9 @@ impl LibraryScreen {
         self.regroup(ui);
     }
     fn load_filters(&mut self, ui: &mut Ui) {
+        self.filters_stale = false;
+        self.filters_asked += 1;
+        let asked = self.filters_asked;
         let app = ui.app.clone();
         let page = self.ctx.page;
         ui.work(
@@ -268,42 +283,47 @@ impl LibraryScreen {
             async move { app.filters().await },
             move |ui, result, _| {
                 ui.with_page::<Self, _>(page, |s, ui| {
-                    let (facets, shelves) = match result {
-                        Ok(found) => found,
-                        Err(e) => {
-                            tracing::warn!("filters: {e:#}");
-                            return;
-                        }
-                    };
-                    s.panel.fill(facets, &shelves);
-                    let first = s.about.is_none();
-                    if let Some(id) = s.collection {
-                        s.about = shelves.collections.iter().find(|c| c.id == id).cloned();
-                        if s.about.is_none() {
-                            s.failed = Some(Error::new(
-                                sumiya_core::ErrorKind::NotFound,
-                                "no such collection",
-                            ));
-                        } else if first {
-                            s.load(ui);
-                        }
+                    if asked != s.filters_asked {
+                        return;
                     }
-                    s.shelves = shelves;
+                    match result {
+                        Ok((facets, shelves)) => {
+                            s.panel.fill(facets, &shelves);
+                            s.shelves_arrived(ui, shelves);
+                        }
+                        Err(e) if s.collection.is_some() => s.filters_failed = Some(e),
+                        Err(e) => tracing::warn!("filters: {e:#}"),
+                    }
                 });
             },
         );
     }
 
+    fn shelves_arrived(&mut self, ui: &mut Ui, shelves: Shelves) {
+        self.filters_failed = None;
+        if let Some(id) = self.collection {
+            let first = self.about.is_none();
+            self.about = shelves.collections.iter().find(|c| c.id == id).cloned();
+            if self.about.is_none() {
+                self.filters_failed = Some(Error::new(
+                    sumiya_core::ErrorKind::NotFound,
+                    "no such collection",
+                ));
+            } else if first {
+                self.load(ui);
+            }
+        }
+        let regroup = self.order(ui).group == GroupBy::Category
+            && self.shelves.categories != shelves.categories;
+        self.shelves = shelves;
+        if regroup {
+            self.regroup(ui);
+        }
+    }
     /// Put the titles into the groups the reader wants.
     fn regroup(&mut self, ui: &Ui) {
         let Some(shelf) = &self.shelf else { return };
         let by = self.order(ui).group;
-        let names: Vec<String> = self
-            .shelves
-            .categories
-            .iter()
-            .map(|c| c.name.clone())
-            .collect();
         self.groups = if by == GroupBy::None {
             vec![(
                 String::new(),
@@ -317,6 +337,15 @@ impl LibraryScreen {
                 .enumerate()
                 .map(|(i, m)| (m.id, i as u32))
                 .collect();
+            let names = if by == GroupBy::Category {
+                self.shelves
+                    .categories
+                    .iter()
+                    .map(|c| c.name.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
             sumiya_library::group(&shelf.titles, by, &names)
                 .into_iter()
                 .map(|g| {
@@ -687,10 +716,11 @@ impl LibraryScreen {
     // ── Drawing ──────────────────────────────────────────────────────────────────────
     fn body(&self, ui: &Ui, width: f32, g: f32) -> El {
         let c = p();
-        if let Some(e) = &self.failed {
+        if let Some(e) = self.filters_failed.as_ref().or(self.failed.as_ref()) {
             return trouble(e, g, |ui, _| {
                 ui.with::<Self, _>(|s, ui| {
                     s.failed = None;
+                    s.filters_failed = None;
                     s.load_filters(ui);
                     s.load(ui);
                 });
@@ -1138,23 +1168,24 @@ impl LibraryScreen {
                 false,
             );
         }
+        let ways = vec![
+            button("add-folder", t("library-folder-add"))
+                .primary()
+                .glyph(&icons::FOLDER_PLUS)
+                .on(crate::files::follow),
+            button("open-file", t("open-file"))
+                .glyph(&icons::FILE)
+                .on(|ui, tx| crate::files::open(ui, tx, false)),
+            button("to-sources", t("nav-discover"))
+                .quiet()
+                .glyph(&icons::EXPLORE)
+                .on(|ui, _| ui.start(Route::Discover)),
+        ];
         empty(
             t("empty-library"),
             t("empty-library-hint"),
-            vec![
-                button("add-folder", t("library-folder-add"))
-                    .primary()
-                    .glyph(&icons::FOLDER_PLUS)
-                    .on(crate::files::follow),
-                button("open-file", t("open-file"))
-                    .glyph(&icons::FILE)
-                    .on(|ui, tx| crate::files::open(ui, tx, false)),
-                button("to-sources", t("nav-discover"))
-                    .quiet()
-                    .glyph(&icons::EXPLORE)
-                    .on(|ui, _| ui.start(Route::Discover)),
-            ],
-            true,
+            ways,
+            !frame().mobile,
         )
     }
     fn clear(&mut self, ui: &mut Ui) {
@@ -1361,7 +1392,7 @@ pub fn show(ui: &mut Ui, tx: &Tx, pick: filters::Pick) {
 
 impl Screen for LibraryScreen {
     fn is_loaded(&self) -> bool {
-        self.shelf.is_some()
+        self.shelf.is_some() || self.failed.is_some() || self.filters_failed.is_some()
     }
     fn title(&self, _: &Ui) -> String {
         match &self.about {
@@ -1432,9 +1463,15 @@ impl Screen for LibraryScreen {
 
     fn event(&mut self, ui: &mut Ui, event: &Event) {
         match event {
-            Event::Library => self.stale = true,
-            Event::Categories | Event::Collections => {
-                self.load_filters(ui);
+            Event::Settings if self.collection.is_none() && self.order != Some(self.order(ui)) => {
+                if self.order.is_some_and(|o| o.group != self.order(ui).group) {
+                    self.folded.clear();
+                }
+                self.rewind = true;
+                self.stale = true;
+            }
+            Event::Library | Event::Categories | Event::Collections => {
+                self.filters_stale = true;
                 self.stale = true;
             }
             Event::Manga(ids) => self.touch(ui, ids),
@@ -1485,8 +1522,11 @@ impl Screen for LibraryScreen {
     }
 
     fn tick(&mut self, ui: &mut Ui, tx: &mut Tx) -> bool {
+        if self.filters_stale {
+            self.load_filters(ui);
+        }
         // During an update of the library changes come one after the other.
-        if self.stale && !self.busy {
+        if self.stale && !self.busy && (self.collection.is_none() || self.about.is_some()) {
             const REST: Duration = Duration::from_millis(350);
             match REST.checked_sub(self.last.elapsed()) {
                 Some(wait) if !wait.is_zero() => tx.wake_after(wait),
@@ -1495,9 +1535,9 @@ impl Screen for LibraryScreen {
         }
         false
     }
-    fn shown(&mut self, ui: &mut Ui) {
+    fn shown(&mut self, _: &mut Ui) {
         // Reading moved titles about: ask again, quietly.
-        self.load_filters(ui);
+        self.filters_stale = true;
         self.stale = true;
     }
     fn hidden(&mut self, _: &mut Ui) {
@@ -1566,6 +1606,93 @@ impl LibraryScreen {
                 if !s.dirty.is_empty() {
                     s.touch(ui, &[]);
                 }
+            });
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::screens::testing::{book, until};
+
+    #[test]
+    fn a_collection_can_be_retried_after_its_filters_could_not_be_read() {
+        crate::test_window(Route::Settings(None), |window| {
+            let app = window.state.app.clone();
+            let id = app.library().create_collection("Books", "", None).unwrap();
+            app.library().create_category("One").unwrap();
+            let position = |value: &str| {
+                app.database()
+                    .write(|tx| {
+                        tx.execute("UPDATE category SET position=?", [value])?;
+                        Ok(())
+                    })
+                    .unwrap();
+            };
+            position("unknown");
+            window.state.replace(Route::Collection(id));
+            until(window, "retry", |w| w.find("retry").is_some());
+            position("0");
+            window.click("retry");
+            until(window, "collection", |w| {
+                w.state.screen::<LibraryScreen>().unwrap().shelf.is_some()
+            });
+            assert!(window.find("retry").is_none());
+        });
+    }
+
+    #[test]
+    fn categories_keep_the_readers_order_when_titles_arrive_first() {
+        crate::test_window(Route::Library, |window| {
+            let ui = &mut window.state;
+            let id = book(&ui.app, "Rain");
+            for name in ["Winter", "Autumn"] {
+                ui.app.library().set_category(&[id], name, true).unwrap();
+            }
+            ui.change(|s| s.library.group = GroupBy::Category);
+            let shelf = ui
+                .app
+                .exec()
+                .block_on(ui.app.shelf(Default::default()))
+                .unwrap();
+            let shelves = ui.app.exec().block_on(ui.app.shelves()).unwrap();
+            ui.with::<LibraryScreen, _>(|s, ui| {
+                s.arrived(ui, shelf);
+                assert_eq!(s.groups[0].0, "Autumn");
+                s.shelves_arrived(ui, shelves);
+                assert_eq!(s.groups[0].0, "Winter");
+            })
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn the_shelf_follows_an_order_and_grouping_chosen_elsewhere() {
+        crate::test_window(Route::Settings(None), |window| {
+            let app = window.state.app.clone();
+            let a = book(&app, "Apple");
+            let z = book(&app, "Zebra");
+            app.library().set_category(&[a], "Fruit", true).unwrap();
+            app.library().set_rating(&[a], Some(80)).unwrap();
+            window.state.poll(&mut Tx::default());
+            window.state.replace(Route::Library);
+            let first = |ui: &Ui| {
+                ui.screen::<LibraryScreen>()?
+                    .shelf
+                    .as_ref()?
+                    .titles
+                    .first()
+                    .map(|m| m.id)
+            };
+            until(window, "ascending", |w| first(&w.state) == Some(a));
+            app.change_settings(|s| s.library.descending = true);
+            until(window, "descending", |w| first(&w.state) == Some(z));
+            app.change_settings(|s| s.library.sort = SortKey::Rating);
+            until(window, "by rating", |w| first(&w.state) == Some(a));
+            app.change_settings(|s| s.library.group = GroupBy::Category);
+            until(window, "grouped", |w| {
+                w.state.screen::<LibraryScreen>().unwrap().groups.len() == 2
             });
         });
     }

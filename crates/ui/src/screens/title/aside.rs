@@ -209,28 +209,30 @@ impl TitleScreen {
                         .child(reveal(
                             format!("edition-{to}"),
                             [
-                                tool_state(
+                                Some(tool_state(
                                     format!("edition-prefer-{to}"),
                                     &icons::STAR,
                                     t("title-prefer"),
                                     first,
                                     move |ui, _| prefer(ui, to),
-                                ),
-                                tool(
-                                    format!("edition-move-{to}"),
-                                    &icons::MIGRATE,
-                                    t("title-migrate-here"),
-                                    move |ui, _| {
-                                        migrate::to(ui, id, to);
-                                    },
-                                ),
-                                tool(
+                                )),
+                                m.favorite.then(|| {
+                                    tool(
+                                        format!("edition-move-{to}"),
+                                        &icons::MIGRATE,
+                                        t("title-migrate-here"),
+                                        move |ui, _| migrate::to(ui, id, to),
+                                    )
+                                }),
+                                Some(tool(
                                     format!("edition-part-{to}"),
                                     &icons::LINK,
                                     t("title-unlink"),
                                     move |ui, _| part(ui, to),
-                                ),
-                            ],
+                                )),
+                            ]
+                            .into_iter()
+                            .flatten(),
                         ))
                         .on_press(move |ui: &mut Ui, tx: &mut Tx| tiles::press(ui, tx, &seed)),
                 );
@@ -256,7 +258,7 @@ impl TitleScreen {
             side = side.child(block(t("title-editions"), tail).child(list));
         }
 
-        side = side.child(block(t("title-notes"), None).child(area(
+        let notes = area(
             Field {
                 key: "title-notes",
                 glyph: None,
@@ -266,7 +268,11 @@ impl TitleScreen {
             84.,
             |ui: &mut Ui| ui.edit::<Self>(|s| &mut s.notes),
             |ui, _| screen(ui, |s, _| s.noted = Some(Instant::now())),
-        )));
+        )
+        .on_focus_within_change(|ui: &mut Ui, on, _| {
+            screen(ui, |s, _| s.notes_focused = on);
+        });
+        side = side.child(block(t("title-notes"), None).child(notes));
 
         let mut about: Vec<(Cow<'static, str>, String)> = Vec::new();
         about.extend(

@@ -5,7 +5,8 @@ use std::{
     time::Duration,
 };
 use sumiya_core::{
-    CancellationToken, Ctl, Error, ErrorKind, MangaId, Priority, Result, SourceManga,
+    CancellationToken, Ctl, Error, ErrorKind, MangaId, NotificationSettings, Priority, Result,
+    SourceManga,
 };
 use sumiya_i18n::{t, t_args};
 use sumiya_library::{UpdatePace, UpdateReport, UpdateScope};
@@ -40,6 +41,20 @@ impl Drop for Updating<'_> {
     }
 }
 
+fn update_warning(
+    settings: &NotificationSettings,
+    automatic: bool,
+    outcome: &Result<UpdateReport>,
+) -> bool {
+    automatic
+        && settings.enabled
+        && settings.errors
+        && match outcome {
+            Ok(report) => !report.failed.is_empty(),
+            Err(e) => !e.is_cancelled(),
+        }
+}
+
 impl App {
     /// Ask the sources for new chapters, queue those the reader wants saved, and say
     /// what was found.
@@ -53,11 +68,24 @@ impl App {
         let updating = Updating::claim(&self.0.updating, &inner.cancel)?;
         // Let the library finish a partial report on cancellation rather than
         // dropping it mid-request with its progress bar still visible.
-        let report = self
+        let checked = self
             .library()
             .run_update(self.gateway().clone(), scope, UpdatePace::default(), &inner)
-            .await?;
-        let report = self.keep_report(report).await?;
+            .await;
+        if update_warning(&self.settings().notifications, by_itself, &checked) {
+            let mut toast = Toast::new(
+                "releases",
+                "failed",
+                t("notify-heading-releases"),
+                t("notify-update-failed"),
+                Launch::Updates,
+            );
+            toast
+                .buttons
+                .push((t("notify-open").into_owned(), Launch::Updates));
+            self.notify(toast, None);
+        }
+        let report = self.keep_report(checked?).await?;
         let total = report.checked + report.failed.len() as u32 + report.skipped.len() as u32;
         // Whoever shows the progress learns that it is over, stopped half way or not.
         self.exec().emit(sumiya_core::Event::LibraryUpdate {
@@ -66,19 +94,30 @@ impl App {
             found: report.found(),
         });
         drop(updating);
-        for new in &report.new {
-            self.downloads()
-                .after_update(new.manga, new.chapters.clone())
-                .await?;
-        }
         for (title, e) in &report.failed {
             tracing::warn!(manga = title.manga.0, "update: {e:#}");
         }
         if by_itself {
             self.tell_releases(&report);
         }
+        self.queue_releases(&report).await?;
         ctl.check()?;
         Ok(report)
+    }
+
+    async fn queue_releases(&self, report: &UpdateReport) -> Result<()> {
+        let mut failure = None;
+        for new in &report.new {
+            if let Err(e) = self
+                .downloads()
+                .after_update(new.manga, new.chapters.clone())
+                .await
+            {
+                tracing::warn!(manga = new.manga.0, "queueing new chapters: {e:#}");
+                failure.get_or_insert(e);
+            }
+        }
+        failure.map_or(Ok(()), Err)
     }
     /// Stop the update that is running, if there is one. What it found stays.
     pub fn stop_update(&self) {
@@ -181,6 +220,9 @@ impl App {
             {
                 toast.picture = app.cover_file(id, &ctl).await.ok();
             }
+            if !app.settings().notifications.enabled {
+                return;
+            }
             let result = app
                 .exec()
                 .disk(&ctl, move || {
@@ -198,7 +240,71 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sumiya_core::Paths;
+    use sumiya_core::{Paths, ReadingState, SourceId};
+    use sumiya_library::{DueTitle, NewChapters};
+
+    #[test]
+    fn only_automatic_checks_warn_about_failed_lookups_and_only_when_requested() {
+        let mut settings = NotificationSettings {
+            enabled: true,
+            releases: false,
+            errors: true,
+            ..Default::default()
+        };
+        let mut report = UpdateReport::default();
+        let title = DueTitle {
+            manga: MangaId(1),
+            source: SourceId(2),
+            title: "Series".into(),
+        };
+        let error = Error::new(ErrorKind::Network, "unreachable");
+        report.failed.push((title, error.clone()));
+        let partial = Ok(report);
+        assert!(update_warning(&settings, true, &partial));
+        assert!(update_warning(&settings, true, &Err(error)));
+        assert!(!update_warning(&settings, true, &Err(Error::cancelled())));
+        assert!(!update_warning(&settings, false, &partial));
+        settings.errors = false;
+        assert!(!update_warning(&settings, true, &partial));
+        settings.enabled = false;
+        settings.errors = true;
+        assert!(!update_warning(&settings, true, &partial));
+    }
+
+    #[test]
+    fn a_queue_error_for_one_title_does_not_skip_the_next_release() {
+        let b = crate::testing::Bench::new(2);
+        b.app.change_settings_here(|s| {
+            s.downloads.new_chapters = true;
+            s.network.offline = true;
+        });
+        let mut report = UpdateReport::default();
+        for &manga in &b.titles {
+            let chapter = b.app.library().chapters(manga).unwrap()[0].id;
+            report.new.push(NewChapters {
+                manga,
+                title: manga.to_string(),
+                chapters: vec![chapter],
+            });
+        }
+        b.app
+            .database()
+            .write(|tx| {
+                tx.execute("UPDATE manga SET state=?", [ReadingState::Reading.code()])?;
+                tx.execute_batch(&format!(
+                    "CREATE TRIGGER reject BEFORE INSERT ON download WHEN NEW.chapter={}
+                     BEGIN SELECT RAISE(ABORT,'one title only'); END;",
+                    report.new[0].chapters[0].0
+                ))?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(b.run(b.app.queue_releases(&report)).is_err());
+        let jobs = b.run(b.app.downloads().list()).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].chapter, report.new[1].chapters[0]);
+        b.app.shutdown();
+    }
 
     #[test]
     fn a_second_update_cannot_steal_the_first_ones_stop_button() {

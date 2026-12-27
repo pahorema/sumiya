@@ -28,8 +28,6 @@ const NO_CODEC: c_int = 3000;
 const RGB: c_int = 1;
 const INTERLEAVED_RGBA: c_int = 11;
 const INTERLEAVED: c_int = 10;
-const HEVC: c_int = 1;
-const AV1: c_int = 4;
 
 type Raw = *mut c_void;
 
@@ -56,7 +54,6 @@ macro_rules! library {
 }
 library! {
     init: fn(Raw) -> Outcome;
-    have_decoder_for_format: fn(c_int) -> c_int;
     context_alloc: fn() -> Raw;
     context_free: fn(Raw);
     context_read_from_memory_without_copy: fn(Raw, *const c_void, usize, *const c_void) -> Outcome;
@@ -135,14 +132,6 @@ pub struct Still {
     pub profile: Option<Vec<u8>>,
     /// Without one, the numbers of ITU-T H.273 for the colours and the curve.
     pub colours: Option<(u16, u16)>,
-}
-
-/// Which formats can be read right now: HEIC, AVIF.
-pub fn formats() -> [bool; 2] {
-    [HEVC, AV1].map(|format| {
-        // SAFETY: a question with a number.
-        heif().is_some_and(|heif| unsafe { (heif.have_decoder_for_format)(format) } != 0)
-    })
 }
 
 /// `accept` sees the size before anything is unpacked.
@@ -267,6 +256,5 @@ mod tests {
                 "{failure:?}"
             );
         }
-        println!("HEIC, AVIF: {:?}", formats());
     }
 }

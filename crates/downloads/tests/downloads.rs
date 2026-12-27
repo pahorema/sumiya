@@ -1002,6 +1002,44 @@ fn automatic_downloads() {
 }
 
 #[test]
+fn a_hidden_window_leaves_only_the_queue_on_the_network() {
+    let w = World::new();
+    w.downloads.apply_hold(None, true);
+    w.downloads.start();
+    w.run(async {
+        w.downloads.now(chapters(&[1]), false).await.unwrap();
+        let hidden = w.downloads.page(ChapterId(2), 0, &ctl()).await.unwrap_err();
+        assert!(hidden.is_cancelled());
+        w.until(1, DownloadState::Done).await;
+        assert_eq!(w.site.sent("a1"), (0..10).collect::<Vec<_>>());
+        assert!(w.site.sent("a2").is_empty());
+        w.downloads.apply_hold(None, false);
+        w.downloads.page(ChapterId(2), 0, &ctl()).await.unwrap();
+        assert_eq!(w.site.sent("a2").first(), Some(&0));
+    });
+}
+
+#[test]
+fn a_reader_joining_a_queued_chapter_is_interrupted_not_missing() {
+    let w = World::new();
+    *w.site.delay.lock().unwrap() = Duration::from_secs(60);
+    w.downloads.start();
+    w.run(async {
+        w.downloads.now(chapters(&[1]), false).await.unwrap();
+        while w.site.requests.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        w.downloads.apply_hold(None, true);
+        let hidden = w.downloads.page(ChapterId(1), 0, &ctl()).await.unwrap_err();
+        assert!(hidden.is_cancelled());
+        assert_eq!(w.state(1).await, Some(DownloadState::Active));
+        w.set(|s| s.network.offline = true);
+        let hidden = w.downloads.page(ChapterId(2), 0, &ctl()).await.unwrap_err();
+        assert!(hidden.is_cancelled());
+    });
+}
+
+#[test]
 fn holds_and_limits() {
     let w = World::new();
     w.downloads.start();

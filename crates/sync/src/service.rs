@@ -1,10 +1,9 @@
 //! Synchronisation between computers through a place they all reach.
 //!
-//! Every device writes only files of its own: a head that lists them, one file with
-//! everything it knows, and small files with what changed since. Nobody waits for
-//! anybody, two devices can never spoil each other's files, and a folder that some
-//! program copies around in any order works as well as a server: a file that has not
-//! arrived yet is simply looked for again next time.
+//! All devices share `format.json`. Each writes a head listing its own files, one file
+//! with everything it knows, and small files with what changed since. Forgetting a device
+//! deletes its files. A folder copied around in any order works as well as a server:
+//! a file that has not arrived yet is simply looked for again next time.
 use crate::{
     crypt::{Key, Lock, random_name},
     engine::{Engine, LogEntry, Touched, last_serial, log, look, waiting},
@@ -26,7 +25,6 @@ use sumiya_core::{
 };
 use sumiya_database::{Database, OptionalExtension, Secrets, params, rusqlite};
 use sumiya_exec::Exec;
-use tokio::sync::Notify;
 
 /// Gives the settings in force right now.
 pub type SettingsSource = Arc<dyn Fn() -> Arc<Settings> + Send + Sync>;
@@ -122,7 +120,6 @@ struct Inner {
     db: Database,
     secrets: Secrets,
     settings: SettingsSource,
-    wake: Notify,
     turn: tokio::sync::Mutex<()>,
     /// Deriving the key is slow on purpose; once is enough.
     key: Mutex<Option<(String, Key)>>,
@@ -315,7 +312,6 @@ impl SyncService {
             secrets: Secrets::new(db.clone(), store),
             db,
             settings,
-            wake: Notify::new(),
             turn: tokio::sync::Mutex::new(()),
             key: Mutex::default(),
         }))
@@ -343,7 +339,6 @@ impl SyncService {
         loop {
             tokio::select! {
                 () = stop.cancelled() => return,
-                () = self.0.wake.notified() => {}
                 () = tokio::time::sleep(wait) => {}
             }
             let settings = (self.0.settings)();
@@ -358,10 +353,6 @@ impl SyncService {
                 tracing::warn!("synchronisation: {e:#}");
             }
         }
-    }
-    /// Synchronise soon instead of waiting for the next round.
-    pub fn nudge(&self) {
-        self.0.wake.notify_one();
     }
 
     /// Encrypt what is synchronised. Every device needs the same words. They only
@@ -578,6 +569,27 @@ impl SyncService {
             }
         };
         Ok((key, mark))
+    }
+
+    /// Record local edits for the next exchange without contacting the shared place.
+    pub async fn note_changes(&self, ctl: &Ctl) -> Result<()> {
+        let _turn = self.0.turn.lock().await;
+        let settings = (self.0.settings)();
+        if settings
+            .backup
+            .sync_target
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            return Ok(());
+        }
+        ctl.check()?;
+        let known: Option<State> = self.disk(|i| i.db.get(STATE)).await?;
+        let Some(mut state) = known.filter(|s| is_device(&s.device) && s.seq > 0) else {
+            return Ok(());
+        };
+        self.capture(&mut state, &sections(&settings.backup), ctl)
+            .await
     }
 
     /// Exchange everything once.
@@ -1137,5 +1149,6 @@ fn engine<'a>(
         sections,
         now: millis(),
         exported,
+        expired: Default::default(),
     }
 }

@@ -114,7 +114,15 @@ fn block(title: &str, note: Option<String>, tail: Option<El>, width: f32, conten
                 .mt(3.),
         );
     }
-    head = head.child(el().grow(1.).min_w(0.)).children(tail);
+    head = head.child(el().grow(1.).min_w(0.));
+    head = if frame().phone() {
+        // What does not fit beside the title goes under it.
+        head.gaps(8., 12.)
+            .flex_wrap()
+            .children(tail.map(|tail| tail.max_w(width)))
+    } else {
+        head.children(tail)
+    };
     col()
         .w(width)
         .gap(6.)
@@ -1049,42 +1057,33 @@ fn milestone(m: &Milestone) -> String {
     t_args(key, &[("count", &m.value.to_string())])
 }
 
-fn export(_: &mut Ui, tx: &mut Tx, kind: &'static str) {
+fn export(ui: &mut Ui, tx: &mut Tx, kind: &'static str) {
     let today = Zone::local().today().civil();
     let name = format!("Sumiya {:04}-{:02}-{:02}.{kind}", today.0, today.1, today.2);
     let options = rune::FileDialogOptions {
         file_name: Some(name),
         ..crate::files::options("statistics-export")
     };
-    tx.save_file(
-        options.filter(kind.to_uppercase(), &[kind]),
-        move |ui: &mut Ui, result, _| {
-            let Ok(Some(path)) = result else { return };
-            let app = ui.app.clone();
-            let shown = path.clone();
-            ui.act(
-                async move { app.export_statistics(path).await },
-                move |ui, (), _| saved(ui, shown),
-            );
-        },
-    );
+    let options = options.filter(kind.to_uppercase(), &[kind]);
+    crate::system::ask_save(ui, tx, options, move |ui, path, _| {
+        let app = ui.app.clone();
+        let shown = path.clone();
+        ui.act(
+            async move { app.export_statistics(path).await },
+            move |ui, (), _| saved(ui, shown),
+        );
+    });
 }
 /// A file was written: say where, and offer to show it.
 fn saved(ui: &mut Ui, path: std::path::PathBuf) {
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    ui.overlays().toast_with(
-        NoticeLevel::Success,
-        t_args("notice-exported", &[("path", &name)]),
-        t("show-in-folder"),
-        move |_, tx| {
-            if let Err(e) = tx.reveal_path(&path) {
-                tracing::warn!("showing an exported file: {e:?}");
-            }
-        },
-    );
+    crate::system::saved(ui, path, |ui, path| {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let text = t_args("notice-exported", &[("path", &name)]);
+        crate::system::written(ui, text, path);
+    });
 }
 /// Everything measured so far goes away.
 pub fn clear(ui: &mut Ui) {
@@ -1186,9 +1185,12 @@ impl Screen for StatisticsScreen {
     fn immersive(&self) -> bool {
         self.story.is_some()
     }
+    fn bar_scheme(&self) -> Option<rune::ColorScheme> {
+        self.story.as_ref()?.bar_scheme()
+    }
     fn event(&mut self, ui: &mut Ui, event: &Event) {
         match event {
-            // Goals are kept with the settings.
+            // Goals have their own key but share the settings event.
             Event::Library | Event::Settings => self.stale = true,
             Event::Manga(_) if ui.page().key != self.ctx.page => self.stale = true,
             _ => {}
@@ -1209,7 +1211,7 @@ impl Screen for StatisticsScreen {
     }
     fn key(&mut self, ui: &mut Ui, e: &KeyEvent, tx: &mut Tx) -> bool {
         if let Some(story) = &mut self.story {
-            match story.key(e, tx) {
+            match story.key(e) {
                 story::Used::Yes => return true,
                 story::Used::Close => {
                     self.story = None;

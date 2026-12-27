@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The ground and the spot colour of the dark theme, in crates/ui/src/theme.rs. -->
+    <color name="ground">#151829</color>
+    <color name="accent">#FF84AD</color>
+</resources>

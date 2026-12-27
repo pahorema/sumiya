@@ -9,6 +9,7 @@ description = "Archives, folders, image decoding, page layout, folder scanning"
 sumiya-core.workspace = true
 sumiya-database.workspace = true
 sumiya-diagnostics.workspace = true
+sumiya-files.workspace = true
 bytes = "=1.12.2"
 flate2 = "=1.1.11"
 image = { workspace = true, features = ["bmp", "tiff"] }
@@ -32,7 +33,7 @@ zune-jpeg = "=0.5.17"
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = ["Graphics_Imaging", "Storage_Streams"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 sumiya-platform.workspace = true
 
 [dev-dependencies]

@@ -169,8 +169,7 @@ pub(crate) fn next_unread(
     }
     let rows: Vec<Row> = db
         .prepare_cached(
-            "SELECT id,number,scanlator,finished,offline,visited,
-                EXISTS(SELECT 1 FROM excluded_scanlator x WHERE x.manga=chapter.manga AND x.name=chapter.scanlator)
+            "SELECT id,number,scanlator,finished,offline,visited,hidden
              FROM chapter WHERE manga=? ORDER BY position DESC,id",
         )?
         .query_map([manga.0], |r| {
@@ -608,6 +607,19 @@ mod tests {
         }
         // Local chapters have nothing to download.
         assert_eq!(add(&db, &Pick::Chapters(ids(&[6])), Place::Top), 0);
+    }
+
+    #[test]
+    fn the_next_unread_chapter_skips_hidden_chapters() {
+        let (_dir, db) = profile();
+        db.write(|tx| Ok(tx.execute("UPDATE chapter SET hidden=1 WHERE id=3", [])?))
+            .unwrap();
+        let pick = Pick::NextUnread {
+            manga: MangaId(1),
+            count: 1,
+        };
+        add(&db, &pick, Place::Bottom);
+        assert_eq!(waiting(&db), [1]);
     }
 
     #[test]

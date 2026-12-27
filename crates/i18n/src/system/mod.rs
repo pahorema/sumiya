@@ -1,8 +1,11 @@
 //! What the system knows about the user's languages and clock.
 #[cfg_attr(windows, path = "windows.rs")]
-#[cfg_attr(not(windows), path = "unix.rs")]
+#[cfg_attr(target_os = "android", path = "android.rs")]
+#[cfg_attr(not(any(windows, target_os = "android")), path = "unix.rs")]
 mod languages;
 
+#[cfg(target_os = "android")]
+pub use languages::set_system_languages;
 pub use languages::system_languages;
 
 use sumiya_core::Timestamp;

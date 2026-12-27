@@ -27,7 +27,7 @@ use sumiya_services::{
 /// Rows of covers may be long: a wide screen shows more of them.
 const MAX: f32 = 2800.;
 
-struct MovedSection(HomeSection);
+pub(super) struct MovedSection(pub HomeSection);
 
 /// How far a row of covers is, and how much of it can be seen.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -665,15 +665,13 @@ impl HomeScreen {
     }
 }
 
-fn place(ui: &mut Ui, section: HomeSection, to: usize) {
-    let slots = slots(ui);
-    let before: Vec<HomeSection> = slots.iter().map(|s| s.section).collect();
-    let order = moved(&before, section, to);
-    let next = order
-        .iter()
-        .filter_map(|s| slots.iter().find(|o| o.section == *s).copied())
-        .collect();
-    ui.change(|s| s.home = next);
+/// Drop before the section at `to`, or at the end if there is none.
+pub(super) fn place(ui: &mut Ui, section: HomeSection, to: usize) {
+    ui.change(|s| {
+        if let Some(&slot) = s.home.iter().find(|slot| slot.section == section) {
+            s.home = moved(&s.home, slot, to);
+        }
+    });
     screen(ui, |s, _| s.landing = None);
 }
 fn set_visible(ui: &mut Ui, section: HomeSection, on: bool) {
@@ -906,12 +904,12 @@ fn welcome(ui: &Ui, width: f32, g: f32) -> El {
             false,
             |ui, _| ui.start(Route::Extensions),
         ))
-        .child(
+        .children((!frame().mobile).then(|| {
             label(t("welcome-drop"), body(13., 450.), c.ink3)
                 .w_full()
                 .wrap()
-                .pt(8.),
-        );
+                .pt(8.)
+        }));
     let mut block = row()
         .w_full()
         .gap(72.)
@@ -925,7 +923,7 @@ fn welcome(ui: &Ui, width: f32, g: f32) -> El {
         "welcome",
         col()
             .w_full()
-            .min_h(frame().h - crate::theme::BAR - 1.)
+            .min_h(frame().page() - 1.)
             .justify_center()
             .px(g)
             .py(36.)

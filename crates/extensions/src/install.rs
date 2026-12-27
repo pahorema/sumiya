@@ -175,7 +175,9 @@ impl Extensions {
             total: None,
         });
         let apk = stage.path().join("source.apk");
-        let jar = offer.jar.as_ref().map(|_| stage.path().join("source.jar"));
+        // Android runs the package itself.
+        let jar = offer.jar.as_ref().filter(|_| !cfg!(target_os = "android"));
+        let jar = jar.map(|_| stage.path().join("source.jar"));
         // Two files, one count.
         let before = AtomicU64::new(0);
         let tell = |bytes: u64, total: Option<u64>| {
@@ -220,8 +222,15 @@ impl Extensions {
                 let current = this.0.db.read(|db| acceptable(db, repo, &offer))?;
                 ensure!(current == previous, Conflict, "the installation changed");
                 let (hash, pending) = this.keep_jar(&verified.jar, published)?;
-                let at =
-                    this.artifact_of(offer.package.clone(), &hash.to_string(), verified.classes)?;
+                // A fresh installation cannot use a permission left by an earlier publisher.
+                let at = Artifact {
+                    package: offer.package.clone(),
+                    jar: this.jar(hash),
+                    hash,
+                    classes: verified.classes,
+                    this_computer: current.is_some()
+                        && this.is_allowed_this_computer(&offer.package)?,
+                };
                 Ok((offer, at, pending))
             })
             .await?;
@@ -347,6 +356,10 @@ impl Extensions {
                     row,
                 )?;
             } else {
+                tx.execute(
+                    "DELETE FROM setting WHERE key=?",
+                    [crate::note("this-computer", &offer.package)],
+                )?;
                 tx.execute(
                     "INSERT INTO install(package,repo,version,hash,classes,sources,name,version_name,lib,warning,installed)
                      VALUES(?1,?2,?3,?4,?5,'[]',?6,?7,?8,?9,unixepoch())",
@@ -602,13 +615,11 @@ impl Extensions {
         self.disk(&Ctl::new(ctl.priority()), move |this| {
             this.0.db.write(|tx| {
                 tx.execute("DELETE FROM install WHERE package=?", [name.as_str()])?;
-                tx.execute("DELETE FROM setting WHERE key=?", [skipped(&name)])?;
-                if removal == Removal::Everything {
-                    tx.execute(
-                        "DELETE FROM setting WHERE key=?",
-                        [crate::note("this-computer", &name)],
-                    )?;
-                }
+                // Permission belongs to this installation, not to the package name.
+                tx.execute(
+                    "DELETE FROM setting WHERE key IN (?,?)",
+                    [skipped(&name), crate::note("this-computer", &name)],
+                )?;
                 Ok(())
             })?;
             this.reclaim();
@@ -1009,6 +1020,58 @@ mod tests {
             drop(pending);
             x.reclaim();
             assert!(!x.jar(hash).exists());
+        });
+    }
+
+    #[test]
+    fn keeping_settings_does_not_give_another_publisher_access_to_this_computer() {
+        with_profile(|x| {
+            repositories(x);
+            let one = offer(1);
+            let install = |repo, offer: &Offer| {
+                x.activate(
+                    RepoId(repo),
+                    offer,
+                    None,
+                    ContentHash::of(offer.key.as_bytes()),
+                    "one.One",
+                    &[source()],
+                )
+                .unwrap();
+            };
+            install(1, &one);
+            let home = x.pool().data_folder(&one.package);
+            fs::create_dir_all(&home).unwrap();
+            let login = home.join("login");
+            fs::write(&login, b"saved").unwrap();
+            let ctl = Ctl::new(Priority::Visible);
+            x.0.exec
+                .block_on(x.allow_this_computer(&one.package, true, &ctl))
+                .unwrap();
+            assert!(x.artifact(source().id).unwrap().this_computer);
+            x.0.exec
+                .block_on(x.uninstall(&one.package, Removal::KeepSettings, &ctl))
+                .unwrap();
+            assert!(!x.is_allowed_this_computer(&one.package).unwrap());
+            // A profile may still have the grant from an older installation.
+            x.0.db
+                .set(&crate::note("this-computer", &one.package), &true)
+                .unwrap();
+            x.0.db
+                .write(|tx| {
+                    tx.execute("UPDATE repo SET fingerprint='other' WHERE id=2", [])?;
+                    Ok(())
+                })
+                .unwrap();
+            install(
+                2,
+                &Offer {
+                    key: "other".into(),
+                    ..one
+                },
+            );
+            assert_eq!(fs::read(login).unwrap(), b"saved");
+            assert!(!x.artifact(source().id).unwrap().this_computer);
         });
     }
 

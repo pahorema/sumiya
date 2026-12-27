@@ -80,11 +80,15 @@ pub fn view(ui: &Ui, width: f32) -> El {
             .child(option(
                 t("about-data-folder"),
                 shown,
-                button("about-folder", t("open-folder"))
-                    .glyph(&icons::OPEN)
-                    .on(move |ui, tx| {
-                        crate::screens::downloads::space::open_folder(ui, tx, &folder);
-                    }),
+                if crate::system::SHOWS_FOLDERS {
+                    button("about-folder", t("open-folder"))
+                        .glyph(&icons::OPEN)
+                        .on(move |ui, tx| {
+                            crate::screens::downloads::space::open_folder(ui, tx, &folder);
+                        })
+                } else {
+                    el()
+                },
             )),
     );
     // ── Whose work this stands on ──
@@ -216,7 +220,10 @@ impl Dialog for Packages {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
+    use std::{
+        collections::{BTreeSet, HashMap, HashSet},
+        path::Path,
+    };
 
     fn workspace() -> std::path::PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -253,46 +260,45 @@ mod tests {
             );
         }
     }
-    #[test]
-    #[ignore = "writes licences.tsv from the dependencies"]
-    fn write_the_list() {
-        let out = std::process::Command::new("cargo")
+    fn collect(target: &str, programs: &[&str], lines: &mut BTreeSet<String>) {
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+        let out = std::process::Command::new(cargo)
             .args([
                 "metadata",
+                "--locked",
                 "--format-version",
                 "1",
                 "--filter-platform",
-                "x86_64-pc-windows-msvc",
+                target,
             ])
             .current_dir(workspace())
             .output()
             .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let all: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-        let find = |list: &serde_json::Value, id: &str| {
-            list.as_array()
-                .unwrap()
-                .iter()
-                .find(|x| x["id"] == id)
-                .unwrap()
-                .clone()
-        };
-        let mut left: Vec<String> = all["packages"]
+        let packages = all["packages"].as_array().unwrap();
+        let nodes: HashMap<_, _> = all["resolve"]["nodes"]
             .as_array()
             .unwrap()
             .iter()
-            .filter(|x| ["sumiya", "sumiya-thumbnails"].contains(&x["name"].as_str().unwrap()))
-            .map(|x| x["id"].as_str().unwrap().to_owned())
+            .map(|x| (x["id"].as_str().unwrap(), &x["deps"]))
             .collect();
-        let mut seen = std::collections::BTreeSet::new();
-        let mut lines = std::collections::BTreeSet::new();
+        let mut left: Vec<_> = packages
+            .iter()
+            .filter(|x| x["source"].is_null() && programs.contains(&x["name"].as_str().unwrap()))
+            .map(|x| x["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(left.len(), programs.len());
+        let mut seen = HashSet::new();
         while let Some(id) = left.pop() {
-            if !seen.insert(id.clone()) {
+            if !seen.insert(id) {
                 continue;
             }
-            for dep in find(&all["resolve"]["nodes"], &id)["deps"]
-                .as_array()
-                .unwrap()
-            {
+            for dep in nodes[id].as_array().unwrap() {
                 // Only what ends up in the program: not what builds or tests it.
                 if dep["dep_kinds"]
                     .as_array()
@@ -300,13 +306,17 @@ mod tests {
                     .iter()
                     .any(|k| k["kind"].is_null())
                 {
-                    left.push(dep["pkg"].as_str().unwrap().to_owned());
+                    left.push(dep["pkg"].as_str().unwrap());
                 }
             }
-            let package = find(&all["packages"], &id);
+        }
+        for package in packages {
             let Some(source) = package["source"].as_str() else {
                 continue;
             };
+            if !seen.contains(package["id"].as_str().unwrap()) {
+                continue;
+            }
             let text = |name: &str| package[name].as_str().unwrap().replace('/', " OR ");
             let address = match (package["repository"].as_str(), source.strip_prefix("git+")) {
                 (Some(own), _) if own.starts_with("https://") => own.to_owned(),
@@ -320,6 +330,21 @@ mod tests {
                 text("license")
             ));
         }
+    }
+    #[test]
+    #[ignore = "writes licences.tsv from the dependencies"]
+    fn write_the_list() {
+        let mut lines = BTreeSet::new();
+        let linux = &["sumiya", "sumiya-webview"];
+        // Released targets of deny.toml, with every program that goes into each archive.
+        collect(
+            "x86_64-pc-windows-msvc",
+            &["sumiya", "sumiya-thumbnails"],
+            &mut lines,
+        );
+        collect("x86_64-unknown-linux-gnu", linux, &mut lines);
+        collect("aarch64-unknown-linux-gnu", linux, &mut lines);
+        collect("aarch64-linux-android", &["sumiya-android"], &mut lines);
         let text = lines.into_iter().collect::<Vec<_>>().join("\n") + "\n";
         std::fs::write(
             Path::new(env!("CARGO_MANIFEST_DIR")).join("src/screens/settings/licences.tsv"),

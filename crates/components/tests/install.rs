@@ -725,6 +725,13 @@ fn updates_swap_confirm_and_roll_back() {
     close(false);
     assert!(swap_pending(&here, Some(&public)).unwrap().is_none());
 
+    // Only a single file can be a package for the system to install.
+    download();
+    assert_eq!(
+        here.package(Some(&public)).unwrap_err().kind(),
+        ErrorKind::Corrupt
+    );
+
     // The download was changed on disk after it was verified.
     download();
     let store = app.join(".update/files");

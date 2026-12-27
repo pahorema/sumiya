@@ -23,9 +23,6 @@ impl StatsRange {
             to: Some(to),
         }
     }
-    pub fn year(year: i32) -> Self {
-        Self::days(Day::from_civil(year, 1, 1), Day::from_civil(year, 12, 31))
-    }
     /// As many days, just before.
     fn before(self) -> Option<Self> {
         let (from, to) = (self.from?, self.to?);
@@ -66,7 +63,7 @@ pub struct ActivityDay {
     /// 0 nothing, 1 to 4 for a quarter each of the days with reading.
     pub intensity: u8,
 }
-/// A month, or a whole year when `month` is zero.
+/// Reading in one calendar month.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Span {
     pub year: i32,
@@ -128,7 +125,6 @@ pub struct Statistics {
     /// Every day of the period from the first one with reading.
     pub by_day: Vec<ActivityDay>,
     pub by_month: Vec<Span>,
-    pub by_year: Vec<Span>,
     pub titles: Vec<TitleTime>,
     pub genres: Vec<Share>,
     pub authors: Vec<Share>,
@@ -203,54 +199,9 @@ pub struct Milestone {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct Sitting {
-    pub started: Timestamp,
-    pub seconds: u32,
-    /// The title that took most of it.
-    pub title: String,
-}
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Binge {
     pub day: Day,
     pub title: TitleTime,
-}
-/// One year told back to the reader.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct YearReview {
-    pub year: i32,
-    pub totals: Totals,
-    /// The year before, all zero when nothing is known of it.
-    pub before: Totals,
-    /// January to December, always twelve.
-    pub months: Vec<Span>,
-    /// Every day of the year.
-    pub days: Vec<ActivityDay>,
-    pub titles: Vec<TitleTime>,
-    pub genres: Vec<Share>,
-    pub authors: Vec<Share>,
-    pub artists: Vec<Share>,
-    pub sources: Vec<Share>,
-    pub languages: Vec<Share>,
-    pub busiest_day: Option<ActivityDay>,
-    pub busiest_month: Option<Span>,
-    pub favourite_hour: Option<u8>,
-    /// Monday is zero.
-    pub favourite_weekday: Option<u8>,
-    /// Seconds at night (0–6), in the morning, in the afternoon and in the evening.
-    pub parts_of_day: [u64; 4],
-    pub longest_sitting: Option<Sitting>,
-    /// Most chapters of one title in one day.
-    pub binge: Option<Binge>,
-    /// Within the year.
-    pub streaks: Streaks,
-    pub first: Option<TitleTime>,
-    pub last: Option<TitleTime>,
-    /// Titles opened for the first time ever.
-    pub discovered: u32,
-    /// Titles added to the library.
-    pub added: u32,
-    /// Titles whose last chapter was read this year.
-    pub completed: Vec<TitleTime>,
 }
 
 /// Which title a row belongs to. Removed titles are told apart by name.
@@ -322,32 +273,20 @@ impl Finished {
     }
 }
 
-struct Stay {
-    started: Timestamp,
-    seconds: u32,
-    /// Rows `first..end`.
-    first: usize,
-    end: usize,
-}
-fn sittings(rows: &[Read]) -> Vec<Stay> {
-    let mut out: Vec<Stay> = Vec::new();
+/// How many sittings and how many seconds the longest lasted.
+fn sittings(rows: &[Read]) -> (usize, u32) {
+    let (mut count, mut seconds, mut longest) = (0, 0u32, 0u32);
     let mut until = i64::MIN;
-    for (i, r) in rows.iter().enumerate() {
-        match out.last_mut() {
-            Some(last) if r.started.0 - until <= PAUSE => {
-                last.seconds += r.seconds;
-                last.end = i + 1;
-            }
-            _ => out.push(Stay {
-                started: r.started,
-                seconds: r.seconds,
-                first: i,
-                end: i + 1,
-            }),
+    for r in rows {
+        if count == 0 || r.started.0 - until > PAUSE {
+            count += 1;
+            longest = longest.max(seconds);
+            seconds = 0;
         }
+        seconds += r.seconds;
         until = until.max(r.started.0 + i64::from(r.seconds));
     }
-    out
+    (count, longest.max(seconds))
 }
 
 fn totals(db: &Connection, rows: &[Read], zone: &Zone) -> Result<Totals> {
@@ -362,16 +301,16 @@ fn totals(db: &Connection, rows: &[Read], zone: &Zone) -> Result<Totals> {
         seconds += u64::from(r.seconds);
         pages += u64::from(r.pages);
     }
-    let stays = sittings(rows);
+    let (sittings, longest_sitting) = sittings(rows);
     Ok(Totals {
         seconds,
         pages,
         chapters: finished.len(),
         volumes: volumes(db, &finished.known)?,
         titles: titles.len() as u32,
-        sittings: stays.len() as u32,
-        average_sitting: (seconds / stays.len().max(1) as u64) as u32,
-        longest_sitting: stays.iter().map(|s| s.seconds).max().unwrap_or(0),
+        sittings: sittings as u32,
+        average_sitting: (seconds / sittings.max(1) as u64) as u32,
+        longest_sitting,
         active_days: days.len() as u32,
         pages_per_minute: if seconds == 0 {
             0.
@@ -425,12 +364,11 @@ fn activity(rows: &[Read], zone: &Zone, from: Day, to: Day) -> Vec<ActivityDay> 
     }
     days
 }
-fn spans(rows: &[Read], zone: &Zone, monthly: bool) -> Vec<Span> {
+fn spans(rows: &[Read], zone: &Zone) -> Vec<Span> {
     let mut map: BTreeMap<(i32, u32), Span> = BTreeMap::new();
     let mut finished = Finished::default();
     for r in rows {
         let (year, month, _) = zone.day(r.started).civil();
-        let month = if monthly { month } else { 0 };
         let new = finished.add(r);
         let s = map.entry((year, month)).or_insert(Span {
             year,
@@ -719,8 +657,7 @@ impl Library {
                 by_hour,
                 by_weekday,
                 by_day,
-                by_month: spans(&rows, zone, true),
-                by_year: spans(&rows, zone, false),
+                by_month: spans(&rows, zone),
                 genres: known.shares(&times, &known.genres),
                 authors: known.shares(&times, &known.authors),
                 artists: known.shares(&times, &known.artists),
@@ -906,88 +843,6 @@ impl Library {
                 }
             }
             Ok(out)
-        })
-    }
-
-    pub fn year_review(&self, year: i32, zone: &Zone) -> Result<YearReview> {
-        self.read(|db| {
-            let range = StatsRange::year(year);
-            let (from, to) = range.bounds(zone);
-            let rows = load(db, from, to, None)?;
-            let known = Known::load(db, &rows)?;
-            let times = known.titles(rows.iter());
-            let days = activity(&rows, zone, Day::from_civil(year, 1, 1), Day::from_civil(year, 12, 31));
-            let found = spans(&rows, zone, true);
-            let months: Vec<Span> = (1..=12)
-                .map(|month| {
-                    found.iter().find(|s| s.month == month).copied().unwrap_or(Span { year, month, ..Span::default() })
-                })
-                .collect();
-            let mut hours = [0u64; 24];
-            let mut weekdays = [0u64; 7];
-            let mut binges: HashMap<(Day, &Who), Vec<&Read>> = HashMap::new();
-            for r in &rows {
-                let day = zone.day(r.started);
-                hours[zone.hour(r.started)] += u64::from(r.seconds);
-                weekdays[day.weekday() as usize] += u64::from(r.seconds);
-                binges.entry((day, &r.who)).or_default().push(r);
-            }
-            let most = |list: &[u64]| {
-                let best = (0..list.len()).rev().max_by_key(|i| list[*i])?;
-                (list[best] > 0).then_some(best as u8)
-            };
-            let binge = binges
-                .into_iter()
-                .map(|((day, _), rows)| (day, known.titles(rows.into_iter())))
-                .filter_map(|(day, mut titles)| Some(Binge { day, title: titles.pop()? }))
-                .filter(|b| b.title.chapters > 1)
-                .max_by_key(|b| (b.title.chapters, b.title.seconds, std::cmp::Reverse(b.day)));
-            let longest = sittings(&rows).into_iter().max_by_key(|s| s.seconds).map(|s| Sitting {
-                started: s.started,
-                seconds: s.seconds,
-                title: known.titles(rows[s.first..s.end].iter()).swap_remove(0).title,
-            });
-            let before = StatsRange::year(year - 1).bounds(zone);
-            let ended: HashSet<MangaId> = completions(db)?
-                .into_iter()
-                .filter(|(_, at)| (from..to).contains(&at.0))
-                .map(|(id, _)| id)
-                .collect();
-            let whole = |who: &Who| times.iter().find(|t| known.blank(who).title == t.title && match who {
-                Who::Known(id) => t.manga == Some(*id),
-                Who::Gone(_) => t.manga.is_none(),
-            }).cloned();
-            Ok(YearReview {
-                year,
-                totals: totals(db, &rows, zone)?,
-                before: totals(db, &load(db, before.0, before.1, None)?, zone)?,
-                busiest_day: days.iter().filter(|d| d.seconds > 0).max_by_key(|d| d.seconds).copied(),
-                busiest_month: months.iter().filter(|m| m.seconds > 0).max_by_key(|m| m.seconds).copied(),
-                favourite_hour: most(&hours),
-                favourite_weekday: most(&weekdays),
-                parts_of_day: [0, 6, 12, 18].map(|h| hours[h..h + 6].iter().sum()),
-                longest_sitting: longest,
-                binge,
-                streaks: streaks(&rows.iter().map(|r| zone.day(r.started)).collect(), zone.today()),
-                first: rows.first().and_then(|r| whole(&r.who)),
-                last: rows.last().and_then(|r| whole(&r.who)),
-                discovered: row::count(
-                    db,
-                    "SELECT count(*) FROM (SELECT min(started) AS at FROM session GROUP BY coalesce(manga,title))
-                     WHERE at>=? AND at<?",
-                    [from, to],
-                )?,
-                added: row::count(db, "SELECT count(*) FROM manga WHERE added>=? AND added<?", [from, to])?,
-                completed: times.iter().filter(|t| t.manga.is_some_and(|id| ended.contains(&id))).cloned().collect(),
-                genres: known.shares(&times, &known.genres),
-                authors: known.shares(&times, &known.authors),
-                artists: known.shares(&times, &known.artists),
-                sources: known.sources(&rows),
-                languages: languages(&rows),
-                titles: times.into_iter().take(TOP).collect(),
-                months,
-                days,
-            })
         })
     }
 }
@@ -1194,38 +1049,6 @@ mod tests {
     }
 
     #[test]
-    fn midnight_depends_on_where_you_are() {
-        let s = shelf();
-        let day = Day::from_civil(2026, 1, 1);
-        s.read(s.a, s.ca[0], Timestamp(day.start(0).0 - 1800), 10, true);
-        assert_eq!(
-            s.t.lib
-                .year_review(2025, &Zone::fixed(0))
-                .unwrap()
-                .totals
-                .chapters,
-            1
-        );
-        assert_eq!(
-            s.t.lib
-                .year_review(2025, &Zone::fixed(3600))
-                .unwrap()
-                .totals
-                .chapters,
-            0
-        );
-        let review = s.t.lib.year_review(2026, &Zone::fixed(3600)).unwrap();
-        assert_eq!(
-            (
-                review.totals.chapters,
-                review.favourite_hour,
-                review.days[0].seconds
-            ),
-            (1, Some(0), 600)
-        );
-    }
-
-    #[test]
     fn goals_and_milestones() {
         let s = shelf();
         let zone = Zone::fixed(0);
@@ -1279,57 +1102,6 @@ mod tests {
                 .streaks
                 .current,
             3
-        );
-    }
-
-    #[test]
-    fn a_year_told_back() {
-        let s = shelf();
-        let zone = Zone::fixed(0);
-        let march = Day::from_civil(2025, 3, 10);
-        s.read(
-            s.b,
-            s.cb[0],
-            at(Day::from_civil(2024, 12, 1), 9, 0),
-            10,
-            true,
-        );
-        s.read(s.a, s.ca[0], at(march, 22, 0), 30, true);
-        s.read(s.a, s.ca[1], at(march, 22, 31), 30, true);
-        s.read(s.a, s.ca[2], at(march.plus(40), 7, 0), 10, true);
-        s.read(s.b, s.cb[0], at(march.plus(41), 7, 0), 5, false);
-        let y = s.t.lib.year_review(2025, &zone).unwrap();
-        assert_eq!(
-            (y.totals.seconds, y.totals.chapters, y.before.seconds),
-            (75 * 60, 3, 600)
-        );
-        assert_eq!((y.months.len(), y.days.len()), (12, 365));
-        assert_eq!(
-            (y.busiest_day.unwrap().day, y.busiest_month.unwrap().month),
-            (march, 3)
-        );
-        assert_eq!((y.favourite_hour, y.favourite_weekday), (Some(22), Some(0)));
-        assert_eq!(y.parts_of_day, [0, 900, 0, 3600]);
-        let sitting = y.longest_sitting.unwrap();
-        assert_eq!((sitting.seconds, sitting.title.as_str()), (3600, "Alpha"));
-        let binge = y.binge.unwrap();
-        assert_eq!(
-            (binge.day, binge.title.chapters, binge.title.manga),
-            (march, 2, Some(s.a))
-        );
-        assert_eq!(
-            (y.first.unwrap().manga, y.last.unwrap().manga),
-            (Some(s.a), Some(s.b))
-        );
-        assert_eq!((y.discovered, y.streaks.longest), (1, 2));
-        assert_eq!(
-            y.completed.iter().map(|t| t.manga).collect::<Vec<_>>(),
-            [Some(s.a)]
-        );
-        let empty = s.t.lib.year_review(1999, &zone).unwrap();
-        assert_eq!(
-            (empty.totals, empty.favourite_hour, empty.busiest_day),
-            (Totals::default(), None, None)
         );
     }
 

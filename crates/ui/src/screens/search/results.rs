@@ -16,7 +16,7 @@ use sumiya_core::{MangaId, SourceId};
 use sumiya_i18n::{language_name, number, t, t_args};
 use sumiya_library::{ChapterHit, PageHit};
 use sumiya_metadata::Edition;
-use sumiya_services::online::{Footing, FoundAs, Offer, Work};
+use sumiya_services::online::{FoundAs, Offer, Work};
 
 const MAX: f32 = 1500.;
 /// From this width on a row has columns.
@@ -285,9 +285,11 @@ impl SearchScreen {
     fn body(&self, ui: &Ui, width: f32, left: f32, right: f32) -> El {
         let pad = |content: El| col().w_full().pl(left).pr(right).child(content);
         if self.query.is_empty() {
-            if self.known && self.sources.is_empty() && self.hints.recent.is_empty() {
+            if let Some(footing) = self.footing
+                && self.hints.recent.is_empty()
+            {
                 // The library can be searched all the same, but this is the page for more.
-                let page = pad(start::begin(ui, self.footing())).pt(16.).pb(40.);
+                let page = pad(start::begin(ui, footing)).pt(16.).pb(40.);
                 return scroller("search-start", page);
             }
             return scroller("search-before", pad(self.before(ui)).pb(40.));
@@ -382,15 +384,6 @@ impl SearchScreen {
                 .unwrap_or(false)
         });
         col().w_full().h_full().min_h(0.).child(head).child(list)
-    }
-    fn footing(&self) -> Footing {
-        // Without sources the steps before are what is missing; the page of the
-        // extensions knows better which.
-        Footing {
-            repositories: 0,
-            extensions: 0,
-            sources: 0,
-        }
     }
     fn kinds(&self, width: f32) -> El {
         let all = [
@@ -733,7 +726,7 @@ impl SearchScreen {
             Item::new("work-tab", t("open-in-new-tab"), move |ui, _| {
                 open(ui, true)
             })
-            .glyph(&icons::TAB_NEW),
+            .in_tab(),
             Item::rule(),
             Item::new("work-add", t("library-add"), move |ui, _| {
                 on_work(ui, key, Self::keep)
@@ -958,27 +951,20 @@ impl SearchScreen {
         }
         let Some(offer) = chosen else { return };
         let title = (offer.source, offer.manga.clone());
-        let (app, page, window) = (ui.app.clone(), self.ctx.page, ui.window_key());
+        let (app, page) = (ui.app.clone(), self.ctx.page);
         let request = self.details.clone();
         ui.work(
             &self.details,
             async move { app.identify(vec![title]).await },
             move |ui, result, _| {
                 // A late identity must not navigate a different tab or a newer query.
-                if request.is_cancelled()
-                    || !ui.windows.get(&window).is_some_and(|w| {
-                        w.tabs.get(w.active).is_some_and(|tab| tab.page.key == page)
-                    })
-                {
+                if request.is_cancelled() || ui.page().key != page {
                     return;
                 }
-                let current = ui.window_key();
-                ui.enter(Some(&window));
                 match result.and_then(|mut found| found.pop().ok_or_else(super::missing_source)) {
                     Ok((_, _, m)) => go(ui, m.id),
                     Err(e) => ui.report(&e),
                 }
-                ui.enter(Some(&current));
             },
         );
     }

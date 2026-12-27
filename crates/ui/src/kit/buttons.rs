@@ -91,7 +91,7 @@ impl Button {
             .focusable(!self.disabled)
             .disabled(self.disabled)
             .no_window_drag()
-            .h((32. * frame().text).round())
+            .h((touch(32., 42.) * frame().text).round())
             .px(if self.glyph.is_some() || self.busy {
                 11.
             } else {
@@ -144,6 +144,7 @@ pub fn tool_state(
 ) -> El {
     let c = p();
     let tip = tip.into();
+    let side = touch(32., 44.);
     row()
         .key(key.into())
         .role("button")
@@ -151,7 +152,7 @@ pub fn tool_state(
         .help(tip)
         .focusable(true)
         .no_window_drag()
-        .size(32., 32.)
+        .size(side, side)
         .center()
         .radius(4.)
         .fill(if active {
@@ -163,7 +164,7 @@ pub fn tool_state(
         .press(c.press)
         .press_scale(0.94)
         .cursor(Cursor::Pointer)
-        .child(icon(glyph, 17.).color(if active { c.accent_ink } else { c.ink2 }))
+        .child(icon(glyph, touch(17., 19.)).color(if active { c.accent_ink } else { c.ink2 }))
         .on_press(press)
 }
 
@@ -183,8 +184,8 @@ pub fn chip(
         .checked(on)
         .focusable(true)
         .no_window_drag()
-        .h((28. * frame().text).round())
-        .px(10.)
+        .h((touch(28., 36.) * frame().text).round())
+        .px(touch(10., 12.))
         .center()
         .radius(3.)
         .fill(if on {

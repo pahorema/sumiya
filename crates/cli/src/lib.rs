@@ -316,6 +316,39 @@ mod tests {
         );
     }
     #[test]
+    fn replace_can_move_reading_back_to_the_page_in_a_mihon_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::open_quietly(sumiya_core::Paths::single(dir.path())).unwrap();
+        let path = dir.path().join("reading.tachibk");
+        let sql = |statement| {
+            app.database()
+                .write(|tx| {
+                    tx.execute_batch(statement)?;
+                    Ok(())
+                })
+                .unwrap();
+        };
+        sql(
+            "INSERT INTO manga(id,package,source,url,title,favorite) VALUES(1,'ext',5,'/a','A',1);
+             INSERT INTO chapter(id,manga,url,position,progress) VALUES(1,1,'/1',0,3);",
+        );
+        app.exec().block_on(app.export_mihon(path.clone())).unwrap();
+        sql("UPDATE chapter SET progress=7 WHERE id=1;");
+        for (replace, expected) in [(false, 7), (true, 3)] {
+            let mut args = vec!["sumiya", "restore", path.to_str().unwrap()];
+            if replace {
+                args.push("--replace");
+            }
+            let cli = Cli::try_parse_from(args).unwrap();
+            app.exec()
+                .block_on(commands::run(&app, cli.command))
+                .unwrap();
+            let chapter = app.library().chapter(sumiya_core::ChapterId(1)).unwrap();
+            assert_eq!(chapter.progress, expected);
+        }
+        app.shutdown();
+    }
+    #[test]
     fn commands_of_the_version_before_still_work() {
         for line in [
             &["library"][..],

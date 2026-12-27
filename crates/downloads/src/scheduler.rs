@@ -13,9 +13,8 @@ use std::{
     time::{Duration, Instant},
 };
 use sumiya_core::{
-    CancellationToken, ChapterId, Context, Ctl, Download, DownloadProgress, DownloadState, Error,
-    ErrorKind, Event, MangaId, Notice, NoticeLevel, PageId, Priority, Result, Settings, Timestamp,
-    ensure,
+    CancellationToken, ChapterId, Context, Ctl, Download, DownloadState, Error, ErrorKind, Event,
+    MangaId, Notice, NoticeLevel, PageId, Priority, Result, Settings, Timestamp, ensure,
 };
 use sumiya_diagnostics::Gauge;
 use tokio::task::JoinSet;
@@ -130,6 +129,10 @@ impl Downloads {
             let me = self.clone();
             let token = stop.child_token();
             lock(&self.0.jobs).insert(claim.chapter, token.clone());
+            // The window can go away while the claim is on the disk.
+            if lock(&self.0.asked).reason == Some(Hold::Away) {
+                token.cancel();
+            }
             lock(&self.0.live).start(claim.chapter, claim.manga, claim.completed, claim.bytes);
             Gauge::DownloadsActive.add(1);
             self.0.exec.emit(Event::Queue);
@@ -185,9 +188,12 @@ impl Downloads {
     async fn look_for_hold(&self) -> Result<Option<Hold>> {
         let settings = (self.0.settings)();
         let forced = self.0.forced.load(Ordering::Relaxed);
-        let hold = if settings.network.offline {
+        let asked = lock(&self.0.asked).reason;
+        let hold = if asked == Some(Hold::Away) {
+            Some(Hold::Away)
+        } else if settings.network.offline {
             Some(Hold::Offline)
-        } else if let Some(hold) = lock(&self.0.asked).filter(|h| !forced || *h == Hold::Offline) {
+        } else if let Some(hold) = asked.filter(|h| !forced || *h == Hold::Offline) {
             Some(hold)
         } else if !forced
             && settings
@@ -214,17 +220,47 @@ impl Downloads {
         }
         if hold.is_some() && hold != Some(Hold::Space) {
             // Running jobs stop too. They go back in line with their pages.
-            for token in lock(&self.0.jobs).values() {
-                token.cancel();
-            }
+            self.stop_running();
         }
         Ok(hold)
+    }
+
+    fn stop_running(&self) {
+        for token in lock(&self.0.jobs).values() {
+            token.cancel();
+        }
+    }
+
+    /// Whether this process is downloading chapters, not just reading pages.
+    pub fn running(&self) -> bool {
+        !lock(&self.0.jobs).is_empty()
     }
 
     /// Stop or resume work because of something only the caller can see, such as a
     /// laptop running on its battery or a metered connection.
     pub fn hold(&self, reason: Option<Hold>) {
-        *lock(&self.0.asked) = reason;
+        self.apply_hold(reason, false);
+    }
+
+    /// Keep the queue, not online reading or repair, when its window is gone.
+    pub fn apply_hold(&self, reason: Option<Hold>, queue_only: bool) {
+        let mut asked = lock(&self.0.asked);
+        if queue_only || reason == Some(Hold::Away) {
+            asked.readers.cancel();
+        } else if asked.readers.is_cancelled() {
+            asked.readers = CancellationToken::new();
+        }
+        if reason == Some(Hold::Away) {
+            asked.away.cancel();
+        } else if asked.reason == Some(Hold::Away) {
+            asked.away = CancellationToken::new();
+        }
+        asked.reason = reason;
+        drop(asked);
+        if reason == Some(Hold::Away) {
+            // No timer is guaranteed to run once the window is out of sight.
+            self.stop_running();
+        }
         self.0.wake.notify_one();
     }
     /// Ignore the hours, the battery and the kind of connection until the queue is empty.
@@ -582,10 +618,6 @@ impl Downloads {
     pub async fn progress(&self) -> Result<QueueProgress> {
         Ok(self.snapshot().await?.1)
     }
-    /// The figures of one running chapter, without touching the database.
-    pub fn progress_of(&self, chapter: ChapterId) -> Option<DownloadProgress> {
-        lock(&self.0.live).progress(chapter, Instant::now())
-    }
     pub fn set_processor(&self, processor: Option<std::sync::Arc<dyn PageProcessor>>) {
         *lock(&self.0.processor) = processor;
     }
@@ -603,33 +635,72 @@ mod tests {
         assert!(!within(night, 360) && !within(night, 12 * 60));
         assert!(within((0, 0), 700));
     }
+    #[derive(Default)]
+    struct Processor {
+        started: tokio::sync::Notify,
+        calls: std::sync::atomic::AtomicU32,
+    }
+    #[async_trait::async_trait]
+    impl PageProcessor for Processor {
+        async fn process(&self, page: PageId, file: PathBuf, ctl: &Ctl) -> Result<()> {
+            assert_eq!(page, PageId::new(ChapterId(1), 0));
+            assert!(file.ends_with("0.img"));
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                self.started.notify_one();
+                ctl.cancel.cancelled().await;
+            }
+            ctl.check()
+        }
+    }
+
+    #[test]
+    fn going_away_returns_even_forced_jobs_without_spending_an_attempt() {
+        let profile = crate::TestProfile::new(false);
+        let d = &profile.downloads;
+        let processor = std::sync::Arc::new(Processor::default());
+        d.set_processor(Some(processor.clone()));
+        d.0.exec.block_on(async {
+            let stop = CancellationToken::new();
+            let mut jobs = JoinSet::new();
+            d.now(vec![ChapterId(1)], true).await.unwrap();
+            d.0.db
+                .write(|tx| Ok(tx.execute("UPDATE download SET attempts=2", [])?))
+                .unwrap();
+            d.force();
+            d.fill(&mut jobs, &stop).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), processor.started.notified())
+                .await
+                .unwrap();
+            assert!(d.running());
+            d.hold(Some(Hold::Away));
+            tokio::time::timeout(Duration::from_secs(5), jobs.join_next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            d.force();
+            d.fill(&mut jobs, &stop).await.unwrap();
+            let (rows, progress) = d.snapshot().await.unwrap();
+            assert_eq!(progress.hold, Some(Hold::Away));
+            assert_eq!(
+                (rows[0].state, rows[0].attempts),
+                (DownloadState::Queued, 2)
+            );
+            assert!(!d.running());
+            d.hold(None);
+            d.fill(&mut jobs, &stop).await.unwrap();
+            while let Some(done) = jobs.join_next().await {
+                done.unwrap();
+            }
+            assert_eq!(d.list().await.unwrap()[0].state, DownloadState::Done);
+        });
+    }
+
     #[test]
     fn full_queue_honours_a_hold_and_force_survives_backoff() {
-        use std::sync::{Arc, atomic::AtomicU32};
-
-        struct Processor {
-            started: tokio::sync::Notify,
-            calls: AtomicU32,
-        }
-        #[async_trait::async_trait]
-        impl PageProcessor for Processor {
-            async fn process(&self, page: PageId, file: PathBuf, ctl: &Ctl) -> Result<()> {
-                assert_eq!(page, PageId::new(ChapterId(1), 0));
-                assert!(file.ends_with("0.img"));
-                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                    self.started.notify_one();
-                    ctl.cancel.cancelled().await;
-                }
-                ctl.check()
-            }
-        }
-
         let profile = crate::TestProfile::new(true);
         let d = &profile.downloads;
-        let processor = Arc::new(Processor {
-            started: tokio::sync::Notify::new(),
-            calls: AtomicU32::new(0),
-        });
+        let processor = std::sync::Arc::new(Processor::default());
         d.set_processor(Some(processor.clone()));
         d.0.exec.block_on(async {
             let stop = CancellationToken::new();

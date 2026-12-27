@@ -1,6 +1,6 @@
 //! Everything about how a book is read, in a panel that rides over the edge of the pages:
 //! they keep their size, so every change can be seen as it is made.
-use super::{DOCK, Reader, TOP, act, bars, compare};
+use super::{Reader, act, bars, compare, dock, top};
 use crate::{Ui, kit::*};
 use rune::ScrollSpec;
 use sumiya_core::{
@@ -339,15 +339,9 @@ impl Reader {
         if !strip {
             list = list.child(self.flag("guided", "pref-guided", pr.guided, |p, on| p.guided = on));
         }
-        list = list.child(line(
-            t("pref-crop"),
-            switch("crop", t("pref-crop"), pr.style.crop, |ui, on| {
-                act(ui, |r, ui| {
-                    r.change(ui, |p| p.style.crop = on);
-                    r.guided_again();
-                });
-            }),
-        ));
+        list = list.child(self.flag("crop", "pref-crop", pr.style.crop, |p, on| {
+            p.style.crop = on
+        }));
         list = list.child(
             self.flag("continuous", "pref-continuous", pr.continuous, |p, on| {
                 p.continuous = on
@@ -933,12 +927,12 @@ pub fn side_panel(key: &'static str, title: Cow<'static, str>, right: bool, widt
         .label(title)
         .pin(
             if right { None } else { edge },
-            Some(TOP + 10.),
+            Some(top() + 10.),
             if right { edge } else { None },
             None,
         )
         // As tall as the window allows, but not an empty wall on a tall one.
-        .h((frame().h - TOP - DOCK - 20.).min(TALLEST))
+        .h((frame().h - top() - dock() - 20.).min(TALLEST))
         .w(width)
         .radius(6.)
         .clip_rounded(6.)

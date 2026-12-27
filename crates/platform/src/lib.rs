@@ -3,11 +3,14 @@
 //! needed for any of it, so the command line and the services use it too.
 //!
 //! What a caller sees is here, the same everywhere. How each system does it is in
-//! `windows` and `linux`, two folders with the same functions.
+//! `windows`, `linux` and `android`, three folders with the same functions; what the last
+//! two share is in `kernel`.
 //!
 //! Text the reader sees is always passed in: this crate has no words of its own.
 #![deny(unsafe_code)]
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod kernel;
 mod launch;
 mod machine;
 mod network;
@@ -25,8 +28,14 @@ mod os;
 #[cfg(windows)]
 #[path = "windows/mod.rs"]
 mod os;
-#[cfg(not(any(windows, target_os = "linux")))]
-compile_error!("Sumiya runs on Windows and on Linux");
+#[cfg(target_os = "android")]
+#[path = "android/mod.rs"]
+mod os;
+#[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
+compile_error!("Sumiya runs on Windows, on Linux and on Android");
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub use kernel::vulkan;
 
 pub use launch::{Launch, Request, SCHEME};
 pub use machine::{
@@ -38,9 +47,11 @@ pub use os::shell::Shell;
 #[cfg(windows)]
 pub use os::shell::THUMBNAIL_CLASS;
 pub use os::toast::Toaster;
+#[cfg(target_os = "android")]
+pub use os::{activity, pictures, shell::open_settings, workers};
 #[cfg(target_os = "linux")]
-pub use os::{desktop::open_settings, heif, vulkan};
-pub use power::{Power, PowerWatch, idle_time, power, process_efficiency, thread_efficiency};
+pub use os::{desktop::open_settings, heif};
+pub use power::{Power, PowerWatch, idle_time, power};
 pub use process::{
     APP_ID, alert, clear_recent, identify, leave_terminal, prepare, remember_file, uptime,
 };

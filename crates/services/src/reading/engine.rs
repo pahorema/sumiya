@@ -39,8 +39,8 @@ pub struct Model {
 /// What makes a page better than it came. Implemented by the upscaler.
 #[async_trait]
 pub trait Enhance: Send + Sync + 'static {
-    /// `partial` hears finished parts of the result while the rest is being made. `rows`
-    /// are the top and the bottom of what the screen shows, 0 to 1: that part comes first.
+    /// `partial` receives the fraction finished so far. `rows` are the top and the bottom
+    /// of what the screen shows, 0 to 1: that part comes first.
     async fn enhance(
         &self,
         page: PageId,
@@ -464,6 +464,29 @@ impl<T: Clone + Send + Sync + 'static> Engine<T> {
     pub fn size(&self, page: PageId) -> Option<(u32, u32)> {
         self.state().slots.get(&page)?.view.size
     }
+    /// The window can return on either side of an interrupted request finishing.
+    /// Leave completed pages and real errors alone. An old load still in flight
+    /// checks its step after getting the bytes, so it cannot miss this restart.
+    #[cfg(any(target_os = "android", test))]
+    pub fn resume_loading(&self) {
+        let mut retry = Vec::new();
+        for (&page, slot) in &self.state().slots {
+            if slot.complete() {
+                continue;
+            }
+            if let Some(job) = &slot.job {
+                if slot.view.size.is_none() {
+                    job.step.cancel();
+                }
+            } else {
+                retry.push(page);
+            }
+        }
+        for page in retry {
+            self.retry(page);
+        }
+    }
+
     /// Try a failed page again.
     pub fn retry(&self, page: PageId) {
         let (ctl, serial) = {
@@ -910,16 +933,20 @@ mod tests {
         }
     }
     fn engine(slow: u64) -> (Engine<(u32, u32)>, Arc<Disk>, Exec) {
+        let disk = Arc::new(Disk {
+            reads: AtomicUsize::new(0),
+            slow: Duration::from_millis(slow),
+        });
+        let (engine, exec) = with_source(disk.clone());
+        (engine, disk, exec)
+    }
+    fn with_source(source: Arc<dyn PageBytes>) -> (Engine<(u32, u32)>, Exec) {
         let exec = Exec::new(ExecConfig {
             async_threads: 2,
             cpu_threads: 2,
             disk_threads: 1,
         })
         .unwrap();
-        let disk = Arc::new(Disk {
-            reads: AtomicUsize::new(0),
-            slow: Duration::from_millis(slow),
-        });
         let craft = Craft {
             decode: Box::new(|b: &[u8]| Picture::solid(100, 200, [b[0], b[0], b[0], 255])),
             trim: Box::new(|p: &Picture| p.crop(10, 10, 80, 180)),
@@ -930,13 +957,13 @@ mod tests {
         };
         let engine = Engine::new(
             exec.clone(),
-            disk.clone(),
+            source,
             Some(Arc::new(Double)),
             craft,
             10 << 20,
             || {},
         );
-        (engine, disk, exec)
+        (engine, exec)
     }
     fn want(index: u32, priority: Priority) -> Want {
         Want {
@@ -1001,6 +1028,52 @@ mod tests {
         settle(&engine, &wants);
         assert!(engine.view(wants[0].page).unwrap().plain.full.is_none());
         exec.shutdown(Duration::from_secs(1));
+    }
+
+    #[test]
+    fn returning_restarts_an_interrupted_page_even_if_the_wish_is_identical() {
+        #[derive(Default)]
+        struct Interrupted {
+            reads: AtomicUsize,
+            started: tokio::sync::Notify,
+            release: tokio::sync::Notify,
+        }
+        #[async_trait]
+        impl PageBytes for Interrupted {
+            async fn bytes(&self, _: PageId, _: &Ctl) -> Result<Bytes> {
+                if self.reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                    self.started.notify_one();
+                    self.release.notified().await;
+                    return Err(Error::cancelled());
+                }
+                Ok(Bytes::from(vec![1]))
+            }
+        }
+        for late in [false, true] {
+            let source = Arc::new(Interrupted::default());
+            let (engine, exec) = with_source(source.clone());
+            let wants = [want(0, Priority::Visible)];
+            engine.want(&wants);
+            exec.block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), source.started.notified())
+                    .await
+                    .unwrap();
+            });
+            if late {
+                engine.resume_loading();
+                source.release.notify_one();
+            } else {
+                source.release.notify_one();
+                settle(&engine, &wants);
+                engine.resume_loading();
+            }
+            settle(&engine, &wants);
+            let page = engine.view(wants[0].page).unwrap();
+            assert!(page.failed.is_none());
+            assert_eq!(drawn(&page.plain, (50, 100)), Some((50, 100)));
+            assert_eq!(source.reads.load(Ordering::SeqCst), 2);
+            exec.shutdown(Duration::from_secs(1));
+        }
     }
 
     #[test]

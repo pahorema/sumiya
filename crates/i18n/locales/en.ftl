@@ -166,6 +166,7 @@ lang-vi = Vietnamese
 lang-id = Indonesian
 lang-in = Indonesian
 lang-ms = Malay
+lang-jv = Javanese
 lang-fil = Filipino
 lang-tl = Tagalog
 lang-ceb = Cebuano
@@ -178,6 +179,7 @@ lang-hy = Armenian
 lang-az = Azerbaijani
 lang-kk = Kazakh
 lang-uz = Uzbek
+lang-cv = Chuvash
 lang-ca = Catalan
 lang-eu = Basque
 lang-gl = Galician
@@ -224,17 +226,14 @@ done = Done
 apply = Apply
 reset = Reset
 clear = Clear
-add = Add
 create = Create
 edit = Edit
 rename = Rename
 remove = Remove
 delete = Delete
 undo = Undo
-redo = Redo
 cut = Cut
 copy = Copy
-paste = Paste
 select-all = Select all
 select-none = Clear selection
 select = Select
@@ -244,7 +243,6 @@ open-file = Open file
 open-folder = Open folder
 show-in-folder = Show in folder
 choose-folder = Choose folder
-choose-file = Choose file
 import = Import
 export = Export
 install = Install
@@ -291,13 +289,8 @@ chapters = Chapters
 volume = Volume
 loading = Loading
 working = Working
-learn-more = Learn more
-not-now = Not now
-do-not-ask-again = Do not ask again
 copied = Copied
 saved = Saved
-minimize = Minimize
-maximize = Maximize
 restore = Restore
 ascending = Ascending
 descending = Descending
@@ -316,10 +309,6 @@ pages-count = { $count ->
     [one] 1 page
    *[other] { NUMBER($count) } pages
 }
-volumes-count = { $count ->
-    [one] 1 volume
-   *[other] { NUMBER($count) } volumes
-}
 sources-count = { $count ->
     [one] 1 source
    *[other] { NUMBER($count) } sources
@@ -328,10 +317,6 @@ results-count = { $count ->
     [0] No results
     [one] 1 result
    *[other] { NUMBER($count) } results
-}
-errors-count = { $count ->
-    [one] 1 error
-   *[other] { NUMBER($count) } errors
 }
 days-count = { $count ->
     [one] 1 day
@@ -369,7 +354,7 @@ nav-statistics = Statistics
 nav-marks = Bookmarks
 nav-settings = Settings
 nav-search = Search
-nav-main = Main navigation
+nav-more = More
 new-tab = New tab
 close-tab = Close tab
 close-other-tabs = Close other tabs
@@ -417,47 +402,9 @@ command-incognito = Turn incognito on or off
 command-offline = Turn offline mode on or off
 command-keyboard-help = Keyboard shortcuts
 command-quit = Quit Sumiya
-command-find = Search this page
-command-refresh = Refresh this page
-command-resume = Resume last read
-command-update-library = Check for new chapters
-command-pause-downloads = Pause downloads
-command-resume-downloads = Resume downloads
-command-backup = Create a backup
-command-sync = Sync now
-command-switch-profile = Switch profile
 command-page-next = Next page
 command-page-previous = Previous page
-command-page-first = First page
-command-page-last = Last page
-command-page-go = Go to page
-command-chapter-next = Next chapter
-command-chapter-previous = Previous chapter
-command-chapter-list = Chapter list
-command-page-list = Page thumbnails
-command-zoom-in = Zoom in
-command-zoom-out = Zoom out
-command-zoom-reset = Reset zoom
-command-lens = Magnifier
-command-next-mode = Change layout
-command-direction = Change reading direction
-command-fit = Change fit
-command-rotate = Rotate page
-command-shift-pairs = Shift page pairs by one
-command-crop = Crop margins
-command-bookmark = Add or remove bookmark
-command-favourite = Add or remove favourite page
-command-advance = Automatic advance
-command-immersive = Show or hide the bars
 command-reader-options = Reading options
-command-upscale = Show original or enhanced
-command-compare = Compare with the original
-command-guided = Panel by panel
-command-translate = Translate the page
-command-copy-page = Copy the page
-command-save-page = Save the page as an image
-command-mark-read = Mark the chapter as read
-command-diagnostics = Show or hide technical details
 command-reader-next = Read on
 command-reader-previous = Read back
 command-reader-forward = Forward by a screenful
@@ -569,17 +516,12 @@ home-edit-hint = Choose what to show and in which order
 home-see-all = See all
 home-page-left = Page { $page } of { $pages }
 home-because = Because you read { $title }
-home-streak = { $count ->
-    [one] 1 day of reading
-   *[other] { NUMBER($count) } days of reading in a row
-}
 home-hide = Hide from home
 home-new-count = { NUMBER($count) } new chapters, { $when }
 
 ## Library
 
 library-search = Search library
-library-shown = { $shown } of { $total }
 library-update = Check for new chapters
 library-updating = Checking { $done } of { $total }
 library-updated = { $count ->
@@ -591,7 +533,6 @@ library-update-failed = { $count ->
     [one] 1 title not updated
    *[other] { NUMBER($count) } titles not updated
 }
-library-scanning = Reading folders, { $done } of { $total }
 library-add = Add to library
 library-in = In library
 library-remove = Remove from library
@@ -602,9 +543,7 @@ library-folder-remove = Stop following this folder
 library-folder-scan = Check now
 library-folder-missing = Folder not available
 library-duplicates = Duplicates
-library-duplicates-hint = Titles that look like the same work
 library-duplicates-none = No duplicates found
-library-duplicates-merge = Merge
 library-duplicates-ignore = Not the same work
 imported-titles = { $count ->
     [0] No titles imported
@@ -617,17 +556,11 @@ view-compact = Compact
 view-detailed = Detailed
 filter-all = All
 filter-unread = Unread
-filter-reading = Reading
-filter-completed = Completed
 filter-saved = Downloaded
 filter-bookmarked = With bookmarks
-filter-favourites = Favourites
 filter-local = On this computer
+filter-local-android = On this device
 filter-clear = Clear filters
-filter-active = { $count ->
-    [one] 1 active filter
-   *[other] { NUMBER($count) } active filters
-}
 filter-save-as-collection = Save as collection
 sort-title = Title
 sort-last-read = Last read
@@ -730,12 +663,9 @@ filter-set-lost = { $count ->
 
 title-read = Read
 title-resume = Resume
-title-resume-at = Resume { $chapter }
 title-read-again = Read again
 title-synopsis = Synopsis
-title-no-synopsis = No synopsis
 title-genres = Genres
-title-authors = Authors
 title-year = Year
 title-publisher = Publisher
 title-aliases = Other titles
@@ -745,33 +675,21 @@ title-publication = Publication
 title-notes = Notes
 title-notes-hint = Write a note about this title
 title-time = Reading time
-title-added = Added { $date }
-title-last-read = Read { $date }
-title-checked = Checked { $date }
-title-favourite = Favourite
 title-pin = Pin to top
 title-unpin = Unpin
 title-edit = Edit details
 title-edit-hint = Changes stay on this computer and survive updates
-title-edit-reset = Restore details from the source
+title-edit-hint-android = Changes stay on this device and survive updates
 title-cover-change = Change cover
 title-cover-reset = Original cover
-title-cover-save = Save cover
 title-editions = Other sources
-title-editions-hint = The same work in other sources
 title-editions-find = Look in other sources
-title-link = Link as the same work
 title-unlink = Unlink
 title-migrate = Move to another source
 title-migrate-here = Move to this source
 title-migrate-keeps = Categories, rating, notes and read chapters move to the new source
 title-migrated = Title moved to { $source }
-title-similar = Similar titles
-title-open-site = Open website
-title-copy-link = Copy link
 title-refresh = Refresh details and chapters
-title-source-missing = The source of this title is not installed
-title-source-find = Install the source
 title-go-on = Continue
 title-left = { $count ->
     [one] 1 to read
@@ -847,14 +765,12 @@ chapter-download-next = { $count ->
    *[other] Download the next { NUMBER($count) }
 }
 chapter-download-unread = Download unread
-chapter-download-all = Download all
 chapter-download-delete = Delete downloaded files
 chapter-export = Export as CBZ
 chapter-missing = { $count ->
     [one] 1 chapter missing
    *[other] { NUMBER($count) } chapters missing
 }
-chapter-duplicate = Versions of the same chapter
 chapter-from-start = Open from the start
 chapter-go-current = Go to your current chapter
 chapter-mark-all-unread = Mark all as unread
@@ -884,18 +800,11 @@ collection-matches = { $count ->
 }
 category-new = New category
 category-name = Category name
-category-none = No category
 category-assign = Choose categories
-category-manage = Manage categories
 tag-new = New tag
 tag-name = Tag name
 tag-color = Colour
 tag-assign = Choose tags
-tag-manage = Manage tags
-rules-title = Rules
-rules-all = Match all rules
-rules-any = Match any rule
-rules-not = Exclude
 rules-add = Add rule
 rules-add-group = Add rule group
 rules-remove = Remove rule
@@ -927,6 +836,7 @@ rule-field-updated-days = Days since latest chapter
 rule-field-favorite = Favourite
 rule-field-pinned = Pinned
 rule-field-local = On this computer
+rule-field-local-android = On this device
 rule-field-tracked = Tracked
 rule-op-is = is
 rule-op-is-not = is not
@@ -1039,19 +949,14 @@ search-running = Searched { $done } of { $total } sources
 search-recent = Recent searches
 search-recent-clear = Clear recent searches
 search-only-pinned = Favourite sources only
-search-hide-empty = Hide sources without results
 search-source-failed = { $source } did not answer
 search-in-source = Search { $source }
 discover-trending = Trending
 discover-popular = Most popular
 discover-top = Top rated
-discover-season = This season
-discover-for-you = For you
 discover-find-source = Find in sources
-discover-hint = Titles from AniList. Choose one to look for it in your sources.
 sources-search = Filter sources
 sources-all-languages = All languages
-sources-popular = Popular
 sources-latest = Recently updated
 sources-browse = Browse
 sources-filters = Source filters
@@ -1068,10 +973,8 @@ sources-health-good = Working
 sources-health-slow = Slow to answer
 sources-health-bad = Not answering
 sources-health-unknown = Never used
-sources-latency = Answers in { $time } ms
-sources-last-error = Last error { $date }
-sources-clear-cookies = Clear source cookies
 sources-local = On this computer
+sources-local-android = On this device
 sources-load-more = Load more
 sources-favourites = Favourites
 sources-others = All the others
@@ -1139,7 +1042,9 @@ online-offline-mode = Offline mode is on. Sumiya makes no network requests.
 online-offline-text = You turned offline mode on, so Sumiya makes no network requests. Downloaded chapters can still be read.
 online-go-online = Go online
 online-no-network = The computer is not connected to the Internet
+online-no-network-android = There is no connection to the Internet
 online-no-network-text = The computer is not connected to the Internet. Downloaded chapters can still be read.
+online-no-network-text-android = There is no connection to the Internet. Downloaded chapters can still be read.
 search-of = Search: { $text }
 search-intro = { $count ->
     [one] Type a title. The library answers as you type, Enter searches your source too.
@@ -1238,22 +1143,14 @@ search-more-sources = { $count ->
 extensions-search = Filter by name or language
 extensions-installed = Installed
 extensions-available = Available
-extensions-updates = { $count ->
-    [one] 1 update
-   *[other] { NUMBER($count) } updates
-}
 extensions-update-all = Update all
-extensions-installing = Installing
 extensions-mixed = May contain adult content
 extensions-obsolete = No longer in its repository
-extensions-previous = Go back to the previous version
 extensions-unsupported = Needs a newer version of Sumiya
 extensions-signature = Certificate fingerprint
-extensions-from = From { $repository }
 repository-title = Repositories
 repository-add = Add repository
 repository-address = Index address
-repository-address-hint = Paste the address that ends with index.pb or index.min.json
 repository-refresh = Refresh list
 repository-refreshed = Refreshed { $date }
 repository-count = { $count ->
@@ -1261,8 +1158,6 @@ repository-count = { $count ->
    *[other] { NUMBER($count) } extensions
 }
 repository-trust = Do you trust this publisher?
-repository-trust-body = Extensions run code on your computer. Compare the fingerprint with the one the publisher shows.
-repository-key-changed = The repository certificate has changed. Installing is blocked for safety.
 extensions-browse = See available extensions
 extensions-none = No extension installed
 extensions-none-hint = Each extension adds one or more sources to read from
@@ -1296,19 +1191,24 @@ extension-pinned-hint = It is not updated, not even automatically
 extension-pinned-hint-manual = It is left out of the extensions to update
 extension-permissions = What it can do
 extension-this-computer = May reach this computer
+extension-this-computer-android = May reach this device
 extension-this-computer-hint = Needed only for a comic server that runs here
 extension-this-computer-title = Loosen the isolation?
 extension-this-computer-text = It will be able to connect to programs listening on this computer. In that case Windows also lets it read your files, though not change them. Turn it on only if you run your own server.
 extension-this-computer-text-linux = It will be able to connect to programs listening on this computer. In that case it can also read your files, though not change them. Turn it on only if you run your own server.
+extension-this-computer-text-android = It will be able to connect to servers running on this device. Turn it on only if you run your own.
 extension-this-computer-yes = Allow
 isolation-container = It runs in a Windows container. It cannot see your files, other programs or this computer over the network, and can write only in its own folder.
 isolation-container-linux = It is shut in by the Linux kernel. It cannot see your files, other programs or this computer over the network, and can write only in its own folder.
+isolation-container-android = Android runs it in an isolated process, without permissions. It cannot see your files or other apps, and reaches the network only through Sumiya.
 isolation-low = It runs with reduced rights. It cannot change your files, but it can read them.
+isolation-low-android = Android runs it in an isolated process, without permissions. It cannot see your files or other apps, but may reach servers on this device, as you allowed.
 isolation-job = On this computer Windows does not allow full isolation. It has limited memory and cannot start other programs, but it can read and write your files.
 isolation-job-linux = On this computer the kernel does not allow full isolation. It has limited memory and cannot start other programs, but it can read and write your files.
 isolation-network = It can connect to the Internet and to your home network, which it needs to read the site.
 extension-previous-title = Previous version
 extension-previous-text = { $version } is still on the computer. Go back if the new one gives trouble.
+extension-previous-text-android = { $version } is still on the device. Go back if the new one gives trouble.
 extension-go-back = Go back to { $version }
 extension-go-back-title = Take “{ $name }” back to { $version }?
 extension-go-back-text = Titles, progress and settings stay. Automatic updates will skip the current version and wait for the next one.
@@ -1330,6 +1230,7 @@ repository-offers = Offers
 repository-offers-value = { NUMBER($extensions) } extensions, { NUMBER($sources) } sources
 repository-site = Website
 repository-trust-text = Its extensions are programs that will run on this computer, isolated. Compare the fingerprint with the one the publisher shows on their own site.
+repository-trust-text-android = Its extensions are programs that will run on this device, isolated. Compare the fingerprint with the one the publisher shows on their own site.
 repository-trust-more = From then on Sumiya accepts only extensions signed with this certificate. If it changes, Sumiya stops and tells you.
 repository-trust-yes = Trust
 repository-known = Repository already added
@@ -1352,6 +1253,7 @@ repository-remove-stay = Titles, downloaded chapters, progress and extension set
 repository-remove-both = Remove and uninstall
 repository-removed = { $name } removed
 start-title = Reading online, in three steps
+start-title-android = Reading online, in two steps
 start-text = Sumiya offers no comics of its own. It reads them from websites, through extensions written by others and chosen by you.
 start-component = Install the component for sources
 start-component-text = It runs extensions in an isolated process. It takes { $size } and is installed only once.
@@ -1373,19 +1275,12 @@ downloads-resume-all = Resume all
 downloads-retry-all = Retry failed
 downloads-clear = Clear completed
 downloads-clear-hint = Downloaded chapters stay on this computer
+downloads-clear-hint-android = Downloaded chapters stay on this device
 downloads-first = Download first
 downloads-last = Download last
 downloads-cancel = Remove from queue
-downloads-progress = { $done } of { $total } pages
-downloads-speed = { $speed }, { $time } left
-downloads-retry-at = Next attempt { $date }
 downloads-retry-in = Next attempt in { $time }
-downloads-attempts = { $count ->
-    [one] 1 attempt
-   *[other] { NUMBER($count) } attempts
-}
 downloads-enhance = Enhance pages while downloading
-downloads-space = { $used } used, { $free } free
 downloads-queued = { $count ->
     [0] Everything is already downloaded
     [one] 1 chapter queued
@@ -1419,6 +1314,7 @@ downloads-rate = Speed
 downloads-left = Time left
 downloads-clear-one = Remove from the list
 downloads-offline = Waiting for the network
+downloads-away = Waiting for Sumiya to be open again
 downloads-go-online = Go online
 downloads-go-anyway = Download anyway
 downloads-make-room = Make room
@@ -1475,6 +1371,7 @@ export-no-folder = Choose a folder
 export-per-volume = One file per volume
 export-per-volume-hint = Otherwise one file per chapter
 export-note = Only downloaded chapters. Names follow the pattern in the download settings and no file is replaced.
+export-note-android = Only downloaded chapters. No file is replaced.
 export-done = { $count ->
     [0] No file to export
     [one] 1 file exported
@@ -1492,9 +1389,6 @@ reader-page-go = Go to page
 reader-chapters = Chapters
 reader-thumbnails = Thumbnails
 reader-options = Reading options
-reader-layout = Layout
-reader-image = Image
-reader-behaviour = Behaviour
 reader-end = End of chapter
 reader-end-last = You have read the latest available chapter
 reader-next = Next: { $chapter }
@@ -1504,18 +1398,11 @@ reader-gap = { $count ->
     [one] 1 chapter is missing before the next one
    *[other] { NUMBER($count) } chapters are missing before the next one
 }
-reader-page-failed = Page not loaded
-reader-page-retry = Try this page again
-reader-fullscreen = Full screen
-reader-fullscreen-exit = Leave full screen
 reader-advance = Automatic advance
 reader-advance-stop = Stop advancing
 reader-lens = Magnifier
-reader-rotate = Rotate
-reader-zoom = Zoom
 reader-incognito = This reading is not remembered
 reader-bookmark-added = Bookmark added on page { $page }
-reader-bookmark-removed = Bookmark removed
 reader-image-saved = Image saved
 reader-image-copied = Image copied
 reader-scope = Changes apply to
@@ -1523,7 +1410,6 @@ reader-scope-global = All titles
 reader-scope-source = The whole source
 reader-scope-manga = This title
 reader-scope-chapter = This chapter
-reader-scope-inherited = Same as { $scope }
 reader-scope-reset = Go back to the general settings
 reader-preset = Set up for
 reader-left-to-right = Left to right
@@ -1556,6 +1442,7 @@ reader-page-failed-at = Page { $page } did not load
 reader-rate = Your rating
 reader-read = Read
 reader-saved = On this computer
+reader-saved-android = On this device
 reader-session = Session
 reader-state-better = Page enhanced at { $factor }×
 reader-state-original = Original page
@@ -1651,16 +1538,12 @@ upscaling-enhance = Enhance page
 upscaling-original = Show original
 upscaling-enhanced = Show enhanced
 upscaling-compare = Compare
-upscaling-running = Processing, { $done } of { $total } parts
 upscaling-paused = Enhancement paused after an error. Press to try again.
 upscaling-no-gpu = A graphics card with DirectX 12 is required
 upscaling-no-gpu-linux = A graphics card with Vulkan is required
 upscaling-factor-value = { $factor }×
 upscaling-model-auto = Chosen automatically
 upscaling-calibrate = Measure this graphics card
-upscaling-calibrating = Measuring
-upscaling-speed = { $time } s per page
-upscaling-prepare = Prepare downloaded pages
 upscaling-prepared = { $count ->
     [one] 1 page ready
    *[other] { NUMBER($count) } pages ready
@@ -1675,10 +1558,6 @@ profile-saver = Saver
 profile-speed = Speed
 profile-quality = Quality
 profile-maximum = Maximum
-profile-saver-hint = Only the visible page, with the lowest power use
-profile-speed-hint = Pages ready quickly
-profile-quality-hint = More detail, takes longer
-profile-maximum-hint = The best possible result, however long it takes
 provider-auto = Chosen automatically
 upscaling-prepare-here = Enhance the pages now
 upscaling-preparing = Preparing pages
@@ -1690,31 +1569,11 @@ upscaling-offer-look = See how
 
 ## Text, translation and panels
 
-text-recognise = Recognise text
 text-recognising = Recognising text
-text-none = No text on this page
 text-copy = Copy text
-text-search = Search page text
-text-search-hint = Finds only chapters whose text has been recognised
-text-indexed = { $count ->
-    [one] 1 page recognised
-   *[other] { NUMBER($count) } pages recognised
-}
-translate-page = Translate page
-translate-running = Translating
-translate-show = Show translation
-translate-hide = Show original text
-translate-from-to = { $from } to { $to }
 translate-unavailable = This pair of languages is not available
-translate-local = Translation happens on this computer
 dictionary-title = Dictionary
-dictionary-search = Look up a word
 dictionary-none = Word not found
-dictionary-reading = Reading
-dictionary-meaning = Meaning
-panels-find = Find panels
-panels-finding = Finding panels
-panels-none = No panels recognised. The whole page is shown.
 panels-of = Panel { $panel } of { $panels }
 dictionary-form-negative = Negative
 dictionary-form-polite = Polite
@@ -1762,43 +1621,19 @@ statistics-titles = Titles read
 statistics-sessions = Sessions
 statistics-session-average = Average session length
 statistics-page-average = Average time per page
-statistics-day-average = Daily average
 statistics-streak = Days in a row
 statistics-streak-best = Longest streak
-statistics-by-day = Day by day
-statistics-by-weekday = Days of the week
 statistics-by-hour = Hours of the day
 statistics-by-genre = Most read genres
 statistics-by-title = Most read titles
 statistics-by-author = Most read authors
 statistics-by-source = Most used sources
-statistics-by-state = Library status
-statistics-ratings = Ratings
-statistics-compared = { $change } compared with the previous period
 statistics-off = Statistics are off
-statistics-off-hint = Turn them on in the privacy settings
 statistics-local = The data stays on this computer
+statistics-local-android = The data stays on this device
 statistics-export = Export statistics
 statistics-clear = Clear statistics
 year-title = Your { $year }
-year-open = Open yearly review
-year-time = You read for { $time }
-year-chapters = { $count ->
-    [one] One chapter read
-   *[other] { NUMBER($count) } chapters read
-}
-year-top-title = The title you spent most time with
-year-top-genre = Genre of the year
-year-busiest-day = Your longest day of reading
-year-busiest-month = Your busiest month
-year-new = { $count ->
-    [one] One title started
-   *[other] { NUMBER($count) } titles started
-}
-year-finished = { $count ->
-    [one] One title completed
-   *[other] { NUMBER($count) } titles completed
-}
 year-save = Save as image
 year-too-little = A review needs more reading
 statistics-custom = Other days
@@ -1845,6 +1680,7 @@ statistics-goals = Goals
 statistics-last-days = Last { NUMBER($count) } days
 statistics-turn-on = Turn statistics on
 statistics-off-more = Sumiya can count time, pages and chapters while you read. The data stays on this computer and you can erase it whenever you want.
+statistics-off-more-android = Sumiya can count time, pages and chapters while you read. The data stays on this device and you can erase it whenever you want.
 statistics-collect = Collect statistics
 statistics-cleared = Statistics erased
 statistics-export-csv = Export the sessions as CSV
@@ -2042,9 +1878,11 @@ settings-auto-now = Automatic ({ $size })
 settings-toast-test = Test notification
 settings-toast-test-hint = Check that Windows shows them
 settings-toast-test-hint-linux = Check that the desktop shows them
+settings-toast-test-hint-android = Check that Android shows them
 settings-toast-send = Send
 settings-toast-title = Notifications work
 settings-toast-body = New chapters will arrive here
+settings-toast-body-android = Messages from Sumiya will arrive here
 settings-remembered = What is remembered
 settings-erase = Clear
 settings-erased = Cleared
@@ -2087,6 +1925,7 @@ app-update-page = Open the page
 app-update-check = Check
 app-update-download = Download, { $size }
 app-update-restart = Restart
+app-update-restart-android = Install
 app-update-back = Go back to the previous version
 app-update-back-hint = Available after an update. Your data stays.
 app-update-back-button = Go back
@@ -2108,6 +1947,7 @@ set-appearance-motion-hint = How much the interface moves
 set-appearance-text-scale = Text size
 set-appearance-text-scale-hint = Adds to the size chosen in Windows
 set-appearance-text-scale-hint-linux = Adds to the size chosen in the desktop settings
+set-appearance-text-scale-hint-android = Adds to the size chosen in the Android settings
 set-appearance-cover-width = Cover width
 set-appearance-cover-width-hint = In the grid of the library and of sources
 set-appearance-density = Density
@@ -2122,6 +1962,7 @@ set-appearance-show-unread = Unread chapters
 set-appearance-show-unread-hint = Show how many are left on the cover
 set-appearance-show-saved = Downloaded chapters
 set-appearance-show-saved-hint = Show how many are on this computer on the cover
+set-appearance-show-saved-hint-android = Show how many are on this device on the cover
 set-appearance-show-language = Title language
 set-appearance-show-language-hint = Show the language on the cover
 set-appearance-show-source = Title source
@@ -2174,6 +2015,7 @@ set-library-start-home = Open the home page
 set-library-start-home-hint = Otherwise the library opens at start
 set-library-watch-folders = Watch folders
 set-library-watch-folders-hint = Files added or removed show up in the library at once
+set-library-watch-folders-hint-android = Files added or removed show up in the library when you come back to Sumiya
 set-library-auto-state = Automatic status
 set-library-auto-state-hint = A title becomes Reading when you open one of its chapters
 folders-scanning = Checking the folders
@@ -2364,7 +2206,9 @@ cache-items = { $count ->
 
 set-notifications-enabled = Windows notifications
 set-notifications-enabled-linux = Desktop notifications
+set-notifications-enabled-android = Notifications
 set-notifications-enabled-hint = Messages even when the window is minimised
+set-notifications-enabled-hint-android = Messages even while you use other apps
 set-notifications-releases = New chapters
 set-notifications-releases-hint = When titles in your library get new chapters
 set-notifications-downloads = Downloads
@@ -2375,6 +2219,7 @@ set-privacy-incognito = Incognito
 set-privacy-incognito-hint = No progress, history, statistics or updates to tracking services
 set-privacy-statistics = Statistics
 set-privacy-statistics-hint = Counts time, pages and chapters. The data stays on this computer.
+set-privacy-statistics-hint-android = Counts time, pages and chapters. The data stays on this device.
 set-privacy-search-history = Recent searches
 set-privacy-search-history-hint = Remember what you searched for
 set-privacy-history-days = Keep history
@@ -2401,11 +2246,14 @@ close-quit = Quit Sumiya
 close-tray = Stay in the notification area
 notify-off-everywhere = Notifications are off for all of Windows
 notify-off-everywhere-linux = This desktop shows no notifications
+notify-off-everywhere-android = Notifications are off for the whole device
 erase-searches-hint = The words you searched for in Sumiya
 erase-recent = Recent files of Windows
 erase-recent-linux = Recent files of the desktop
+erase-recent-android = Titles in the menu of the icon
 erase-recent-hint = The list in the menu of Sumiya on the taskbar
 erase-recent-hint-linux = The comics in the list all programs share
+erase-recent-hint-android = Those shown by holding the Sumiya icon
 
 ## Settings, tracking, backup, text and diagnostics
 
@@ -2429,6 +2277,7 @@ set-backup-folder = Backup folder
 set-backup-folder-hint = Better on another disk
 set-backup-sync-target = Where to sync
 set-backup-sync-target-hint = A shared folder or a WebDAV address
+set-backup-sync-target-hint-android = A WebDAV address
 set-backup-sync-minutes = How often
 set-backup-sync-minutes-hint = Minutes between one sync and the next
 set-backup-sync-library = Library
@@ -2439,6 +2288,7 @@ set-backup-sync-settings = Settings
 set-backup-sync-settings-hint = Appearance, reading and shortcuts
 set-backup-sync-statistics = Statistics
 set-backup-sync-statistics-hint = Adds up reading from all your computers
+set-backup-sync-statistics-hint-android = Adds up reading from all your devices
 set-ai-from = Page language
 set-ai-from-hint = Automatic uses the language of the title
 set-ai-to = Translate into
@@ -2449,8 +2299,6 @@ set-ai-font-scale = Translation size
 set-ai-font-scale-hint = As a percentage of the calculated size
 set-ai-index-saved = Recognise text in downloaded chapters
 set-ai-index-saved-hint = Lets you search for words inside pages
-set-ai-furigana = Kanji readings
-set-ai-furigana-hint = Shows how to read Japanese characters above them
 set-diagnostics-level = Log detail
 set-diagnostics-level-hint = More detail helps to understand a problem and takes more space
 set-diagnostics-keep-days = Keep logs
@@ -2543,11 +2391,11 @@ sync-folder = Shared folder
 sync-webdav = WebDAV address
 sync-user = User name
 sync-password = Password
-sync-test = Test connection
-sync-test-ok = The connection works
 sync-devices = Connected computers
 sync-this-device = This computer
+sync-this-device-android = This device
 sync-device-forget = Forget this computer
+sync-device-forget-android = Forget this device
 sync-changes = { $count ->
     [0] No changes
     [one] 1 change
@@ -2577,10 +2425,12 @@ backup-exported = { $count ->
 }
 sync-password-hint = It stays on this computer, protected by Windows
 sync-password-hint-linux = It stays on this computer, protected by the keyring of the desktop
+sync-password-hint-android = It stays on this device, protected by the Android keystore
 sync-words = Secret phrase
 sync-forget-words = Forget saved passphrase?
 sync-forget-words-body = This location is not encrypted. If you sync here, changes will be sent without encryption. To return to an encrypted location, enter its passphrase again.
 sync-words-hint = Optional: encrypts everything that leaves this computer. Every computer needs the same one.
+sync-words-hint-android = Optional: encrypts everything that leaves this device. Every device needs the same one.
 sync-save = Save and synchronise
 sync-stop = Disconnect
 sync-met = Changes that met
@@ -2594,19 +2444,10 @@ profile-switch-body = Sumiya restarts with the chosen profile.
 components-title = Components
 components-hint = Optional parts of Sumiya. They are downloaded only when you install them.
 component-online = Online sources
-component-online-hint = Needed to use extensions
-component-upscaling = Page enhancement
-component-upscaling-hint = Models that make pages sharper
-component-gpu = Graphics card processing
-component-gpu-hint = The fastest engine for your card
 component-ocr = Text recognition
-component-ocr-hint = Reads the words inside pages
 component-translation = Translation
-component-translation-hint = Translates on this computer, without sending pages anywhere
 component-panels = Panel detection
-component-panels-hint = Needed for reading panel by panel
 component-dictionary = Japanese dictionary
-component-dictionary-hint = Meaning and reading of words
 component-installed = Installed
 component-missing = Not installed
 component-update = Update available
@@ -2614,14 +2455,13 @@ component-downloading = Downloading, { $done } of { $total }
 component-verifying = Checking files
 component-installing = Installing
 component-ready = { $name } is ready
-component-removed = { $name } was removed
 component-size = Takes up { $size }
 component-licence = Licence { $licence }
-component-needed = This feature needs “{ $name }”
 component-install-now = Install, { $size }
 app-update-available = Sumiya { $version } is available
 app-update-install = Install and restart
 app-update-ready = The update is ready. Restart when you like.
+app-update-ready-android = The update is ready. Android asks for your consent before installing it.
 app-update-none = You have the latest version
 app-update-notes = What is new in this version
 component-java = Java
@@ -2682,7 +2522,6 @@ diagnostics-processor = Processor
 diagnostics-cores = { $cores } cores, { $threads } threads
 diagnostics-memory = Memory
 diagnostics-graphics = Graphics card
-diagnostics-graphics-memory = Graphics memory
 diagnostics-free = { $free } free of { $total }
 diagnostics-shared = { $free } available of { $total } shared
 diagnostics-screen = Screen
@@ -2696,10 +2535,7 @@ diagnostics-network = Network
 diagnostics-online = Connected
 diagnostics-metered = Metered connection
 diagnostics-disconnected = Not connected
-diagnostics-program = Sumiya
 diagnostics-program-memory = Memory used by Sumiya
-diagnostics-startup = Started in { $time } ms
-diagnostics-frames = Smoothness
 diagnostics-frame-time = Frame time
 diagnostics-cache = Data kept ready
 diagnostics-cache-hits = Found { $percent } of the time
@@ -2795,7 +2631,6 @@ notify-new-chapters = { $count ->
     [one] New chapter
    *[other] { NUMBER($count) } new chapters
 }
-notify-new-chapters-title = { $title }
 notify-new-chapters-many = { $titles } and { $count } more
 notify-heading-releases = New chapters
 notify-heading-downloads = Downloads
@@ -2809,19 +2644,19 @@ notify-download-done = { $count ->
     [one] 1 chapter downloaded
    *[other] { NUMBER($count) } chapters downloaded
 }
+notify-downloads-away = Open Sumiya again to go on with the downloads
+notify-download-retry = Waiting to try again
 notify-download-failed = { $count ->
     [one] 1 chapter not downloaded
    *[other] { NUMBER($count) } chapters not downloaded
 }
 notify-update-failed = Could not check for new chapters
-notify-extension-updates = { $count ->
-    [one] 1 extension to update
-   *[other] { NUMBER($count) } extensions to update
-}
 notify-off-in-windows = Notifications from Sumiya are turned off in Windows settings
 notify-off-in-windows-linux = Notifications from Sumiya are turned off in the desktop settings
+notify-off-in-windows-android = Notifications from Sumiya are turned off in the Android settings
 notify-open-windows-settings = Open Windows settings
 notify-open-windows-settings-linux = Open the desktop settings
+notify-open-windows-settings-android = Open the Android settings
 
 ## Taskbar, tray and Explorer
 
@@ -2833,7 +2668,6 @@ tray-open = Open Sumiya
 tray-pause = Pause downloads
 tray-resume = Resume downloads
 tray-quit = Quit
-tray-hint = Sumiya keeps running in the notification area
 badge-updates = { $count ->
     [one] 1 new chapter
    *[other] { NUMBER($count) } new chapters
@@ -2878,6 +2712,7 @@ explorer-links-hint-linux = Adds Sumiya and its icon to the menu, and lets brows
 
 dialog-remove-title = Remove “{ $title }” from your library?
 dialog-remove-title-body = Downloaded chapters stay on this computer.
+dialog-remove-title-body-android = Downloaded chapters stay on this device.
 dialog-remove-titles = { $count ->
     [one] Remove 1 title from your library?
    *[other] Remove { NUMBER($count) } titles from your library?
@@ -2888,43 +2723,21 @@ dialog-delete-chapters = { $count ->
    *[other] Delete { NUMBER($count) } downloaded chapters?
 }
 dialog-delete-chapters-body = You can download them again as long as the source has them.
-dialog-queue-unread = Download unread chapters?
-dialog-queue-unread-body = { $count ->
-    [one] One chapter is added to the queue.
-   *[other] { NUMBER($count) } chapters are added to the queue.
-}
-dialog-migrate = Move to { $source }?
-dialog-migrate-body = Categories, rating, notes and read chapters move to the new source. The current title leaves your library.
-dialog-install-extension = Install “{ $name }”?
-dialog-install-extension-body = The extension runs code on this computer with your permissions. Check that the fingerprint belongs to the publisher.
 dialog-remove-extension = Remove “{ $name }”?
-dialog-remove-extension-body = Titles and downloaded chapters are kept.
 dialog-remove-repository = Remove the repository “{ $name }”?
-dialog-remove-repository-body = Installed extensions stay, without further updates.
 dialog-remove-folder = Stop following this folder?
 dialog-remove-folder-body = Its titles leave your library. The files are not touched.
-dialog-delete-collection = Delete the collection “{ $name }”?
-dialog-delete-category = Delete the category “{ $name }”?
-dialog-delete-tag = Delete the tag “{ $name }”?
-dialog-delete-group-body = The titles stay in your library.
 dialog-clear-history = Clear history?
 dialog-clear-history-body = Read chapters stay marked as read.
 dialog-clear-statistics = Clear statistics?
 dialog-clear-statistics-body = Reading times and sessions are deleted for good.
 dialog-delete-profile = Delete the profile “{ $name }”?
 dialog-delete-profile-body = The library, history and downloaded chapters of this profile are deleted for good.
-dialog-restore-backup = Replace current data?
-dialog-restore-backup-body = A backup is made first, so you can go back.
 dialog-remove-component = Remove “{ $name }”?
 dialog-remove-component-body = This frees { $size }. You can install it again at any time.
 dialog-reset-settings = Restore default settings?
 dialog-reset-settings-body = Your library and reading progress do not change.
-dialog-quit-downloads = Quit while downloads are running?
-dialog-quit-downloads-body = They will continue at the next start.
 dialog-challenge = The website asks for a check
-dialog-challenge-body = A browser window opens. Complete the check and close it to continue.
-dialog-cookies = Share cookies with the extension?
-dialog-cookies-body = { $site } needs them to know that you passed the check.
 dialog-remove-files-size = { $count ->
     [one] 1 chapter, { $size }
    *[other] { NUMBER($count) } chapters, { $size }
@@ -2955,7 +2768,6 @@ empty-library = Your library is empty
 empty-library-hint = Open a file, add a folder or look for a title in the sources
 empty-library-filter = No titles match these filters
 empty-home = Your reading will appear here
-empty-home-hint = Start by opening a comic
 empty-updates = No updates
 empty-updates-hint = New chapters of titles in your library appear here
 empty-history = Nothing read yet
@@ -2967,44 +2779,31 @@ empty-collections-hint = Gather titles by hand or let rules do it
 empty-collection = This collection is empty
 empty-search = No results
 empty-search-hint = Try a shorter title or another language
-empty-sources = No sources installed
-empty-sources-hint = Sources come from extensions
 empty-source = This source returned no titles
-empty-extensions = No repositories
-empty-extensions-hint = Add the address of a repository to see its extensions
 empty-extensions-filter = No extensions found
 empty-downloads = No downloads
 empty-downloads-hint = Download a chapter to read it without a network
 empty-chapters = No chapters
 empty-chapters-filter = No chapters match these filters
 empty-statistics = No data yet
-empty-statistics-hint = Statistics fill up as you read
 empty-offline = You are offline
-empty-offline-hint = Downloaded chapters can still be read
-empty-discover = Suggestions not available
 empty-home-library = Start a title from your library and you will find it here
 empty-collection-hint = Drag titles here from your library, or use their menu
 empty-collection-smart-hint = No title matches its rules for now
 empty-marks-filter = No bookmarks match
 empty-statistics-more = Time, pages and habits appear here while you read. The data stays on this computer.
+empty-statistics-more-android = Time, pages and habits appear here while you read. The data stays on this device.
 empty-source-hint = The site answered with an empty list. Try again, or check the source’s preferences.
 
 ## First start
 
 welcome-title = Welcome to Sumiya
 welcome-body = One place for the comics on your computer and the ones online
-welcome-language = Choose a language
-welcome-theme = Choose a look
+welcome-body-android = One place for the comics on your device and the ones online
 welcome-folder = Where are your comics?
-welcome-folder-hint = Add a folder. Files stay where they are.
 welcome-sources = Do you also want to read online?
 welcome-sources-hint = This needs a component to download and an extension repository of your choice
-welcome-upscaling = Do you want sharper pages?
-welcome-upscaling-hint = Your graphics card can enhance images while you read. The models take up { $size }.
-welcome-import = Do you have a backup?
-welcome-import-hint = You can import backups from Sumiya and Mihon
-welcome-later = You can change everything in the settings
-welcome-start = Start
+welcome-sources-hint-android = You need an extension repository of your choice
 welcome-file-hint = Read a comic right away. It stays in your history, not in your library.
 welcome-repository = Add an extension repository
 welcome-drop = You can also drop files and folders on this window
@@ -3012,7 +2811,6 @@ welcome-drop = You can also drop files and folders on this window
 ## Messages
 
 notice-title-added = “{ $title }” is in your library
-notice-title-removed = “{ $title }” was removed from your library
 notice-marked-read = { $count ->
     [one] 1 chapter marked as read
    *[other] { NUMBER($count) } chapters marked as read
@@ -3128,6 +2926,7 @@ error-page-dimensions = The image of this page is too large
 error-page-format = The format of this image is not supported
 error-codec-missing = Windows needs an extension from the Microsoft Store for this image
 error-codec-missing-linux = This image needs the library libheif with its decoders. Install it from your distribution.
+error-codec-missing-android = This version of Android cannot read this kind of image
 error-keyring = The keyring of the desktop is closed or not running. Unlock it and try again.
 error-chapter-changed = The source changed the pages of this chapter. Download it again.
 error-download-place = The download folder cannot be used. Choose another one.
@@ -3172,6 +2971,7 @@ error-gpu-failed = { $provider } does not work on this graphics card
 error-gpu-memory = Not enough graphics memory. Close other programs or choose a lower quality.
 error-gpu-none = No graphics card compatible with DirectX 12
 error-gpu-none-linux = No graphics card with Vulkan
+error-gpu-precision = This network needs a graphics card with 16-bit arithmetic
 error-gpu-provider = { $provider } is not compatible with this graphics card
 error-models-missing = The model { $model } is not installed
 error-tracking-client = Register an application on the website of the service with the address { $address }, then enter its identifier here
@@ -3204,6 +3004,8 @@ error-update-unsigned = This copy of Sumiya cannot check updates
 error-signature = The signature is not valid and the content was not used
 error-repository-format = This address does not contain a readable extension repository
 error-repository-key = The repository uses a different signature from the one you trusted. Remove it and add it again only if you know why.
+error-repository-partial = The repository could not be removed. Already uninstalled: { $names }
+error-collection-rule = The rules of this collection cannot be read
 error-repository-used = { $count ->
     [one] 1 installed extension comes from this repository. Remove it first.
    *[other] { NUMBER($count) } installed extensions come from this repository. Remove them first.
@@ -3228,6 +3030,7 @@ error-backup-newer = The backup comes from a newer version. Update Sumiya and tr
 error-profile-name = A profile with this name already exists
 error-profile-open = You cannot delete the profile in use. Switch to another one first.
 error-source-this-computer = This extension looks for a server on this computer. You can allow it on its page among the extensions.
+error-source-this-computer-android = This extension looks for a server on this device. You can allow it on its page among the extensions.
 error-text-component = To read text, install “Text recognition” from the components
 error-translation-component = To translate, install “Translation” from the components
 error-translation-provider = Translation runs on DirectML or CUDA. Install one of them from the components.
@@ -3241,7 +3044,6 @@ error-dictionary-component = To look up words, install the dictionary from the c
 about-title = About Sumiya
 about-version = Version { $version }
 about-licences = Licences
-about-licences-hint = The open source projects Sumiya uses
 about-data-folder = Data folder
 about-content = Sumiya does not contain or distribute any works. Respect the rights of authors.
 about-packages = Every package

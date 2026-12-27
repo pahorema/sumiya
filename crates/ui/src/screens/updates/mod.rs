@@ -793,7 +793,7 @@ fn items(id: MangaId, next: ChapterId, ids: Vec<ChapterId>) -> Vec<Item> {
                 false,
             );
         })
-        .glyph(&icons::TAB_NEW),
+        .in_tab(),
         Item::new("release-title", t("title-open"), move |ui, _| {
             ui.go(Route::Manga(id))
         })

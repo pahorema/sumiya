@@ -7,7 +7,7 @@
 //!   in full precision. It takes twice the memory and gives the same picture.
 use crate::onnx::{Fields, Value};
 use half::f16;
-use sumiya_core::{Result, ensure};
+use sumiya_core::{Error, ErrorKind, Result, ensure};
 
 /// Codes of the standard.
 const FULL: u64 = 1;
@@ -184,7 +184,12 @@ impl Change {
         if kind != HALF {
             return Ok(raw.to_owned());
         }
-        ensure!(!elsewhere, Unsupported, "weights in another file");
+        if elsewhere {
+            return Err(
+                Error::new(ErrorKind::Unsupported, "external half-precision weights")
+                    .key("error-gpu-precision"),
+            );
+        }
         self.made = true;
         let mut out = Vec::with_capacity(raw.len() * 2);
         for field in Fields(raw) {
@@ -341,6 +346,17 @@ mod tests {
         assert_eq!(ports.inputs[0].element, Element::F32);
         assert_eq!(ports.outputs[0].element, Element::F32);
         assert_eq!(for_webgpu(&changed, false).unwrap(), None);
+    }
+
+    #[test]
+    fn external_half_precision_weights_explain_what_the_card_needs() {
+        let mut weight = Vec::new();
+        number(&mut weight, 2, HALF);
+        number(&mut weight, 14, 1);
+        let file = message(&[(7, &message(&[(5, &weight)]))]);
+        assert_eq!(for_webgpu(&file, true).unwrap(), None);
+        let error = for_webgpu(&file, false).unwrap_err();
+        assert_eq!(error.message_key(), "error-gpu-precision");
     }
 
     #[test]

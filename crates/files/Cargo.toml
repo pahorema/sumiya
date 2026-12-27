@@ -1,0 +1,12 @@
+[package]
+name = "sumiya-files"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "The reader's own files: paths of the disk, and documents of systems that hide it"
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

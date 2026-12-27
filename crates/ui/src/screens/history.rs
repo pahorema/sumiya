@@ -337,7 +337,9 @@ impl HistoryScreen {
                 },
             ),
         ];
-        let mut face = face.child(reveal(key, actions));
+        // On a phone pressing the line resumes, and one control is all that fits.
+        let spare = usize::from(frame().phone());
+        let mut face = face.child(reveal(key, actions.into_iter().skip(spare)));
         if room >= 700. {
             face = face.child(feed::cell(172., reached(v)));
         }
@@ -387,7 +389,7 @@ fn items(v: &Visit) -> Vec<Item> {
                 false,
             );
         })
-        .glyph(&icons::TAB_NEW),
+        .in_tab(),
         Item::new("visit-title", t("title-open"), move |ui, _| {
             ui.go(Route::Manga(id))
         })

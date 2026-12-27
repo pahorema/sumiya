@@ -66,15 +66,13 @@ fn show(job: &Job) -> Result<Outcome> {
         .with_title(format!("Sumiya · {host} · {}", texts.title))
         .build(&events)
         .map_err(|e| failed("opening a window")(e.to_string()))?;
-    let origin = url.clone();
     let view = wry::WebViewBuilder::new_with_web_context(&mut context)
         .with_incognito(true)
         .with_devtools(false)
-        .with_navigation_handler(move |candidate| same_origin(&origin, &candidate))
         .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
-        .with_user_agent(agent)
-        .with_url(url);
-    let view = build(view, &window).map_err(|e| failed("starting the browser")(e.to_string()))?;
+        .with_user_agent(agent);
+    let view =
+        build(view, &window, url).map_err(|e| failed("starting the browser")(e.to_string()))?;
     let mut agreed = false;
     events.run_return(|event, _, control| {
         *control = ControlFlow::Wait;
@@ -98,18 +96,57 @@ fn show(job: &Job) -> Result<Outcome> {
 }
 
 #[cfg(windows)]
-fn build(view: wry::WebViewBuilder<'_>, window: &Window) -> wry::Result<wry::WebView> {
-    view.build(window)
+fn build(view: wry::WebViewBuilder<'_>, window: &Window, url: &str) -> wry::Result<wry::WebView> {
+    let origin = url.to_owned();
+    view.with_navigation_handler(move |candidate| same_origin(&origin, &candidate))
+        .with_url(url)
+        .build(window)
 }
 /// Inside the window and not on top of it, which works with Wayland as well.
 #[cfg(not(windows))]
-fn build(view: wry::WebViewBuilder<'_>, window: &Window) -> wry::Result<wry::WebView> {
+fn build(view: wry::WebViewBuilder<'_>, window: &Window, url: &str) -> wry::Result<wry::WebView> {
+    use gtk::glib::prelude::Cast;
+    use std::rc::Rc;
     use tao::platform::unix::WindowExtUnix;
-    use wry::WebViewBuilderExtUnix;
-    match window.default_vbox() {
+    use webkit2gtk::{
+        LoadEvent, PolicyDecisionExt, ResponsePolicyDecision, ResponsePolicyDecisionExt,
+        URIResponseExt, WebViewExt,
+    };
+    use wry::{WebViewBuilderExtUnix, WebViewExtUnix};
+
+    let view = match window.default_vbox() {
         Some(inside) => view.build_gtk(inside),
         None => view.build_gtk(window.gtk_window()),
-    }
+    }?;
+    // Navigation actions include frames of the checking service. Watch the page itself
+    // from the start of a load, and refuse a foreign response before it can be shown.
+    let web = view.webview();
+    let origin = Rc::<str>::from(url);
+    let page = origin.clone();
+    web.connect_load_changed(move |web, event| {
+        if matches!(event, LoadEvent::Started | LoadEvent::Redirected)
+            && web.uri().is_none_or(|uri| !same_origin(&page, &uri))
+        {
+            web.stop_loading();
+        }
+    });
+    web.connect_decide_policy(move |_, decision, _| {
+        let Some(response) = decision.downcast_ref::<ResponsePolicyDecision>() else {
+            return false;
+        };
+        if response.is_main_frame_main_resource()
+            && response
+                .response()
+                .and_then(|r| r.uri())
+                .is_none_or(|uri| !same_origin(&origin, &uri))
+        {
+            decision.ignore();
+            return true;
+        }
+        false
+    });
+    view.load_url(url)?;
+    Ok(view)
 }
 
 /// Ask whether the cookies may go to the extension.

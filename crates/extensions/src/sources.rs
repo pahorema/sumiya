@@ -1,5 +1,5 @@
 //! Installed sources: the reader's choices about them and their own settings.
-use crate::{Extensions, lock, missing_source, note, repos::same_language, webview::WebTexts};
+use crate::{Extensions, lock, missing_source, note, webview::WebTexts};
 use std::{collections::HashMap, path::PathBuf};
 use sumiya_core::{
     ContentHash, Context, Ctl, Error, ErrorKind, Field, FieldValue, PackageName, Priority, Result,
@@ -101,18 +101,6 @@ impl Extensions {
             .collect()
         })
     }
-    /// The sources a search over everything should ask: enabled, and in one of the
-    /// languages of the settings if there are any.
-    pub fn searchable_sources(&self) -> Result<Vec<SourceInfo>> {
-        let languages = lock(&self.0.settings).network.languages.clone();
-        let mut sources = self.usable_sources()?;
-        sources.retain(|s| {
-            languages.is_empty()
-                || matches!(&*s.language, "all" | "multi" | "other")
-                || languages.iter().any(|l| same_language(l, &s.language))
-        });
-        Ok(sources)
-    }
     pub fn source(&self, id: SourceId) -> Result<SourceInfo> {
         self.0.db.read(|db| {
             db.prepare_cached(&format!("{SOURCE} WHERE s.id=?"))?
@@ -183,7 +171,7 @@ impl Extensions {
         self.changed();
         Ok(())
     }
-    pub fn is_allowed_this_computer(&self, package: &PackageName) -> Result<bool> {
+    pub(crate) fn is_allowed_this_computer(&self, package: &PackageName) -> Result<bool> {
         Ok(self
             .0
             .db
@@ -251,13 +239,6 @@ impl Extensions {
                 .optional()?)
         })?;
         source.map(|id| self.artifact(SourceId(id))).transpose()
-    }
-    /// The reader is looking at this source and will probably open it.
-    pub async fn prepare(&self, source: SourceId) {
-        let ctl = Ctl::new(Priority::Background);
-        if let Ok(at) = self.disk(&ctl, move |this| this.artifact(source)).await {
-            self.0.pool.warm(&at);
-        }
     }
 
     /// The settings of a source. The text of [`sumiya_core::FieldControl::Text`] is never

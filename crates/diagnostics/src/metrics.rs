@@ -1,7 +1,8 @@
 //! Latency distributions, counters and gauges, cheap enough to stay on all the time.
 //!
-//! A distribution is a fixed table of atomic buckets, eight per power of two, so a
-//! percentile is known within about 6% and recording never takes a lock.
+//! A distribution has eight atomic buckets per power of two. Recording takes no lock.
+//! Percentiles round up by at most 12.5% of the recorded whole microseconds.
+//! Times beyond the last bucket are capped at its upper bound.
 use serde::Serialize;
 use std::{
     sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed},

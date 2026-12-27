@@ -21,7 +21,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
-use sumiya_components::{Components, JavaParts, PackageSource, PublicKey, Trust};
+use sumiya_components::{Components, PackageSource, PublicKey, Trust};
 use sumiya_core::{
     ComponentPhase, Ctl, Event, PackageName, Paths, Priority, Result, SourceGateway,
 };
@@ -56,11 +56,19 @@ pub(crate) struct Online {
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
-fn runtime(parts: JavaParts) -> JvmRuntime {
-    JvmRuntime::new(
+/// What extensions run on, if the parts for it are installed.
+#[cfg(not(target_os = "android"))]
+fn runtime(components: &Components) -> Option<JvmRuntime> {
+    let parts = components.java()?;
+    Some(JvmRuntime::new(
         &parts.home,
         vec![parts.shim, parts.apksig_jar, parts.compat_jar],
-    )
+    ))
+}
+/// Android has it, and the application brings the rest.
+#[cfg(target_os = "android")]
+fn runtime(_: &Components) -> Option<JvmRuntime> {
+    Some(JvmRuntime)
 }
 
 impl Online {
@@ -90,7 +98,7 @@ impl Online {
             cache: paths.cache(),
             limits: Limits::default(),
         };
-        let java = components.java().map(runtime);
+        let java = runtime(&components);
         // Extensions that do not exist have nothing to run.
         #[cfg(feature = "fake-sources")]
         let java = java.filter(|_| fake::Mood::wanted().is_none());
@@ -246,11 +254,13 @@ impl App {
         let components = self.components().clone();
         let found = self
             .exec()
-            .disk(&Ctl::new(Priority::Visible), move || Ok(components.java()))
+            .disk(&Ctl::new(Priority::Visible), move || {
+                Ok(runtime(&components))
+            })
             .await;
         self.extensions()
             .pool()
-            .set_runtime(found.ok().flatten().map(runtime))
+            .set_runtime(found.ok().flatten())
             .await;
         self.exec().emit(Event::Extensions);
     }
@@ -319,7 +329,7 @@ mod tests {
                 std::fs::write(file, "x").unwrap();
             }
         }
-        let found = runtime(components.java().unwrap());
+        let found = runtime(&components).unwrap();
         assert!(found.jvm_dll.starts_with(&folder), "{found:?}");
         assert!(found.is_present(), "{found:?}");
         assert!(found.dll_dirs.iter().all(|d| d.is_dir()), "{found:?}");

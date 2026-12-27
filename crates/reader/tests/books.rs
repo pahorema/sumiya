@@ -2,7 +2,7 @@
 mod common;
 use common::*;
 use rars::ArchiveVersion;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use sumiya_core::{ErrorKind, Result};
 use sumiya_reader::*;
 use tempfile::TempDir;
@@ -298,6 +298,18 @@ fn rar_in_volumes() {
             paths.push(library.put(&format!("{solid}/libro.part{}.rar", i + 1), data));
         }
         check(&Book::open(&paths[0]).unwrap(), &pages, "volumes");
+        // The name on a stream is not permission to read the neighbouring files.
+        let e = Book::from_stream(
+            paths[0].to_str().unwrap(),
+            volumes[0].len() as u64,
+            Slow(volumes[0].clone()),
+            &ctl(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            (e.message_key(), &e.args()[0].1[..]),
+            ("error-archive-volume", "2")
+        );
         let e = Book::open(&paths[1]).unwrap_err();
         assert_eq!(e.message_key(), "error-archive-volume", "{e:#}");
         std::fs::remove_file(&paths[1]).unwrap();
@@ -605,6 +617,20 @@ fn classification() {
     assert_eq!(e.message_key(), "error-book-series");
     let e = Book::open(&root.join("Vuota")).unwrap_err();
     assert_eq!(e.message_key(), "error-book-empty");
+}
+
+#[test]
+fn renaming_a_page_invalidates_the_saved_folder_index() -> Result<()> {
+    let library = Library::new();
+    let page = png(30, 40, 1);
+    let path = library.put("Book/1.png", &page);
+    let folder = path.parent().unwrap();
+    let index = Book::open(folder)?.index();
+    std::fs::rename(&path, folder.join("2.png"))?;
+    let reopened = Book::with_index(folder, index, &ctl())?;
+    assert_eq!(reopened.pages()[0].name, "2.png");
+    assert_eq!(reopened.page(0, &ctl())?.as_ref(), page);
+    Ok(())
 }
 
 #[test]
@@ -966,9 +992,11 @@ fn damaged_archives_never_panic() {
 }
 
 /// Uses a drive letter that is then taken away, as a network share would be.
+#[cfg(windows)]
 #[test]
 #[ignore = "maps a drive letter with subst for a moment"]
 fn a_drive_that_goes_away() {
+    use std::path::Path;
     let library = Library::new();
     let pages = ten_pages();
     library.put("libro.cbz", &zip(&pages, CompressionMethod::Stored));

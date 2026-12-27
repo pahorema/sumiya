@@ -3,25 +3,29 @@
 //! To add a part, append it to `catalogue.json`: the address, the SHA-256 and the exact
 //! size of every file, and the members to take out of it. `to` is relative to the folder
 //! of the part and should start with a folder of its own, because `runtime/` beside the
-//! executable is one such folder shared by all of them. Networks need no code; anything
-//! else gets its path from [`crate::Components::location`]. A part that is different for
-//! each system stands there once for each, with the same `id` and a `platform`.
+//! executable is one such folder shared by all of them. Official upscaling networks also
+//! need an entry in `crates/inference/models.sha256` with a name `official()` understands.
+//! Other parts get their paths from [`crate::Components::location`]. A part that differs
+//! by system appears once for each, with the same `id` and a `platform`.
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, sync::LazyLock};
 use sumiya_core::{ContentHash, ErrorKind, Result, ensure};
 
 const BUILT_IN: &str = include_str!("../catalogue.json");
-/// What this program runs on, as the catalogue, archives and updates call it. A system
-/// nobody made parts for gets a catalogue with networks only.
+/// What this program runs on, as the catalogue, archives and updates call it.
 pub const PLATFORM: &str = if cfg!(all(windows, target_arch = "x86_64")) {
     "win-x64"
 } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
     "linux-x64"
 } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
     "linux-aarch64"
+} else if cfg!(all(target_os = "android", target_arch = "aarch64")) {
+    "android-arm64"
 } else {
     "other"
 };
+/// Parts that run networks. Where there is none of them networks are of no use.
+const ENGINES: [&str; 3] = ["directml", "onnxruntime", "webgpu"];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Catalogue {
@@ -173,7 +177,8 @@ impl Catalogue {
         self.settle();
         self.check()
     }
-    /// Leave out of each choice what exists only for other systems.
+    /// Leave out of each choice what exists only for other systems, and with it the parts
+    /// that cannot work here for lack of it.
     fn settle(&mut self) {
         static EVERYWHERE: LazyLock<HashSet<String>> = LazyLock::new(|| {
             let all = serde_json::from_str::<Catalogue>(BUILT_IN);
@@ -182,9 +187,22 @@ impl Catalogue {
                 .map(|p| p.id)
                 .collect()
         });
-        let here: HashSet<String> = self.parts.iter().map(|p| p.id.clone()).collect();
-        for choice in self.parts.iter_mut().flat_map(|p| &mut p.depends) {
-            choice.retain(|id| here.contains(id) || !EVERYWHERE.contains(id));
+        let engine = self.parts.iter().any(|p| ENGINES.contains(&p.id.as_str()));
+        self.parts.retain(|p| engine || !p.needs.gpu);
+        loop {
+            let here: HashSet<String> = self.parts.iter().map(|p| p.id.clone()).collect();
+            let before = self.parts.len();
+            self.parts.retain_mut(|part| {
+                part.depends.iter_mut().all(|choice| {
+                    let written = choice.len();
+                    choice.retain(|id| here.contains(id) || !EVERYWHERE.contains(id));
+                    // Empty from the start is a mistake, which `check` finds.
+                    written == 0 || !choice.is_empty()
+                })
+            });
+            if self.parts.len() == before {
+                return;
+            }
         }
     }
     pub(crate) fn check(&self) -> Result<()> {
@@ -277,6 +295,14 @@ mod tests {
             platform.is_none_or(|p| ["win-x64", "linux-x64", "linux-aarch64"].contains(&p))
         };
         assert!(networks.iter().all(known));
+    }
+    /// Nothing is offered that could not work, and nothing keeps the program from starting.
+    #[test]
+    fn a_system_without_parts_has_a_catalogue_all_the_same() {
+        for platform in ["android-arm64", "other"] {
+            let all = Catalogue::parse_for(BUILT_IN, platform).unwrap();
+            assert!(all.parts.is_empty(), "{platform}: {:?}", all.parts[0].id);
+        }
     }
     fn sound(platform: &str) {
         let all = Catalogue::parse_for(BUILT_IN, platform).unwrap();

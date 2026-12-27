@@ -1,8 +1,6 @@
 use super::sys::{self, Win};
 use crate::Power;
 use std::{
-    os::windows::io::AsRawHandle,
-    process::Child,
     sync::{
         Arc,
         atomic::{AtomicU32, Ordering},
@@ -10,7 +8,6 @@ use std::{
     time::Duration,
 };
 use sumiya_core::Result;
-use windows::Win32::Foundation::HANDLE;
 
 const NO_BATTERY: u8 = 128;
 const CHARGING: u8 = 8;
@@ -31,42 +28,24 @@ pub fn power() -> Power {
 }
 
 pub struct Watch {
-    saver: Arc<AtomicU32>,
     _watch: sys::power::Watch,
 }
 impl Watch {
     pub fn new(changed: impl Fn(Power) + Send + Sync + 'static) -> Result<Self> {
-        let saver = Arc::new(AtomicU32::new(0));
-        let level = saver.clone();
+        let level = AtomicU32::new(0);
         let watch = sys::power::Watch::new(Arc::new(move |new| {
             if let Some(new) = new {
                 level.store(new, Ordering::Relaxed);
             }
-            changed(merged(&level));
+            let mut now = power();
+            now.saver |= level.load(Ordering::Relaxed) > 0;
+            changed(now);
         }))
         .note("power notifications")?;
-        Ok(Self {
-            saver,
-            _watch: watch,
-        })
+        Ok(Self { _watch: watch })
     }
-    pub fn current(&self) -> Power {
-        merged(&self.saver)
-    }
-}
-fn merged(level: &AtomicU32) -> Power {
-    let mut now = power();
-    now.saver |= level.load(Ordering::Relaxed) > 0;
-    now
 }
 
 pub fn idle() -> Option<Duration> {
     sys::power::idle()
-}
-pub fn throttle_thread(on: bool) -> Result<()> {
-    sys::power::throttle_thread(on).note("thread efficiency mode")
-}
-pub fn throttle_process(process: &Child, on: bool) -> Result<()> {
-    let handle = HANDLE(process.as_raw_handle());
-    sys::power::throttle_process(handle, on).note("process efficiency mode")
 }

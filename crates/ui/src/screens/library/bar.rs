@@ -150,7 +150,7 @@ impl LibraryScreen {
         screen(ui, |s, _| {
             s.preview.close();
             s.panel.open = !s.panel.open;
-            if s.panel.open {
+            if s.panel.open && !crate::theme::is_mobile() {
                 tx.focus_when_shown("filter-search", true);
             }
         });
@@ -164,6 +164,14 @@ impl LibraryScreen {
             group,
         } = self.order(ui);
         let narrow = room() < 760.;
+        // On a phone the two lists share a line with the arrow between them.
+        let half = |usual: f32| {
+            if frame().phone() {
+                ((room() - 2. * gutter(room()) - 44. - 2. - 8.) / 2.).floor()
+            } else {
+                usual
+            }
+        };
         let on = self.filters.picks.len();
         let mut filter = if narrow {
             row().child(tool_state(
@@ -196,7 +204,7 @@ impl LibraryScreen {
             t("sort"),
             names,
             current,
-            172.,
+            half(172.),
             move |ui, i| {
                 let key = sorts[i];
                 screen(ui, |s, ui| {
@@ -266,7 +274,7 @@ impl LibraryScreen {
                 })
                 .collect(),
             GroupBy::CHOICES.iter().position(|g| *g == group),
-            188.,
+            half(188.),
             |ui, i| {
                 ui.desk().put(move |ui, tx| {
                     screen(ui, |s, ui| {
@@ -287,8 +295,8 @@ impl LibraryScreen {
                 ("list", &icons::LIST, t("view-list")),
                 ("detailed", &icons::ROW_TALL, t("view-detailed")),
             ],
-            VIEWS.iter().position(|v| *v == view),
-            |ui, i| ui.change(|s| s.library.view = VIEWS[i]),
+            LibraryView::CHOICES.iter().position(|v| *v == view),
+            |ui, i| ui.change(|s| s.library.view = LibraryView::CHOICES[i]),
         );
         let look = tool_state(
             "shelf-look",
@@ -780,12 +788,6 @@ impl LibraryScreen {
     }
 }
 
-const VIEWS: [LibraryView; 4] = [
-    LibraryView::Grid,
-    LibraryView::Compact,
-    LibraryView::List,
-    LibraryView::Detailed,
-];
 /// Many titles at once deserve a question, even with a way back.
 fn remove_many(ui: &mut Ui, ids: Vec<MangaId>) {
     if ids.len() < 20 {

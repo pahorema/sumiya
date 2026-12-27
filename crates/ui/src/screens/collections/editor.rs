@@ -7,7 +7,7 @@ use crate::{
     screens::library::tiles,
 };
 use rune::TextEdit;
-use std::{collections::HashMap, time::Instant};
+use std::collections::HashMap;
 use sumiya_core::{
     CancellationToken, Collection, CollectionId, Condition, ContentKind, LibraryQuery,
     MangaSummary, NoticeLevel, Publication, ReadingState, Rule, RuleField, RuleValue, SortKey,
@@ -32,18 +32,49 @@ pub struct Editor {
     was_smart: Option<bool>,
     names: Option<(Facets, Shelves)>,
     found: Option<(u32, Vec<MangaSummary>)>,
-    asked: Option<Instant>,
+    asked: bool,
     search: CancellationToken,
 }
 
 /// Edit a collection, or make a new one; `rule` starts it as a smart one.
 pub fn open(ui: &mut Ui, tx: &mut Tx, collection: Option<Collection>, rule: Option<Rule>) {
-    let rules = collection
-        .as_ref()
-        .and_then(|c| c.rule.as_ref())
-        .or(rule.as_ref())
-        .map(Tree::from_rule);
-    show(ui, tx, collection, rules);
+    let original = collection.as_ref().and_then(|c| c.rule.as_ref());
+    let rules = original.or(rule.as_ref()).map(Tree::from_rule);
+    // An empty Any can also stand for a rule this version cannot read.
+    if let Some(c) = &collection
+        && matches!(original, Some(Rule::Any(items)) if items.is_empty())
+    {
+        let id = c.id;
+        let app = ui.app.clone();
+        let scope = ui.page().scope.clone();
+        let page = ui.page().key;
+        ui.work(
+            &scope,
+            async move {
+                app.query(move |library| {
+                    library.count(&LibraryQuery {
+                        collection: Some(id),
+                        ..Default::default()
+                    })
+                })
+                .await
+            },
+            move |ui, result, tx| {
+                if ui.page().key != page {
+                    return;
+                }
+                match result {
+                    Ok(_) => show(ui, tx, collection, rules),
+                    Err(e) if e.kind() == sumiya_core::ErrorKind::Corrupt => {
+                        ui.report(&e.key("error-collection-rule"));
+                    }
+                    Err(e) => ui.report(&e),
+                }
+            },
+        );
+    } else {
+        show(ui, tx, collection, rules);
+    }
 }
 /// Make a collection that fills itself, starting from an empty condition.
 pub fn open_smart(ui: &mut Ui, tx: &mut Tx) {
@@ -59,7 +90,7 @@ fn show(ui: &mut Ui, tx: &mut Tx, collection: Option<Collection>, rules: Option<
         rules,
         names: None,
         found: None,
-        asked: None,
+        asked: false,
         search: CancellationToken::new(),
     };
     editor.fill_fields();
@@ -95,10 +126,10 @@ fn count(ui: &mut Ui) {
     let scope = d.search.clone();
     let Some(rule) = d.rules.as_ref().and_then(Tree::rule) else {
         d.found = None;
-        d.asked = None;
+        d.asked = false;
         return;
     };
-    d.asked = Some(Instant::now());
+    d.asked = true;
     let app = ui.app.clone();
     let work = async move {
         app.query(move |library| {
@@ -117,7 +148,7 @@ fn count(ui: &mut Ui) {
     };
     ui.work(&scope, work, |ui, found: sumiya_core::Result<_>, _| {
         with(ui, |d| {
-            d.asked = None;
+            d.asked = false;
             match found {
                 Ok(found) => d.found = Some(found),
                 Err(e) => {
@@ -685,7 +716,7 @@ impl Dialog for Editor {
                     .child(
                         label(told, body(13., 600.), c.ink).live_region(rune::LiveRegion::Polite),
                     )
-                    .children(self.asked.is_some().then(|| spinner(14., c.ink3))),
+                    .children(self.asked.then(|| spinner(14., c.ink3))),
             );
             let fit = ((width + 8.) / 60.).floor().max(1.) as usize;
             let covers = self
@@ -723,4 +754,37 @@ impl Dialog for Editor {
             ],
         )
     }
+}
+
+#[test]
+fn an_unreadable_rule_is_not_offered_as_an_empty_group_to_edit() {
+    use crate::screens::testing::until;
+
+    crate::test_window(Route::Library, |window| {
+        let app = window.state.app.clone();
+        let library = app.library();
+        let id = library.create_collection("Seasons", "", None).unwrap();
+        app.database()
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE collection SET rule=? WHERE id=?",
+                    (r#"{"FutureRule":[]}"#, id.0),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let unknown = library.collections().unwrap().remove(0);
+        window.update(move |ui, tx| open(ui, tx, Some(unknown), None));
+        until(window, "rule error", |w| w.find("toast-1-close").is_some());
+        assert!(!window.state.window().overlays.has_dialog());
+
+        library
+            .edit_collection(id, "Seasons", "", Some(Rule::Any(Vec::new())))
+            .unwrap();
+        let empty = library.collections().unwrap().remove(0);
+        window.update(move |ui, tx| open(ui, tx, Some(empty), None));
+        until(window, "empty group", |w| {
+            w.find("collection-editor").is_some()
+        });
+    });
 }

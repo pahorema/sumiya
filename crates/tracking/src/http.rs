@@ -17,11 +17,24 @@ const PATIENCE: Duration = Duration::from_secs(15);
 /// Never more requests per minute than the service allows, and none at all while it
 /// asks for a pause.
 struct Pace {
+    ceiling: u32,
     limit: u32,
     sent: VecDeque<Instant>,
     closed: Option<Instant>,
 }
 impl Pace {
+    fn new(per_minute: u32) -> Self {
+        Self {
+            ceiling: per_minute,
+            limit: per_minute,
+            sent: VecDeque::new(),
+            closed: None,
+        }
+    }
+    fn learn(&mut self, limit: u32) {
+        // The service states the whole allowance, not just our share.
+        self.limit = self.ceiling.min(limit - limit / 10);
+    }
     /// How long until another request may leave. Books it when that is now.
     fn book(&mut self, now: Instant) -> Duration {
         if let Some(until) = self.closed {
@@ -79,11 +92,7 @@ impl Http {
             .map_err(|e| Error::from_cause(ErrorKind::Internal, e))?;
         Ok(Self {
             client,
-            pace: Mutex::new(Pace {
-                limit: per_minute,
-                sent: VecDeque::new(),
-                closed: None,
-            }),
+            pace: Mutex::new(Pace::new(per_minute)),
         })
     }
     pub fn request(&self, method: Method, url: Url) -> RequestBuilder {
@@ -138,8 +147,7 @@ impl Http {
         };
         let headers = response.headers();
         if let Some(limit) = number(headers, "x-ratelimit-limit") {
-            // Other programs of the reader share the allowance: leave a little.
-            self.pace(|p| p.limit = limit.saturating_sub(limit / 10).max(1));
+            self.pace(|p| p.learn(limit));
         }
         if response.status() == StatusCode::TOO_MANY_REQUESTS {
             let wait = number(headers, "retry-after").unwrap_or(60).clamp(1, 3600);
@@ -198,11 +206,7 @@ mod tests {
     #[test]
     fn pacing() {
         let start = Instant::now();
-        let mut pace = Pace {
-            limit: 2,
-            sent: VecDeque::new(),
-            closed: None,
-        };
+        let mut pace = Pace::new(2);
         assert!(pace.book(start).is_zero() && pace.book(start).is_zero());
         assert_eq!(
             pace.book(start + Duration::from_secs(20)),
@@ -212,6 +216,19 @@ mod tests {
         pace.closed = Some(start + MINUTE * 3);
         assert_eq!(pace.book(start + MINUTE * 2), MINUTE);
         assert!(pace.book(start + MINUTE * 3).is_zero());
+    }
+    #[test]
+    fn a_higher_limit_restores_only_our_share_of_the_minute() {
+        let mut pace = Pace::new(12);
+        let mut now = Instant::now();
+        for (limit, allowed) in [(90, 12), (30, 12), (10, 9), (90, 12)] {
+            pace.learn(limit);
+            for _ in 0..allowed {
+                assert!(pace.book(now).is_zero());
+            }
+            assert_eq!(pace.book(now), MINUTE);
+            now += MINUTE;
+        }
     }
     #[test]
     fn addresses_and_forms() {

@@ -1,7 +1,7 @@
 //! The bars, the slider with its previews, and what comes and goes by itself.
 use super::{
-    Aim, DOCK, Panel, Reader, TOP, act, draw::Bars, gesture::Advance, nav::Leaf, stage::Room,
-    thumbs::TALL,
+    Aim, Panel, Reader, act, dock, draw::Bars, gesture::Advance, nav::Leaf, stage::Room,
+    thumbs::TALL, top,
 };
 use crate::{Ui, kit::*, overlay};
 use rune::{PointerMode, TextEdit};
@@ -111,11 +111,12 @@ impl Reader {
     }
     /// The pointer moved to this height of the window. True when a bar has to appear.
     pub(super) fn near_edges(&mut self, ui: &Ui, y: f32, height: f32) -> bool {
-        if self.bars(ui).fixed {
+        // A finger has no place where it rests.
+        if self.bars(ui).fixed || !frame().hover {
             return false;
         }
         let mut changed = false;
-        for (i, near) in [y < TOP + 6., y > height - DOCK - 6.]
+        for (i, near) in [y < top() + 6., y > height - dock() - 6.]
             .into_iter()
             .enumerate()
         {
@@ -234,7 +235,7 @@ impl Reader {
         due
     }
 
-    pub(super) fn present(&mut self, _: &mut Ui, tx: &mut Tx, on: bool) {
+    pub(super) fn present(&mut self, tx: &mut Tx, on: bool) {
         self.chrome.present = on;
         self.chrome.panel = None;
         self.chrome.shown = false;
@@ -307,7 +308,7 @@ impl Reader {
             }
         }
         if self.is_open(Panel::Pages) {
-            out.push(self.overview(ui));
+            out.push(self.overview());
         }
         if bars.bottom {
             out.push(self.dock(ui).transition(if bars.fixed {
@@ -328,7 +329,7 @@ impl Reader {
         }
         match self.chrome.panel {
             Some(Panel::Options) => out.push(self.options(ui)),
-            Some(Panel::Chapters) => out.push(self.chapters_panel(ui)),
+            Some(Panel::Chapters) => out.push(self.chapters_panel()),
             _ => {}
         }
         if self.advance.is_some() {
@@ -338,7 +339,7 @@ impl Reader {
             out.push(guide);
         }
         if self.goal.is_some_and(|g| self.clock - g.since > 0.15) && self.book().is_some() {
-            out.push(working(f.w, if bars.top { TOP } else { 0. }));
+            out.push(working(f.w, if bars.top { top() } else { 0. }));
         }
         if self.go_field.is_some() {
             out.push(self.go_panel(bars));
@@ -535,9 +536,10 @@ impl Reader {
             .label(t("shortcuts-reader"))
             .absolute(0., 0.)
             .w_full()
-            .h(TOP)
-            .pl(8.)
-            .pr((f.trailing + 8.).max(10.))
+            .h(top())
+            .pt(f.safe[0])
+            .pl(f.safe[3] + touch(8., 4.))
+            .pr(f.safe[1] + (f.trailing + 8.).max(touch(10., 4.)))
             .gap(4.)
             .center_y()
             .fill(c.rail)
@@ -571,7 +573,7 @@ impl Reader {
             .no_window_drag()
             .shrink()
             .min_w(0.)
-            .h(32.)
+            .h(touch(32., 44.))
             .px(9.)
             .gap(9.)
             .center_y()
@@ -647,7 +649,9 @@ impl Reader {
                 c.ink3,
             ));
         }
+        // On a phone the names need the room, and the system shows both above.
         if reader.show_battery
+            && !f.phone()
             && let Some((level, plugged)) = self.chrome.battery
         {
             let ink = if level <= 15 && !plugged {
@@ -663,7 +667,7 @@ impl Reader {
                 ink,
             ));
         }
-        if reader.show_clock && !self.chrome.minute.is_empty() {
+        if reader.show_clock && !f.phone() && !self.chrome.minute.is_empty() {
             bar = bar.child(fact(
                 "fact-clock",
                 None,
@@ -859,7 +863,7 @@ impl Reader {
             .label(t("reader-page-go"))
             .help(t("reader-page-go"))
             .focusable(true)
-            .h(32.)
+            .h(touch(32., 44.))
             .min_w(84.)
             .px(6.)
             .center()
@@ -877,8 +881,53 @@ impl Reader {
                 .nowrap(),
             )
             .on_press(|ui: &mut Ui, tx: &mut Tx| act(ui, |r, _| r.ask_page(tx)));
-        let wings = if slim { 100. } else { 300. };
-        let scrub = (f.w - 2. * wings - 330.).clamp(0., 820.);
+        let bar = |bar: El| {
+            bar.key("reader-dock")
+                .role("toolbar")
+                .label(t("reader-page-go"))
+                .pin(Some(0.), None, Some(0.), Some(0.))
+                .h(dock())
+                .pl(f.safe[3] + touch(10., 8.))
+                .pr(f.safe[1] + touch(10., 8.))
+                .pb(f.safe[2])
+                .fill(c.rail)
+                .border_sides([1., 0., 0., 0.], c.line)
+        };
+        if f.phone() {
+            let side = touch(32., 44.);
+            let width = f.w - f.safe[1] - f.safe[3] - 2. * (8. + side + 8.);
+            let chapter = row()
+                .w_full()
+                .h(48.)
+                .gap(8.)
+                .center_y()
+                .child(leap(false))
+                .child(if pages > 1 {
+                    self.scrub(width, pages)
+                } else {
+                    el().w(width)
+                })
+                .child(leap(true));
+            let tools = row()
+                .w_full()
+                .h(48.)
+                .center_y()
+                .justify_between()
+                .child(layouts(self.prefs.layout))
+                .child(counter)
+                .child(tool_state(
+                    "open-pages",
+                    &icons::GRID,
+                    t("reader-thumbnails"),
+                    self.is_open(Panel::Pages),
+                    |ui, tx| {
+                        act(ui, |r, ui| r.set_panel(ui, tx, Some(Panel::Pages)));
+                    },
+                ));
+            return Self::hovering(bar(col().pt(4.).child(chapter).child(tools)), 1);
+        }
+        let wings = if slim { touch(100., 150.) } else { 300. };
+        let scrub = (f.w - 2. * wings - touch(330., 390.)).clamp(0., 820.);
         let mut middle = row().gap(6.).center_y();
         if f.w >= 780. {
             middle = middle.child(leap(false));
@@ -985,21 +1034,13 @@ impl Reader {
                     });
                 },
             ));
-        let bar = row()
-            .key("reader-dock")
-            .role("toolbar")
-            .label(t("reader-page-go"))
-            .pin(Some(0.), None, Some(0.), Some(0.))
-            .h(DOCK)
-            .px(10.)
+        let line = row()
             .gap(12.)
             .center_y()
-            .fill(c.rail)
-            .border_sides([1., 0., 0., 0.], c.line)
             .child(left)
             .child(middle)
             .child(right);
-        Self::hovering(bar, 1)
+        Self::hovering(bar(line), 1)
     }
 
     /// The whole chapter as a rule, the reader's place on it, and its bookmarks.
@@ -1181,7 +1222,7 @@ impl Reader {
                 .key("page-preview")
                 .absolute(
                     (centre - w / 2.).clamp(8., (f.w - w - 8.).max(8.)),
-                    f.h - DOCK - h - 8.,
+                    f.h - dock() - h - 8.,
                 )
                 .size(w, h)
                 .px(6.)
@@ -1230,7 +1271,7 @@ impl Reader {
                 Some((f.w - width) / 2.),
                 None,
                 None,
-                Some(if bars.bottom { DOCK + 10. } else { 22. }),
+                Some(if bars.bottom { dock() + 10. } else { 22. }),
             )
             .w(width)
             .padding(8.)
@@ -1276,7 +1317,7 @@ impl Reader {
                 None,
                 None,
                 Some(16.),
-                Some(if bars.bottom { DOCK + 14. } else { 18. }),
+                Some(if bars.bottom { dock() + 14. } else { 18. }),
             )
             .w(width)
             .h(42.)
@@ -1364,7 +1405,7 @@ impl Reader {
                     Some(16.),
                     None,
                     None,
-                    Some(if bars.bottom { DOCK + 14. } else { 18. }),
+                    Some(if bars.bottom { dock() + 14. } else { 18. }),
                 )
                 .h(30.)
                 .px(11.)

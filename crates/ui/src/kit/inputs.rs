@@ -5,7 +5,11 @@ use std::rc::Rc;
 
 const SEGMENT_PAD: f32 = 2.;
 fn segment_height() -> f32 {
-    (30. * frame().text).round()
+    (touch(30., 40.) * frame().text).round()
+}
+/// Height of one line of an open list.
+fn option_height() -> f32 {
+    touch(30., 44.)
 }
 
 fn track(key: &str, count: usize, current: Option<usize>, seg: f32, segments: El) -> El {
@@ -41,7 +45,12 @@ pub fn segmented(
     pick: impl Fn(&mut Ui, usize) + Clone + 'static,
 ) -> El {
     let c = p();
-    let seg = (seg * frame().text).round();
+    let mut seg = (seg * frame().text).round();
+    if frame().phone() {
+        // Every value stays in sight, whatever the width of the screen.
+        let room = room() - 2. * gutter(room()) - 2. * SEGMENT_PAD;
+        seg = seg.min((room / options.len().max(1) as f32).floor());
+    }
     let mut segments = row();
     for (i, name) in options.iter().enumerate() {
         let on = Some(i) == current;
@@ -72,6 +81,11 @@ pub fn segmented(
     }
     track(key, options.len(), current, seg, segments)
 }
+/// How wide each of `count` segments may be in a dialog, `seg` at most.
+pub fn dialog_segment(seg: f32, count: usize) -> f32 {
+    let room = crate::overlay::dialog_room() - 2. * SEGMENT_PAD;
+    seg.min((room / count as f32).floor() / frame().text)
+}
 /// The same control with glyphs. Each segment brings its own key suffix and tooltip.
 pub fn segmented_icons(
     key: &str,
@@ -80,7 +94,7 @@ pub fn segmented_icons(
     pick: impl Fn(&mut Ui, usize) + Clone + 'static,
 ) -> El {
     let c = p();
-    let seg = 34.;
+    let seg = touch(34., 44.);
     let mut segments = row();
     for (i, (suffix, glyph, tip)) in options.iter().enumerate() {
         let on = Some(i) == current;
@@ -113,7 +127,11 @@ pub fn switch(
     flip: impl Fn(&mut Ui, bool) + 'static,
 ) -> El {
     let c = p();
-    let (w, h, knob, inset) = (36., 20., 14., 3.);
+    let (w, h, knob, inset) = if frame().mobile {
+        (46., 26., 18., 4.)
+    } else {
+        (36., 20., 14., 3.)
+    };
     el().key(key.into())
         .role("switch")
         .label(title.into())
@@ -150,7 +168,7 @@ pub fn tick(
         .label(title.into())
         .checked(on)
         .focusable(true)
-        .size(20., 20.)
+        .size(touch(20., 26.), touch(20., 26.))
         .center()
         .radius(3.)
         .fill(if on { c.accent } else { c.bg.alpha(0.55) })
@@ -248,7 +266,7 @@ pub fn stepper(
             ))
             .focusable(on)
             .disabled(!on)
-            .size(28., 28.)
+            .size(touch(28., 38.), touch(28., 38.))
             .center()
             .radius(3.)
             .hover(c.hover)
@@ -268,7 +286,7 @@ pub fn stepper(
     row()
         .key(key.to_owned())
         .no_window_drag()
-        .h(32.)
+        .h(touch(32., 42.))
         .px(2.)
         .gap(2.)
         .center_y()
@@ -322,7 +340,7 @@ pub fn select(
             .growth(rune::GrowthSpec::default())
             .virtual_rows(
                 shown.len(),
-                30.,
+                option_height(),
                 {
                     let list_key = list_key.clone();
                     move |_: &Ui, i| Cow::Owned(format!("{list_key}-opt-{}", keys[i]))
@@ -350,21 +368,7 @@ pub fn select(
         if searchable {
             menu = menu.child(filter_field(ui));
         }
-        let height = (shown.len().max(1) as f32 * 30.).min(336.);
-        float(
-            menu.child(
-                scrolling(
-                    col()
-                        .key("menu-list")
-                        .w_full()
-                        .h(height)
-                        .scroll(ScrollSpec::default())
-                        .child(list),
-                )
-                .w_full()
-                .shrink(),
-            ),
-        );
+        float(menu.child(option_list(list, shown.len())));
     }
     let own = key.to_owned();
     row()
@@ -376,7 +380,7 @@ pub fn select(
         .focusable(true)
         .no_window_drag()
         .w(width)
-        .h((32. * frame().text).round())
+        .h((touch(32., 42.) * frame().text).round())
         .pl(11.)
         .pr(8.)
         .gap(8.)
@@ -399,8 +403,27 @@ pub fn select(
         )
         .on_press(move |ui: &mut Ui, tx: &mut Tx| {
             ui.overlays().toggle(&own);
-            tx.focus_when_shown("menu-filter", false);
+            focus_filter(tx);
         })
+}
+/// Typing narrows a list just opened. Under a finger the keyboard would cover it unasked:
+/// there [`option_list`] has the focus.
+fn focus_filter(tx: &mut Tx) {
+    if !crate::theme::is_mobile() {
+        tx.focus_when_shown("menu-filter", false);
+    }
+}
+fn option_list(options: El, count: usize) -> El {
+    let mut list = col()
+        .key("menu-list")
+        .w_full()
+        .h((count.max(1) as f32 * option_height()).min(336.))
+        .scroll(ScrollSpec::default())
+        .child(options);
+    if crate::theme::is_mobile() {
+        list = list.focusable(true).no_focus_ring().autofocus();
+    }
+    scrolling(list).w_full().shrink()
 }
 fn option_row(
     key: &str,
@@ -417,7 +440,7 @@ fn option_row(
         .checked(on)
         .focusable(true)
         .w_full()
-        .h(30.)
+        .h(option_height())
         .px(8.)
         .gap(8.)
         .center_y()
@@ -504,7 +527,7 @@ pub fn pick_many(
             .growth(rune::GrowthSpec::default())
             .virtual_rows(
                 count,
-                30.,
+                option_height(),
                 move |_: &Ui, i| Cow::Owned(format!("{name}-{}", keys[i].value)),
                 {
                     let name = key.to_owned();
@@ -518,7 +541,7 @@ pub fn pick_many(
                             .checked(o.on)
                             .focusable(true)
                             .w_full()
-                            .h(30.)
+                            .h(option_height())
                             .px(8.)
                             .gap(10.)
                             .center_y()
@@ -552,21 +575,7 @@ pub fn pick_many(
         if searchable {
             menu = menu.child(filter_field(ui));
         }
-        let height = (count.max(1) as f32 * 30.).min(336.);
-        float(
-            menu.child(
-                scrolling(
-                    col()
-                        .key("menu-list")
-                        .w_full()
-                        .h(height)
-                        .scroll(ScrollSpec::default())
-                        .child(list),
-                )
-                .w_full()
-                .shrink(),
-            ),
-        );
+        float(menu.child(option_list(list, count)));
     }
     let own = key.to_owned();
     row()
@@ -578,7 +587,7 @@ pub fn pick_many(
         .focusable(true)
         .no_window_drag()
         .max_w(width)
-        .h((32. * frame().text).round())
+        .h((touch(32., 42.) * frame().text).round())
         .pl(11.)
         .pr(8.)
         .gap(8.)
@@ -605,7 +614,7 @@ pub fn pick_many(
         )
         .on_press(move |ui: &mut Ui, tx: &mut Tx| {
             ui.overlays().toggle(&own);
-            tx.focus_when_shown("menu-filter", false);
+            focus_filter(tx);
         })
 }
 /// The box of a choice: wanted, unwanted or neither.
@@ -689,7 +698,7 @@ fn field_kind(
         .grow(1.)
         .shrink()
         .min_w(120.)
-        .h((34. * frame().text).round())
+        .h((touch(34., 42.) * frame().text).round())
         .pl(10.)
         .pr(3.)
         .gap(8.)
@@ -729,7 +738,7 @@ fn field_kind(
                 .key(format!("{key}-clear"))
                 .role("button")
                 .label(sumiya_i18n::t("clear"))
-                .size(26., 26.)
+                .size(touch(26., 38.), touch(26., 38.))
                 .center()
                 .radius(3.)
                 .hover(c.hover)

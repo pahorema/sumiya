@@ -21,7 +21,7 @@ pub struct Toast {
     /// A square picture beside the text: PNG or JPEG.
     pub picture: Option<PathBuf>,
     pub open: Launch,
-    /// At most five.
+    /// At most five on the desktop, three on Android.
     pub buttons: Vec<(String, Launch)>,
     pub sound: bool,
     pub expires: Option<Duration>,

@@ -221,14 +221,14 @@ impl Dialog for Edit {
                 "goal-unit",
                 &units,
                 Some(self.unit),
-                120.,
+                dialog_segment(120., units.len()),
                 with(|d, i| d.unit = i),
             ))
             .child(segmented(
                 "goal-period",
                 &names,
                 Some(self.period),
-                120.,
+                dialog_segment(120., names.len()),
                 with(|d, i| d.period = i),
             ));
         if self.goal().is_none() {

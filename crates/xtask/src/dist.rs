@@ -1,14 +1,17 @@
 //! Archives, component packages, update files and checksums. The same sources give the
 //! same archives: names are sorted and times are fixed.
-use crate::{VERSION, licences, root, runtime, runtime::copy};
+use crate::{Update, VERSION, licences, root, runtime, runtime::copy};
 use serde::Serialize;
 use std::{
+    collections::HashSet,
     env, fs,
     io::Write,
     path::{Path, PathBuf},
     process::Command,
 };
-use sumiya_components::{PLATFORM, PublicKey, SecretKey, pack_folder, pack_update, write_packages};
+use sumiya_components::{
+    PLATFORM, PublicKey, SecretKey, UpdateManifest, pack_folder, pack_update, write_packages,
+};
 use sumiya_core::{ContentHash, Context, ErrorKind, Result, ensure};
 
 /// Parts of the archive that needs no downloads. The networks for enhancement are only
@@ -23,45 +26,98 @@ const INCLUDED: &[&str] = if cfg!(windows) {
 pub const PACKAGES: [&str; 2] = if cfg!(windows) {
     ["sumiya", "sumiya-thumbnails"]
 } else {
-    ["sumiya", "sumiya-webview"]
+    LINUX
 };
-pub const PROGRAMS: [&str; 2] = if cfg!(windows) {
-    ["sumiya.exe", "sumiya_thumbnails.dll"]
-} else {
-    PACKAGES
-};
+const WINDOWS: [&str; 2] = ["sumiya.exe", "sumiya_thumbnails.dll"];
+const LINUX: [&str; 2] = ["sumiya", "sumiya-webview"];
+pub const PROGRAMS: [&str; 2] = if cfg!(windows) { WINDOWS } else { LINUX };
+pub const CHANGELOG: &str = "CHANGELOG.md";
+pub const PORTABLE: &str = "portable.flag";
+pub const SUMS: &str = "SHA256SUMS";
+const CRATES: &str = "licenses/CRATES.txt";
 /// Who an archive is for: the computer it is made on, or on Linux one with another processor.
 pub struct Target {
     pub triple: &'static str,
-    platform: &'static str,
+    pub platform: &'static str,
     /// Another one than this computer.
-    foreign: bool,
+    pub foreign: bool,
 }
 impl Target {
-    pub fn new(triple: Option<&str>) -> Result<Self> {
-        let all: &[(&str, &str)] = if cfg!(windows) {
-            &[("x86_64-pc-windows-msvc", "win-x64")]
-        } else {
-            &[
-                ("x86_64-unknown-linux-gnu", "linux-x64"),
-                ("aarch64-unknown-linux-gnu", "linux-aarch64"),
-            ]
-        };
-        let found = all.iter().find(|(name, platform)| match triple {
-            Some(wanted) => *name == wanted,
-            None => *platform == PLATFORM,
-        });
-        let (triple, platform) = found.or_kind(ErrorKind::Unsupported, "target")?;
-        Ok(Self {
+    fn all() -> impl Iterator<Item = Self> {
+        [
+            ("x86_64-pc-windows-msvc", "win-x64"),
+            ("x86_64-unknown-linux-gnu", "linux-x64"),
+            ("aarch64-unknown-linux-gnu", "linux-aarch64"),
+        ]
+        .into_iter()
+        .map(|(triple, platform)| Self {
             triple,
             platform,
-            foreign: *platform != PLATFORM,
+            foreign: platform != PLATFORM,
         })
     }
+
+    pub fn new(triple: Option<&str>) -> Result<Self> {
+        Self::all()
+            .find(|t| {
+                t.windows() == cfg!(windows)
+                    && triple.map_or(!t.foreign, |wanted| t.triple == wanted)
+            })
+            .or_kind(ErrorKind::Unsupported, "target")
+    }
+
+    pub fn windows(&self) -> bool {
+        self.platform == "win-x64"
+    }
+
+    pub fn programs(&self) -> [&'static str; 2] {
+        if self.windows() { WINDOWS } else { LINUX }
+    }
+
+    fn documents(&self) -> [(&'static str, &'static str); 4] {
+        let readme = if self.windows() {
+            "docs/README.txt"
+        } else {
+            "docs/README-linux.txt"
+        };
+        [
+            (readme, "README.txt"),
+            ("LICENSE", "licenses/LICENSE.txt"),
+            ("THIRD_PARTY_NOTICES.md", "licenses/COMPONENTS.md"),
+            (CHANGELOG, CHANGELOG),
+        ]
+    }
+
+    /// The files in every archive, besides the individual licence texts.
+    pub fn required(&self) -> impl Iterator<Item = &'static str> {
+        self.programs()
+            .into_iter()
+            .chain(self.documents().map(|(_, name)| name))
+            .chain([CRATES, PORTABLE, SUMS])
+    }
+
+    fn archive_name(&self, full: bool) -> String {
+        let ending = if self.windows() { "zip" } else { "tar.gz" };
+        let kind = if full { "-full" } else { "" };
+        format!("Sumiya-{VERSION}-{}{kind}.{ending}", self.platform)
+    }
+
+    pub fn archive(path: &Path) -> Result<(Self, bool)> {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        Self::all()
+            .find_map(|target| {
+                let full = name == target.archive_name(true);
+                (full || name == target.archive_name(false)).then_some((target, full))
+            })
+            .or_kind(
+                ErrorKind::Invalid,
+                format!("expected a Windows or Linux archive of Sumiya {VERSION}"),
+            )
+    }
 }
-/// Linux keeps in the archive which files are programs, and a ZIP does not say it to every
-/// tool.
-const ENDING: &str = if cfg!(windows) { "zip" } else { "tar.gz" };
 /// Names that have no business in an archive.
 pub const FORBIDDEN: [&str; 10] = [
     ".pdb",
@@ -101,7 +157,7 @@ pub fn make_key() -> Result<()> {
     Ok(())
 }
 /// From `SUMIYA_SIGNING_KEY`, or from the file made by `xtask key`.
-fn key() -> Result<SecretKey> {
+pub fn key() -> Result<SecretKey> {
     match env::var("SUMIYA_SIGNING_KEY") {
         Ok(text) => text.parse(),
         Err(_) => fs::read_to_string(key_file()?)
@@ -111,7 +167,7 @@ fn key() -> Result<SecretKey> {
 }
 /// Rust writes the place of the sources into its messages: whoever downloads the program
 /// has no use for the folders of this computer.
-fn nameless(root: &Path) -> Result<String> {
+pub fn nameless(root: &Path) -> Result<String> {
     let cargo = match env::var_os("CARGO_HOME") {
         Some(folder) => PathBuf::from(folder),
         None => env::home_dir()
@@ -122,8 +178,14 @@ fn nameless(root: &Path) -> Result<String> {
         .map(|(from, to)| format!("--remap-path-prefix={}={to}", from.display()));
     Ok(flags.join("\u{1f}"))
 }
-fn output() -> Result<PathBuf> {
+pub fn output() -> Result<PathBuf> {
     Ok(root()?.join("dist"))
+}
+pub fn target_dir(root: &Path) -> PathBuf {
+    match env::var_os("CARGO_TARGET_DIR") {
+        Some(folder) => PathBuf::from(folder),
+        None => root.join("target"),
+    }
 }
 fn empty(folder: &Path) -> Result<()> {
     if folder.exists() {
@@ -181,21 +243,27 @@ pub fn components() -> Result<()> {
 
 /// A file of an archive: where it is and what it is called there.
 type Entry = (String, PathBuf);
-fn below(folder: &Path, prefix: &str, out: &mut Vec<Entry>) -> Result<()> {
+/// Keep the paths for desktop archives and read the files for the Android JAR.
+pub fn below<T>(
+    folder: &Path,
+    prefix: &str,
+    out: &mut Vec<(String, T)>,
+    take: fn(PathBuf) -> std::io::Result<T>,
+) -> Result<()> {
     for entry in fs::read_dir(folder)? {
         let entry = entry?;
         let name = format!("{prefix}{}", entry.file_name().to_string_lossy());
         if entry.file_type()?.is_dir() {
-            below(&entry.path(), &format!("{name}/"), out)?;
+            below(&entry.path(), &format!("{name}/"), out, take)?;
         } else {
-            out.push((name, entry.path()));
+            out.push((name, take(entry.path())?));
         }
     }
     Ok(())
 }
 fn entries(folder: &Path) -> Result<Vec<Entry>> {
     let mut files = Vec::new();
-    below(folder, "", &mut files)?;
+    below(folder, "", &mut files, Ok)?;
     files.sort();
     for (name, _) in &files {
         let lower = name.to_ascii_lowercase();
@@ -216,7 +284,7 @@ fn write_archive(folder: &Path, target: &Path) -> Result<()> {
     let mut tar = tar::Builder::new(packed);
     for (name, path) in entries(folder)? {
         let about = path.metadata()?;
-        let program = about.permissions().mode() & 0o100 != 0;
+        let program = about.permissions().mode() & 0o111 != 0;
         let mut header = tar::Header::new_gnu();
         header.set_size(about.len());
         header.set_mode(if program { 0o755 } else { 0o644 });
@@ -228,7 +296,9 @@ fn write_archive(folder: &Path, target: &Path) -> Result<()> {
     Ok(tar.into_inner()?.finish()?.flush()?)
 }
 #[cfg(windows)]
-fn write_archive(folder: &Path, target: &Path) -> Result<()> {
+use write_zip as write_archive;
+#[cfg(any(windows, test))]
+fn write_zip(folder: &Path, target: &Path) -> Result<()> {
     let files = entries(folder)?;
     let bad = |e: zip::result::ZipError| sumiya_core::Error::from_cause(ErrorKind::Storage, e);
     let mut zip = zip::ZipWriter::new(std::io::BufWriter::new(fs::File::create(target)?));
@@ -249,7 +319,7 @@ fn hash(path: &Path) -> Result<ContentHash> {
 }
 fn checksums(folder: &Path, skip: &str) -> Result<String> {
     let mut files = Vec::new();
-    below(folder, "", &mut files)?;
+    below(folder, "", &mut files, Ok)?;
     files.sort();
     let mut text = String::new();
     for (name, path) in files.into_iter().filter(|(n, _)| n != skip) {
@@ -265,9 +335,63 @@ struct Published {
     sha256: ContentHash,
 }
 
+impl Update {
+    pub fn write(
+        self,
+        platform: &str,
+        folder: &Path,
+        out: &Path,
+        key: &SecretKey,
+    ) -> Result<UpdateManifest> {
+        self.publish(platform, folder, out, key, None)
+    }
+
+    pub fn publish(
+        self,
+        platform: &str,
+        folder: &Path,
+        out: &Path,
+        key: &SecretKey,
+        archived_programs: Option<&HashSet<String>>,
+    ) -> Result<UpdateManifest> {
+        let version = VERSION.parse().or_kind(ErrorKind::Internal, "version")?;
+        let notes = self.notes.map(fs::read_to_string).transpose()?;
+        let earlier = if let Some(path) = self.previous {
+            let old = UpdateManifest::published(platform, &path, &key.public())?;
+            ensure!(
+                old.version < version,
+                Invalid,
+                "the previous release must be older than {VERSION}"
+            );
+            Some(old)
+        } else {
+            eprintln!("No --previous FILE given: this update will remove no files.");
+            None
+        };
+        if let Some(programs) = archived_programs {
+            return UpdateManifest::pack(
+                platform,
+                folder,
+                version,
+                notes,
+                earlier.as_ref(),
+                out,
+                key,
+                |name, _| Ok(programs.contains(name)),
+            );
+        }
+        // The previous manifest may itself be in the output folder. Other targets
+        // put their files beside those of this computer, named after their content.
+        if platform == PLATFORM {
+            empty(out)?;
+        }
+        pack_update(platform, folder, version, notes, earlier.as_ref(), out, key)
+    }
+}
+
 pub fn dist(
     full: bool,
-    notes: Option<PathBuf>,
+    update: Update,
     no_build: bool,
     public_key: Option<PublicKey>,
     target: &Target,
@@ -303,54 +427,30 @@ pub fn dist(
     let stage = tempfile::tempdir_in(&out)?;
     let base = stage.path().join("Sumiya");
     fs::create_dir_all(&base)?;
-    let built = match env::var_os("CARGO_TARGET_DIR") {
-        Some(folder) => PathBuf::from(folder),
-        None => root.join("target"),
-    };
+    let built = target_dir(&root);
     let built = if target.foreign {
         built.join(target.triple).join("release")
     } else {
         built.join("release")
     };
-    for file in PROGRAMS {
+    for file in target.programs() {
         copy(&built.join(file), &base.join(file))?;
     }
-    for (from, to) in [
-        (
-            if cfg!(windows) {
-                "docs/README.txt"
-            } else {
-                "docs/README-linux.txt"
-            },
-            "README.txt",
-        ),
-        ("LICENSE", "licenses/LICENSE.txt"),
-        ("THIRD_PARTY_NOTICES.md", "licenses/COMPONENTS.md"),
-        ("CHANGELOG.md", "CHANGELOG.md"),
-    ] {
+    for (from, to) in target.documents() {
         copy(&root.join(from), &base.join(to))?;
     }
     copy(&root.join("docs/licenses"), &base.join("licenses"))?;
-    licences::write(&base.join("licenses/CRATES.txt"), target)?;
+    licences::write(&base.join(CRATES), target)?;
 
     // What an installed copy updates to: the same files, without the mark of the portable
     // version, so that both kinds can use them.
     if let Some(key) = signing {
-        let update = out.join("update");
-        if target.foreign {
-            // Beside those of this computer: the files are named after their content.
-            fs::create_dir_all(&update)?;
-        } else {
-            empty(&update)?;
-        }
-        let notes = notes.map(fs::read_to_string).transpose()?;
-        let version = VERSION.parse().or_kind(ErrorKind::Internal, "version")?;
-        pack_update(platform, &base, version, notes, None, &update, &key)?;
+        update.write(platform, &base, &out.join("update"), &key)?;
     }
 
-    fs::write(base.join("portable.flag"), "")?;
-    fs::write(base.join("SHA256SUMS"), checksums(&base, "SHA256SUMS")?)?;
-    let small = out.join(format!("Sumiya-{VERSION}-{platform}.{ENDING}"));
+    fs::write(base.join(PORTABLE), "")?;
+    fs::write(base.join(SUMS), checksums(&base, SUMS)?)?;
+    let small = out.join(target.archive_name(false));
     write_archive(stage.path(), &small)?;
     let mut archives = vec![small];
     if full {
@@ -359,8 +459,7 @@ pub fn dist(
             let part = parts
                 .catalogue()
                 .part(id)
-                .or_kind(ErrorKind::Internal, "part")?
-                .clone();
+                .or_kind(ErrorKind::Internal, "part")?;
             ensure!(part.licence.bundle, Integrity, "{id} may not be handed on");
             let from = parts
                 .location(id)
@@ -379,14 +478,20 @@ pub fn dist(
                 }
             }
         }
-        fs::write(base.join("SHA256SUMS"), checksums(&base, "SHA256SUMS")?)?;
-        let large = out.join(format!("Sumiya-{VERSION}-{platform}-full.{ENDING}"));
+        fs::write(base.join(SUMS), checksums(&base, SUMS)?)?;
+        let large = out.join(target.archive_name(true));
         write_archive(stage.path(), &large)?;
         archives.push(large);
     }
+    publish(platform, &archives)
+}
+
+/// Sizes and digests of what goes into a release.
+pub fn publish(platform: &str, archives: &[PathBuf]) -> Result<()> {
+    let out = output()?;
     let mut list = Vec::new();
     let mut sums = String::new();
-    for path in &archives {
+    for path in archives {
         let name = path
             .file_name()
             .unwrap_or_default()
@@ -402,7 +507,7 @@ pub fn dist(
         });
     }
     // A release has the files of every system side by side.
-    let of = if cfg!(windows) {
+    let of = if platform == "win-x64" {
         String::new()
     } else {
         format!("-{platform}")
@@ -418,6 +523,353 @@ pub fn dist(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn stage(folder: &Path, target: &Target, key: &SecretKey) -> PathBuf {
+        let root = folder.join("Sumiya");
+        fs::create_dir_all(root.join("licenses")).unwrap();
+        fs::write(root.join("README.txt"), "read me").unwrap();
+        fs::write(
+            root.join("CHANGELOG.md"),
+            format!("# Changelog\n## Unreleased\n### Reading\n## {VERSION}\n"),
+        )
+        .unwrap();
+        fs::write(root.join("licenses/LICENSE.txt"), "licence").unwrap();
+        fs::write(root.join("licenses/COMPONENTS.md"), "components").unwrap();
+        fs::write(root.join("licenses/CRATES.txt"), "crates").unwrap();
+        fs::write(root.join("licenses/another.txt"), "another licence").unwrap();
+        let [app, helper] = target.programs();
+        fs::write(root.join(app), format!("application: {}.", key.public())).unwrap();
+        fs::write(root.join(helper), "helper").unwrap();
+        #[cfg(unix)]
+        if !target.windows() {
+            use std::os::unix::fs::PermissionsExt;
+            for program in target.programs() {
+                fs::set_permissions(root.join(program), fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        root
+    }
+
+    fn sign_to(
+        archive: &Path,
+        update: Update,
+        out: &Path,
+        key: &SecretKey,
+    ) -> Result<UpdateManifest> {
+        crate::verify::ForSigning::open(archive, hash(archive)?)?.publish(update, out, key)
+    }
+
+    fn portable(root: &Path) {
+        fs::write(root.join("portable.flag"), "").unwrap();
+        fs::write(
+            root.join("SHA256SUMS"),
+            checksums(root, "SHA256SUMS").unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn signing_each_small_archive_gives_the_same_update_as_the_folder() {
+        let folder = tempfile::tempdir().unwrap();
+        let out = folder.path().join("update");
+        fs::create_dir(&out).unwrap();
+        fs::write(out.join("other-target"), "kept").unwrap();
+        let key = SecretKey::generate().unwrap();
+        let notes = folder.path().join("notes");
+        fs::write(&notes, "new release").unwrap();
+        for target in Target::all().filter(|t| t.windows() || cfg!(unix)) {
+            let from = tempfile::tempdir().unwrap();
+            let root = stage(from.path(), &target, &key);
+            let name = if target.windows() {
+                "update.json".into()
+            } else {
+                format!("update-{}.json", target.platform)
+            };
+            let old = tempfile::tempdir().unwrap();
+            let before = old.path().join("app");
+            fs::create_dir(&before).unwrap();
+            fs::write(before.join("retired"), "gone").unwrap();
+            pack_update(
+                target.platform,
+                &before,
+                "0.1.0".parse().unwrap(),
+                None,
+                None,
+                old.path(),
+                &key,
+            )
+            .unwrap();
+            let options = || Update {
+                notes: Some(notes.clone()),
+                previous: Some(old.path().join(&name)),
+            };
+            let direct = folder.path().join("direct");
+            let expected = options()
+                .write(target.platform, &root, &direct, &key)
+                .unwrap();
+            portable(&root);
+            let archive = folder.path().join(target.archive_name(false));
+            if target.windows() {
+                write_zip(from.path(), &archive).unwrap();
+            } else {
+                write_archive(from.path(), &archive).unwrap();
+            }
+            sign_to(&archive, options(), &out, &key).unwrap();
+            let signed =
+                UpdateManifest::published(target.platform, &out.join(name), &key.public()).unwrap();
+            assert_eq!(signed.files, expected.files);
+            assert_eq!(signed.remove, ["retired"]);
+            assert_eq!(signed.notes.as_deref(), Some("new release"));
+            for file in signed.files {
+                assert!(!matches!(
+                    file.path.as_str(),
+                    "portable.flag" | "SHA256SUMS"
+                ));
+                assert_eq!(
+                    file.program,
+                    !target.windows() && target.programs().contains(&file.path.as_str())
+                );
+                assert_eq!(
+                    fs::read(out.join(file.sha256.to_string())).unwrap(),
+                    fs::read(root.join(file.path)).unwrap()
+                );
+            }
+        }
+        assert_eq!(fs::read(out.join("other-target")).unwrap(), b"kept");
+    }
+
+    #[test]
+    fn signing_refuses_a_full_archive_another_version_or_an_android_package() {
+        let folder = tempfile::tempdir().unwrap();
+        let from = tempfile::tempdir().unwrap();
+        let target = Target::all().find(Target::windows).unwrap();
+        let key = SecretKey::generate().unwrap();
+        let root = stage(from.path(), &target, &key);
+        portable(&root);
+        let out = folder.path().join("update");
+        let sign = |path: &Path| {
+            sign_to(
+                path,
+                Update {
+                    notes: None,
+                    previous: None,
+                },
+                &out,
+                &key,
+            )
+        };
+        for name in [
+            target.archive_name(true),
+            "Sumiya-0.1.0-win-x64.zip".into(),
+            format!("Sumiya-{VERSION}-android-arm64.apk"),
+        ] {
+            let archive = folder.path().join(name);
+            write_zip(from.path(), &archive).unwrap();
+            assert_eq!(sign(&archive).unwrap_err().kind(), ErrorKind::Invalid);
+        }
+        // Renaming a full archive does not make it an application update.
+        fs::create_dir(root.join("runtime")).unwrap();
+        fs::write(root.join("runtime/extra"), "bundled").unwrap();
+        portable(&root);
+        let archive = folder.path().join(target.archive_name(false));
+        write_zip(from.path(), &archive).unwrap();
+        assert_eq!(sign(&archive).unwrap_err().kind(), ErrorKind::Integrity);
+        assert!(!out.exists());
+    }
+
+    #[test]
+    fn signing_requires_the_applications_own_key_and_the_listed_bytes() {
+        let folder = tempfile::tempdir().unwrap();
+        let from = tempfile::tempdir().unwrap();
+        let target = Target::all().find(Target::windows).unwrap();
+        let key = SecretKey::generate().unwrap();
+        let other = SecretKey::generate().unwrap();
+        let root = stage(from.path(), &target, &key);
+        fs::write(root.join("README.txt"), other.public().to_string()).unwrap();
+        portable(&root);
+        let archive = folder.path().join(target.archive_name(false));
+        let out = folder.path().join("update");
+        let sign = |key| {
+            sign_to(
+                &archive,
+                Update {
+                    notes: None,
+                    previous: None,
+                },
+                &out,
+                key,
+            )
+        };
+        write_zip(from.path(), &archive).unwrap();
+        assert_eq!(sign(&other).unwrap_err().kind(), ErrorKind::Integrity);
+        fs::write(root.join("README.txt"), "changed").unwrap();
+        write_zip(from.path(), &archive).unwrap();
+        assert_eq!(sign(&key).unwrap_err().kind(), ErrorKind::Integrity);
+        assert!(!out.exists());
+    }
+
+    #[test]
+    fn signing_requires_the_digest_even_when_the_inner_checksums_match() {
+        use clap::Parser;
+        let args = ["xtask", "sign", "archive.zip"];
+        let error = crate::Cli::try_parse_from(args).err().unwrap();
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+
+        let folder = tempfile::tempdir().unwrap();
+        let from = tempfile::tempdir().unwrap();
+        let target = Target::all().find(Target::windows).unwrap();
+        let key = SecretKey::generate().unwrap();
+        let root = stage(from.path(), &target, &key);
+        portable(&root);
+        let archive = folder.path().join(target.archive_name(false));
+        write_zip(from.path(), &archive).unwrap();
+        let digest = hash(&archive).unwrap();
+        let approved = crate::verify::ForSigning::open(&archive, digest).unwrap();
+
+        // Both the replacement and its own list of digests agree.
+        fs::write(root.join("sumiya_thumbnails.dll"), "replacement").unwrap();
+        portable(&root);
+        write_zip(from.path(), &archive).unwrap();
+        let error = crate::verify::ForSigning::open(&archive, digest)
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), ErrorKind::Integrity);
+
+        let update = Update {
+            notes: None,
+            previous: None,
+        };
+        let signed = approved
+            .publish(update, &folder.path().join("update"), &key)
+            .unwrap();
+        let helper = signed
+            .files
+            .iter()
+            .find(|f| f.path == "sumiya_thumbnails.dll")
+            .unwrap();
+        assert_eq!(helper.sha256, ContentHash::of(b"helper"));
+    }
+
+    fn altered(change: impl FnOnce(&Path)) -> Result<UpdateManifest> {
+        let folder = tempfile::tempdir().unwrap();
+        let from = tempfile::tempdir().unwrap();
+        let target = Target::all().find(Target::windows).unwrap();
+        let key = SecretKey::generate().unwrap();
+        let root = stage(from.path(), &target, &key);
+        change(&root);
+        portable(&root);
+        let archive = folder.path().join(target.archive_name(false));
+        write_zip(from.path(), &archive).unwrap();
+        sign_to(
+            &archive,
+            Update {
+                notes: None,
+                previous: None,
+            },
+            &folder.path().join("update"),
+            &key,
+        )
+    }
+
+    #[test]
+    fn signing_requires_the_whole_application_and_its_notices() {
+        for name in [
+            "sumiya.exe",
+            "sumiya_thumbnails.dll",
+            "README.txt",
+            "CHANGELOG.md",
+            "licenses/LICENSE.txt",
+            "licenses/COMPONENTS.md",
+            "licenses/CRATES.txt",
+        ] {
+            let error = altered(|root| fs::remove_file(root.join(name)).unwrap()).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Integrity, "{name}");
+        }
+    }
+
+    #[test]
+    fn only_licence_texts_can_be_added_to_a_release() {
+        for (name, bytes) in [
+            ("extra.dll", &b"extra"[..]),
+            ("extra.txt", b"extra"),
+            ("licenses/extra.dll", b"extra"),
+            ("licenses/program.md", b"MZ\0binary"),
+            ("licenses/bad.txt", b"\xff"),
+        ] {
+            let error = altered(|root| fs::write(root.join(name), bytes).unwrap()).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Integrity, "{name}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_licence_cannot_be_an_executable_script() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = tempfile::tempdir().unwrap();
+        let from = tempfile::tempdir().unwrap();
+        let target = Target::new(None).unwrap();
+        let key = SecretKey::generate().unwrap();
+        let root = stage(from.path(), &target, &key);
+        let licence = root.join("licenses/another.txt");
+        fs::set_permissions(licence, fs::Permissions::from_mode(0o755)).unwrap();
+        portable(&root);
+        let archive = folder.path().join(target.archive_name(false));
+        write_archive(from.path(), &archive).unwrap();
+        let update = Update {
+            notes: None,
+            previous: None,
+        };
+        let error = sign_to(&archive, update, &folder.path().join("update"), &key).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Integrity);
+    }
+
+    #[test]
+    fn renaming_an_older_archive_does_not_make_it_the_current_release() {
+        let error = altered(|root| {
+            let text = format!("# Changelog\n## Unreleased\n## 0.1.0\n## {VERSION}\n");
+            fs::write(root.join("CHANGELOG.md"), text).unwrap();
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Integrity);
+    }
+
+    #[test]
+    fn only_a_signed_previous_release_can_remove_old_files() {
+        let folder = tempfile::tempdir().unwrap();
+        let base = folder.path().join("app");
+        let out = folder.path().join("update");
+        fs::create_dir(&base).unwrap();
+        fs::write(base.join("sumiya"), "old").unwrap();
+        fs::write(base.join("retired"), "unused").unwrap();
+        let key = SecretKey::generate().unwrap();
+        let platform = "linux-x64";
+        pack_update(
+            platform,
+            &base,
+            "0.1.0".parse().unwrap(),
+            None,
+            None,
+            &out,
+            &key,
+        )
+        .unwrap();
+        fs::write(base.join("sumiya"), "new").unwrap();
+        fs::remove_file(base.join("retired")).unwrap();
+        let publish = |key| {
+            Update {
+                notes: None,
+                previous: Some(out.join("update-linux-x64.json")),
+            }
+            .write(platform, &base, &out, key)
+        };
+        let other = SecretKey::generate().unwrap();
+        assert_eq!(publish(&other).unwrap_err().kind(), ErrorKind::Integrity);
+        let manifest = publish(&key).unwrap();
+        assert_eq!(manifest.remove, ["retired"]);
+    }
+
     #[test]
     fn archives_repeat_and_refuse_private_files() {
         let folder = tempfile::tempdir().unwrap();

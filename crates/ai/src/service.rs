@@ -1,7 +1,7 @@
 //! The one door to everything this crate does.
 use crate::{
     clean::{Filler, Ground, Patch, ground, painted},
-    dictionary::{Dictionary, Kanji, Lookup, Ruby, Word},
+    dictionary::{Dictionary, Lookup},
     fonts::Fonts,
     language::Language,
     panels::{Layout, Panels},
@@ -88,14 +88,14 @@ pub struct Sheet {
 }
 
 /// Something made from an installed part, made again when the part moves.
-struct Slot<T>(Mutex<Option<(PathBuf, Arc<T>)>>);
-impl<T> Default for Slot<T> {
+struct Slot<T, K = PathBuf>(Mutex<Option<(K, Arc<T>)>>);
+impl<T, K> Default for Slot<T, K> {
     fn default() -> Self {
         Self(Mutex::new(None))
     }
 }
-impl<T> Slot<T> {
-    fn get(&self, place: PathBuf, make: impl FnOnce(PathBuf) -> T) -> Arc<T> {
+impl<T, K: Clone + Eq> Slot<T, K> {
+    fn get(&self, place: K, make: impl FnOnce(K) -> T) -> Arc<T> {
         let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((known, made)) = &*slot
             && *known == place
@@ -123,7 +123,7 @@ struct Shared {
     reader: Slot<Reader>,
     panels: Slot<Panels>,
     filler: Slot<Filler>,
-    translator: Slot<Translator>,
+    translator: Slot<Translator, [Option<PathBuf>; 2]>,
     dictionary: Slot<OnceCell<Dictionary>>,
     reading: Flights<(PageId, String), PageText>,
     looking: Flights<(PageId, String), Layout>,
@@ -247,15 +247,9 @@ impl Ai {
         if folders == [None, None] {
             return Err(missing(Part::Translation));
         }
-        // One slot for two folders: either of them moving makes a new translator.
-        let name: PathBuf = folders
-            .iter()
-            .map(|f| f.clone().unwrap_or_default())
-            .collect();
-        let engine = self.engine()?.clone();
-        Ok(self.0.translator.get(name, |_| {
-            let [general, manga] = folders;
-            Translator::new(engine, general, manga)
+        let engine = self.engine()?;
+        Ok(self.0.translator.get(folders, |[general, manga]| {
+            Translator::new(engine.clone(), general, manga)
         }))
     }
 
@@ -538,31 +532,13 @@ impl Ai {
             .await?;
         Ok(found.clone())
     }
-    async fn ask<T: Send + 'static>(
-        &self,
-        ctl: &Ctl,
-        f: impl FnOnce(&Dictionary) -> Result<T> + Send + 'static,
-    ) -> Result<T> {
-        let dictionary = self.dictionary(ctl).await?;
-        self.0.exec.disk(ctl, move || f(&dictionary)).await
-    }
     /// The words at a character of a sentence, counted from zero.
     pub async fn look_up(&self, sentence: String, at: usize, ctl: &Ctl) -> Result<Lookup> {
-        self.ask(ctl, move |d| d.look_up(&sentence, at)).await
-    }
-    pub async fn find_words(&self, typed: String, limit: usize, ctl: &Ctl) -> Result<Vec<Word>> {
-        self.ask(ctl, move |d| d.search(&typed, limit)).await
-    }
-    pub async fn kanji(&self, c: char, ctl: &Ctl) -> Result<Option<Kanji>> {
-        self.ask(ctl, move |d| d.kanji(c)).await
-    }
-    /// Readings over the characters of a sentence, or none when the reader does not want
-    /// them.
-    pub async fn furigana(&self, sentence: String, ctl: &Ctl) -> Result<Vec<Ruby>> {
-        if !(self.0.settings)().ai.furigana {
-            return Ok(Vec::new());
-        }
-        self.ask(ctl, move |d| d.furigana(&sentence)).await
+        let dictionary = self.dictionary(ctl).await?;
+        self.0
+            .exec
+            .disk(ctl, move || dictionary.look_up(&sentence, at))
+            .await
     }
 }
 
@@ -603,6 +579,20 @@ mod tests {
     use super::*;
     use crate::{clean::tests::region, geometry::Rect, read::TextLine};
     use std::collections::HashSet;
+
+    #[test]
+    fn replacing_the_general_network_invalidates_the_translator() {
+        let root = std::env::current_dir().unwrap();
+        let manga = root.join("manga");
+        let slot = Slot::default();
+        let load = |name: &str| {
+            let folders = [Some(root.join(name)), Some(manga.clone())];
+            slot.get(folders, |[general, _]| general.unwrap())
+        };
+        let first = load("general");
+        assert!(Arc::ptr_eq(&first, &load("general")));
+        assert!(!Arc::ptr_eq(&first, &load("new")));
+    }
 
     #[test]
     fn the_components_are_sound() {

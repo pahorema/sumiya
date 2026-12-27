@@ -8,6 +8,10 @@ archive of each release (`cargo xtask licences FILE` regenerates it). Everything
 - [Rune](https://github.com/anomalyco/rune), © 2026 Anomaly, [MIT](docs/licenses/Rune-MIT.txt). Draws the interface.
 - [Inter](https://rsms.me/inter/), © The Inter Project Authors, [SIL OFL 1.1](docs/licenses/Inter-OFL.txt).
 - [SQLite](https://sqlite.org/copyright.html), public domain.
+- On Android, the certificate verifier of [rustls-platform-verifier 0.7.1](https://github.com/rustls/rustls-platform-verifier), © its authors,
+  [MIT](docs/licenses/rustls-platform-verifier-MIT.txt) or Apache 2.0, in `crates/android/java/org/rustls` with one change marked there, and the Kotlin standard library, Apache 2.0.
+- On Android, the classes extensions expect, taken from [Suwayomi-Server 2.4.2373](https://github.com/Suwayomi/Suwayomi-Server/tree/9f8cc818b5df6d0e7e10e0de415903635d2c04de) and
+  converted, otherwise unmodified: its own, [MPL 2.0](docs/licenses/Suwayomi-MPL.txt); kotlinx, OkHttp, Okio, RxJava and AndroidX, Apache 2.0; jsoup, Brotli, Injekt and natural-comparator, MIT.
 - The icon is the work of Sumiya's author.
 
 ## Optional parts

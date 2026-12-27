@@ -6,13 +6,13 @@
 use crate::limits::IDLE_HANDLES;
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{File, Metadata},
+    fs::File,
     io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
-    time::UNIX_EPOCH,
 };
 use sumiya_core::{Error, ErrorKind, Result, ensure};
+use sumiya_files::{self as files, Meta};
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -21,26 +21,17 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Tells whether a file or a folder is still the one that was looked at before.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Stamp {
-    /// Bytes. For a folder, those of its pages together.
+    /// Listed bytes, zero if unknown. For a folder, those of its pages together.
     pub size: u64,
-    /// Milliseconds since the Unix epoch. For a folder, the newest of its pages.
+    /// Milliseconds since the Unix epoch. For a folder, its newest time mixed with page names.
     pub modified: i64,
 }
 impl Stamp {
-    pub(crate) fn of(meta: &Metadata) -> Self {
+    pub(crate) fn of(meta: &Meta) -> Self {
         Self {
-            size: meta.len(),
-            modified: modified(meta),
+            size: meta.size,
+            modified: meta.modified,
         }
-    }
-}
-pub(crate) fn modified(meta: &Metadata) -> i64 {
-    match meta.modified().map(|t| t.duration_since(UNIX_EPOCH)) {
-        Ok(Ok(after)) => i64::try_from(after.as_millis()).unwrap_or(i64::MAX),
-        Ok(Err(before)) => {
-            i64::try_from(before.duration().as_millis()).map_or(i64::MIN, i64::wrapping_neg)
-        }
-        Err(_) => 0,
     }
 }
 
@@ -113,13 +104,15 @@ fn volume(path: &Path) -> Option<&Path> {
 }
 /// Explain a failure to reach `path` in terms the reader can act on.
 pub(crate) fn unreachable(path: &Path, e: io::Error) -> Error {
-    let shown = path.display().to_string();
+    let shown = files::shown(path);
     if drive_gone(&e) || (e.kind() == io::ErrorKind::NotFound && !drive_answers(path)) {
         Error::from_cause(ErrorKind::Storage, e)
             .key("error-book-unreachable")
-            .arg("path", shown)
+            .arg("path", shown.display())
     } else if e.kind() == io::ErrorKind::NotFound {
-        Error::from(e).key("error-book-missing").arg("path", shown)
+        Error::from(e)
+            .key("error-book-missing")
+            .arg("path", shown.display())
     } else {
         Error::from(e)
     }
@@ -142,16 +135,27 @@ impl std::fmt::Debug for Stream {
 pub(crate) struct Source {
     path: PathBuf,
     stamp: Stamp,
+    /// The length for reads and seeks, even if it was missing from the listing.
+    size: u64,
     idle: Mutex<Vec<File>>,
     stream: Option<Stream>,
 }
 impl Source {
+    fn file(path: &Path) -> io::Result<(File, Stamp, u64)> {
+        let (file, meta) = files::open(path)?;
+        let size = if meta.size == 0 {
+            file.metadata()?.len()
+        } else {
+            meta.size
+        };
+        Ok((file, Stamp::of(&meta), size))
+    }
     pub fn open(path: &Path) -> Result<Arc<Self>> {
-        let file = File::open(path).map_err(|e| unreachable(path, e))?;
-        let stamp = Stamp::of(&file.metadata().map_err(|e| unreachable(path, e))?);
+        let (file, stamp, size) = Self::file(path).map_err(|e| unreachable(path, e))?;
         Ok(Arc::new(Self {
             path: path.to_path_buf(),
             stamp,
+            size,
             idle: Mutex::new(vec![file]),
             stream: None,
         }))
@@ -160,18 +164,23 @@ impl Source {
         Arc::new(Self {
             path: name.to_path_buf(),
             stamp: Stamp { size, modified: 0 },
+            size,
             idle: Mutex::default(),
             stream: Some(Stream(Box::new(stream))),
         })
     }
-    /// A file already known, opened when somebody first reads it.
-    pub fn known(path: &Path, stamp: Stamp) -> Arc<Self> {
-        Arc::new(Self {
+    /// A file already known. Only a missing length needs a handle before the first read.
+    pub fn known(path: &Path, stamp: Stamp) -> Result<Arc<Self>> {
+        if stamp.size == 0 {
+            return Self::open(path);
+        }
+        Ok(Arc::new(Self {
             path: path.to_path_buf(),
             stamp,
+            size: stamp.size,
             idle: Mutex::default(),
             stream: None,
-        })
+        }))
     }
     pub fn stamp(&self) -> Stamp {
         self.stamp
@@ -181,15 +190,15 @@ impl Source {
         self.stream.is_none()
     }
     pub fn size(&self) -> u64 {
-        self.stamp.size
+        self.size
     }
 
     fn handle(&self) -> io::Result<File> {
         if let Some(file) = lock(&self.idle).pop() {
             return Ok(file);
         }
-        let file = File::open(&self.path)?;
-        if Stamp::of(&file.metadata()?) != self.stamp {
+        let (file, stamp, size) = Self::file(&self.path)?;
+        if stamp != self.stamp || size != self.size {
             return Err(io::Error::other(Changed));
         }
         Ok(file)
@@ -238,8 +247,10 @@ impl Source {
     pub fn explain(&self, e: io::Error) -> Error {
         if e.get_ref().is_some_and(|inner| inner.is::<Changed>()) {
             Error::from_cause(ErrorKind::Conflict, e).key("error-book-changed")
-        } else {
+        } else if self.is_file() {
             unreachable(&self.path, e)
+        } else {
+            Error::from(e)
         }
     }
 }
@@ -295,14 +306,6 @@ impl Cursor {
             window: Vec::new(),
             window_at: 0,
             step: WINDOW,
-        }
-    }
-}
-impl Clone for Cursor {
-    fn clone(&self) -> Self {
-        Self {
-            at: self.at,
-            ..Self::new(&self.source)
         }
     }
 }

@@ -4,7 +4,7 @@ use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use std::path::{Path, PathBuf};
 use sumiya_core::{Result, Settings, digest, ensure, text};
 
-pub const LATEST: u32 = 9;
+pub(crate) const LATEST: u32 = 9;
 const STEPS: [&str; LATEST as usize] = [
     include_str!("../migrations/001.sql"),
     include_str!("../migrations/002.sql"),
@@ -28,7 +28,7 @@ pub(super) fn version(db: &Connection) -> Result<u32> {
 }
 
 /// Where the copy made before leaving schema `from` goes.
-pub fn snapshot_before_upgrade(database: &Path, from: u32) -> PathBuf {
+pub(crate) fn snapshot_before_upgrade(database: &Path, from: u32) -> PathBuf {
     database
         .with_file_name("backups")
         .join(format!("before-schema-{}-from-{from}.sqlite", from + 1))
@@ -154,17 +154,15 @@ fn keep_reader_keys(tx: &Transaction<'_>, next: &mut Settings) -> Result<()> {
     )?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
-        for (column, usual, command) in
-            [(0, "PageDown", "page-next"), (1, "PageUp", "page-previous")]
-        {
+        for (column, usual, command) in [
+            (0, "PageDown", "reader-next"),
+            (1, "PageUp", "reader-previous"),
+        ] {
             if let Some(key) = row.get::<_, Option<String>>(column)?
                 && key != usual
                 && !key.is_empty()
             {
-                next.shortcuts
-                    .0
-                    .entry(command.to_owned())
-                    .or_insert_with(|| vec![key]);
+                next.shortcuts.keep_page_keys(command, vec![key]);
             }
         }
     }
@@ -273,8 +271,8 @@ mod tests {
             (settings.language.as_str(), settings.appearance.theme),
             ("en", Theme::Light)
         );
-        assert_eq!(settings.shortcuts.0["page-next"], ["n"]);
-        assert!(!settings.shortcuts.0.contains_key("page-previous"));
+        assert_eq!(settings.shortcuts.0["reader-next"], ["N"]);
+        assert!(!settings.shortcuts.0.contains_key("reader-previous"));
         let kept = |id| {
             db.preferences(&[PreferenceScope::Manga(MangaId(id))])
                 .unwrap()
@@ -400,7 +398,7 @@ mod tests {
             .execute("DELETE FROM setting WHERE key='settings'", [])
             .unwrap();
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.settings().unwrap().shortcuts.0["page-next"], ["n"]);
+        assert_eq!(db.settings().unwrap().shortcuts.0["reader-next"], ["N"]);
     }
 
     #[test]

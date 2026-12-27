@@ -5,8 +5,8 @@ use crate::{
     rules,
 };
 use sumiya_core::{
-    Category, Collection, CollectionId, Error, ErrorKind, Event, MangaId, Result, Rule, Tag, TagId,
-    Timestamp,
+    Category, Collection, CollectionId, Error, ErrorKind, Event, MangaId, Result, Rule, RuleField,
+    RuleOp, Tag, TagId, Timestamp,
 };
 use sumiya_database::{Connection, OptionalExtension, params};
 
@@ -52,7 +52,7 @@ impl Library {
     }
     pub fn rename_category(&self, from: &str, to: &str) -> Result<()> {
         let to = name(to)?;
-        self.write(|tx| {
+        let collections = self.write(|tx| {
             // The two updates only agree with each other once both are done.
             tx.execute_batch("PRAGMA defer_foreign_keys=ON")?;
             let done = row::execute(
@@ -70,9 +70,19 @@ impl Library {
             if !from.eq_ignore_ascii_case(&to) {
                 bury(tx, "category", from)?;
             }
-            unbury(tx, "category", &to)
+            unbury(tx, "category", &to)?;
+            row::execute(
+                tx,
+                "UPDATE manga SET modified=CAST(unixepoch('subsec')*1000 AS INTEGER)
+                 WHERE id IN (SELECT manga FROM membership WHERE name=?)",
+                &[&to],
+            )?;
+            rename_in_rules(tx, RuleField::Category, from, &to)
         })?;
         self.emit(Event::Categories);
+        if collections {
+            self.emit(Event::Collections);
+        }
         self.emit(Event::Library);
         Ok(())
     }
@@ -203,7 +213,7 @@ impl Library {
     }
     pub fn edit_tag(&self, id: TagId, raw: &str, color: Option<u32>) -> Result<()> {
         let name = name(raw)?;
-        let titles = self.write(|tx| {
+        let (titles, collections) = self.write(|tx| {
             let old: String = tx
                 .prepare_cached("SELECT name FROM tag WHERE id=?")?
                 .query_row([id.0], |r| r.get(0))?;
@@ -217,9 +227,17 @@ impl Library {
                 bury(tx, "tag", &old)?;
             }
             unbury(tx, "tag", &name)?;
-            tagged(tx, id)
+            let titles = tagged(tx, id)?;
+            if old == name {
+                return Ok((titles, false));
+            }
+            touch(tx, &row::manga_ids(&titles))?;
+            Ok((titles, rename_in_rules(tx, RuleField::Tag, &old, &name)?))
         })?;
         self.emit(Event::Categories);
+        if collections {
+            self.emit(Event::Collections);
+        }
         self.changed(titles);
         Ok(())
     }
@@ -448,6 +466,54 @@ impl Library {
     }
 }
 
+/// Only exact comparisons name a category or tag. A substring is a search, not a link.
+fn rename_in_rules(db: &Connection, field: RuleField, from: &str, to: &str) -> Result<bool> {
+    fn rename(rule: &mut Rule, field: RuleField, from: &str, to: &str) -> bool {
+        match rule {
+            Rule::All(list) | Rule::Any(list) => {
+                let mut changed = false;
+                for child in list {
+                    changed |= rename(child, field, from, to);
+                }
+                changed
+            }
+            Rule::Not(inner) => rename(inner, field, from, to),
+            Rule::Is(c)
+                if c.field == field
+                    && matches!(c.op, RuleOp::Is | RuleOp::IsNot)
+                    && rules::words(&c.value).eq_ignore_ascii_case(from) =>
+            {
+                c.value = to.into();
+                true
+            }
+            Rule::Is(_) => false,
+        }
+    }
+
+    let rules = row::collect(
+        db,
+        "SELECT id,rule FROM collection WHERE rule IS NOT NULL",
+        [],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+    )?;
+    let mut changed = false;
+    for (id, raw) in rules {
+        // Leave rules from newer versions alone.
+        let Ok(mut rule) = serde_json::from_str(&raw) else {
+            continue;
+        };
+        if rename(&mut rule, field, from, to) {
+            row::execute(
+                db,
+                "UPDATE collection SET rule=? WHERE id=?",
+                &[&serde_json::to_string(&rule)?, &id],
+            )?;
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
 fn encode(rule: Option<Rule>) -> Result<Option<String>> {
     rule.map(|rule| {
         rules::check_rule(&rule)?;
@@ -485,7 +551,7 @@ fn touch(db: &Connection, ids: &str) -> Result<()> {
 mod tests {
     use super::*;
     use crate::testing::*;
-    use sumiya_core::{LibraryQuery, RuleField, RuleOp};
+    use sumiya_core::LibraryQuery;
 
     #[test]
     fn categories_keep_their_titles_through_a_rename() {
@@ -556,6 +622,36 @@ mod tests {
         assert_eq!(t.lib.tags().unwrap()[0].count, 0);
         t.lib.delete_tag(gift).unwrap();
         assert!(t.lib.tags().unwrap().is_empty());
+    }
+
+    #[test]
+    fn smart_collections_follow_renamed_categories_and_tags() {
+        let t = Fixture::new();
+        let id = t.title(&["1"]);
+        t.lib.set_category(&[id], "Gift", true).unwrap();
+        let tag = t.lib.create_tag("Gift", None).unwrap();
+        t.lib.set_tag(&[id], tag, true).unwrap();
+        let rule = |category: &str, tag: &str| {
+            Rule::All(vec![
+                Rule::is(RuleField::Category, RuleOp::Is, category),
+                Rule::Not(Box::new(Rule::is(RuleField::Tag, RuleOp::IsNot, tag))),
+                Rule::Any(vec![
+                    Rule::is(RuleField::Tag, RuleOp::Is, tag),
+                    Rule::is(RuleField::Category, RuleOp::Contains, "Gift"),
+                ]),
+            ])
+        };
+        t.lib
+            .create_collection("Presents", "", Some(rule("GIFT", "gift")))
+            .unwrap();
+        t.events();
+        t.lib.rename_category("gift", "Birthday").unwrap();
+        assert!(t.events().contains(&Event::Collections));
+        t.lib.edit_tag(tag, "Surprise", None).unwrap();
+        assert!(t.events().contains(&Event::Collections));
+        let list = t.lib.collections().unwrap();
+        assert_eq!(list[0].rule, Some(rule("Birthday", "Surprise")));
+        assert_eq!(list[0].count, 1);
     }
 
     #[test]

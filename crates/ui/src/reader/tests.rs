@@ -1,6 +1,6 @@
 //! The parts of the reader that need something to enhance pages with, or somebody to read
 //! them: both come later, so here stand simple ones that only pretend for the test.
-use super::{Reader, compare::Version};
+use super::{Aim, Goal, Reader, compare::Version};
 use crate::{At, Reading, Route, Ui, shell, state::MAIN};
 use rune::{Env, Runtime};
 use std::{
@@ -8,7 +8,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use sumiya_core::{AutoMode, Ctl, Motion, PageId, Paths, Picture, Result};
+use sumiya_core::{AutoMode, Ctl, Mode, Motion, PageId, Paths, Picture, Result};
 use sumiya_renderer::{Kernel, Textures, resample_rows};
 use sumiya_services::{
     App,
@@ -58,20 +58,32 @@ struct Bench {
 }
 impl Bench {
     fn new(enhances: bool) -> Self {
+        Self::books(enhances, 1)
+    }
+    fn books(enhances: bool, chapters: u8) -> Self {
         let turn = crate::speak("en");
         let dir = tempfile::tempdir().unwrap();
-        let book = dir.path().join("Book.cbz");
-        let mut zip = zip::ZipWriter::new(std::fs::File::create(&book).unwrap());
-        for i in 0..4u8 {
-            let mut png = std::io::Cursor::new(Vec::new());
-            image::GrayImage::from_pixel(200, 300, image::Luma([240 - i * 10]))
+        let folder = dir.path().join("books").join("Book");
+        std::fs::create_dir_all(&folder).unwrap();
+        for n in 1..=chapters {
+            let path = folder.join(format!("Book ch{n:02}.cbz"));
+            let mut zip = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+            for i in 0..4u8 {
+                let mut png = std::io::Cursor::new(Vec::new());
+                image::GrayImage::from_fn(200, 300, |x, y| {
+                    let panel = i == 0
+                        && ((30..90).contains(&x) || (110..170).contains(&x))
+                        && ((30..135).contains(&y) || (165..270).contains(&y));
+                    image::Luma([if panel { 10 } else { 250 - i * 10 - n }])
+                })
                 .write_to(&mut png, image::ImageFormat::Png)
                 .unwrap();
-            zip.start_file(format!("{i}.png"), zip::write::SimpleFileOptions::default())
-                .unwrap();
-            zip.write_all(&png.into_inner()).unwrap();
+                zip.start_file(format!("{i}.png"), zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                zip.write_all(&png.into_inner()).unwrap();
+            }
+            zip.finish().unwrap();
         }
-        zip.finish().unwrap();
         let app = App::open(Paths::single(dir.path().join("profile"))).unwrap();
         app.change_settings(|s| {
             s.language = "en".into();
@@ -79,7 +91,15 @@ impl Bench {
             s.upscaling.mode = AutoMode::Always;
             s.upscaling.on_battery = true;
         });
-        let opened = app.exec().block_on(app.open_path(book)).unwrap();
+        if chapters > 1 {
+            app.exec()
+                .block_on(app.follow_folder(dir.path().join("books")))
+                .unwrap();
+        }
+        let opened = app
+            .exec()
+            .block_on(app.open_path(folder.join("Book ch01.cbz")))
+            .unwrap();
         let first = Route::Read(Reading {
             chapter: opened.chapter,
             at: At::Resume,
@@ -256,6 +276,139 @@ fn the_first_chapter_is_announced_like_any_other() {
 }
 
 #[test]
+fn panels_follow_the_current_direction_even_during_a_search() {
+    let mut b = Bench::new(false);
+    b.until("first page", |r, _| r.noted.is_some());
+    b.window.update(|ui, tx| {
+        ui.with::<Reader, _>(|r, ui| {
+            r.change(ui, |p| {
+                p.layout = Mode::Single;
+                p.guided = true;
+                p.rtl = false;
+            });
+            r.guided_tick(ui);
+        });
+        (crate::commands::find("reader-direction").unwrap().run)(ui, tx);
+    });
+    b.until("first panel", |r, _| r.guided.is_framed());
+    let reader = b.window.state.screen::<Reader>().unwrap();
+    assert!(reader.stage.borrow().camera.framing().middle[0] > 0.5);
+    b.run("reader-direction");
+    b.until("first panel from the left", |r, _| {
+        r.guided.is_framed() && r.stage.borrow().camera.framing().middle[0] < 0.5
+    });
+    b.window.update(|ui, tx| {
+        (crate::commands::find("reader-crop").unwrap().run)(ui, tx);
+        let r = ui.screen::<Reader>().unwrap();
+        assert_eq!(r.guided.position(&r.stage.borrow().sheet), None);
+    });
+}
+
+#[test]
+fn returning_to_a_chapter_in_the_list_resumes_the_page_just_left() {
+    let mut b = Bench::books(false, 2);
+    b.until("first chapter", |r, _| r.noted.is_some());
+    let first = b.window.state.screen::<Reader>().unwrap().chapter;
+    b.run("reader-chapter-next");
+    b.until("second chapter", |r, _| r.chapter != first);
+    let second = b.window.state.screen::<Reader>().unwrap().chapter;
+    b.run("reader-next");
+    b.until("second page", |r, _| r.noted.is_some_and(|s| s.page == 1));
+    b.run("reader-chapter-previous");
+    b.until("first chapter again", |r, _| r.chapter == first);
+    b.run("reader-chapters");
+    b.until("chapter list", |r, _| r.list.is_some());
+    b.window.update(move |ui, tx| {
+        ui.with::<Reader, _>(|r, ui| {
+            assert!(r.books.contains_key(&second));
+            r.set_panel(ui, tx, None);
+            r.jump(ui, tx, second, Aim::Resume);
+        });
+    });
+    b.until("second chapter again", |r, _| r.chapter == second);
+    let reader = b.window.state.screen::<Reader>().unwrap();
+    assert_eq!(reader.pages_on_screen(), Some((1, 1)));
+}
+
+#[test]
+fn a_chapter_change_updates_the_return_address_without_replacing_the_tab() {
+    let mut b = Bench::books(false, 2);
+    b.until("first chapter", |r, _| r.noted.is_some());
+    let ui = &b.window.state;
+    let key = ui.page().key;
+    let title = ui.page_title(ui.page());
+    let second = ui.screen::<Reader>().unwrap().sides().next.unwrap();
+    b.run("reader-chapter-next");
+    b.until("second chapter", |r, _| r.chapter == second);
+    b.window.update(move |ui, _| {
+        let resume = Route::Read(Reading {
+            chapter: second,
+            at: At::Resume,
+        });
+        assert_eq!(ui.route(), &resume);
+        assert_eq!(ui.page_title(ui.page()), title);
+        ui.go(resume);
+        assert_eq!(ui.page().key, key);
+        assert!(!ui.can_go(false));
+    });
+}
+
+#[test]
+fn changing_brightness_during_zoom_still_fits_the_page_to_the_new_pixels() {
+    let mut b = Bench::new(false);
+    b.until("a settled page", |r, _| {
+        r.noted.is_some()
+            && r.settle.is_none()
+            && r.book()
+                .unwrap()
+                .open
+                .shapes
+                .iter()
+                .all(|s| s.size.is_some())
+    });
+    b.window.update(|ui, tx| {
+        ui.with::<Reader, _>(|r, ui| {
+            r.zoom_to(tx, 1.5, r.middle());
+            r.change(ui, |p| p.adjust.brightness = 0.2);
+        });
+    });
+    for _ in 0..15 {
+        b.window.frame(1. / 60.);
+    }
+    let stage = b.window.state.screen::<Reader>().unwrap().stage.borrow();
+    assert_eq!(stage.camera.zoom(), 1.5);
+    assert_eq!(stage.camera.scale(), 1.);
+    assert!(stage.sheet.size[1] > stage.room.area[1]);
+}
+
+#[test]
+fn a_strip_resuming_near_the_bottom_requests_the_top_of_the_next_page() {
+    let mut b = Bench::new(false);
+    b.until("first page", |r, _| r.noted.is_some());
+    b.window.update(|ui, _| {
+        ui.with::<Reader, _>(|r, ui| {
+            r.set_layout(ui, Mode::Strip);
+            let chapter = r.chapter;
+            let first = PageId::new(chapter, 2);
+            let next = PageId::new(chapter, 3);
+            r.learn(vec![(first, (200, 2000)), (next, (200, 2000))], true);
+            r.goal = Some(Goal {
+                chapter,
+                aim: Aim::Spot {
+                    page: first.index,
+                    offset: 0.99,
+                },
+                since: r.clock,
+            });
+            let wants = r.wants(ui);
+            let rows = |page| wants.iter().find(|w| w.page == page).unwrap().rows.unwrap();
+            assert!(rows(first).0 > 0);
+            assert_eq!(rows(next), (0, 2 * r.stage.borrow().room.area[1] as u32));
+        });
+    });
+}
+
+#[test]
 fn closing_a_stationary_reader_does_not_overwrite_a_newer_position() {
     let mut b = Bench::new(false);
     b.until("first page", |r, _| r.noted.is_some_and(|s| s.page == 0));
@@ -322,7 +475,6 @@ fn words_lie_over_the_page_they_belong_to() {
                 },
                 text: "ありがとう".into(),
                 translation: Some("Thank you".into()),
-                vertical: false,
             };
             let words = PageWords {
                 regions: vec![region],

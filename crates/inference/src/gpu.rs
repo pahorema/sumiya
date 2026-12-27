@@ -153,7 +153,7 @@ fn windows_driver(vendor: Vendor, version: [u16; 4]) -> String {
     format!("{a}.{b}.{c}.{d}")
 }
 /// `621.47` as `(621, 47)`, for comparisons. `580.95.05` of Linux as `(580, 95)`.
-pub(crate) fn driver_number(driver: &str) -> (u32, u32) {
+pub fn driver_number(driver: &str) -> (u32, u32) {
     let mut parts = driver.split('.').map(|p| p.parse().unwrap_or(0));
     (parts.next().unwrap_or(0), parts.next().unwrap_or(0))
 }

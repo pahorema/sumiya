@@ -14,6 +14,9 @@ pub struct Command {
     pub run: fn(&mut Ui, &mut Tx),
 }
 const ALWAYS: fn(&Ui) -> bool = |_| true;
+/// Where there are windows to move, to fill the screen with and to close.
+const WINDOWS: fn(&Ui) -> bool = |_| crate::system::HAS_WINDOWS;
+const TABS: fn(&Ui) -> bool = |_| !crate::theme::frame().phone();
 
 pub static GENERAL: &[Command] = &[
     Command {
@@ -146,14 +149,14 @@ pub static GENERAL: &[Command] = &[
         id: "new-tab",
         keys: &["Ctrl+T"],
         glyph: &icons::TAB_NEW,
-        when: ALWAYS,
+        when: TABS,
         run: |ui, _| ui.open_tab(Route::Home, true),
     },
     Command {
         id: "close-tab",
         keys: &["Ctrl+W"],
         glyph: &icons::CLOSE,
-        when: ALWAYS,
+        when: TABS,
         run: close_tab,
     },
     Command {
@@ -174,21 +177,21 @@ pub static GENERAL: &[Command] = &[
         id: "new-window",
         keys: &["Ctrl+N"],
         glyph: &icons::WINDOW,
-        when: ALWAYS,
+        when: WINDOWS,
         run: |ui, tx| crate::shell::open_window(ui, tx, Route::Home),
     },
     Command {
         id: "fullscreen",
         keys: &["F11"],
         glyph: &icons::EXPAND,
-        when: ALWAYS,
+        when: WINDOWS,
         run: |_, tx| tx.toggle_full_screen(),
     },
     Command {
         id: "sidebar",
         keys: &["Ctrl+B"],
         glyph: &icons::SIDEBAR,
-        when: ALWAYS,
+        when: TABS,
         run: |ui, _| ui.change(|s| s.appearance.sidebar_collapsed ^= true),
     },
     Command {
@@ -209,14 +212,14 @@ pub static GENERAL: &[Command] = &[
         id: "keyboard-help",
         keys: &["F1", "Shift+?"],
         glyph: &icons::KEYBOARD,
-        when: ALWAYS,
+        when: WINDOWS,
         run: |ui, _| ui.go(Route::Settings(Some("shortcuts"))),
     },
     Command {
         id: "quit",
         keys: &["Ctrl+Q"],
         glyph: &icons::CLOSE,
-        when: ALWAYS,
+        when: WINDOWS,
         run: |_, tx| tx.request_quit(),
     },
 ];

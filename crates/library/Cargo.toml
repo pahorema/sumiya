@@ -6,7 +6,7 @@ publish = false
 description = "Titles, chapters, collections, search, history and statistics over the database"
 
 [features]
-# A large, deterministic, realistic library for benches, interface tests and the CLI.
+# A large, deterministic library for benchmarks, application tests and the services example.
 fixture = []
 
 [dependencies]
@@ -14,12 +14,13 @@ sumiya-core = { workspace = true, features = ["sqlite"] }
 sumiya-database.workspace = true
 sumiya-diagnostics.workspace = true
 sumiya-exec.workspace = true
+sumiya-files.workspace = true
 futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-time = { version = "=0.3.55", features = ["local-offset"] }
+time.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true

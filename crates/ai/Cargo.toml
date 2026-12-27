@@ -31,10 +31,8 @@ zip.workspace = true
 fontdb = { version = "=0.24.0", default-features = false, features = ["fontconfig"] }
 
 [dev-dependencies]
-async-trait.workspace = true
 image.workspace = true
 proptest.workspace = true
-sumiya-i18n.workspace = true
 sumiya-services.workspace = true
 
 [lints]

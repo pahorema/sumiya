@@ -407,12 +407,6 @@ fn ensure_absent(target: &Path, error: impl FnOnce() -> Error) -> Result<()> {
         Ok(())
     }
 }
-fn custom_cover(paths: &Paths, id: MangaId, revision: i64) -> PathBuf {
-    paths
-        .covers()
-        .join("custom")
-        .join(format!("{id}-{revision}.img"))
-}
 fn cover_of(
     db: &Connection,
     paths: &Paths,
@@ -423,7 +417,7 @@ fn cover_of(
         .prepare_cached("SELECT custom_cover,cover_revision FROM manga WHERE id=?")?
         .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))?;
     let path = if custom {
-        custom_cover(paths, MangaId(id), revision)
+        paths.custom_cover(MangaId(id), revision)
     } else {
         paths.cover(MangaId(id), revision)
     };
@@ -872,7 +866,7 @@ fn restore_covers(
         };
         if let Some(raw) = read(zip, "covers/custom")? {
             let next = revision + 1;
-            let path = custom_cover(paths, MangaId(id), next);
+            let path = paths.custom_cover(MangaId(id), next);
             let staged = stage(&path, &raw)?;
             let changed = db.write(|tx| {
                 let changed = tx.execute(
@@ -1039,7 +1033,7 @@ mod tests {
         settings.downloads.workers = 4;
         settings.downloads.folder = Some(r"Q:\manga di un altro computer".into());
         h.db.save_settings(&settings).unwrap();
-        place(&custom_cover(&h.paths, MangaId(1), 4), b"cover").unwrap();
+        place(&h.paths.custom_cover(MangaId(1), 4), b"cover").unwrap();
         for n in 0..2 {
             place(&h.paths.page(ChapterId(2), n), &[n as u8 + 1; 50]).unwrap();
         }
@@ -1111,7 +1105,7 @@ mod tests {
             number(&b.db, "SELECT cover_revision FROM manga WHERE custom_cover"),
         );
         assert_eq!(
-            fs::read(custom_cover(&b.paths, MangaId(id), revision)).unwrap(),
+            fs::read(b.paths.custom_cover(MangaId(id), revision)).unwrap(),
             b"cover"
         );
         let saved = number(
@@ -1155,6 +1149,85 @@ mod tests {
             .collect::<Vec<_>>();
         counts.sort_unstable();
         assert_eq!(counts, [0, 3]);
+    }
+
+    #[test]
+    fn a_settings_backup_restores_reading_presets_without_a_settings_document() {
+        use sumiya_core::{ContentKind, Preferences};
+
+        let (a, b) = (home(), home());
+        let kind = ContentKind::Manga;
+        let mine = Preferences {
+            gap: 12,
+            ..Preferences::preset(kind)
+        };
+        let saved = BTreeMap::from([(kind.code(), mine)]);
+        a.db.set("presets", &saved).unwrap();
+        a.db.set("history:expired", &17).unwrap();
+        let file = a.dir.path().join("settings.sumiya");
+        let options = BackupOptions {
+            sections: [Section::Settings].into(),
+            ..BackupOptions::default()
+        };
+        create_backup(&a.db, &a.paths, &file, &options, &ctl(), None).unwrap();
+        restore_backup(
+            &b.db,
+            &b.paths,
+            &file,
+            &Choice::default(),
+            RestoreFiles::default(),
+            &ctl(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(b.db.get("presets").unwrap(), Some(saved));
+        assert_eq!(b.db.get::<i64>("history:expired").unwrap(), None);
+    }
+
+    #[test]
+    fn the_library_is_announced_once_even_when_a_cover_cannot_be_written() {
+        use crate::testing::{Shared, source};
+        use sumiya_core::Event;
+        use sumiya_exec::{Exec, ExecConfig};
+
+        let a = full();
+        let file = a.dir.path().join("with-cover.sumiya");
+        let options = BackupOptions {
+            covers: true,
+            ..BackupOptions::default()
+        };
+        create_backup(&a.db, &a.paths, &file, &options, &ctl(), None).unwrap();
+        let b = home();
+        fs::write(b.paths.covers(), b"not a directory").unwrap();
+        let exec = Exec::new(ExecConfig::default()).unwrap();
+        let backups = crate::Backups::new(
+            exec.clone(),
+            b.db.clone(),
+            b.paths.clone(),
+            source(&Shared::default()),
+        );
+        let events = exec.bus().subscribe(None);
+        let result = exec.block_on(backups.restore(
+            file,
+            Choice::default(),
+            RestoreFiles::default(),
+            &ctl(),
+            None,
+        ));
+        assert!(result.is_err());
+        assert_eq!(
+            number(&b.db, "SELECT favorite FROM manga WHERE url='/a'"),
+            1
+        );
+        assert_eq!(
+            events
+                .drain()
+                .iter()
+                .filter(|e| **e == Event::Library)
+                .count(),
+            1
+        );
+        exec.shutdown(std::time::Duration::from_secs(5));
     }
 
     #[test]

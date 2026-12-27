@@ -1,5 +1,49 @@
 # Changelog
 
+## 0.3.4
+
+### Android
+- A first version for Android 10 and later, on phones and tablets. It follows folders and opens files through the system, reads them in place, and has the
+  whole reader, the library, history, statistics, backups and sync. Enhancement is not there yet: see [ANDROID](ANDROID.md).
+- Mihon extensions work, from the repositories you add: browse, search, read online, download, follow new chapters. There is no component to install, and each extension runs
+  in an isolated process without permissions.
+- New versions are downloaded and checked in the application. Android asks before installing them, and your library stays.
+- Saved chapters are exported to the place you choose. The page comes back at the chapter you were reading, and the language follows the one of the system.
+- Downloads go on when you leave Sumiya, turn the screen off or swipe it away from recent apps. You can pause them from the notification.
+
+### Settings
+- Sumiya can open on the library instead of the home page, and keeps its logs for as many days as you say.
+- Notifications follow the downloads, with a button to pause them, and say how many chapters are ready. If you like they also tell of downloads and automatic checks that failed.
+- The languages offered for the translation are those it knows. The setting for the readings of kanji, which had no effect, is gone.
+- What arrives from another computer or from a backup applies at once and stays. The presets for each kind of work travel with the settings and are in the backups.
+- Undoing a reset brings back only what the reset changed.
+
+### Reading
+- Panels follow the crop and the direction as soon as you change them.
+- Scrolling fast through an enhanced strip shows the plain page until the better one is ready, without gaps.
+- Going back to a chapter from the list resumes where you left it a moment ago.
+- Several windows: files, messages and pages open in the one that asked, and Discord shows the one still being read.
+
+### Library
+- Smart collections follow a category or a tag when you rename it. One whose rules cannot be read says so and is left as it is.
+- Titles you have marked as different are not proposed as duplicates again.
+- The number of new chapters leaves out the groups you hide, as the list does.
+- Notes keep the spaces while you type and are saved when a window or the application closes. Corrections to a title stay in the editor if they cannot be saved.
+- The order chosen in one window reaches the others.
+- History that expires on one computer leaves the progress on the others alone.
+- HEIC pictures can be covers. If a new cover cannot be saved, the old one stays.
+- Pages renamed inside a folder are found under their new names.
+
+### Sources and components
+- A site that asks for a check opens on the page that asked. On Linux the window also lets through the checks that live in a frame.
+- The permission to reach this computer goes away with the extension it was given to, also when you keep its settings.
+- The search knows the repositories you have already added, and the lists of a source follow its extension and its preferences.
+- Graphics memory is given back after text and translation too, and recognised text stays within its limit on disk.
+- On Linux the version of an NVIDIA driver is read whole before recommending a component.
+- AniList: tracking leaves room for the searches of the catalogue.
+- `restore --replace` works for Mihon backups as well.
+- Updates remove the files that are no longer part of Sumiya.
+
 ## 0.3.3
 
 ### Reading

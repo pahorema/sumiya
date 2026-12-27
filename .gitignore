@@ -7,4 +7,4 @@ hs_err_pid*
 /demo/
 /dist/
 /.secrets/
-/runtime/.setup/
+/crates/android/res/raw/

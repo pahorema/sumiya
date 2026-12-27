@@ -81,7 +81,7 @@ coded! {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    /// A BCP 47 tag; empty follows Windows.
+    /// A BCP 47 tag; empty follows the system.
     pub language: String,
     pub appearance: Appearance,
     pub home: Vec<HomeSlot>,
@@ -340,7 +340,7 @@ pub struct UpdateSettings {
     pub only_reading: bool,
     /// Install new versions of extensions from repositories already trusted.
     pub extensions: bool,
-    /// Look for new versions of the application and of its components.
+    /// Look for new versions of the application.
     pub application: bool,
     /// Where the signed manifest of the application is published.
     pub feed: String,
@@ -552,7 +552,6 @@ pub struct AiSettings {
     pub font_scale: u16,
     /// Recognise the text of saved chapters in the background.
     pub index_saved: bool,
-    pub furigana: bool,
 }
 impl Default for AiSettings {
     fn default() -> Self {
@@ -562,7 +561,6 @@ impl Default for AiSettings {
             font: String::new(),
             font_scale: 100,
             index_saved: false,
-            furigana: true,
         }
     }
 }
@@ -591,6 +589,22 @@ impl Default for DiagnosticSettings {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Shortcuts(pub BTreeMap<String, Vec<String>>);
+
+impl Shortcuts {
+    /// Version 0.2 kept the typed character, not the name of the chord.
+    pub fn keep_page_keys(&mut self, command: &str, mut keys: Vec<String>) {
+        self.0.entry(command.to_owned()).or_insert_with(|| {
+            for key in &mut keys {
+                if key == " " {
+                    *key = "Space".into();
+                } else if key.chars().count() == 1 {
+                    *key = key.to_uppercase();
+                }
+            }
+            keys
+        });
+    }
+}
 
 impl Settings {
     /// Values brought into range.
@@ -658,9 +672,16 @@ impl Settings {
                 }
             }
         }
-        serde_json::from_value::<Self>(clean)
-            .unwrap_or_default()
-            .checked()
+        let mut settings = serde_json::from_value::<Self>(clean).unwrap_or_default();
+        for (old, command) in [
+            ("page-next", "reader-next"),
+            ("page-previous", "reader-previous"),
+        ] {
+            if let Some(keys) = settings.shortcuts.0.remove(old) {
+                settings.shortcuts.keep_page_keys(command, keys);
+            }
+        }
+        settings.checked()
     }
 }
 
@@ -767,6 +788,32 @@ mod tests {
         );
         let again = Settings::from_saved(&serde_json::to_value(&s).unwrap());
         assert_eq!(again, s);
+    }
+    #[test]
+    fn page_keys_follow_the_reader_commands_unless_already_set() {
+        let s = Settings::from_saved(&serde_json::json!({
+            "shortcuts": {
+                "page-next": ["n", " ", "PageDown", "è"],
+                "page-previous": ["p"],
+                "reader-previous": []
+            }
+        }));
+        assert_eq!(
+            s.shortcuts.0["reader-next"],
+            ["N", "Space", "PageDown", "È"]
+        );
+        assert!(s.shortcuts.0["reader-previous"].is_empty());
+        assert_eq!(s.shortcuts.0.len(), 2);
+    }
+    #[test]
+    fn old_text_settings_keep_the_languages_and_leave_out_retired_options() {
+        let s = Settings::from_saved(&serde_json::json!({
+            "ai": {"from": "ja", "to": "it", "furigana": false}
+        }));
+        let saved = serde_json::to_value(s.ai).unwrap();
+        assert_eq!(saved["from"], "ja");
+        assert_eq!(saved["to"], "it");
+        assert!(saved.get("furigana").is_none());
     }
     #[test]
     fn a_damaged_section_does_not_spoil_the_rest() {

@@ -31,8 +31,6 @@ pub(crate) struct Name {
     pub editions: BTreeSet<Edition>,
     /// The letters in use, one bit each: a cheap way to see that two names differ.
     pub letters: u64,
-    /// Written in Latin letters.
-    pub latin: bool,
 }
 
 /// Words that mark an edition. They count at the end of a name or inside brackets, so
@@ -256,7 +254,6 @@ impl Name {
             t.chars().fold(0, |bits, c| bits | 1 << (c as u32 % 64))
         });
         Self {
-            latin: key.is_ascii() && !key.is_empty(),
             forms,
             tight,
             parts,

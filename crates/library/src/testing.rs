@@ -91,6 +91,25 @@ impl Fixture {
         self.lib.database().save_settings(&s).unwrap();
         self.exec.emit(Event::Settings);
     }
+    /// The first matching write rolls back; later ones can go through.
+    pub fn fail_once(&self, action: &str) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use sumiya_database::rusqlite::functions::FunctionFlags;
+        self.lib
+            .database()
+            .write(|tx| {
+                let first = AtomicBool::new(true);
+                tx.create_scalar_function("first_try", 0, FunctionFlags::SQLITE_UTF8, move |_| {
+                    Ok(first.swap(false, Ordering::Relaxed))
+                })?;
+                tx.execute_batch(&format!(
+                    "CREATE TEMP TRIGGER fail_once BEFORE {action}
+                     WHEN first_try() BEGIN SELECT raise(ABORT,'busy'); END"
+                ))?;
+                Ok(())
+            })
+            .unwrap();
+    }
     pub fn wait(&self, done: impl Fn() -> bool) {
         let start = Instant::now();
         while !done() {

@@ -4,7 +4,6 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
-    sync::Arc,
 };
 use sumiya_components::{Catalogue, Components, Fetcher, PLATFORM, Trust};
 use sumiya_core::{
@@ -40,7 +39,7 @@ const MODULES: &str = "java.se,jdk.unsupported,jdk.crypto.ec,jdk.zipfs,jdk.chars
 pub fn folder() -> Result<PathBuf> {
     Ok(root()?.join("runtime"))
 }
-pub fn exec() -> Result<Exec> {
+fn exec() -> Result<Exec> {
     Exec::new(ExecConfig::default())
 }
 /// The catalogue of the application, with the parts for text.
@@ -167,6 +166,7 @@ fn java(exec: &Exec, target: &Path, ctl: &Ctl) -> Result<()> {
             run(tar.arg("-xzf").arg(&packed).arg("-C").arg(aside.path()))?;
         }
         fs::rename(aside.path().join(JDK), &jdk)?;
+        fs::remove_file(packed)?;
     }
     if !cfg!(windows) {
         return Ok(());
@@ -185,7 +185,7 @@ fn java(exec: &Exec, target: &Path, ctl: &Ctl) -> Result<()> {
     }
     Ok(())
 }
-fn sources(folder: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+pub fn sources(folder: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     for entry in fs::read_dir(folder)? {
         let path = entry?.path();
         if path.is_dir() {
@@ -196,11 +196,21 @@ fn sources(folder: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     }
     Ok(())
 }
+/// A program of the whole Java.
+pub fn jdk(name: &str) -> Result<Command> {
+    let file = format!("bin/{name}{}", std::env::consts::EXE_SUFFIX);
+    Ok(Command::new(folder()?.join(JDK).join(file)))
+}
 pub fn shim() -> Result<()> {
     let target = folder()?;
     let out = target.join("shim");
     let mut files = Vec::new();
-    sources(&root()?.join("crates/jvm-bridge/java"), &mut files)?;
+    for part in ["shared", "desktop"] {
+        sources(
+            &root()?.join("crates/jvm-bridge/java").join(part),
+            &mut files,
+        )?;
+    }
     files.sort();
     // Classes that are no longer made must not stay behind.
     if out.is_dir() {
@@ -209,12 +219,7 @@ pub fn shim() -> Result<()> {
     fs::create_dir_all(&out)?;
     let path = std::env::join_paths([target.join("apksig.jar"), target.join("compat.jar")])
         .or_kind(ErrorKind::Invalid, "class path")?;
-    let compiler = if cfg!(windows) {
-        "bin/javac.exe"
-    } else {
-        "bin/javac"
-    };
-    run(Command::new(target.join(JDK).join(compiler))
+    run(jdk("javac")?
         .args(["-proc:none", "-encoding", "UTF-8", "-Xlint:none", "-cp"])
         .arg(path)
         .arg("-d")
@@ -224,7 +229,7 @@ pub fn shim() -> Result<()> {
     Ok(())
 }
 /// Shares the installer with whoever only wants to know where things are.
-pub fn installed() -> Result<Arc<Components>> {
+pub fn installed() -> Result<Components> {
     let exec = exec()?;
     let aside = folder()?.join(".setup");
     Components::with(
@@ -235,5 +240,49 @@ pub fn installed() -> Result<Arc<Components>> {
         catalogue()?,
         Fetcher::new()?,
     )
-    .map(Arc::new)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sumiya_components::PartState;
+
+    #[test]
+    fn text_recognition_is_incomplete_without_the_eastern_alphabet() {
+        let folder = tempfile::tempdir().unwrap();
+        let runtime = folder.path().join("runtime");
+        let all = catalogue().unwrap();
+        let text = all.part("text").unwrap();
+        for take in text.files.iter().flat_map(|file| &file.take) {
+            let path = runtime.join(&take.to);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "data").unwrap();
+        }
+        let exec = Exec::new(ExecConfig {
+            async_threads: 1,
+            cpu_threads: 1,
+            disk_threads: 1,
+        })
+        .unwrap();
+        let components = Components::with(
+            exec,
+            &Paths::single(folder.path().join("profile")),
+            vec![runtime.clone()],
+            Trust::default(),
+            all,
+            Fetcher::new().unwrap(),
+        )
+        .unwrap();
+        let state = || {
+            components
+                .status()
+                .into_iter()
+                .find(|part| part.id == "text")
+                .unwrap()
+                .state
+        };
+        assert_eq!(state(), PartState::Bundled);
+        fs::remove_file(runtime.join("models-ai/text/letters-east.txt")).unwrap();
+        assert_eq!(state(), PartState::Missing);
+    }
 }

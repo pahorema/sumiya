@@ -10,7 +10,6 @@ sumiya-core.workspace = true
 sumiya-diagnostics.workspace = true
 fast_image_resize.workspace = true
 rune = { workspace = true, features = ["full-runtime", "text-full"] }
-tracing.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true

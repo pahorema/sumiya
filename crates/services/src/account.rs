@@ -1,6 +1,9 @@
 //! Reading trackers, what Discord shows, and what the reader says about chapters.
 use crate::App;
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, PoisonError},
+    time::Duration,
+};
 use sumiya_core::{ChapterId, Ctl, Event, MangaId, Priority, Result, Timestamp};
 use sumiya_i18n::t;
 use sumiya_library::Mark;
@@ -8,6 +11,20 @@ use sumiya_tracking::{Account, Activity, DiscordLink, PageTexts, Service, Tracki
 
 /// Shows an address in the browser.
 pub type ShowPage = Arc<dyn Fn(&str) -> Result<()> + Send + Sync>;
+
+/// Open readers, with the most recent one last.
+#[derive(Default)]
+pub(crate) struct Readers(Vec<(u64, Activity)>);
+
+impl Readers {
+    fn set(&mut self, reader: u64, activity: Option<Activity>) -> Option<&Activity> {
+        self.0.retain(|(id, _)| *id != reader);
+        if let Some(activity) = activity {
+            self.0.push((reader, activity));
+        }
+        self.0.last().map(|(_, activity)| activity)
+    }
+}
 
 impl App {
     pub fn tracking(&self) -> &Tracking {
@@ -27,15 +44,20 @@ impl App {
     pub fn discord(&self) -> DiscordLink {
         self.0.presence.link()
     }
-    /// Say what is open in the reader, or that nothing is. Only Discord hears it, and
-    /// only when the reader asked for that, never in incognito.
-    pub fn reading_now(&self, what: Option<(String, String)>) {
-        self.0.presence.show(what.map(|(title, chapter)| Activity {
+    /// Discord follows the last reader still open, never in incognito.
+    pub fn reading_now(&self, reader: u64, what: Option<(String, String)>) {
+        let activity = what.map(|(title, chapter)| Activity {
             generic: t("presence-reading").into_owned(),
             title,
             chapter,
             since: Some(Timestamp::now()),
-        }));
+        });
+        let mut readers = self
+            .0
+            .readers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.0.presence.show(readers.set(reader, activity).cloned());
     }
 
     pub async fn mark_read(&self, chapters: Vec<ChapterId>, read: bool) -> Result<()> {
@@ -98,7 +120,7 @@ impl App {
             () = tokio::time::sleep(time) => {}
         }
     }
-    /// Files in the hands of Windows: recent documents of the taskbar.
+    /// Add the file to the system's recent documents.
     pub(crate) fn remember_file(&self, path: std::path::PathBuf) {
         if self.settings().privacy.incognito || !self.settings().windows.jump_list {
             return;
@@ -111,5 +133,27 @@ impl App {
                 })
                 .await;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closing_either_reader_leaves_the_other_one_on_discord() {
+        let mut readers = Readers::default();
+        let activity = |title: &str| Activity {
+            generic: String::new(),
+            title: title.into(),
+            chapter: String::new(),
+            since: None,
+        };
+        readers.set(1, Some(activity("A")));
+        readers.set(2, Some(activity("B")));
+        assert_eq!(readers.set(1, None), Some(&activity("B")));
+        readers.set(1, Some(activity("C")));
+        assert_eq!(readers.set(1, None), Some(&activity("B")));
+        assert_eq!(readers.set(2, None), None);
     }
 }

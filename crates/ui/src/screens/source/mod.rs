@@ -59,7 +59,10 @@ pub struct SourceScreen {
     applied: Vec<(String, FieldValue)>,
     form: Option<Form>,
     form_failed: Option<Error>,
-    form_busy: bool,
+    form_request: Option<CancellationToken>,
+    /// Applied filters and unfinished edits, while the extension describes its new controls.
+    restore: Option<(FilterSet, FilterSet)>,
+    reload: bool,
     panel: bool,
     sets: Vec<FilterSet>,
     titles: Vec<MangaSummary>,
@@ -132,7 +135,9 @@ impl SourceScreen {
             applied: Vec::new(),
             form: None,
             form_failed: None,
-            form_busy: false,
+            form_request: None,
+            restore: None,
+            reload: false,
             panel: false,
             sets: Vec::new(),
             titles: Vec::new(),
@@ -199,29 +204,28 @@ impl SourceScreen {
                             return ui.report(&e);
                         }
                         Err(e) => {
-                            s.clear_list();
-                            s.about = None;
-                            s.inactive = None;
-                            s.panel = false;
+                            s.unavailable(None);
                             s.failed = Some(e);
                             return;
                         }
                     };
-                    s.about = about;
-                    s.inactive = inactive;
-                    s.siblings = siblings;
-                    let Some(about) = &s.about else {
-                        s.clear_list();
-                        s.panel = false;
+                    let Some(about) = about else {
+                        s.unavailable(inactive);
                         return;
                     };
+                    // A change of favourite, order or health leaves the list in place.
+                    s.reload |= s.about.as_ref().is_none_or(|old| {
+                        old.version != about.version || old.package != about.package
+                    });
+                    s.inactive = None;
+                    s.siblings = siblings;
                     if let Some(sets) = sets {
                         s.sets = sets;
                         if s.siblings.len() > 1 {
                             remember(ui, about.package.clone(), id);
                         }
-                        s.start(ui);
                     }
+                    s.about = Some(about);
                 });
             },
         );
@@ -257,7 +261,14 @@ impl SourceScreen {
     /// Begin a list from its first page.
     fn start(&mut self, ui: &mut Ui) {
         self.clear_list();
-        self.next(ui);
+        if self.restore.is_some() {
+            self.busy = true;
+            if self.form_request.is_none() && self.about.is_some() {
+                self.load_form(ui);
+            }
+        } else {
+            self.next(ui);
+        }
     }
     fn next(&mut self, ui: &mut Ui) {
         let Some(about) = self.about.as_ref().filter(|_| !self.busy && self.more) else {
@@ -318,6 +329,7 @@ impl SourceScreen {
         }
     }
     fn show(&mut self, ui: &mut Ui, kind: Kind) {
+        self.restore = None;
         self.kind = kind;
         if kind != Kind::Search {
             self.query = TextEdit::new("");
@@ -348,28 +360,94 @@ impl SourceScreen {
         }
     }
 
+    fn unavailable(&mut self, inactive: Option<SourceInfo>) {
+        self.reload = false;
+        self.about = None;
+        self.inactive = inactive;
+        self.panel = false;
+        self.clear_form();
+        self.clear_list();
+    }
+    fn clear_form(&mut self) {
+        if let Some(request) = self.form_request.take() {
+            request.cancel();
+        }
+        if let Some(form) = self.form.take()
+            && (!self.applied.is_empty() || form.count() > 0)
+        {
+            let remember = |values: &[(String, FieldValue)]| {
+                FilterSet::new(String::new(), String::new(), form.fields(), values)
+            };
+            self.restore = Some((remember(&self.applied), remember(&form.changes())));
+        }
+        self.applied.clear();
+        self.form_failed = None;
+    }
     fn open_panel(&mut self, ui: &mut Ui, on: bool) {
         self.panel = on;
-        if !on || self.form.is_some() || self.form_busy {
-            return;
+        if on && self.form.is_none() && self.form_request.is_none() && self.about.is_some() {
+            self.load_form(ui);
         }
-        self.form_busy = true;
+    }
+    fn load_form(&mut self, ui: &mut Ui) {
         self.form_failed = None;
         let (gateway, id, page) = (ui.app.gateway().clone(), self.id, self.ctx.page);
-        let ctl = Ctl::new(Priority::Visible).cancel_with(self.ctx.scope.clone());
+        let request = self.ctx.scope.child_token();
+        self.form_request = Some(request.clone());
+        let ctl = Ctl::new(Priority::Visible).cancel_with(request.clone());
         ui.work(
-            &self.ctx.scope,
+            &request.clone(),
             async move { gateway.filters(id, &ctl).await },
             move |ui, result, _| {
-                ui.with_page::<Self, _>(page, |s, _| {
-                    s.form_busy = false;
-                    match result {
-                        Ok(fields) => s.form = Some(Form::new(fields)),
-                        Err(e) => s.form_failed = Some(e),
+                if request.is_cancelled() {
+                    return;
+                }
+                ui.with_page::<Self, _>(page, |s, ui| {
+                    s.form_request = None;
+                    let fields = match result {
+                        Ok(fields) => fields,
+                        Err(e) => {
+                            if s.restore.is_some() {
+                                s.busy = false;
+                                s.failed = Some(e.clone());
+                            }
+                            s.form_failed = Some(e);
+                            return;
+                        }
+                    };
+                    let restart = s.restore.is_some();
+                    let lost = s.set_form(fields);
+                    if lost > 0 {
+                        ui.overlays().toast(
+                            sumiya_core::NoticeLevel::Warning,
+                            t_args("filter-set-lost", &[("count", &lost.to_string())]),
+                        );
+                    }
+                    if restart {
+                        s.start(ui);
                     }
                 });
             },
         );
+    }
+    fn set_form(&mut self, fields: Vec<sumiya_core::Field>) -> usize {
+        let mut form = Form::new(fields);
+        let mut lost = 0;
+        if let Some((applied, draft)) = self.restore.take() {
+            let (values, missing) = applied.apply(form.fields());
+            lost = missing;
+            for (key, value) in values {
+                form.set(&key, value);
+            }
+            self.applied = form.changes();
+            let (values, _) = draft.apply(form.fields());
+            form.apply(&values);
+            if self.kind == Kind::Search && self.asked_for.is_empty() && self.applied.is_empty() {
+                self.kind = Kind::Popular;
+            }
+        }
+        self.form = Some(form);
+        lost
     }
     fn use_set(&mut self, ui: &mut Ui, i: usize) {
         let (Some(form), Some(set)) = (&mut self.form, self.sets.get(i)) else {
@@ -1275,6 +1353,7 @@ impl Screen for SourceScreen {
             Event::Manga(ids) => self.refresh_marks(ui, Some(ids)),
             Event::Extensions => self.meet(ui),
             Event::SourceHealth(id) if *id == self.id => self.meet(ui),
+            Event::SourcePreferences(id) if *id == self.id => self.reload = true,
             _ => {}
         }
     }
@@ -1316,6 +1395,14 @@ impl Screen for SourceScreen {
         true
     }
     fn tick(&mut self, ui: &mut Ui, _: &mut Tx) -> bool {
+        if std::mem::take(&mut self.reload) && self.about.is_some() {
+            self.clear_form();
+            if self.panel && self.restore.is_none() {
+                self.load_form(ui);
+            }
+            self.start(ui);
+            return true;
+        }
         if std::mem::take(&mut self.stale) {
             self.refresh_marks(ui, None);
         }
@@ -1327,7 +1414,7 @@ impl Screen for SourceScreen {
     }
     fn shown(&mut self, ui: &mut Ui) {
         self.stale = true;
-        if self.titles.is_empty() && !self.busy && self.failed.is_none() {
+        if !self.reload && self.titles.is_empty() && !self.busy && self.failed.is_none() {
             self.next(ui);
         }
     }
@@ -1337,14 +1424,140 @@ impl Screen for SourceScreen {
 mod tests {
     use super::*;
 
-    #[test]
-    fn saved_filter_highlight_tracks_words_and_remapped_fields() {
-        let field = |key: &str, title: &str| sumiya_core::Field {
+    fn field(key: &str, title: &str) -> sumiya_core::Field {
+        sumiya_core::Field {
             key: key.into(),
             title: title.into(),
             summary: None,
             control: sumiya_core::FieldControl::Toggle { value: false },
-        };
+        }
+    }
+
+    fn with_source(test: impl FnOnce(&mut rune::Runtime<Ui>)) {
+        use crate::screens::testing::until;
+
+        crate::test_window(Route::Library, |window| {
+            window.state.change(|s| s.network.offline = true);
+            window.state.app.database().write(|tx| {
+                tx.execute("INSERT INTO repo(id,url,fingerprint,validators,catalog) VALUES(1,'https://example.org','f','{}','{}')", [])?;
+                tx.execute("INSERT INTO install(package,repo,version,hash,classes,sources) VALUES('pkg',1,1,'h','c','[]')", [])?;
+                tx.execute("INSERT INTO source(id,package,name,language) VALUES(7,'pkg','Source','en')", [])?;
+                Ok(())
+            }).unwrap();
+            window.state.replace(Route::Source(SourceId(7)));
+            until(window, "source", |w| {
+                w.state.screen::<SourceScreen>().unwrap().about.is_some()
+            });
+            test(window);
+        });
+    }
+
+    #[test]
+    fn starring_a_source_keeps_the_list_and_position_but_an_update_starts_over() {
+        use crate::screens::testing::until;
+
+        with_source(|window| {
+            let app = window.state.app.clone();
+            let id = SourceId(7);
+            let titles: Vec<_> = (0..60)
+                .map(|n| sumiya_core::SourceManga {
+                    url: format!("/{n}"),
+                    title: format!("Title {n}"),
+                    ..Default::default()
+                })
+                .collect();
+            let source = app.extensions().source(id).unwrap();
+            let ids = app.library().upsert_listing(&source, &titles).unwrap();
+            let first = ids[0];
+            let summaries = app.library().summaries_of(&ids).unwrap();
+            window.update(move |ui, _| {
+                let s = ui.screen_mut::<SourceScreen>().unwrap();
+                s.titles = summaries;
+                s.seen.extend(ids);
+                s.selection.toggle(first);
+                s.more = false;
+                s.waiting = false;
+            });
+            window.frame(1. / 60.);
+            window.update(|ui, tx| {
+                let s = ui.screen::<SourceScreen>().unwrap();
+                tx.scroll_to_instant(format!("source-scroll-{}", s.run), 0., 240.);
+            });
+            until(window, "scrolled", |w| {
+                w.state.screen::<SourceScreen>().unwrap().place.offset() > 0.
+            });
+            let offset = window
+                .state
+                .screen::<SourceScreen>()
+                .unwrap()
+                .place
+                .offset();
+            app.extensions().set_favorite(id, true).unwrap();
+            until(window, "starred", |w| {
+                w.state
+                    .screen::<SourceScreen>()
+                    .unwrap()
+                    .about
+                    .as_ref()
+                    .is_some_and(|s| s.favorite)
+            });
+            let s = window.state.screen::<SourceScreen>().unwrap();
+            assert_eq!(s.titles[0].id, first);
+            assert!(s.selection.has(first));
+            assert_eq!(s.place.offset(), offset);
+
+            app.database()
+                .write(|tx| {
+                    tx.execute("UPDATE install SET version=2 WHERE package='pkg'", [])?;
+                    Ok(())
+                })
+                .unwrap();
+            app.exec().emit(Event::Extensions);
+            until(window, "new version", |w| {
+                w.state
+                    .screen::<SourceScreen>()
+                    .unwrap()
+                    .about
+                    .as_ref()
+                    .is_some_and(|s| s.version == 2)
+            });
+            let s = window.state.screen::<SourceScreen>().unwrap();
+            assert!(s.titles.is_empty());
+            assert!(s.selection.is_empty());
+            assert_eq!(s.place.offset(), 0.);
+        });
+    }
+
+    #[test]
+    fn updated_controls_keep_the_applied_filters_separate_from_unfinished_edits() {
+        with_source(|window| {
+            window
+                .state
+                .with::<SourceScreen, _>(|s, ui| {
+                    s.kind = Kind::Search;
+                    s.applied = vec![("a".into(), FieldValue::Toggle(true))];
+                    let mut form = Form::new(vec![field("a", "One"), field("b", "Two")]);
+                    form.set("b", FieldValue::Toggle(true));
+                    s.form = Some(form);
+                    s.event(ui, &Event::SourcePreferences(SourceId(9)));
+                    s.tick(ui, &mut Tx::default());
+                    assert!(s.form.is_some());
+                    s.event(ui, &Event::SourcePreferences(s.id));
+                    s.tick(ui, &mut Tx::default());
+                    assert!(s.form.is_none());
+                    s.set_form(vec![field("a", "Two"), field("b", "One")]);
+                    assert_eq!(s.applied, [("b".into(), FieldValue::Toggle(true))]);
+                    assert_eq!(
+                        s.form.as_ref().unwrap().changes(),
+                        [("a".into(), FieldValue::Toggle(true))]
+                    );
+                })
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn saved_filter_highlight_tracks_words_and_remapped_fields() {
         let old = [field("a", "One"), field("b", "Two")];
         let applied = [
             ("a".into(), FieldValue::Toggle(true)),

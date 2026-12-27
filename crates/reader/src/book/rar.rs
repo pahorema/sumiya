@@ -47,6 +47,12 @@ fn rar_error(e: rars::Error) -> Error {
     }
 }
 
+fn missing_volume(number: usize) -> Error {
+    Error::new(ErrorKind::NotFound, format!("volume {number} is missing"))
+        .key("error-archive-volume")
+        .arg("number", number)
+}
+
 fn reading() -> ArchiveReadOptions<'static> {
     ArchiveReadOptions::new()
         .with_max_member_output_bytes(MAX_PAGE_BYTES)
@@ -89,19 +95,17 @@ impl Rar {
         while volumes.last().is_some_and(more_follows) {
             ctl.check()?;
             let n = volumes.len();
+            if !source.is_file() {
+                return Err(missing_volume(n + 1));
+            }
             let next = volumes[0]
                 .volume_path(path, n)
                 .filter(|_| n < MAX_VOLUMES)
-                .filter(|next| next.exists());
+                .filter(|next| sumiya_files::exists(next));
             let Some(next) = next else {
                 // Old sets only say that they are sets, not where they end.
                 if volumes[n - 1].has_next_volume() == Some(true) || cut(&volumes[n - 1]) {
-                    return Err(Error::new(
-                        ErrorKind::NotFound,
-                        format!("volume {} is missing", n + 1),
-                    )
-                    .key("error-archive-volume")
-                    .arg("number", n + 1));
+                    return Err(missing_volume(n + 1));
                 }
                 break;
             };

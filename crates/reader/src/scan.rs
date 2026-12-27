@@ -1,10 +1,8 @@
 //! Going through the reader's folders to find books, new, changed, moved or gone.
 use crate::{
-    book::{Book, BookFormat, Child, Node, Visit, folder_stamp, is_cover_name, list},
-    image::is_page_name,
+    book::{Book, BookFormat, Child, Node, Visit, folder_stamp},
     info::ComicInfo,
     layout::guess_kind_with,
-    limits::MAX_XML,
     naming::{NameGuess, guess, path_key, series_folder},
     shelf::Shelf,
     source::{Source, Stamp, drive_answers, lock, unreachable},
@@ -95,8 +93,6 @@ pub struct ScannedSeries {
     /// the root a path made of the root and the title, which does not exist.
     pub path: PathBuf,
     pub title: String,
-    /// A picture that stands next to the books.
-    pub cover: Option<PathBuf>,
     /// In reading order.
     pub books: Vec<ScannedBook>,
 }
@@ -142,7 +138,7 @@ pub fn scan(
             e
         } else {
             e.key("error-library-unreachable")
-                .arg("path", root.display())
+                .arg("path", sumiya_files::shown(root).display())
         }
     };
     let mut visit = Visit::new(true, ctl);
@@ -218,7 +214,7 @@ pub fn scan(
     }
 
     // The drive may have gone while we were reading it.
-    std::fs::read_dir(root).map_err(|e| lost(unreachable(root, e)))?;
+    drop(sumiya_files::list(root).map_err(|e| lost(unreachable(root, e)))?);
     let moved: HashSet<&Path> = books
         .iter()
         .filter_map(|b| b.moved_from.as_deref())
@@ -273,6 +269,7 @@ fn look(
     };
     let before = known.by_path.get(path_key(path).as_ref());
     if let Some((_, Some(file))) = before
+        && stamp != Stamp::default()
         && file.stamp == stamp
     {
         return Ok(None);
@@ -297,7 +294,7 @@ fn look(
             .then(|| absent.get(&fingerprint))
             .flatten()
             // A copy is not a move, and neither is a file on a drive that is away.
-            .filter(|p| !p.exists() && drive_answers(p))
+            .filter(|p| !sumiya_files::exists(p) && drive_answers(p))
             .map(|p| p.to_path_buf()),
         format: book.format(),
         pages: book.len(),
@@ -415,7 +412,6 @@ fn group(books: Vec<ScannedBook>, root: &Path) -> Vec<ScannedSeries> {
         series
             .entry(path_key(&path).into_owned())
             .or_insert_with(|| ScannedSeries {
-                cover: None,
                 path,
                 title,
                 books: Vec::new(),
@@ -448,46 +444,6 @@ fn group(books: Vec<ScannedBook>, root: &Path) -> Vec<ScannedSeries> {
         {
             series.title = first.to_owned();
         }
-        series.cover = cover_beside(&series.path);
     }
     out
-}
-
-/// `cover.jpg` and the like, in the folder of the series.
-fn cover_beside(folder: &Path) -> Option<PathBuf> {
-    if !folder.is_dir() {
-        return None;
-    }
-    let pictures: Vec<_> = list(folder, false)
-        .ok()?
-        .into_iter()
-        .filter(|i| !i.is_folder() && is_page_name(&i.name) && is_cover_name(&i.name))
-        .collect();
-    let front = |name: &str| {
-        let key = text::title_key(name);
-        [
-            "cover",
-            "folder",
-            "poster",
-            "front",
-            "copertina",
-            "表紙",
-            "封面",
-        ]
-        .iter()
-        .any(|n| key.starts_with(n))
-    };
-    pictures
-        .iter()
-        .find(|i| front(&i.name))
-        .map(|i| i.path.clone())
-}
-
-/// Metadata next to the books of a series, as some servers leave it.
-pub fn series_info(folder: &Path) -> Option<ComicInfo> {
-    let source = Source::open(&folder.join("ComicInfo.xml")).ok()?;
-    let raw = source
-        .bytes(0, source.size().min(MAX_XML + 1) as usize)
-        .ok()?;
-    ComicInfo::parse(&raw).ok()
 }

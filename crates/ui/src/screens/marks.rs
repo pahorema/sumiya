@@ -20,9 +20,7 @@ use std::{
     ops::Range as Span,
     rc::Rc,
 };
-use sumiya_core::{
-    Ctl, Error, Event, MarkKind, NoticeLevel, PageId, PageMark, Priority, text::fold,
-};
+use sumiya_core::{Ctl, Error, Event, MarkKind, PageId, PageMark, Priority, text::fold};
 use sumiya_i18n::{date_short, number, t, t_args};
 use sumiya_library::MarkKey;
 
@@ -193,49 +191,31 @@ impl MarksScreen {
         }
     }
 
-    fn export(&self, tx: &mut Tx, marks: Vec<PageMark>) {
+    fn export(&self, ui: &mut Ui, tx: &mut Tx, marks: Vec<PageMark>) {
         if marks.is_empty() || self.exporting {
             return;
         }
-        tx.open_folder(
-            crate::files::options("marks-export"),
-            move |ui: &mut Ui, result, _| match result {
-                Ok(Some(folder)) => {
-                    screen(ui, |s, _| s.exporting = true);
-                    let (app, to, page) = (ui.app.clone(), folder.clone(), ui.page().key);
-                    let desk = ui.desk();
-                    let marks = marks.clone();
-                    ui.app.exec().spawn(async move {
-                        let result = app.export_marks(marks, to).await;
-                        desk.put(move |ui, _| {
-                            ui.with_page::<Self, _>(page, |s, _| s.exporting = false);
-                            match result {
-                                Ok(count) => {
-                                    let text =
-                                        t_args("marks-exported", &[("count", &count.to_string())]);
-                                    ui.overlays().toast_with(
-                                        NoticeLevel::Success,
-                                        text,
-                                        t("show-in-folder"),
-                                        move |_, tx| {
-                                            if let Err(e) = tx.open_path(&folder) {
-                                                tracing::warn!(
-                                                    "opening {}: {e:?}",
-                                                    folder.display()
-                                                );
-                                            }
-                                        },
-                                    );
-                                }
-                                Err(e) => ui.report(&e),
-                            }
-                        });
-                    });
-                }
-                Ok(None) => {}
-                Err(e) => tracing::warn!("folder dialog: {e:?}"),
-            },
-        );
+        let options = crate::files::options("marks-export");
+        crate::system::ask_save_folder(ui, tx, options, move |ui, folder, _| {
+            screen(ui, |s, _| s.exporting = true);
+            let (app, to, page) = (ui.app.clone(), folder.clone(), ui.page().key);
+            let desk = ui.desk();
+            ui.app.exec().spawn(async move {
+                let result = app.export_marks(marks, to).await;
+                desk.put(move |ui, _| {
+                    ui.with_page::<Self, _>(page, |s, _| s.exporting = false);
+                    match result {
+                        Ok(count) => {
+                            let text = t_args("marks-exported", &[("count", &count.to_string())]);
+                            crate::system::saved(ui, folder, |ui, folder| {
+                                crate::system::written(ui, text, folder)
+                            });
+                        }
+                        Err(e) => ui.report(&e),
+                    }
+                });
+            });
+        });
     }
 
     fn tile(&self, m: &PageMark, w: f32) -> El {
@@ -418,7 +398,7 @@ impl MarksScreen {
         items.push(
             Item::new("mark-save", t("marks-save-image"), move |ui, tx| {
                 let marks = save.clone();
-                ui.with::<Self, _>(|s, _| s.export(tx, marks));
+                ui.with::<Self, _>(|s, ui| s.export(ui, tx, marks));
             })
             .glyph(&icons::EXPORT),
         );
@@ -492,7 +472,7 @@ impl MarksScreen {
                         "chosen-export",
                         &icons::EXPORT,
                         "marks-export",
-                        |s, _, tx| s.export(tx, s.chosen()),
+                        |s, ui, tx| s.export(ui, tx, s.chosen()),
                     ))
                     .child(entry(
                         "chosen-remove",

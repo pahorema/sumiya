@@ -199,6 +199,15 @@ fn the_way_to_a_first_source_is_shown_step_by_step() {
 }
 
 #[test]
+fn search_offers_an_extension_when_a_repository_is_already_trusted() {
+    let stage = Stage::empty();
+    stage.app(|app| fake::fill(app.database(), 1, 0).unwrap());
+    let scene = stage.play("search", json!([]));
+    assert!(scene.has("start-extension"));
+    assert!(!scene.has("start-repository"));
+}
+
+#[test]
 fn an_extension_is_installed_updated_and_removed() {
     let stage = Stage::new();
     let installed = |app: &App| app.extensions().installed().unwrap();

@@ -115,6 +115,41 @@ fn through_a_folder() {
 }
 
 #[test]
+fn clearing_a_visit_by_hand_travels_even_when_expiry_catches_up_before_the_exchange() {
+    use sumiya_core::{ChapterId, Paths};
+    use sumiya_library::Library;
+
+    let exec = exec();
+    let (_place, target, _) = place();
+    let (a, b) = (Computer::new(&exec, &target), Computer::new(&exec, &target));
+    let library = Library::new(a.db.clone(), exec.clone(), Paths::single(a.dir.path()));
+    let mut settings = a.db.settings().unwrap();
+    settings.privacy.history_days = Some(7);
+    a.db.save_settings(&settings).unwrap();
+    sql(
+        &a.db,
+        "UPDATE chapter SET progress=4,visited=10 WHERE id=1;",
+    );
+    exec.block_on(async {
+        a.sync.run(&ctl()).await.unwrap();
+        b.sync.run(&ctl()).await.unwrap();
+        library.forget_visits(&[ChapterId(1)]).unwrap();
+        a.sync.note_changes(&ctl()).await.unwrap();
+        library.prune_history().unwrap();
+        b.sync.run(&ctl()).await.unwrap();
+        assert_eq!(number(&b.db, "SELECT visited FROM chapter WHERE id=1"), 10);
+        a.sync.run(&ctl()).await.unwrap();
+        b.sync.run(&ctl()).await.unwrap();
+        assert_eq!(
+            number(&b.db, "SELECT visited IS NULL FROM chapter WHERE id=1"),
+            1
+        );
+        assert_eq!(number(&b.db, "SELECT progress FROM chapter WHERE id=1"), 4);
+    });
+    exec.shutdown(Duration::from_secs(5));
+}
+
+#[test]
 fn files_that_arrive_late_or_broken() {
     let exec = exec();
     let (_place, target, inside) = place();

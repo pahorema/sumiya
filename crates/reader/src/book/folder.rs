@@ -4,14 +4,15 @@ use crate::{
     image::is_page_name,
     limits::{MAX_DEPTH, MAX_ENTRIES},
     naming::order_key,
-    source::{Stamp, modified, unreachable},
+    source::{Stamp, unreachable},
 };
 use std::{
     collections::HashSet,
     fs::Metadata,
     path::{Path, PathBuf},
 };
-use sumiya_core::{Ctl, Error, ErrorKind, Priority, Result, text};
+use sumiya_core::{ContentHash, Ctl, Error, ErrorKind, Priority, Result, text};
+use sumiya_files::Meta;
 
 /// Marked as hidden or as part of the system. Elsewhere than on Windows the name says it,
 /// which [`is_junk_name`] sees.
@@ -60,7 +61,7 @@ pub fn is_archive_name(name: &str) -> bool {
 pub(crate) struct Item {
     pub path: PathBuf,
     pub name: String,
-    pub meta: Metadata,
+    pub meta: Meta,
     /// Reached through a link.
     pub link: bool,
 }
@@ -72,9 +73,34 @@ impl Item {
 /// What is in a folder, without what is hidden, in natural order. Links to folders are
 /// followed only when asked, because they can go in circles.
 pub(crate) fn list(folder: &Path, links: bool) -> Result<Vec<Item>> {
-    let entries = std::fs::read_dir(folder).map_err(|e| unreachable(folder, e))?;
     let mut out = Vec::new();
-    for entry in entries {
+    let mut add = |item: Item| {
+        if out.len() >= MAX_ENTRIES {
+            return Err(
+                Error::new(ErrorKind::Invalid, "too many files in one folder")
+                    .key("error-book-too-many")
+                    .arg("count", MAX_ENTRIES),
+            );
+        }
+        out.push(item);
+        Ok(())
+    };
+    if let Some(documents) = sumiya_files::documents(folder) {
+        // Documents have no links, and nothing that hides them but their names.
+        for entry in documents.list(folder).map_err(|e| unreachable(folder, e))? {
+            if !is_junk_name(&entry.name) {
+                add(Item {
+                    path: folder.join(&entry.name),
+                    name: entry.name,
+                    meta: entry.meta,
+                    link: false,
+                })?;
+            }
+        }
+        sort(&mut out);
+        return Ok(out);
+    }
+    for entry in std::fs::read_dir(folder).map_err(|e| unreachable(folder, e))? {
         let entry = entry.map_err(|e| unreachable(folder, e))?;
         let name = entry.file_name().to_string_lossy().into_owned();
         if is_junk_name(&name) {
@@ -94,22 +120,18 @@ pub(crate) fn list(folder: &Path, links: bool) -> Result<Vec<Item>> {
                 _ => continue,
             }
         }
-        if out.len() >= MAX_ENTRIES {
-            return Err(
-                Error::new(ErrorKind::Invalid, "too many files in one folder")
-                    .key("error-book-too-many")
-                    .arg("count", MAX_ENTRIES),
-            );
-        }
-        out.push(Item {
+        add(Item {
             path: entry.path(),
             name,
-            meta,
+            meta: Meta::from(&meta),
             link,
-        });
+        })?;
     }
-    out.sort_by_cached_key(|item| (order_key(&item.name), item.name.clone()));
+    sort(&mut out);
     Ok(out)
+}
+fn sort(items: &mut [Item]) {
+    items.sort_by_cached_key(|item| (order_key(&item.name), item.name.clone()));
 }
 
 /// All pictures of a folder and of the folders inside it.
@@ -131,11 +153,11 @@ pub(super) fn pages(root: &Path, ctl: &Ctl) -> Result<(Vec<FoundEntry>, Stamp)> 
                 }
             } else if is_page_name(&item.name) || is_info_name(&item.name) {
                 super::span::ensure_count(out.len() + 1)?;
-                stamp.size += item.meta.len();
-                stamp.modified = stamp.modified.max(modified(&item.meta));
+                stamp.size += item.meta.size;
+                stamp.modified = stamp.modified.max(item.meta.modified);
                 out.push(FoundEntry {
                     name,
-                    size: item.meta.len(),
+                    size: item.meta.size,
                     place: Place::File,
                 });
             }
@@ -145,6 +167,9 @@ pub(super) fn pages(root: &Path, ctl: &Ctl) -> Result<(Vec<FoundEntry>, Stamp)> 
     let mut out = Vec::new();
     let mut stamp = Stamp::default();
     walk(root, "", 0, ctl, &mut out, &mut stamp)?;
+    // A rename changes where to read, even when every file keeps its size and time.
+    let names = ContentHash::of_parts(out.iter().map(|entry| entry.name.as_bytes()));
+    stamp.modified ^= i64::from_le_bytes(names.bytes().as_chunks::<8>().0[0]);
     Ok((out, stamp))
 }
 pub(crate) fn stamp(root: &Path, ctl: &Ctl) -> Result<Stamp> {
@@ -194,7 +219,7 @@ pub enum Classified {
 /// A folder with pages of its own is a book, together with the pages in its folders.
 /// A few loose pictures next to volumes are not pages.
 pub fn classify(path: &Path) -> Result<Classified> {
-    let meta = std::fs::metadata(path).map_err(|e| unreachable(path, e))?;
+    let meta = sumiya_files::meta(path).map_err(|e| unreachable(path, e))?;
     if meta.is_dir() {
         let ctl = Ctl::new(Priority::Visible);
         let mut visit = Visit::new(false, &ctl);

@@ -25,7 +25,7 @@ impl Placed {
     pub fn target(&self) -> (u32, u32) {
         (self.w as u32, self.h as u32)
     }
-    /// The same place on a sheet drawn larger.
+    /// Whether a point on the sheet falls on the visible part of the page.
     pub fn contains(&self, p: Xy) -> bool {
         (self.x..self.x + self.shown()).contains(&p[0]) && (self.y..self.y + self.h).contains(&p[1])
     }

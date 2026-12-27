@@ -50,7 +50,6 @@ pub fn alert(text: &str) {
     }
 }
 
-/// Write to the console of whoever started this process, if there is one.
 /// How many programs share the console of this one: none without a console.
 pub fn on_console() -> u32 {
     let mut ids = [0; 8];

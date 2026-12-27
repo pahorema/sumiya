@@ -1,5 +1,4 @@
-//! Repositories of extensions: their formats, and [`http::Http`], the client for every
-//! request Sumiya makes itself.
+//! Repositories of extensions: their formats and the client for fetching them, [`http::Http`].
 #![forbid(unsafe_code)]
 
 pub mod http;
@@ -99,13 +98,17 @@ pub struct Source {
     pub message: Option<String>,
 }
 
-use reqwest::{Client, StatusCode, Url, header};
+use http::Http;
+use reqwest::{StatusCode, Url, header};
 use std::io::Read;
+use sumiya_core::Ctl;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("HTTP: {0}")]
     Http(#[from] reqwest::Error),
+    #[error(transparent)]
+    Request(#[from] sumiya_core::Error),
     #[error("compression: {0}")]
     Io(#[from] std::io::Error),
     #[error("protobuf: {0}")]
@@ -121,6 +124,7 @@ impl From<Error> for sumiya_core::Error {
         use sumiya_core::ErrorKind as Kind;
         match e {
             Error::Http(e) => http::error(e),
+            Error::Request(e) => e,
             Error::Io(_) | Error::Protobuf(_) | Error::Json(_) => {
                 Self::from_cause(Kind::Corrupt, e).key("error-repository-format")
             }
@@ -263,33 +267,34 @@ pub fn https(raw: &str) -> Result<Url> {
         .filter(|u| allowed(u, false))
         .ok_or(Error::Invalid("an HTTPS address is needed"))
 }
-pub async fn get(
-    client: &Client,
-    url: &str,
-    max: usize,
-    headers: &Validators,
-) -> Result<Option<(Vec<u8>, Validators)>> {
-    request(client, https(url)?, max, headers).await
-}
-
 async fn request(
-    client: &Client,
+    http: &Http,
     url: Url,
-    max: usize,
     headers: &Validators,
+    ctl: &Ctl,
 ) -> Result<Option<(Vec<u8>, Validators)>> {
     let insecure = url.scheme() == "http";
-    let mut req = client.get(url);
+    let mut req = http.client().get(url);
     if let Some(v) = &headers.etag {
         req = req.header(header::IF_NONE_MATCH, v)
     }
     if let Some(v) = &headers.modified {
         req = req.header(header::IF_MODIFIED_SINCE, v)
     }
-    let mut res = req.send().await?.error_for_status()?;
-    if !allowed(res.url(), insecure) {
-        return Err(Error::Invalid("unsafe redirect"));
-    }
+    let (res, bytes) = http
+        .send_and(req.build()?, ctl, |mut res| async move {
+            if !allowed(res.url(), insecure) {
+                return Err(Error::Invalid("unsafe redirect").into());
+            }
+            let bytes = if res.status() == StatusCode::OK {
+                http::collect(&mut res, LIMIT, ctl).await?
+            } else {
+                Vec::new()
+            };
+            Ok((res, bytes))
+        })
+        .await?;
+    let res = res.error_for_status()?;
     if res.status() == StatusCode::NOT_MODIFIED
         && (headers.etag.is_some() || headers.modified.is_some())
     {
@@ -308,17 +313,10 @@ async fn request(
         etag: field(header::ETAG),
         modified: field(header::LAST_MODIFIED),
     };
-    let mut bytes = Vec::new();
-    while let Some(chunk) = res.chunk().await? {
-        if chunk.len() > max - bytes.len() {
-            return Err(Error::Invalid("download too large"));
-        }
-        bytes.extend_from_slice(&chunk)
-    }
     Ok(Some((bytes, validators)))
 }
-pub async fn download(client: &Client, url: &str, max: usize) -> Result<Vec<u8>> {
-    get(client, url, max, &Validators::default())
+async fn download(http: &Http, url: &str, ctl: &Ctl) -> Result<Vec<u8>> {
+    request(http, https(url)?, &Validators::default(), ctl)
         .await?
         .map(|v| v.0)
         .ok_or(Error::Invalid("empty answer"))
@@ -333,9 +331,10 @@ fn sibling(url: &str, file: &str) -> Result<String> {
 // repo.json when it still exists: its fingerprint must match the v2 index.
 // Never fall through a bad index or send its validators to another URL.
 async fn first_index(
-    client: &Client,
+    http: &Http,
     path: &Url,
     headers: &Validators,
+    ctl: &Ctl,
 ) -> Result<Option<(Vec<u8>, Validators)>> {
     let alternatives: &[&str] = match path.path().rsplit('/').next() {
         Some("index.min.json") => &["repo.json", "index.pb", "index.json"],
@@ -344,7 +343,7 @@ async fn first_index(
         Some("repo.json") => &["index.pb", "index.json"],
         _ => &[],
     };
-    let mut result = request(client, path.clone(), LIMIT, headers).await;
+    let mut result = request(http, path.clone(), headers, ctl).await;
     for name in alternatives {
         if !matches!(&result, Err(Error::Http(e)) if e.status() == Some(StatusCode::NOT_FOUND)) {
             break;
@@ -352,7 +351,7 @@ async fn first_index(
         let other = path
             .join(name)
             .map_err(|_| Error::Invalid("relative address"))?;
-        result = request(client, other, LIMIT, &Validators::default()).await;
+        result = request(http, other, &Validators::default(), ctl).await;
         if let Ok(Some((_, validators))) = &mut result {
             *validators = Validators::default();
         }
@@ -361,16 +360,17 @@ async fn first_index(
 }
 
 pub async fn fetch(
-    client: &Client,
+    http: &Http,
     url: &str,
     headers: &Validators,
+    ctl: &Ctl,
 ) -> Result<Option<(Store, Validators)>> {
-    let Some((bytes, mut validators)) = first_index(client, &https(url)?, headers).await? else {
+    let Some((bytes, mut validators)) = first_index(http, &https(url)?, headers, ctl).await? else {
         return Ok(None);
     };
     let plain = unpack(&bytes)?;
     let legacy = if plain.trim_ascii_start().starts_with(b"[") {
-        let metadata = download(client, &sibling(url, "repo.json")?, LIMIT).await?;
+        let metadata = download(http, &sibling(url, "repo.json")?, ctl).await?;
         Some(serde_json::from_slice::<Legacy>(&unpack(&metadata)?)?)
     } else if plain.trim_ascii_start().starts_with(b"{") {
         serde_json::from_slice::<Legacy>(&plain).ok()
@@ -380,7 +380,7 @@ pub async fn fetch(
     let mut store = if let Some(Legacy { index_v2, meta }) = legacy {
         validators = Validators::default();
         if let Some(v2) = index_v2 {
-            let s = decode(&download(client, &v2, LIMIT).await?)?;
+            let s = decode(&download(http, &v2, ctl).await?)?;
             if !s
                 .signing_key
                 .eq_ignore_ascii_case(&meta.signing_key_fingerprint)
@@ -393,7 +393,7 @@ pub async fn fetch(
             let data = if plain.trim_ascii_start().starts_with(b"[") {
                 plain
             } else {
-                downloaded = download(client, &sibling(url, "index.min.json")?, LIMIT).await?;
+                downloaded = download(http, &sibling(url, "index.min.json")?, ctl).await?;
                 unpack(&downloaded)?
             };
             let mut list = List::default();
@@ -452,7 +452,7 @@ pub async fn fetch(
     validate(&store)?;
     if let Some(link) = store.extension_list_url.take() {
         validators = Validators::default();
-        let data = download(client, &link, LIMIT).await?;
+        let data = download(http, &link, ctl).await?;
         store.extension_list = Some(message(&unpack(&data)?)?);
     }
     Ok(Some((store, validators)))

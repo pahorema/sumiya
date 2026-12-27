@@ -69,6 +69,63 @@ impl App {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    pub(crate) fn is_away(&self) -> bool {
+        self.0
+            .settings
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .away
+            .is_some()
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn set_away(&self, away: bool) -> bool {
+        let mut settings = self
+            .0
+            .settings
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if settings.away.is_some() == away {
+            return false;
+        }
+        settings.set_away(away);
+        drop(settings);
+        self.configure_extensions();
+        self.conditions_changed();
+        true
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn download_service(&self) -> bool {
+        self.0
+            .settings
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .foreground
+    }
+
+    /// Reserve the service only from a visible window. If Android refuses it or takes
+    /// it back, the ordinary Away hold applies again immediately.
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn set_download_service(&self, running: bool) -> bool {
+        let mut settings = self
+            .0
+            .settings
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if settings.foreground == running || (running && settings.away.is_some()) {
+            return false;
+        }
+        settings.foreground = running;
+        let away = settings.away.is_some();
+        drop(settings);
+        if away {
+            self.configure_extensions();
+            self.conditions_changed();
+        }
+        true
+    }
+
     /// Cheap: the last readings from the system.
     pub fn conditions(&self) -> Conditions {
         let machine = self.condition_state();
@@ -79,22 +136,23 @@ impl App {
     }
     /// Work nobody is waiting for should be put off.
     pub fn is_saving(&self) -> bool {
-        self.condition_state().saving(&self.settings())
+        self.condition_state()
+            .saving(&crate::read(&self.0.settings))
     }
     /// No request can leave the computer, by choice or for lack of a network.
     pub fn is_offline(&self) -> bool {
-        self.settings().network.offline
+        crate::read(&self.0.settings).network.offline
             || self.condition_state().connection.is_some_and(|c| !c.online)
     }
     pub(crate) fn background_network(&self) -> bool {
-        !self.settings().network.offline
+        !crate::read(&self.0.settings).network.offline
             && self
                 .condition_state()
                 .connection
                 .is_some_and(|c| c.online && !c.metered)
     }
     pub(crate) fn automatic_updates_allowed(&self) -> bool {
-        let settings = self.settings();
+        let settings = crate::read(&self.0.settings);
         let machine = self.condition_state();
         settings.updates.library_hours > 0
             && machine.hold(&settings).is_none()
@@ -156,7 +214,7 @@ impl App {
                 app.conditions_changed();
                 if let Some((before, now)) = transition
                     && before.online != now.online
-                    && !app.settings().network.offline
+                    && !crate::read(&app.0.settings).network.offline
                 {
                     let (level, key) = if now.online {
                         (NoticeLevel::Info, "notice-online")
@@ -171,14 +229,27 @@ impl App {
                     }
                 }
             }
-            // Dropping them waits for callbacks of Windows: not on a thread of the runtime.
+            // Dropping the watches can wait for system callbacks: keep it off the runtime.
             let _ = tokio::task::spawn_blocking(move || drop(watches)).await;
         });
     }
     /// Also after a change of the settings that decide what to do with them.
     pub(crate) fn conditions_changed(&self) {
-        self.downloads()
-            .hold(self.condition_state().hold(&self.settings()));
+        let machine = self.condition_state();
+        let settings = self
+            .0
+            .settings
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        let away = settings.away.is_some();
+        let hold = if away && !settings.foreground {
+            Some(Hold::Away)
+        } else {
+            machine.hold(&settings.now)
+        };
+        self.downloads().apply_hold(hold, away);
+        drop(settings);
+        drop(machine);
         self.0.changed.notify_waiters();
     }
 }
@@ -238,6 +309,66 @@ mod tests {
         assert!(app.automatic_updates_allowed());
         app.change_settings_here(|s| s.power.always_save = true);
         assert!(!app.automatic_updates_allowed());
+        app.shutdown();
+    }
+
+    #[test]
+    fn going_away_defers_network_jobs_and_preparation_without_changing_preferences() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::open_quietly(sumiya_core::Paths::single(dir.path())).unwrap();
+        app.change_settings_here(|s| {
+            s.updates.library_hours = 12;
+            s.upscaling.on_battery = true;
+        });
+        app.condition_state().record(News::Power(Power::default()));
+        app.condition_state().record(News::Connection(Connection {
+            online: true,
+            metered: false,
+        }));
+        assert!(app.set_away(true));
+        assert!(app.is_saving() && app.is_offline());
+        assert!(!app.automatic_updates_allowed() && !app.background_network());
+        assert!(!app.may_enhance());
+        assert!(!app.settings().network.offline);
+        app.change_settings(|s| s.library.start_home = !s.library.start_home);
+        assert!(app.is_offline());
+        assert!(app.set_away(false));
+        assert!(app.automatic_updates_allowed() && app.background_network());
+        assert!(app.may_enhance() && !app.is_offline());
+        app.shutdown();
+        assert!(!app.database().settings().unwrap().network.offline);
+    }
+
+    #[test]
+    fn only_a_service_started_in_sight_keeps_the_queue_online() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::open_quietly(sumiya_core::Paths::single(dir.path())).unwrap();
+        app.change_settings_here(|s| s.updates.library_hours = 12);
+        app.condition_state().record(News::Power(Power::default()));
+        app.condition_state().record(News::Connection(Connection {
+            online: true,
+            metered: false,
+        }));
+        let offline = || app.0.settings.read().unwrap().downloads().network.offline;
+        assert!(app.set_download_service(true));
+        // Activity.onStop can come alone, or after Rune already hid its window.
+        assert!(app.set_away(true));
+        assert!(!app.set_away(true));
+        assert!(app.download_service() && !offline());
+        assert!(app.extensions().http().is_offline());
+        assert!(app.is_saving() && app.is_offline());
+        assert!(!app.automatic_updates_allowed() && !app.background_network());
+        assert!(!app.may_enhance());
+        app.change_settings(|s| s.network.offline = true);
+        assert!(offline());
+        app.change_settings(|s| s.network.offline = false);
+        assert!(!offline());
+        assert!(app.set_download_service(false));
+        assert!(offline());
+        assert!(!app.set_download_service(true));
+        assert!(app.set_away(false));
+        assert!(!app.set_away(false));
+        assert!(!offline() && !app.extensions().http().is_offline());
         app.shutdown();
     }
 

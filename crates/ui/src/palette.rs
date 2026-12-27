@@ -54,7 +54,6 @@ pub fn open(ui: &mut Ui, tx: &mut Tx) {
     tx.focus_when_shown("palette-input", false);
 }
 fn refresh(ui: &mut Ui) {
-    let window = ui.window_key();
     let Some(palette) = &mut ui.overlays().palette else {
         return;
     };
@@ -65,22 +64,13 @@ fn refresh(ui: &mut Ui) {
         &request.clone(),
         async move { app.quick_titles(text, 8).await },
         move |ui, found, tx| {
-            // Any window can drain the desk, even after this palette has been replaced.
-            let Some(palette) = ui
-                .windows
-                .get_mut(&window)
-                .and_then(|w| w.overlays.palette.as_mut())
-            else {
-                return;
-            };
-            if request.is_cancelled() {
-                return;
-            }
-            if let Ok(found) = found {
+            if !request.is_cancelled()
+                && let Ok(found) = found
+                && let Some(palette) = &mut ui.overlays().palette
+            {
                 palette.titles = found;
-                if palette.chosen.is_some()
-                    && window == tx.window_key().unwrap_or(crate::state::MAIN)
-                    && let Some(palette) = &ui.window().overlays.palette
+                if let Some(palette) = &ui.window().overlays.palette
+                    && palette.chosen.is_some()
                 {
                     tx.scroll_into_view(format!("hit-{}", palette.selected(&palette.hits(ui))));
                 }
@@ -154,6 +144,7 @@ impl Palette {
                     let keys = commands::keys(ui, command.id)
                         .into_iter()
                         .next()
+                        .filter(|_| !f.mobile)
                         .unwrap_or_default();
                     line.label(name(command))
                         .child(
@@ -206,9 +197,12 @@ impl Palette {
             let choice = hit.choice();
             list = list.child(line.on_press(move |ui: &mut Ui, tx: &mut Tx| run(ui, tx, choice)));
         }
+        let [x, y, w, h] = f.whole;
+        // Above the keyboard of the screen every line counts.
+        let top = if f.mobile { 10. } else { (f.h * 0.14).max(40.) };
         el().key("palette-scrim")
-            .absolute(0., 0.)
-            .size(f.w, f.h)
+            .absolute(x, y)
+            .size(w, h)
             .fill(c.scrim)
             .transition(transition(false))
             .child(
@@ -217,9 +211,9 @@ impl Palette {
                     .role("dialog")
                     .label(t("command-palette"))
                     .modal(true, |ui: &mut Ui| ui.overlays().palette = None)
-                    .absolute((f.w - width) / 2., (f.h * 0.14).max(40.))
+                    .absolute((f.w - width) / 2. - x, top - y)
                     .w(width)
-                    .max_h(f.h * 0.7)
+                    .max_h(if f.mobile { f.h - 20. } else { f.h * 0.7 })
                     .padding(6.)
                     .radius(6.)
                     .fill(c.surface)

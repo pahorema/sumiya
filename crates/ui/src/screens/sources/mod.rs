@@ -682,7 +682,7 @@ fn menu(ui: &mut Ui, s: SourceInfo, i: usize, at: (f32, f32)) {
         Item::new("source-tab", t("open-in-new-tab"), move |ui, _| {
             ui.open_tab(Route::Source(id), false)
         })
-        .glyph(&icons::TAB_NEW),
+        .in_tab(),
         Item::rule(),
         Item::new(
             "source-star",
@@ -862,11 +862,9 @@ impl Screen for SourcesScreen {
             .build()
     }
     fn event(&mut self, _: &mut Ui, event: &Event) {
-        match event {
-            Event::Extensions => self.stale = true,
-            // One answer changes a number: no need to read everything again at once.
-            Event::SourceHealth(_) => self.stale = true,
-            _ => {}
+        // The next tick reloads the list once any current load has finished.
+        if matches!(event, Event::Extensions | Event::SourceHealth(_)) {
+            self.stale = true;
         }
     }
     fn key(&mut self, ui: &mut Ui, e: &KeyEvent, tx: &mut Tx) -> bool {
@@ -937,6 +935,7 @@ mod tests {
 
     #[test]
     fn a_group_opens_the_language_that_matched_all_filters() {
+        let _turn = crate::speak("en");
         let mut group = one(1, "Site", true, 1);
         let mut italian = group.members[0].clone();
         italian.id = SourceId(2);

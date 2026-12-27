@@ -9,7 +9,7 @@ use sumiya_core::{AccentChoice, Appearance, Motion, Theme};
 #[derive(Clone, Copy, PartialEq)]
 pub struct Palette {
     pub dark: bool,
-    /// Windows is using a contrast theme: shades alone are not enough to tell things apart.
+    /// The system uses a contrast theme: shades alone are not enough to tell things apart.
     pub contrast: bool,
     /// Window ground.
     pub bg: Color,
@@ -57,13 +57,56 @@ pub struct Frame {
     /// 0 airy, 1 normal, 2 tight.
     pub density: u8,
     pub sidebar: f32,
+    /// Used with fingers, on a screen with bars of the system around it.
+    pub mobile: bool,
+    /// What those bars, the camera and the keyboard cover of the window: top, right, bottom,
+    /// left. `w` and `h` are without it, except for a page that covers everything.
+    pub safe: [f32; 4],
+    /// The whole window, corner and size, from where `w` and `h` start.
+    pub whole: [f32; 4],
+    /// Height of the places at the bottom of the window, on a phone.
+    pub nav: f32,
+    /// What must stay free under messages.
+    pub low: f32,
+}
+impl Frame {
+    /// One hand holds it: the places are at the bottom, and one thing at a time is on show.
+    pub fn phone(&self) -> bool {
+        self.mobile && self.w < PHONE
+    }
+    /// Height left to a page between the band at the top and what is at the bottom.
+    pub fn page(&self) -> f32 {
+        self.h - BAR - self.nav
+    }
+}
+/// The interface is for fingers: Android, or a picture of it (`MANGA_MOBILE=24,0,24,0`, what
+/// the system covers of the window) made on a computer.
+pub fn is_mobile() -> bool {
+    cfg!(target_os = "android") || pretended().is_some()
+}
+#[cfg(feature = "headless")]
+fn pretended() -> Option<[f32; 4]> {
+    static COVERED: std::sync::LazyLock<Option<[f32; 4]>> = std::sync::LazyLock::new(|| {
+        let text = std::env::var("MANGA_MOBILE").ok()?;
+        let mut sides = text.split(',').map(|n| n.trim().parse().unwrap_or(0.));
+        Some(std::array::from_fn(|_| sides.next().unwrap_or(0.)))
+    });
+    *COVERED
+}
+#[cfg(not(feature = "headless"))]
+fn pretended() -> Option<[f32; 4]> {
+    None
+}
+/// A measure for the pointer, and one for a finger.
+pub fn touch(pointer: f32, finger: f32) -> f32 {
+    if frame().mobile { finger } else { pointer }
 }
 
 thread_local! {
     static PALETTE: Cell<Option<Palette>> = const { Cell::new(None) };
-    static FRAME: Cell<Frame> = const { Cell::new(Frame { w: 1280., h: 820., scale: 1., trailing: 0., motion: true, hover: true, text: 1., density: 1, sidebar: 212. }) };
-    /// Whether Windows is dark, and its accent, for settings that show other themes.
-    static WINDOWS: Cell<(bool, Option<u32>)> = const { Cell::new((true, None)) };
+    static FRAME: Cell<Frame> = const { Cell::new(Frame { w: 1280., h: 820., scale: 1., trailing: 0., motion: true, hover: true, text: 1., density: 1, sidebar: 212., mobile: false, safe: [0.; 4], whole: [0., 0., 1280., 820.], nav: 0., low: 0. }) };
+    /// Whether the system is dark, and its accent, for settings that show other themes.
+    static SYSTEM: Cell<(bool, Option<u32>)> = const { Cell::new((true, None)) };
     static LAYER: RefCell<Vec<El>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -75,6 +118,10 @@ pub fn titlebar() -> rune::Titlebar {
     rune::Titlebar::new(BAR).own_frame(true)
 }
 pub const SIDEBAR_SLIM: f32 = 60.;
+/// Under this width a screen for fingers is a phone.
+const PHONE: f32 = 600.;
+/// Height of the places at the bottom of a phone.
+const NAV: f32 = 62.;
 
 const DISPLAY: Family = Family::Named("Bahnschrift");
 
@@ -302,7 +349,7 @@ pub fn palette(a: &Appearance, dark: bool, windows: Option<u32>, cover: Option<u
     })
 }
 
-/// Windows contrast themes: only the colours the reader chose, no tints.
+/// System contrast themes: only the colours the reader chose, no tints.
 fn high_contrast(dark: bool, accent: u32) -> Palette {
     let (bg, ink) = if dark {
         (0x000000, 0xffffff)
@@ -342,14 +389,34 @@ pub fn set(ui: &Ui, cx: &mut Cx<Ui>, reading: bool) {
     let a = &settings.appearance;
     let dark = cx.system_dark();
     let windows = Some(to_rgb(cx.accent()));
-    WINDOWS.set((dark, windows));
+    SYSTEM.set((dark, windows));
     let palette = if cx.system_contrast().is_some() {
         high_contrast(dark, accent(a, windows, ui.cover_tint()))
     } else {
         palette(a, dark, windows, ui.cover_tint())
     };
     PALETTE.set(Some(palette));
-    let (w, h) = cx.window_size();
+    let window = cx.window_size();
+    let mobile = is_mobile();
+    let keyboard = cx.keyboard_inset();
+    let safe = match pretended() {
+        Some(safe) => safe,
+        None if mobile => {
+            let mut safe = cx.safe_area();
+            safe[2] = safe[2].max(keyboard);
+            safe
+        }
+        None => [0.; 4],
+    };
+    // What covers the window makes room for the system by itself.
+    let [top, right, bottom, left] = if reading { [0.; 4] } else { safe };
+    let (w, h) = (window.0 - left - right, window.1 - top - bottom);
+    let phone = mobile && w < PHONE;
+    let nav = if phone && !reading && keyboard <= 0. {
+        NAV
+    } else {
+        0.
+    };
     let motion = match a.motion {
         Motion::Full => true,
         Motion::Reduced => false,
@@ -366,11 +433,18 @@ pub fn set(ui: &Ui, cx: &mut Cx<Ui>, reading: bool) {
         hover: !cx.hover_none(),
         text: f32::from(a.text_scale) / 100. * cx.system_text_scale().clamp(1., 1.6),
         density: a.density,
-        sidebar: if slim {
+        sidebar: if phone {
+            0.
+        } else if slim {
             SIDEBAR_SLIM
         } else {
             f32::from(a.sidebar_width).min(w * 0.4)
         },
+        mobile,
+        safe,
+        whole: [-left, -top, window.0, window.1],
+        nav,
+        low: if reading { safe[2] } else { nav },
     });
     cx.titlebar_height(if reading { crate::reader::TOP } else { BAR });
     cx.caption_color(palette.ink);
@@ -419,10 +493,10 @@ fn to_rgb(c: Color) -> u32 {
 }
 
 pub fn system_dark() -> bool {
-    WINDOWS.get().0
+    SYSTEM.get().0
 }
 pub fn windows_accent() -> Option<u32> {
-    WINDOWS.get().1
+    SYSTEM.get().1
 }
 pub fn p() -> Palette {
     PALETTE
@@ -432,8 +506,21 @@ pub fn p() -> Palette {
 pub fn frame() -> Frame {
     FRAME.get()
 }
+#[cfg(test)]
+pub(crate) fn on_phone(safe: [f32; 4], draw: impl FnOnce() -> El) -> El {
+    let before = FRAME.replace(Frame {
+        mobile: true,
+        safe,
+        ..frame()
+    });
+    let element = draw();
+    FRAME.set(before);
+    element
+}
+/// Only glyphs beside the page. A phone has no sidebar: its places are lines of a sheet.
 pub fn compact_sidebar() -> bool {
-    frame().sidebar <= SIDEBAR_SLIM
+    let sidebar = frame().sidebar;
+    sidebar > 0. && sidebar <= SIDEBAR_SLIM
 }
 /// Width left for the page beside the sidebar.
 pub fn room() -> f32 {

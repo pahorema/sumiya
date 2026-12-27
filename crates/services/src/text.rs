@@ -82,6 +82,13 @@ impl TextService {
     pub fn ai(&self) -> &Ai {
         &self.state.ai
     }
+    /// The networks for text and panels share the card with enhancement.
+    fn networks(&self) -> &Ai {
+        if let Some(gpu) = self.app.gpu() {
+            gpu.touch();
+        }
+        self.ai()
+    }
     /// Read saved chapters while nobody uses the computer, if the reader wants that.
     pub fn start(&self) {
         let service = self.clone();
@@ -131,8 +138,7 @@ impl TextService {
     /// enhancement: positions are in its pixels.
     pub async fn page_text(&self, page: PageId, picture: &Picture, ctl: &Ctl) -> Result<PageText> {
         let about = self.about(page.chapter, ctl).await?;
-        self.state
-            .ai
+        self.networks()
             .text(page, picture, about.language.as_deref(), about.rtl, ctl)
             .await
     }
@@ -146,11 +152,10 @@ impl TextService {
         let about = self.about(page.chapter, ctl).await?;
         let to = self.target();
         let text = self
-            .state
-            .ai
+            .networks()
             .translated(page, picture, about.language.as_deref(), about.rtl, to, ctl)
             .await?;
-        let sheet = self.state.ai.sheet(picture, &text, ctl).await?;
+        let sheet = self.networks().sheet(picture, &text, ctl).await?;
         Ok(Translated {
             from: text.language,
             text,
@@ -164,7 +169,7 @@ impl TextService {
     }
     /// The text of a picture that belongs to no book.
     pub async fn file(&self, picture: &Picture, translate: bool, ctl: &Ctl) -> Result<PageText> {
-        let (page, ai) = (PageId::new(ChapterId(0), 0), self.ai());
+        let (page, ai) = (PageId::new(ChapterId(0), 0), self.networks());
         if translate {
             ai.translated(page, picture, None, true, self.target(), ctl)
                 .await
@@ -276,8 +281,7 @@ impl TextService {
             self.say(chapter, already + i as u32, about.pages);
             let page = PageId::new(chapter, *index);
             let picture = self.picture(page, &ctl).await?;
-            self.state
-                .ai
+            self.networks()
                 .text(page, &picture, about.language.as_deref(), about.rtl, &ctl)
                 .await?;
         }
@@ -385,7 +389,6 @@ impl ReadText for TextService {
                     area: part(&r.area, w, h),
                     text: r.text,
                     translation: r.translation.filter(|_| translate),
-                    vertical: r.vertical,
                 })
                 .collect(),
         })
@@ -395,7 +398,7 @@ impl ReadText for TextService {
 impl FindPanels for TextService {
     async fn panels(&self, page: PageId, picture: &Picture, ctl: &Ctl) -> Result<Vec<Area>> {
         // The order is decided later, by whoever knows how the book is read.
-        match self.state.ai.layout(page, picture, true, ctl).await {
+        match self.networks().layout(page, picture, true, ctl).await {
             Ok(layout) => Ok(layout
                 .panels
                 .iter()

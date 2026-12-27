@@ -13,10 +13,12 @@ sumiya-core.workspace = true
 sumiya-downloads.workspace = true
 sumiya-extensions.workspace = true
 sumiya-i18n.workspace = true
-sumiya-inference.workspace = true
 sumiya-library.workspace = true
 sumiya-platform.workspace = true
 sumiya-services.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

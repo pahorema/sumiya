@@ -54,13 +54,3 @@ fn described((primaries, transfer): (u16, u16)) -> Option<Vec<u8>> {
     (primaries == DISPLAY_P3 && !HDR.contains(&transfer))
         .then(|| ColorProfile::new_display_p3().encode().ok())?
 }
-
-/// Which of the optional formats this machine can read right now.
-pub fn system_codecs() -> Vec<ImageFormat> {
-    let [heic, avif] = heif::formats();
-    [(ImageFormat::Avif, avif), (ImageFormat::Heic, heic)]
-        .into_iter()
-        .filter(|(_, there)| *there)
-        .map(|(format, _)| format)
-        .collect()
-}

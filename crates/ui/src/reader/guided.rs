@@ -3,7 +3,7 @@ use super::{Reader, camera::Xy, spread::Spread};
 use crate::Ui;
 use rune::Tx;
 use std::collections::{HashMap, HashSet};
-use sumiya_core::{Ctl, PageId, Priority};
+use sumiya_core::{CancellationToken, Ctl, PageId, Priority};
 use sumiya_services::reading::Area;
 
 /// Seconds from one panel to the next.
@@ -15,17 +15,13 @@ const AIR: f64 = 0.035;
 pub struct Guided {
     /// What was found on each page; nothing for pages best seen whole.
     found: HashMap<PageId, Vec<Area>>,
-    looking: HashSet<PageId>,
+    looking: HashMap<PageId, CancellationToken>,
     /// The panel in the window; nothing while the whole page is.
     at: Option<usize>,
     /// Waiting for the panels of the page on screen, to go to its first or its last one.
     due: Option<bool>,
 }
 impl Guided {
-    pub fn forget(&mut self) {
-        self.at = None;
-        self.due = None;
-    }
     pub fn is_framed(&self) -> bool {
         self.at.is_some()
     }
@@ -155,28 +151,33 @@ impl Reader {
     }
     fn look_for_panels(&mut self, ui: &Ui) {
         // The pages on screen first, then those already made ready.
-        let pages: Vec<PageId> = self.wanted.iter().map(|w| w.page).take(4).collect();
-        for page in pages {
-            if self.guided.found.contains_key(&page)
-                || !self.is_ready(page)
-                || self.guided.looking.len() > 1
-            {
-                continue;
+        for page in self.wanted.iter().take(4).map(|w| w.page) {
+            if self.guided.looking.len() >= 2 {
+                break;
             }
-            if !self.guided.looking.insert(page) {
+            if self.guided.found.contains_key(&page)
+                || self.guided.looking.contains_key(&page)
+                || !self.is_ready(page)
+            {
                 continue;
             }
             let (engine, app) = (self.engine.clone(), self.app.clone());
             let (trim, rtl) = (self.prefs.style.crop, self.prefs.rtl);
             let id = self.ctx.page;
+            let token = self.ctx.scope.child_token();
+            self.guided.looking.insert(page, token.clone());
+            let ctl = Ctl::new(Priority::Adjacent).cancel_with(token.clone());
             ui.work(
-                &self.ctx.scope,
+                &token.clone(),
                 async move {
-                    let ctl = Ctl::new(Priority::Adjacent);
                     let picture = engine.picture(page, trim, &ctl).await?;
                     app.panels(page, picture, rtl, &ctl).await
                 },
                 move |ui, found, _| {
+                    // An answer may already be on the desk when the page changes.
+                    if token.is_cancelled() {
+                        return;
+                    }
                     ui.with_page::<Self, _>(id, |r, _| {
                         r.guided.looking.remove(&page);
                         let found = found.unwrap_or_else(|e| {
@@ -193,8 +194,11 @@ impl Reader {
             self.guided.found.retain(|p, _| near.contains(p));
         }
     }
-    /// Direction or margins changed: what was found no longer holds.
+    /// The crop sets the coordinates, the reading direction sets the order.
     pub(super) fn guided_again(&mut self) {
+        for (_, token) in self.guided.looking.drain() {
+            token.cancel();
+        }
         self.guided.found.clear();
         self.guided_landed(true);
     }

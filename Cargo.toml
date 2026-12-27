@@ -3,14 +3,14 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.3.3"
+version = "0.3.4"
 edition = "2024"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 
 [workspace.lints.cargo]
-unused_workspace_dependencies = "allow"
+unused_workspace_dependencies = "warn"
 
 [workspace.lints.clippy]
 dbg_macro = "warn"
@@ -19,7 +19,6 @@ unimplemented = "warn"
 too_many_arguments = "allow"
 
 [workspace.dependencies]
-anyhow = "=1.0.105"
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
 thiserror = "=2.0.21"
@@ -62,6 +61,7 @@ sumiya-diagnostics = { path = "crates/diagnostics" }
 sumiya-downloads = { path = "crates/downloads" }
 sumiya-exec = { path = "crates/exec" }
 sumiya-extensions = { path = "crates/extensions" }
+sumiya-files = { path = "crates/files" }
 sumiya-i18n = { path = "crates/i18n" }
 sumiya-inference = { path = "crates/inference" }
 sumiya-jvm = { path = "crates/jvm-bridge" }

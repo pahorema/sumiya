@@ -68,7 +68,7 @@ pub fn barrier(ui: &Ui) -> Option<Barrier> {
     } else if ui.settings().network.offline {
         Some(Barrier::OfflineMode)
     } else if !ui.app.conditions().connection.online && ui.uptime().as_secs() > 3 {
-        // Windows takes a moment to say how things are.
+        // The system can take a moment to report the connection.
         Some(Barrier::NoNetwork)
     } else {
         None
@@ -256,7 +256,9 @@ impl Split {
         if self.docked {
             details
         } else {
+            // The panel owns presses in the gaps between controls, not the list behind it.
             details
+                .no_window_drag()
                 .pin(None, Some(0.), Some(0.), Some(0.))
                 .shadow(0., 40., p().shadow)
                 .transition(from_side())
@@ -306,6 +308,57 @@ pub fn remedies(e: &Error) -> &'static [Remedy] {
 mod tests {
     use super::*;
 
+    #[test]
+    fn scrolling_or_tapping_the_details_cannot_close_them_through_the_list() {
+        use rune::{Env, Runtime, TouchPhase};
+
+        let mut window = Runtime::new(
+            false,
+            |_, _| {
+                let split = Split {
+                    docked: false,
+                    main: 412.,
+                    panel: 412.,
+                    left: 16.,
+                    right: 16.,
+                    list: 380.,
+                };
+                let description = col().key("description").w_full().h(1300.);
+                let details = col()
+                    .w(split.panel)
+                    .h_full()
+                    .fill(p().bg)
+                    .child(scroller("details", description));
+                row()
+                    .w_full()
+                    .h_full()
+                    .child(
+                        el().w(split.main)
+                            .h_full()
+                            .on_press(|closed: &mut bool| *closed = true),
+                    )
+                    .child(split.place(details))
+            },
+            (412., 915.),
+            Env::new(true, 1.),
+        );
+        window.frame(0.);
+        window.update(|_, tx| tx.scroll_to_instant("details", 0., 1300.));
+        window.settle_all();
+        window.frame(1. / 60.);
+        let before = window.find("description").unwrap().1;
+        window.touch(1, TouchPhase::Started, 191., 382., 0.);
+        window.touch(1, TouchPhase::Moved, 191., 440., 0.05);
+        window.touch(1, TouchPhase::Moved, 191., 496., 0.1);
+        window.touch(1, TouchPhase::Ended, 191., 496., 0.5);
+        window.frame(1. / 60.);
+        assert!(window.find("description").unwrap().1 > before);
+        assert!(!window.state);
+        window.touch(2, TouchPhase::Started, 191., 382., 1.);
+        window.touch(2, TouchPhase::Ended, 191., 382., 1.05);
+        window.frame(1. / 60.);
+        assert!(!window.state);
+    }
     #[test]
     fn last_source_removed_still_leaves_its_language_deselectable() {
         let options = language_choices([("it".into(), 1)], &["en".into(), "it".into()]);

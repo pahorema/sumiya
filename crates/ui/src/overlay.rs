@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 use sumiya_core::{Error, Notice, NoticeLevel};
-use sumiya_i18n::{t, t_args};
+use sumiya_i18n::{message, t};
 
 /// A window over the page with its own state: a form, a picker, a question.
 pub trait Dialog: Any {
@@ -38,6 +38,8 @@ enum Kind {
     Run(Run),
     Sub(Vec<Item>),
     Rule,
+    /// Makes no sense here, and does not show.
+    Nothing,
 }
 impl Item {
     pub fn new(
@@ -79,6 +81,9 @@ impl Item {
     }
     /// The keys of a command, as the reader has them.
     pub fn command(self, ui: &Ui, command: &str) -> Self {
+        if frame().mobile {
+            return self;
+        }
         let hint = crate::commands::keys(ui, command)
             .into_iter()
             .next()
@@ -96,6 +101,17 @@ impl Item {
     pub fn enabled(mut self, on: bool) -> Self {
         self.enabled = on;
         self
+    }
+    /// Leave it out unless it makes sense.
+    pub fn when(mut self, sense: bool) -> Self {
+        if !sense {
+            self.kind = Kind::Nothing;
+        }
+        self
+    }
+    /// Only where the window has tabs.
+    pub fn in_tab(self) -> Self {
+        self.glyph(&icons::TAB_NEW).when(!frame().phone())
     }
 }
 
@@ -203,6 +219,8 @@ impl Overlays {
         };
         let until = Instant::now() + Duration::from_secs(seconds);
         if let Some(same) = self.toasts.iter_mut().find(|toast| toast.text == text) {
+            same.level = level;
+            same.action = action;
             same.until = until;
             return;
         }
@@ -233,12 +251,6 @@ impl Overlays {
         }
         before != self.toasts.len()
     }
-}
-
-/// The text of an error or a notice in the current language.
-pub fn message(key: &'static str, args: &[(&'static str, String)]) -> String {
-    let args: Vec<(&str, &str)> = args.iter().map(|(n, v)| (*n, v.as_str())).collect();
-    t_args(key, &args)
 }
 
 impl Ui {
@@ -272,10 +284,7 @@ impl Ui {
 pub struct Question {
     pub title: Cow<'static, str>,
     pub text: Cow<'static, str>,
-    /// Shown in a fixed-width block, for fingerprints and paths.
-    pub code: Option<String>,
     pub yes: Cow<'static, str>,
-    pub no: Cow<'static, str>,
     pub danger: bool,
     pub run: Option<Answer>,
 }
@@ -291,9 +300,7 @@ impl Question {
         Self {
             title: title.into(),
             text: text.into(),
-            code: None,
             yes: yes.into(),
-            no: t("cancel"),
             danger: false,
             run: Some(Box::new(run)),
         }
@@ -302,41 +309,15 @@ impl Question {
         self.danger = true;
         self
     }
-    pub fn code(mut self, code: impl Into<String>) -> Self {
-        self.code = Some(code.into());
-        self
-    }
 }
 impl Dialog for Question {
     fn view(&self, _: &Ui, _: &mut Cx<Ui>) -> El {
         let c = p();
-        let mut content = col().w_full().gap(12.).child(
+        let content = col().w_full().child(
             label(self.text.clone(), body(13.5, 450.).lh(20.), c.ink2)
                 .w_full()
                 .wrap(),
         );
-        if let Some(code) = &self.code {
-            let mut block = col()
-                .key("code")
-                .w_full()
-                .padding(10.)
-                .gap(3.)
-                .radius(3.)
-                .fill(c.bg)
-                .border(1., c.line);
-            // Two rows of 32 hexadecimal digits compare more easily than one of 64.
-            let cut = if code.len() == 64 { 32 } else { code.len() };
-            for part in [&code[..cut], &code[cut..]] {
-                if !part.is_empty() {
-                    block = block.child(
-                        label(part.to_owned(), mono(12.5).lh(18.), c.ink)
-                            .selectable(true)
-                            .wrap_anywhere(),
-                    );
-                }
-            }
-            content = content.child(block);
-        }
         let tone = if self.danger {
             Tone::Danger
         } else {
@@ -348,7 +329,7 @@ impl Dialog for Question {
             460.,
             content,
             vec![
-                button("dismiss", self.no.clone())
+                button("dismiss", t("cancel"))
                     .quiet()
                     .on(|ui, _| {
                         ui.dismiss();
@@ -369,6 +350,13 @@ impl Dialog for Question {
     }
 }
 
+/// What a dialog leaves free beside it, and around what it holds.
+const DIALOG_SIDE: f32 = 16.;
+const DIALOG_PAD: f32 = 22.;
+/// The width inside a dialog that takes the whole of a narrow window.
+pub fn dialog_room() -> f32 {
+    frame().w - 2. * (DIALOG_SIDE + DIALOG_PAD)
+}
 /// The frame of a dialog. The scrim takes the press that dismisses it.
 pub fn dialog(
     key: &str,
@@ -411,9 +399,9 @@ fn framed(
         .modal(true, |ui: &mut Ui| {
             ui.dismiss();
         })
-        .w((f.w - 32.).min(width))
+        .w((f.w - 2. * DIALOG_SIDE).min(width))
         .max_h(f.h - 48.)
-        .padding(22.)
+        .padding(DIALOG_PAD)
         .gap(14.)
         .radius(6.)
         .fill(c.surface)
@@ -433,10 +421,56 @@ fn framed(
                 .children(actions),
         );
     }
+    let [x, y, w, h] = f.whole;
     el().key(format!("{key}-scrim"))
-        .absolute(0., 0.)
-        .size(f.w, f.h)
-        .center()
+        .absolute(x, y)
+        .size(w, h)
+        .fill(c.scrim)
+        .transition(transition(false))
+        .child(el().absolute(-x, -y).size(f.w, f.h).center().child(panel))
+}
+/// A sheet that comes up from the bottom of a phone, as far as its content needs.
+pub fn from_below(key: &str, title: impl Into<Cow<'static, str>>, content: El) -> El {
+    let c = p();
+    let f = frame();
+    let [x, y, w, h] = f.whole;
+    let enter = if f.motion {
+        rune::Transition::offset(0., 48.).springs(rune::tok::motion::pair::SNAP)
+    } else {
+        rune::Transition::none()
+    };
+    let panel = col()
+        .key(key.to_owned())
+        .role("dialog")
+        .label(title.into())
+        .modal(true, |ui: &mut Ui| {
+            ui.dismiss();
+        })
+        .pin(Some(0.), None, Some(0.), Some(0.))
+        .max_h(h - f.safe[0] - 48.)
+        .pt(12.)
+        .pb(f.safe[2] + 10.)
+        .corners([10., 10., 0., 0.])
+        .fill(c.surface)
+        .border_sides([1., 0., 0., 0.], c.line_strong)
+        .shadow(24., 64., c.shadow)
+        .transition(enter)
+        .child(
+            scrolling(
+                col()
+                    .key(format!("{key}-list"))
+                    .w_full()
+                    .shrink()
+                    .min_h(0.)
+                    .scroll(ScrollSpec::default())
+                    .child(content),
+            )
+            .w_full()
+            .shrink(),
+        );
+    el().key(format!("{key}-scrim"))
+        .absolute(x, y)
+        .size(w, h)
         .fill(c.scrim)
         .transition(transition(false))
         .child(panel)
@@ -471,22 +505,58 @@ pub fn menu(ui: &Ui, anchor: &str, align: Align, items: Vec<Item>) {
     if !ui.window().overlays.is_open(anchor) {
         return;
     }
-    float(
+    let key = format!("{anchor}-menu");
+    float(if frame().phone() {
+        sheet(&key, None, items)
+    } else {
         list(None, items)
-            .key(format!("{anchor}-menu"))
-            .anchored_fit(anchor.to_owned(), Side::Bottom, align, 4.),
-    );
+            .key(key)
+            .anchored_fit(anchor.to_owned(), Side::Bottom, align, 4.)
+    });
+}
+/// A menu on a phone: a sheet at the bottom, near the thumb, as tall as it has to be.
+fn sheet(key: &str, open: Option<&str>, items: Vec<Item>) -> El {
+    let lines = col().role("menu").w_full().px(8.);
+    from_below(key, t("more"), entries(lines, open, items))
 }
 fn list(open: Option<&str>, items: Vec<Item>) -> El {
+    let menu = popover("menu").role("menu").min_w(208.);
+    if !frame().mobile {
+        return entries(menu, open, items);
+    }
+    // Lines made for fingers can be more than the window has room for.
+    menu.child(
+        scrolling(
+            col()
+                .key("menu-lines")
+                .w_full()
+                .shrink()
+                .min_h(0.)
+                .scroll(ScrollSpec::default())
+                .child(entries(col().w_full(), open, items)),
+        )
+        .w_full()
+        .shrink(),
+    )
+}
+fn entries(mut menu: El, open: Option<&str>, items: Vec<Item>) -> El {
     let c = p();
     let glyphs = items
         .iter()
         .any(|i| i.glyph.is_some() || i.checked.is_some());
-    let mut menu = popover("menu").role("menu").min_w(208.);
+    // A rule stands between two lines, whichever of them are here.
+    let (mut any, mut ruled) = (false, false);
     for item in items {
-        if matches!(item.kind, Kind::Rule) {
+        match item.kind {
+            Kind::Nothing => continue,
+            Kind::Rule => {
+                ruled = any;
+                continue;
+            }
+            Kind::Run(_) | Kind::Sub(_) => any = true,
+        }
+        if std::mem::take(&mut ruled) {
             menu = menu.child(el().w_full().h(1.).my(4.).fill(c.line).a11y_hidden());
-            continue;
         }
         let ink = if item.danger { c.danger } else { c.ink };
         let lead = match item.checked {
@@ -500,7 +570,7 @@ fn list(open: Option<&str>, items: Vec<Item>) -> El {
             .focusable(item.enabled)
             .disabled(!item.enabled)
             .self_stretch()
-            .h((32. * frame().text).round())
+            .h((touch(32., 46.) * frame().text).round())
             .px(9.)
             .gap(10.)
             .center_y()
@@ -525,7 +595,7 @@ fn list(open: Option<&str>, items: Vec<Item>) -> El {
         line = line
             .child(label(item.title.clone(), body(13., 520.), ink).nowrap())
             .child(el().grow(1.));
-        if !item.hint.is_empty() {
+        if !item.hint.is_empty() && !frame().mobile {
             line = line.child(
                 label(item.hint.clone(), body(11.5, 500.), c.ink3)
                     .nowrap()
@@ -539,7 +609,12 @@ fn list(open: Option<&str>, items: Vec<Item>) -> El {
             }),
             Kind::Sub(items) => {
                 let shown = open == Some(item.key.as_str());
-                if shown {
+                let phone = frame().phone();
+                let mut below = None;
+                if shown && phone {
+                    // There is nothing beside a sheet: the others open under the line.
+                    below = Some(entries(col().w_full().pl(26.), None, items));
+                } else if shown {
                     float(list(None, items).key("submenu").anchored_fit(
                         item.key.clone(),
                         Side::Right,
@@ -548,9 +623,11 @@ fn list(open: Option<&str>, items: Vec<Item>) -> El {
                     ));
                 }
                 let key = item.key.clone();
-                line.expanded(shown)
+                let more = if phone { &icons::DOWN } else { &icons::NEXT };
+                let line = line
+                    .expanded(shown)
                     .has_popup(rune::HasPopup::Menu)
-                    .child(icon(&icons::NEXT, 13.).color(c.ink3))
+                    .child(icon(more, 13.).color(c.ink3))
                     .on_press(move |ui: &mut Ui| {
                         if let Some(menu) = &mut ui.overlays().context {
                             menu.open = if menu.open.as_ref() == Some(&key) {
@@ -559,9 +636,13 @@ fn list(open: Option<&str>, items: Vec<Item>) -> El {
                                 Some(key.clone())
                             };
                         }
-                    })
+                    });
+                match below {
+                    Some(below) => col().w_full().child(line).child(below),
+                    None => line,
+                }
             }
-            Kind::Rule => continue,
+            Kind::Rule | Kind::Nothing => continue,
         };
         menu = menu.child(entry);
     }
@@ -580,16 +661,17 @@ pub(crate) fn layers(ui: &Ui, cx: &mut Cx<Ui>) -> Vec<El> {
     }
     if let Some(menu) = &over.context {
         let f = frame();
-        layers.push(
-            list(menu.open.as_deref(), menu.items.clone())
-                .key("context-menu")
-                .anchored_rect_fit(
-                    [menu.at.0.min(f.w - 4.), menu.at.1.min(f.h - 4.), 1., 1.],
-                    Side::Bottom,
-                    Align::Start,
-                    0.,
-                ),
-        );
+        let (open, items) = (menu.open.as_deref(), menu.items.clone());
+        layers.push(if f.phone() {
+            sheet("context-menu", open, items)
+        } else {
+            list(open, items).key("context-menu").anchored_rect_fit(
+                [menu.at.0.min(f.w - 4.), menu.at.1.min(f.h - 4.), 1., 1.],
+                Side::Bottom,
+                Align::Start,
+                0.,
+            )
+        });
     }
     layers.append(&mut floats());
     if !over.toasts.is_empty() {
@@ -607,7 +689,7 @@ fn toasts(list: &[Toast]) -> El {
     let width = (f.w - 32.).min(520.);
     col()
         .key("toasts")
-        .pin(Some((f.w - width) / 2.), None, None, Some(22.))
+        .pin(Some((f.w - width) / 2.), None, None, Some(f.low + 22.))
         .w(width)
         .gap(8.)
         .children(list.iter().map(|toast| {
@@ -699,4 +781,27 @@ fn landing() -> El {
                 .child(icon(&icons::DOWNLOAD, 30.).color(c.accent))
                 .child(label(t("drop-to-open"), display(30., 620.), c.ink)),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Route;
+
+    #[test]
+    fn a_repeated_message_offers_the_latest_action() {
+        crate::test_window(Route::Settings(None), |window| {
+            let over = window.state.overlays();
+            over.toast_with(NoticeLevel::Success, "Saved", "Undo", |ui, _| {
+                ui.go(Route::Settings(Some("general")));
+            });
+            over.toast_with(NoticeLevel::Warning, "Saved", "Undo", |ui, _| {
+                ui.go(Route::Settings(Some("home")));
+            });
+            assert_eq!(over.toasts.len(), 1);
+            assert_eq!(over.toasts[0].level, NoticeLevel::Warning);
+            window.click("toast-1-act");
+            assert_eq!(window.state.route(), &Route::Settings(Some("home")));
+        });
+    }
 }

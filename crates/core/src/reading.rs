@@ -228,10 +228,16 @@ impl Preferences {
             preset: kind,
             ..Self::default()
         };
+        // The screen of a phone or a tablet has the shape of one page.
+        let paged = if cfg!(target_os = "android") {
+            Mode::Single
+        } else {
+            Mode::Double
+        };
         match kind {
             ContentKind::Manga => Self {
                 rtl: true,
-                layout: Mode::Double,
+                layout: paged,
                 ..base
             },
             // A column as wide as is comfortable: across a whole wide screen a strip would
@@ -243,7 +249,7 @@ impl Preferences {
                 ..base
             },
             ContentKind::Comic => Self {
-                layout: Mode::Double,
+                layout: paged,
                 gap: 0,
                 ..base
             },

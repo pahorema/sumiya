@@ -1,8 +1,11 @@
 //! How each kind of work is read when nothing was saved for the title: the reader's own
 //! choice, or a sensible one.
 use crate::App;
-use std::collections::BTreeMap;
-use sumiya_core::{ContentKind, Ctl, PreferenceScope, Preferences, Priority, Result};
+use std::{collections::BTreeMap, sync::PoisonError};
+use sumiya_core::{
+    ContentKind, Context, Ctl, ErrorKind, PreferenceScope, Preferences, Priority, Result,
+};
+use sumiya_database::Database;
 
 const KEY: &str = "presets";
 /// By code of the kind.
@@ -30,27 +33,67 @@ impl App {
             .find(|(k, ..)| *k == kind)
             .map_or_else(|| Preferences::preset(kind), |(_, p, _)| p))
     }
+    /// Take a place in line when the reader moves the control, not when the
+    /// runtime first polls the answer. A reset waits for earlier edits too.
+    fn write_preferences(
+        &self,
+        write: impl FnOnce(&Database) -> Result<()> + Send + 'static,
+    ) -> impl Future<Output = Result<()>> + Send + 'static {
+        let (done, turn) = tokio::sync::oneshot::channel();
+        let previous = self
+            .0
+            .preferences
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(turn);
+        let db = self.database().clone();
+        let exec = self.exec().clone();
+        let task = self.exec().vital(async move {
+            if let Some(wait) = previous {
+                let _ = wait.await;
+            }
+            let result = exec
+                .disk(&Ctl::new(Priority::Visible), move || write(&db))
+                .await;
+            let _ = done.send(());
+            result
+        });
+        async move {
+            task.await
+                .or_kind(ErrorKind::Internal, "saving preferences")?
+        }
+    }
+
+    pub fn save_preferences(
+        &self,
+        scope: PreferenceScope,
+        value: Preferences,
+    ) -> impl Future<Output = Result<()>> + Send + 'static {
+        self.write_preferences(move |db| db.save_preferences(scope, &value))
+    }
+    pub fn forget_preferences(
+        &self,
+        scope: PreferenceScope,
+    ) -> impl Future<Output = Result<()>> + Send + 'static {
+        self.write_preferences(move |db| db.forget_preferences(scope))
+    }
     /// Nothing brings back the usual ones.
-    pub async fn save_reading_preset(
+    pub fn save_reading_preset(
         &self,
         kind: ContentKind,
         value: Option<Preferences>,
-    ) -> Result<()> {
-        let db = self.database().clone();
-        self.exec()
-            .disk(&Ctl::new(Priority::Visible), move || {
-                let mut saved: Saved = db.get(KEY)?.unwrap_or_default();
+    ) -> impl Future<Output = Result<()>> + Send + 'static {
+        self.write_preferences(move |db| {
+            db.change_setting(KEY, |saved: &mut Saved| {
                 match value.map(|p| Preferences { preset: kind, ..p }.checked()) {
-                    Some(own) if own != Preferences::preset(kind) => saved.insert(kind.code(), own),
-                    _ => saved.remove(&kind.code()),
-                };
-                if saved.is_empty() {
-                    db.forget(KEY)
-                } else {
-                    db.set(KEY, &saved)
+                    Some(own) => {
+                        saved.insert(kind.code(), own);
+                        true
+                    }
+                    None => saved.remove(&kind.code()).is_some(),
                 }
             })
-            .await
+        })
     }
     /// Preferences saved for every title, which come before those of the kinds.
     pub async fn general_preferences(&self) -> Result<Option<Preferences>> {
@@ -69,6 +112,73 @@ mod tests {
     use super::*;
     use crate::testing::Bench;
     use sumiya_core::Mode;
+
+    #[test]
+    fn the_last_slider_position_wins_even_when_the_answers_are_taken_backwards() {
+        let b = Bench::new(0);
+        let save = |gap| {
+            b.app.save_preferences(
+                PreferenceScope::Global,
+                Preferences {
+                    gap,
+                    ..Preferences::default()
+                },
+            )
+        };
+        let first = save(15);
+        let last = save(21);
+        b.run(last).unwrap();
+        b.run(first).unwrap();
+        assert_eq!(b.run(b.app.general_preferences()).unwrap().unwrap().gap, 21);
+
+        let pending = save(9);
+        b.run(b.app.forget_preferences(PreferenceScope::Global))
+            .unwrap();
+        b.run(pending).unwrap();
+        assert_eq!(b.run(b.app.general_preferences()).unwrap(), None);
+        b.app.shutdown();
+    }
+
+    #[test]
+    fn editing_two_kinds_keeps_the_last_choice_for_each() {
+        let b = Bench::new(0);
+        let save = |kind, gap| {
+            let prefs = Preferences {
+                gap,
+                ..Preferences::preset(kind)
+            };
+            b.app.save_reading_preset(kind, Some(prefs))
+        };
+        let first = save(ContentKind::Manga, 19);
+        let other = save(ContentKind::Comic, 21);
+        let last = save(ContentKind::Manga, 23);
+        b.run(last).unwrap();
+        b.run(other).unwrap();
+        b.run(first).unwrap();
+        let gap = |kind| b.run(b.app.reading_preset(kind)).unwrap().gap;
+        assert_eq!((gap(ContentKind::Manga), gap(ContentKind::Comic)), (23, 21));
+        b.app.shutdown();
+    }
+
+    #[test]
+    fn choosing_the_usual_layout_here_is_not_a_reset_on_another_device() {
+        let b = Bench::new(0);
+        let kind = ContentKind::Manga;
+        let usual = Preferences::preset(kind);
+        let chosen = || {
+            b.run(b.app.reading_presets())
+                .unwrap()
+                .into_iter()
+                .find(|(k, ..)| *k == kind)
+                .unwrap()
+        };
+        b.run(b.app.save_reading_preset(kind, Some(usual.clone())))
+            .unwrap();
+        assert_eq!(chosen(), (kind, usual.clone(), true));
+        b.run(b.app.save_reading_preset(kind, None)).unwrap();
+        assert_eq!(chosen(), (kind, usual, false));
+        b.app.shutdown();
+    }
 
     #[test]
     fn a_kind_keeps_the_choice_until_it_is_reset() {

@@ -5,15 +5,15 @@ use crate::{
     Ui,
     kit::*,
     overlay::{Dialog, dialog},
+    screens::{
+        feed,
+        home::{MovedSection, place},
+    },
     theme,
 };
 use rune::TextEdit;
 use sumiya_core::{AccentChoice, Appearance, HomeSection, HomeSlot, Theme};
 use sumiya_i18n::{Named, language_name, t, t_args};
-
-pub fn capital(text: &str) -> String {
-    crate::screens::feed::capital(text)
-}
 
 // ── Themes ───────────────────────────────────────────────────────────────────────────
 /// A window of the application as this theme would paint it.
@@ -623,21 +623,10 @@ pub fn sidebar(own: Own, ui: &Ui) -> El {
     col().w_full().child(own.line(ui, el())).child(chips)
 }
 
-struct Moved(usize);
 pub fn home(ui: &Ui) -> El {
     let c = p();
     let slots = HomeSlot::complete(&ui.settings().home);
     let last = slots.len() - 1;
-    let shift = |from: usize, to: usize| {
-        move |ui: &mut Ui| {
-            ui.change(|s| {
-                let mut slots = HomeSlot::complete(&s.home);
-                let slot = slots.remove(from);
-                slots.insert(to, slot);
-                s.home = slots;
-            });
-        }
-    };
     let mut list = col().key("home-slots").role("list").w_full().child(
         label(
             t("settings-home-hint"),
@@ -653,8 +642,6 @@ pub fn home(ui: &Ui) -> El {
         let on = slot.visible;
         let section: HomeSection = slot.section;
         let key = format!("home-{}", section.code());
-        let up = shift(i, i.saturating_sub(1));
-        let down = shift(i, (i + 1).min(last));
         let end = |key: String, glyph, tip: &str, on: bool| {
             row()
                 .key(key)
@@ -696,11 +683,11 @@ pub fn home(ui: &Ui) -> El {
                 )
                 .child(
                     end(format!("{key}-up"), &icons::UP, "move-up", i > 0)
-                        .on_press(move |ui: &mut Ui| up(ui)),
+                        .on_press(move |ui: &mut Ui| place(ui, section, i.saturating_sub(1))),
                 )
                 .child(
                     end(format!("{key}-down"), &icons::DOWN, "move-down", i < last)
-                        .on_press(move |ui: &mut Ui| down(ui)),
+                        .on_press(move |ui: &mut Ui| place(ui, section, i + 2)),
                 )
                 .child(switch(
                     format!("{key}-show"),
@@ -716,10 +703,12 @@ pub fn home(ui: &Ui) -> El {
                         });
                     },
                 ))
-                .draggable(move |_: &Ui| Some(rune::DragPayload::new(Moved(i))))
+                .draggable(move |_: &Ui| Some(rune::DragPayload::new(MovedSection(section))))
                 .drag_preview_label(name)
-                .accepts_payload(|_: &Ui, payload| payload.is::<Moved>())
-                .on_payload_drop_as(move |ui: &mut Ui, from: &Moved, _, _| shift(from.0, i)(ui)),
+                .accepts_payload(|_: &Ui, payload| payload.is::<MovedSection>())
+                .on_payload_drop_as(move |ui: &mut Ui, from: &MovedSection, _, _| {
+                    place(ui, from.0, i)
+                }),
         );
     }
     list
@@ -751,7 +740,7 @@ pub fn languages(own: Own, ui: &Ui) -> El {
         let on = chosen.contains(&code);
         chips = chips.child(chip(
             format!("language-{code}"),
-            capital(&language_name(&code)),
+            feed::capital(&language_name(&code)),
             on,
             move |ui, _| {
                 ui.change(|s| {
@@ -790,6 +779,30 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
+    #[test]
+    fn dragging_a_home_section_down_places_it_before_the_target() {
+        crate::test_window(crate::Route::Settings(Some("home")), |window| {
+            window.frame(1. / 60.);
+            let before = window.state.settings().home.clone();
+            let key = |i: usize| format!("home-{}", before[i].section.code());
+            let (x, y) = window.find(&key(0)).unwrap();
+            let (to_x, to_y) = window.find(&key(2)).unwrap();
+            window.pointer_down(x, y);
+            window.pointer_move(to_x, to_y);
+            window.frame(1. / 60.);
+            window.pointer_up(to_x, to_y);
+            window.frame(1. / 60.);
+            assert_eq!(
+                &window.state.settings().home[..3],
+                &[before[1], before[0], before[2]]
+            );
+            window.click(&format!("{}-down", key(0)));
+            assert_eq!(
+                &window.state.settings().home[..3],
+                &[before[1], before[2], before[0]]
+            );
+        });
+    }
     #[test]
     fn colours_can_be_typed() {
         assert_eq!(parse_hex(" #FD83ab "), Some(0xfd83ab));

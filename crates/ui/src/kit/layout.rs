@@ -159,7 +159,14 @@ impl Sheet {
                 .mt(7.),
             );
         }
-        head = head.child(el().grow(1.).min_w(8.)).children(self.tools);
+        head = head.child(el().grow(1.).min_w(8.));
+        head = if frame().mobile {
+            // The name of the place comes first: tools that do not fit beside it go below.
+            let tools = row().gaps(8., 10.).center_y().children(self.tools);
+            head.flex_wrap().pb(8.).child(tools)
+        } else {
+            head.children(self.tools)
+        };
         let mut page = col().w_full().h_full().child(head);
         if !self.bar.is_empty() {
             page = page.child(
@@ -185,15 +192,22 @@ impl Sheet {
 /// A heading inside a page, with something to do at its end.
 pub fn section(title: impl Into<Cow<'static, str>>, tail: Option<El>) -> El {
     let c = p();
-    let mut head = row().w_full().gap(10.).center_y().child(
+    let head = row().w_full().gap(10.).center_y().child(
         label(title, display(19., 620.), c.ink)
             .role("heading")
             .level(2)
             .truncate()
             .shrink(),
     );
-    head = head.child(el().grow(1.));
-    head.children(tail)
+    if !frame().phone() {
+        return head.child(el().grow(1.)).children(tail);
+    }
+    // What does not fit beside the title goes under it.
+    let width = room() - 2. * gutter(room());
+    head.gaps(8., 10.)
+        .flex_wrap()
+        .child(el().grow(1.))
+        .children(tail.map(|tail| tail.max_w(width)))
 }
 /// A small heading over a group of controls.
 pub fn group(title: impl Into<Cow<'static, str>>) -> El {

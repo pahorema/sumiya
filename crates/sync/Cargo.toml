@@ -37,6 +37,7 @@ reqwest = { workspace = true, features = ["rustls"] }
 
 [dev-dependencies]
 proptest.workspace = true
+sumiya-library.workspace = true
 
 [lints]
 workspace = true

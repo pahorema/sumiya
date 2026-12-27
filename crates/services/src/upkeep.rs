@@ -80,6 +80,15 @@ const JOBS: &[Job] = &[
         quiet: false,
         run: |app, ctl| {
             Box::pin(async move {
+                if app
+                    .settings()
+                    .backup
+                    .sync_target
+                    .as_deref()
+                    .is_some_and(|target| !target.trim().is_empty())
+                {
+                    app.sync().note_changes(&ctl).await?;
+                }
                 app.query_with(&ctl, |library| {
                     library.prune_history()?;
                     library.prune_releases(180)?;
@@ -127,6 +136,7 @@ impl App {
             })
             .await?;
         self.downloads().trim_online(budgets.online).await?;
+        self.text().ai().trim(ctl).await?;
         Ok(())
     }
 
@@ -251,5 +261,35 @@ impl App {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::Bench;
+
+    #[test]
+    fn upkeep_makes_room_for_recent_text_by_removing_old_results() {
+        let b = Bench::new(0);
+        let folder = b.app.paths().cache().join("text");
+        std::fs::create_dir_all(&folder).unwrap();
+        let old = folder.join("old.json");
+        std::fs::write(&old, b"{}").unwrap();
+        b.app
+            .database()
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO cache_entry(kind,key,bytes,used)
+                     VALUES('text','old',2,1),('text','recent',256<<20,unixepoch())",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        b.run(b.app.trim_caches(&Ctl::new(Priority::Background)))
+            .unwrap();
+        assert!(!old.exists());
+        b.app.shutdown();
     }
 }

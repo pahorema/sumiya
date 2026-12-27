@@ -120,6 +120,9 @@ impl Shelf {
     /// Remember a book's index. A failure is only logged: reading goes on without it.
     pub fn save(&self, book: &Book) {
         let Some(db) = &self.db else { return };
+        if book.stamp() == Stamp::default() {
+            return;
+        }
         book.take_learned();
         let index = book.index();
         let stored = serde_json::to_string(&index)
@@ -240,7 +243,7 @@ impl Drop for Shelf {
 
 /// The stamp a path has now.
 pub(crate) fn current(path: &Path, ctl: &Ctl) -> Result<Stamp> {
-    let meta = std::fs::metadata(path).map_err(|e| crate::source::unreachable(path, e))?;
+    let meta = sumiya_files::meta(path).map_err(|e| crate::source::unreachable(path, e))?;
     if meta.is_dir() {
         crate::book::folder_stamp(path, ctl)
     } else if meta.is_file() {

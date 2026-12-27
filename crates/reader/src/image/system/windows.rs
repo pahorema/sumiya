@@ -74,24 +74,3 @@ pub(crate) fn decode(
     let pixels = pixels().map_err(|e| failed(format, e))?;
     Picture::inspect(to.0, to.1, &pixels[..])
 }
-
-/// Which of the optional formats this machine can read right now.
-pub fn system_codecs() -> Vec<ImageFormat> {
-    let Ok(codecs) = BitmapDecoder::GetDecoderInformationEnumerator() else {
-        return Vec::new();
-    };
-    let extensions: Vec<String> = codecs
-        .into_iter()
-        .filter_map(|codec| codec.FileExtensions().ok())
-        .flat_map(|list| {
-            list.into_iter()
-                .map(|e| e.to_string().to_lowercase())
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    [(ImageFormat::Avif, ".avif"), (ImageFormat::Heic, ".heic")]
-        .into_iter()
-        .filter(|(_, ext)| extensions.iter().any(|e| e == ext))
-        .map(|(format, _)| format)
-        .collect()
-}

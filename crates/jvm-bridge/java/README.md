@@ -1,14 +1,17 @@
 # The Java side of the extension workers
 
-Plain Java 21, compiled against `apksig.jar` and `compat.jar` (Suwayomi 2.4.2373) into
-`runtime/shim` by `cargo xtask shim`, on any system.
+Plain Java 21 against `compat.jar` (Suwayomi 2.4.2373). `shared` goes everywhere, with one of the other two: `desktop`, compiled with
+`apksig.jar` into `runtime/shim` by `cargo xtask shim`, on any system; `android`, compiled with `android.jar` and converted with the
+libraries it needs into `crates/android/res/raw/bridge.jar` by `cargo xtask bridge`.
 
 - `sumiya/Host` serves the requests of `src/protocol.rs`; `Extension` holds the loaded sources; `Controls` turns
-  filters and preferences into fields and back; `Verifier` checks and converts packages; `Compat` and `Network` set up
-  AndroidCompat; `Task` is one request that can be stopped.
-- `ca/gosyer/appdirs/AppDirsKt` and `eu/…/CloudflareInterceptor` stand in front of classes of the same name in
-  `compat.jar`. The shim therefore has to come first in the class path.
-- `Compat.flush` reads private fields of `JavaSharedPreferences`, and `Network.prepare` those of `NetworkHelper`. Check
+  filters and preferences into fields and back; `Network` watches over requests; `Task` is one request that can be stopped.
+- `Compat` is what differs: on a computer it sets up AndroidCompat, and `Verifier` checks and converts packages. On Android it loads the package from
+  memory; `Away` asks the application for what an isolated process cannot do, `Wire` is a socket it opened, `Preferences` a file it keeps.
+- `ca/gosyer/appdirs/AppDirsKt`, `eu/…/CloudflareInterceptor`, and on Android `NetworkHelper`, `AppInfo`, `KoinRegistrar` and `QuickJs`, stand in front of classes
+  of the same name in `compat.jar`. The shim therefore has to come first in the class path.
+- A class of `compat.jar` that Android needs has to be among the `LIBRARIES` of `crates/xtask/src/android.rs`.
+- `Compat.flush` reads private fields of `JavaSharedPreferences`, and `Compat.keepAnswers` sets those of `NetworkHelper`. Check
   both, and the two classes above, before changing `compat.jar`.
 
 ## classes.lst

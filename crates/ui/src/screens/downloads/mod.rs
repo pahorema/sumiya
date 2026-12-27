@@ -9,7 +9,7 @@ use super::{
 use crate::{
     Reading, Route, Ui,
     kit::*,
-    overlay::{self, Item, Question},
+    overlay::{Item, Question},
     state::{At, Screen},
 };
 use lines::{Line, Part, RunKey};
@@ -22,7 +22,7 @@ use std::{
 };
 use sumiya_core::{ChapterId, Download, DownloadState, Error, Event, Timestamp};
 use sumiya_downloads::{Control, Hold, QueueProgress, Target};
-use sumiya_i18n::{bytes, duration, number, rate, t, t_args};
+use sumiya_i18n::{bytes, duration, message, number, rate, t, t_args};
 
 const MAX: f32 = 1180.;
 const SCROLL: &str = "downloads-scroll";
@@ -99,7 +99,7 @@ pub fn reveal_chapter(ui: &mut Ui, chapter: ChapterId) {
         async move { app.chapter_place(chapter).await },
         |ui, path, tx| {
             if tx.reveal_path(&path).is_err() {
-                let text = overlay::message(
+                let text = message(
                     "error-file-missing",
                     &[("path", path.display().to_string())],
                 );
@@ -751,7 +751,7 @@ impl DownloadsScreen {
                 t("retry"),
                 act_on(Control::Resume),
             )),
-            DownloadState::Done => {
+            DownloadState::Done if crate::system::SHOWS_FOLDERS => {
                 actions.push(tool(
                     format!("{key}-show"),
                     &icons::FOLDER,
@@ -759,6 +759,7 @@ impl DownloadsScreen {
                     move |ui, _| reveal_chapter(ui, id),
                 ));
             }
+            DownloadState::Done => {}
         }
         actions.push(if job.state == DownloadState::Done {
             tool(
@@ -992,7 +993,7 @@ impl DownloadsScreen {
                 })
                 .glyph(&icons::LIBRARY),
             );
-            if one.state == DownloadState::Done {
+            if crate::system::SHOWS_FOLDERS && one.state == DownloadState::Done {
                 items.push(
                     Item::new("job-show", t("show-in-folder"), move |ui, _| {
                         reveal_chapter(ui, chapter)
@@ -1087,6 +1088,7 @@ impl DownloadsScreen {
         let hold = self.sums.hold.filter(|_| self.sums.all.queued > 0)?;
         let (text, glyph): (Cow<'static, str>, _) = match hold {
             Hold::Offline => (t("downloads-offline"), &icons::CLOUD_OFF),
+            Hold::Away => (t("downloads-away"), &icons::CLOCK),
             Hold::Schedule => (t("downloads-outside-hours"), &icons::CLOCK),
             Hold::Battery => (t("downloads-battery"), &icons::BATTERY),
             Hold::Metered => (t("downloads-metered"), &icons::GLOBE),
@@ -1097,7 +1099,7 @@ impl DownloadsScreen {
                 button("hold-online", t("downloads-go-online"))
                     .on(|ui, _| ui.change(|s| s.network.offline = false)),
             ),
-            Hold::Offline => None,
+            Hold::Offline | Hold::Away => None,
             Hold::Space => Some(button("hold-space", t("downloads-make-room")).on(|ui, _| {
                 screen(ui, |s, ui| s.show(ui, View::Space));
             })),

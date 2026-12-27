@@ -2,14 +2,14 @@
 //!
 //! A window holds tabs, a tab holds the pages visited in it, a page holds a screen.
 //! Screens live in their own modules and never see each other: they talk to the rest
-//! through [`Ui`]. Work happens in services; what comes back is a closure that runs here,
-//! on the interface thread, if the page that asked is still open.
+//! through [`Ui`]. Work happens in services. Replies run on the interface thread.
+//! [`Ui::work`] stops when its scope is cancelled. [`Ui::act`] goes on when the page closes.
 use crate::{brand::Brand, covers::Covers, desktop::Desktop, overlay::Overlays};
 use rune::{Cx, El, KeyEvent, TextEdit, Tx, Waker};
 use std::{
     any::Any,
     cell::{Cell, RefCell},
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     future::Future,
     sync::{Arc, OnceLock, mpsc},
     time::{Duration, Instant},
@@ -101,6 +101,14 @@ pub trait Screen: Any {
     fn key_up(&mut self, ui: &mut Ui, key: &KeyEvent, tx: &mut Tx) -> bool {
         false
     }
+    /// Nothing but the page is on show: the bars of the system are in the way as well.
+    fn is_bare(&self, ui: &Ui) -> bool {
+        false
+    }
+    /// The ground under the phone's system bars, when it differs from the theme.
+    fn bar_scheme(&self) -> Option<rune::ColorScheme> {
+        None
+    }
     /// The screen should not go dark while this page is on show.
     fn keeps_awake(&self, ui: &Ui) -> bool {
         false
@@ -113,6 +121,11 @@ pub trait Screen: Any {
     fn shown(&mut self, ui: &mut Ui) {}
     /// The page is about to close or to be covered.
     fn hidden(&mut self, ui: &mut Ui) {}
+    /// The window has received the focus, or lost it. Said at once: a window that is not
+    /// drawn any more has no ticks.
+    fn focus(&mut self, ui: &mut Ui, on: bool) {}
+    /// The window is out of sight and may never come back: say now what can wait otherwise.
+    fn put_away(&mut self, ui: &mut Ui) {}
     /// What it shows has arrived: the first frame after this is the end of the start.
     fn is_loaded(&self) -> bool {
         true
@@ -139,21 +152,36 @@ pub struct Tab {
     pub forward: Vec<Page>,
 }
 pub struct Window {
+    /// The allocation belongs to one opening, even when a later window reuses its name.
+    key: Arc<str>,
+    pending: VecDeque<Reply>,
+    /// A closed main window is kept for later. Quit and close can arrive in either order.
+    pub(crate) open: bool,
     pub tabs: Vec<Tab>,
     pub active: usize,
     pub overlays: Overlays,
-    pub full_screen: bool,
     /// The display is being kept on for this window.
     awake: bool,
+    /// The bars of the system are away.
+    bare: bool,
     /// Files are being dragged over the window.
     pub dropping: bool,
     pub focused: bool,
+}
+
+impl Window {
+    fn pages(&self) -> impl Iterator<Item = &Page> {
+        self.tabs
+            .iter()
+            .flat_map(|t| t.back.iter().chain(Some(&t.page)).chain(&t.forward))
+    }
 }
 
 pub const MAIN: &str = "main";
 const HISTORY: usize = 40;
 
 type Reply = Box<dyn FnOnce(&mut Ui, &mut Tx) + Send>;
+type Delivery = (Option<Arc<str>>, Reply);
 
 pub struct Ui {
     pub app: App,
@@ -162,7 +190,7 @@ pub struct Ui {
     /// The window whose view or handler is running.
     current: RefCell<String>,
     serial: Cell<u64>,
-    replies: (mpsc::Sender<Reply>, mpsc::Receiver<Reply>),
+    replies: (mpsc::Sender<Delivery>, mpsc::Receiver<Delivery>),
     waker: Arc<OnceLock<Waker>>,
     events: Subscription,
     pub covers: Covers,
@@ -171,6 +199,8 @@ pub struct Ui {
     brand: Brand,
     /// Colour of the cover the current page is about, for the dynamic accent.
     tint: Cell<Option<u32>>,
+    /// What the system was told of the colours, for what it draws around the window.
+    scheme: rune::ColorScheme,
     /// The title opened last, as the shelf showed it: its page starts from here, and its
     /// cover flies there and back.
     pub opening: Option<sumiya_core::MangaSummary>,
@@ -209,6 +239,7 @@ impl Ui {
             waker,
             events,
             tint: Cell::new(None),
+            scheme: rune::ColorScheme::System,
             opening: None,
             headless,
             turned: Cell::new(None),
@@ -219,6 +250,20 @@ impl Ui {
         };
         ui.add_window(MAIN, first);
         ui
+    }
+    #[cfg(target_os = "android")]
+    pub fn put_away(&mut self) {
+        self.with_current(|screen, ui| screen.put_away(ui));
+        self.app.put_away();
+    }
+    /// The system is short of memory: let go of what can be made again.
+    #[cfg(target_os = "android")]
+    pub fn spare_memory(&mut self) {
+        self.covers.clear();
+        if !self.immersive() {
+            self.app.close_books();
+        }
+        self.app.spare_memory();
     }
     pub fn setup(&mut self, wake: Waker) {
         let _ = self.waker.set(wake.clone());
@@ -237,10 +282,15 @@ impl Ui {
         &self.settings
     }
     pub fn change(&mut self, edit: impl FnOnce(&mut Settings)) {
-        let before = self.settings.clone();
         self.app.change_settings(edit);
-        self.settings = self.app.settings();
-        crate::screens::settings_applied(self, &before);
+        self.refresh_settings();
+    }
+    fn refresh_settings(&mut self) {
+        let latest = self.app.settings();
+        if !Arc::ptr_eq(&latest, &self.settings) {
+            let before = std::mem::replace(&mut self.settings, latest);
+            crate::screens::settings_applied(self, &before);
+        }
     }
     /// The icon of the application in a square `size` points wide.
     pub fn brand(&self, size: f32) -> El {
@@ -266,21 +316,49 @@ impl Ui {
         self.current.borrow().clone()
     }
     pub fn add_window(&mut self, key: &str, route: Route) {
-        let tab = self.make_tab(route);
         self.windows.insert(
             key.to_owned(),
             Window {
-                tabs: vec![tab],
+                key: key.into(),
+                pending: VecDeque::new(),
+                open: true,
+                tabs: Vec::new(),
                 active: 0,
                 overlays: Overlays::default(),
-                full_screen: false,
                 awake: false,
+                bare: false,
                 dropping: false,
                 focused: true,
             },
         );
+        // A screen can already ask for work in its constructor.
+        let previous = std::mem::replace(self.current.get_mut(), key.to_owned());
+        let tab = self.make_tab(route);
+        self.window_mut().tabs.push(tab);
+        *self.current.get_mut() = previous;
+    }
+    pub(crate) fn hide_window(&mut self) {
+        if std::mem::take(&mut self.window_mut().open) {
+            self.with_current(|screen, ui| screen.hidden(ui));
+        }
+    }
+    pub(crate) fn quitting(&mut self) {
+        let previous = self.window().key.clone();
+        let keys: Vec<_> = self.windows.values().map(|w| w.key.clone()).collect();
+        for key in keys {
+            self.enter(Some(&key));
+            self.hide_window();
+        }
+        self.enter(Some(&previous));
     }
     pub fn close_window(&mut self, key: &str) {
+        if !self.windows.contains_key(key) {
+            return;
+        }
+        let previous = self.window().key.clone();
+        self.enter(Some(key));
+        self.hide_window();
+        self.enter((previous.as_ref() != key).then_some(previous.as_ref()));
         if let Some(window) = self.windows.remove(key) {
             for tab in window.tabs {
                 close(tab);
@@ -295,14 +373,14 @@ impl Ui {
             .expect("the main window outlives the interface")
     }
     pub fn window_mut(&mut self) -> &mut Window {
-        let key = self.window_key();
-        let key = if self.windows.contains_key(&key) {
+        let key = self.current.get_mut().as_str();
+        let key = if self.windows.contains_key(key) {
             key
         } else {
-            MAIN.to_owned()
+            MAIN
         };
         self.windows
-            .get_mut(&key)
+            .get_mut(key)
             .expect("the main window outlives the interface")
     }
     pub fn overlays(&mut self) -> &mut Overlays {
@@ -370,6 +448,16 @@ impl Ui {
             return;
         }
         self.go(route);
+        if crate::theme::is_mobile() {
+            // As everywhere on Android: from a place the way back is the first one.
+            let start = crate::usual_route(self.settings());
+            let first = |page: &Page| page.route == start;
+            let tab = self.tab_mut();
+            let kept = !first(&tab.page) && tab.back.first().is_some_and(first);
+            for page in tab.back.drain(usize::from(kept)..) {
+                page.scope.cancel();
+            }
+        }
     }
     /// Swap the page for another without leaving a trace in the history.
     pub fn replace(&mut self, route: Route) {
@@ -406,6 +494,10 @@ impl Ui {
         self.arrived();
     }
     pub fn open_tab(&mut self, route: Route, front: bool) {
+        // A phone has no room to show them.
+        if crate::theme::frame().phone() {
+            return self.go(route);
+        }
         let tab = self.make_tab(route);
         if front {
             self.leaving();
@@ -562,9 +654,17 @@ impl Ui {
     }
 
     // ── Background work ──────────────────────────────────────────────────────────────
-    /// A hand for other threads to put something on the interface's desk.
+    /// Answers to this window need its transaction, for focus, scrolling and dialogs.
     pub fn desk(&self) -> Desk {
         Desk {
+            window: Some(self.window().key.clone()),
+            ..self.application_desk()
+        }
+    }
+    /// For work outside the windows, such as the taskbar.
+    pub(crate) fn application_desk(&self) -> Desk {
+        Desk {
+            window: None,
             replies: self.replies.0.clone(),
             waker: self.waker.clone(),
         }
@@ -585,8 +685,8 @@ impl Ui {
             .await;
         });
     }
-    /// Work that belongs to the application rather than to a page: it goes on when the
-    /// page closes, and a failure is shown as a message.
+    /// Work that goes on when the page closes. The answer or a message about a failure
+    /// goes to the window that asked, if it is still open.
     pub fn act<T: Send + 'static>(
         &self,
         work: impl Future<Output = sumiya_core::Result<T>> + Send + 'static,
@@ -594,11 +694,14 @@ impl Ui {
     ) {
         let desk = self.desk();
         self.app.exec().spawn(async move {
-            let result = work.await;
-            desk.put(move |ui, tx| match result {
-                Ok(value) => done(ui, value, tx),
-                Err(e) => ui.report(&e),
-            });
+            match work.await {
+                Ok(value) => desk.put(move |ui, tx| done(ui, value, tx)),
+                Err(e) if !e.is_cancelled() => {
+                    tracing::warn!("{e:#}");
+                    desk.put(move |ui, _| ui.overlays().fail(&e));
+                }
+                Err(_) => {}
+            }
         });
     }
     /// Tell the reader about a failure, unless it is only something they cancelled.
@@ -649,10 +752,28 @@ impl Ui {
         // rather than miss this one.
         let start = Instant::now();
         while start.elapsed() < Duration::from_millis(3) {
-            let Ok(reply) = self.replies.1.try_recv() else {
-                break;
+            let reply = if let Some(reply) = self.window_mut().pending.pop_front() {
+                reply
+            } else {
+                let Ok((target, reply)) = self.replies.1.try_recv() else {
+                    break;
+                };
+                if let Some(key) = target
+                    && !Arc::ptr_eq(&key, &self.window().key)
+                {
+                    if let Some(window) = self.windows.get_mut(key.as_ref())
+                        && Arc::ptr_eq(&window.key, &key)
+                    {
+                        // Returning a change wakes the other windows sharing this state.
+                        window.pending.push_back(reply);
+                        dirty = true;
+                    }
+                    continue;
+                }
+                reply
             };
             reply(self, tx);
+            self.enter(tx.window_key());
             dirty = true;
         }
         if dirty {
@@ -663,21 +784,32 @@ impl Ui {
         dirty |= self
             .with_current(|screen, ui| screen.tick(ui, tx))
             .unwrap_or(false);
-        let awake = self
-            .page()
-            .screen
-            .as_deref()
-            .is_some_and(|s| s.keeps_awake(self));
+        let screen = self.page().screen.as_deref();
+        let awake = screen.is_some_and(|s| s.keeps_awake(self));
+        let bare = screen.is_some_and(|s| s.is_bare(self));
+        let scheme = screen
+            // What opens on top has the colours of the theme.
+            .filter(|_| crate::theme::is_mobile() && !self.window().overlays.busy())
+            .and_then(Screen::bar_scheme)
+            .unwrap_or_else(|| crate::system::scheme(self.settings.appearance.theme));
         if awake != self.window().awake {
             self.window_mut().awake = awake;
-            tx.set_keep_awake(awake);
+            crate::system::keep_awake(tx, awake);
+        }
+        if scheme != self.scheme {
+            self.scheme = scheme;
+            tx.set_color_scheme(scheme);
+        }
+        if bare != self.window().bare {
+            self.window_mut().bare = bare;
+            crate::system::hide_bars(bare);
         }
         dirty
     }
     fn dispatch(&mut self, events: &[Event]) {
         for event in events {
             match event {
-                Event::Settings => self.settings = self.app.settings(),
+                Event::Settings | Event::Library => self.refresh_settings(),
                 Event::Notice(notice) => self.overlays().notice(notice),
                 Event::LibraryUpdate { done, total, .. } => {
                     self.updating = (done < total).then_some((*done, *total));
@@ -687,20 +819,21 @@ impl Ui {
             }
             self.desktop_event(event);
         }
-        let keys: Vec<PageKey> = self
+        let previous = self.window().key.clone();
+        let keys: Vec<_> = self
             .windows
             .values()
-            .flat_map(|w| &w.tabs)
-            .flat_map(|t| t.back.iter().chain(Some(&t.page)).chain(&t.forward))
-            .map(|p| p.key)
+            .flat_map(|w| w.pages().map(move |p| (w.key.clone(), p.key)))
             .collect();
-        for key in keys {
+        for (window, key) in keys {
+            self.enter(Some(&window));
             self.with_screen(key, |screen, ui| {
                 for event in events {
                     screen.event(ui, event);
                 }
             });
         }
+        self.enter(Some(&previous));
     }
 }
 
@@ -732,7 +865,8 @@ async fn tokio_select<T>(
 
 #[derive(Clone)]
 pub struct Desk {
-    replies: mpsc::Sender<Reply>,
+    window: Option<Arc<str>>,
+    replies: mpsc::Sender<Delivery>,
     waker: Arc<OnceLock<Waker>>,
 }
 impl Desk {
@@ -743,10 +877,176 @@ impl Desk {
         }
     }
     pub fn put(&self, reply: impl FnOnce(&mut Ui, &mut Tx) + Send + 'static) {
-        if self.replies.send(Box::new(reply)).is_ok()
-            && let Some(wake) = self.waker.get()
+        if self
+            .replies
+            .send((self.window.clone(), Box::new(reply)))
+            .is_ok()
         {
-            wake();
+            self.wake();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_changed_outside_the_window_apply_to_its_textures() {
+        crate::test_window(Route::Settings(None), |window| {
+            let ui = &mut window.state;
+            let original = rune::ImageCache::gpu_budget();
+            rune::ImageCache::set_gpu_budget(None);
+            ui.app.change_settings(|s| s.cache.texture_mib = Some(256));
+            let expected = ui.app.budgets().textures;
+            ui.poll(&mut Tx::default());
+            let actual = sumiya_renderer::Textures::stats().budget;
+            rune::ImageCache::set_gpu_budget(original);
+            assert_eq!(actual, expected);
+        });
+    }
+
+    #[test]
+    fn replies_navigate_only_the_window_that_asked() {
+        crate::test_window(Route::Settings(None), |window| {
+            let ui = &mut window.state;
+            ui.add_window("other", Route::Settings(Some("home")));
+            ui.enter(Some("other"));
+            let desk = ui.desk();
+            desk.put(|ui, tx| {
+                assert_eq!(tx.window_key(), Some("other"));
+                ui.go(Route::Settings(Some("library")));
+            });
+            ui.poll(&mut Tx::default());
+            assert_eq!(ui.route(), &Route::Settings(None));
+            window.set_window_key(Some("other"));
+            window.update(|ui, tx| {
+                ui.poll(tx);
+                assert_eq!(ui.route(), &Route::Settings(Some("library")));
+                ui.close_window("other");
+                ui.add_window("other", Route::Settings(None));
+                desk.put(|ui, _| ui.go(Route::Settings(Some("home"))));
+                ui.poll(tx);
+                assert_eq!(ui.route(), &Route::Settings(None));
+            });
+        });
+    }
+
+    #[test]
+    fn an_action_that_fails_after_its_window_closes_is_logged_once() {
+        use sumiya_diagnostics::{LogConfig, logs};
+
+        // The log subscriber belongs to the whole process.
+        const LOG: &str = "SUMIYA_TEST_ACTION_LOG";
+        let Some(folder) = std::env::var_os(LOG) else {
+            let dir = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("an_action_that_fails_after_its_window_closes_is_logged_once")
+                .env(LOG, dir.path())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let lines = logs::tail(dir.path(), 50);
+            for detail in ["late action", "visible action"] {
+                assert_eq!(lines.iter().filter(|l| l.contains(detail)).count(), 1);
+            }
+            return;
+        };
+        let _log = logs::init(&LogConfig {
+            dir: folder.into(),
+            name: "test",
+            level: "warn".into(),
+        })
+        .unwrap();
+        crate::test_window(Route::Settings(None), |window| {
+            let ui = &mut window.state;
+            let (wake, ready) = mpsc::channel();
+            ui.setup(Arc::new(move || {
+                let _ = wake.send(());
+            }));
+            let poll = |ui: &mut Ui| {
+                ready.recv_timeout(Duration::from_secs(5)).unwrap();
+                ui.poll(&mut Tx::default());
+            };
+            poll(ui);
+            ui.add_window("other", Route::Settings(None));
+            ui.enter(Some("other"));
+            let closed = CancellationToken::new();
+            let wait = closed.clone();
+            ui.act(
+                async move {
+                    wait.cancelled().await;
+                    Err(Error::new(sumiya_core::ErrorKind::Storage, "late action"))
+                },
+                |_, (), _| {},
+            );
+            ui.close_window("other");
+            closed.cancel();
+            poll(ui);
+            ui.act(
+                async {
+                    Err(Error::new(
+                        sumiya_core::ErrorKind::Storage,
+                        "visible action",
+                    ))
+                },
+                |_, (), _| {},
+            );
+            poll(ui);
+        });
+    }
+
+    fn two_notes(leave: impl FnOnce(&mut Ui)) {
+        let _turn = crate::speak("en");
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::open_quietly(sumiya_core::Paths::single(dir.path())).unwrap();
+        let book = |name: &str| {
+            let book = sumiya_library::LocalBook {
+                path: dir.path().join(format!("{name}.cbz")),
+                title: name.into(),
+                ..Default::default()
+            };
+            app.library().open_book(&book).unwrap().manga
+        };
+        let (one, two) = (book("One"), book("Two"));
+        let mut ui = Ui::new(app.clone(), Route::Manga(one), true);
+        ui.add_window("other", Route::Manga(two));
+        let mut window = rune::Runtime::new(
+            ui,
+            crate::shell::view,
+            (1600., 1400.),
+            rune::Env::new(true, 1.),
+        );
+        window.poll = Some(crate::poll);
+        for (key, text) in [(MAIN, "Earlier"), ("other", "Next time")] {
+            window.set_window_key(Some(key));
+            window.frame(1. / 60.);
+            let start = Instant::now();
+            while window.find("title-notes").is_none() {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                window.frame(1. / 60.);
+            }
+            window.click("title-notes");
+            window.paste(text);
+            window.frame(1. / 60.);
+        }
+        leave(&mut window.state);
+        app.shutdown();
+        assert_eq!(app.library().manga(one).unwrap().notes, "Earlier");
+        assert_eq!(app.library().manga(two).unwrap().notes, "Next time");
+    }
+
+    #[test]
+    fn closing_a_second_window_keeps_the_note_just_typed() {
+        two_notes(|ui| {
+            ui.enter(Some(MAIN));
+            ui.close_window("other");
+            ui.closed(&mut Tx::default());
+        });
+    }
+
+    #[test]
+    fn quitting_without_closing_windows_keeps_both_notes() {
+        two_notes(Ui::quitting);
     }
 }

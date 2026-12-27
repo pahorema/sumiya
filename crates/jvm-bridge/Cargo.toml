@@ -31,6 +31,9 @@ windows = { workspace = true, features = [
     "Win32_System_Threading",
 ] }
 
+[target.'cfg(target_os = "android")'.dependencies]
+sumiya-platform.workspace = true
+
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = "=0.4.8"
 libc = "=0.2.192"

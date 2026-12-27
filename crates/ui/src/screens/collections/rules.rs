@@ -308,7 +308,7 @@ impl Tree {
         }
         walk(&mut self.root, id)
     }
-    pub fn condition(&mut self, id: NodeId) -> Option<&mut Condition> {
+    fn condition(&mut self, id: NodeId) -> Option<&mut Condition> {
         match self.find(id)? {
             Node::Leaf { condition, .. } => Some(condition),
             Node::Group { .. } => None,

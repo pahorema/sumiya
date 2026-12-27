@@ -2,25 +2,21 @@
 //! from whoever draws the desktop.
 use super::{
     bus::{Bus, Listener, Sources, WAIT},
-    sys::schedule,
     wayland, x11,
 };
 use crate::Power;
 use rune_dbus::MatchRule;
 use rustix::{
     fd::OwnedFd,
-    io::Errno,
     net::{AddressFamily, SocketFlags, SocketType, bind, netlink, socket_with},
 };
 use std::{
-    collections::HashSet,
     fs,
     path::Path,
-    process::Child,
     sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
     time::{Duration, Instant},
 };
-use sumiya_core::{Error, ErrorKind, Result};
+use sumiya_core::Result;
 
 const SUPPLIES: &str = "/sys/class/power_supply";
 /// Some batteries take milliseconds to answer, and the reader's bar asks while it is drawn.
@@ -220,9 +216,6 @@ impl Watch {
             _listener: listener,
         })
     }
-    pub fn current(&self) -> Power {
-        power()
-    }
 }
 impl Drop for Watch {
     fn drop(&mut self) {
@@ -301,46 +294,6 @@ pub fn idle() -> Option<Duration> {
             Arc::new(found)
         })
         .ask()
-}
-
-fn throttled(done: std::result::Result<(), Errno>, note: &'static str) -> Result<()> {
-    done.map_err(|e| {
-        let kind = match e {
-            Errno::PERM | Errno::ACCESS => ErrorKind::Permission,
-            Errno::SRCH => ErrorKind::NotFound,
-            _ => ErrorKind::Internal,
-        };
-        Error::from_cause(kind, std::io::Error::from(e)).context(note)
-    })
-}
-pub fn throttle_thread(on: bool) -> Result<()> {
-    throttled(schedule::throttle(0, on), "thread efficiency mode")
-}
-/// Threads started later take after the one that starts them.
-pub fn throttle_process(process: &Child, on: bool) -> Result<()> {
-    let folder = format!("/proc/{}/task", process.id());
-    let mut done = HashSet::new();
-    // Again while new ones appear: they may have been started by one not yet reached.
-    for _ in 0..8 {
-        let mut fresh = false;
-        for entry in fs::read_dir(&folder)?.flatten() {
-            let Some(id) = entry.file_name().to_str().and_then(|n| n.parse().ok()) else {
-                continue;
-            };
-            if done.insert(id) {
-                fresh = true;
-                match schedule::throttle(id, on) {
-                    // It ended meanwhile.
-                    Err(Errno::SRCH) => {}
-                    other => throttled(other, "process efficiency mode")?,
-                }
-            }
-        }
-        if !fresh {
-            break;
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -431,22 +384,5 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         supply(dir.path(), "usb", &[("type", "USB"), ("online", "0")]);
         assert_eq!(supplies(dir.path()), Power::default());
-    }
-    #[test]
-    fn threads_are_marked() {
-        std::thread::spawn(|| {
-            let policy = || {
-                let stat = fs::read_to_string("/proc/thread-self/stat").unwrap();
-                let after = stat.rsplit_once(')').unwrap().1;
-                after.split_whitespace().nth(38).unwrap().to_owned()
-            };
-            assert_eq!(policy(), "0");
-            throttle_thread(true).unwrap();
-            assert_eq!(policy(), "3");
-            throttle_thread(false).unwrap();
-            assert_eq!(policy(), "0");
-        })
-        .join()
-        .unwrap();
     }
 }

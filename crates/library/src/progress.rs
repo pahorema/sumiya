@@ -67,6 +67,10 @@ impl Library {
                 };
             })
             .or_insert(next);
+        self.schedule_progress(DELAY);
+    }
+
+    fn schedule_progress(&self, delay: Duration) {
         if self.0.scheduled.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -74,7 +78,7 @@ impl Library {
         self.0.exec.vital(async move {
             let exec = library.0.exec.clone();
             tokio::select! {
-                () = tokio::time::sleep(DELAY) => {}
+                () = tokio::time::sleep(delay) => {}
                 () = exec.stopping().cancelled() => {}
             }
             library.0.scheduled.store(false, Ordering::Release);
@@ -153,6 +157,10 @@ impl Library {
                     .and_modify(|newer| newer.finished |= p.finished)
                     .or_insert(p);
             }
+            drop(pending);
+            if !self.0.exec.stopping().is_cancelled() {
+                self.schedule_progress(crate::RETRY);
+            }
             return Err(e);
         }
         for same in touched.chunk_by(|a, b| a.0 == b.0) {
@@ -224,6 +232,28 @@ mod tests {
         let now = t.lib.chapter(c[1].id).unwrap();
         assert_eq!((now.progress, now.finished), (4, true));
         assert_eq!(t.lib.summary(id).unwrap().unwrap().counts.unread, 1);
+    }
+
+    #[test]
+    fn a_failed_write_is_retried_without_another_turn() {
+        let t = Fixture::new();
+        let id = t.title(&["1"]);
+        let chapter = t.lib.chapters(id).unwrap()[0].id;
+        t.fail_once("UPDATE OF progress ON chapter");
+        turn(&t, chapter, 7);
+        // Asking the library for the chapter would itself write the position.
+        t.wait(|| {
+            t.lib
+                .read(|db| {
+                    row::count(
+                        db,
+                        "SELECT count(*) FROM chapter WHERE id=? AND progress=8",
+                        [chapter.0],
+                    )
+                })
+                .unwrap()
+                == 1
+        });
     }
 
     #[test]

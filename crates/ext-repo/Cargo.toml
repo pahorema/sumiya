@@ -3,7 +3,7 @@ name = "ext-repo"
 version = "0.1.0"
 edition = "2024"
 publish = false
-description = "Extension repositories, and the HTTP client for requests Sumiya makes itself"
+description = "Extension repositories and the HTTP client for their catalogues and packages"
 
 [dependencies]
 sumiya-core.workspace = true
@@ -27,7 +27,7 @@ reqwest = { workspace = true, features = ["rustls"] }
 
 [dev-dependencies]
 tempfile.workspace = true
-criterion = "=0.8.2"
+criterion.workspace = true
 
 [[bench]]
 name = "catalog"

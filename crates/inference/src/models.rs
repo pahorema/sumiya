@@ -43,12 +43,6 @@ pub struct Model {
     pub official: bool,
 }
 
-/// The licence of every official network. It forbids commercial use.
-pub const LICENCE: (&str, &str) = (
-    "CC BY-NC 4.0",
-    "https://creativecommons.org/licenses/by-nc/4.0/",
-);
-
 /// `SHA-256  file name`, one per line, computed on the files of the official archives.
 const LIST: &str = include_str!("../models.sha256");
 static OFFICIAL: LazyLock<Vec<Model>> = LazyLock::new(|| {
@@ -311,7 +305,7 @@ pub fn select(
     }
 }
 
-/// The files a set of choices needs, for whoever downloads them.
+/// The error for a network that is not installed.
 pub(crate) fn missing(model: &Model) -> sumiya_core::Error {
     sumiya_core::Error::new(
         ErrorKind::Component,

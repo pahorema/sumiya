@@ -1,34 +1,17 @@
 pub use super::sys::start::prepare;
 use super::{bus::Bus, recent};
+pub use crate::kernel::age;
 use rune_dbus::{Value, VarDict};
 use std::{
     io::IsTerminal,
     path::Path,
     process::{Command, Stdio},
-    time::Duration,
 };
 use sumiya_core::Result;
 
 /// Every window says itself which application it belongs to.
 pub fn identify(_: &str) -> Result<()> {
     Ok(())
-}
-
-pub fn age() -> Option<Duration> {
-    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
-    // The name of the program, in brackets, may contain anything.
-    let started: u64 = stat
-        .rsplit_once(')')?
-        .1
-        .split_whitespace()
-        .nth(19)?
-        .parse()
-        .ok()?;
-    let ticks = rustix::param::clock_ticks_per_second();
-    let started = Duration::from_nanos(started.checked_mul(1_000_000_000)? / ticks);
-    let now = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
-    let now = Duration::new(now.tv_sec.try_into().ok()?, now.tv_nsec.try_into().ok()?);
-    now.checked_sub(started)
 }
 
 /// The dialog of the desktop, or that of the other one, or a notification. Never nothing:

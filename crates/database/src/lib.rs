@@ -11,10 +11,8 @@ mod secrets;
 mod settings;
 
 pub use maintenance::{Health, TableSize};
-pub use migrate::{LATEST, snapshot_before_upgrade};
-pub use rusqlite::{
-    self, Connection, OptionalExtension, Row, Transaction, named_params, params, types,
-};
+pub(crate) use migrate::LATEST;
+pub use rusqlite::{self, Connection, OptionalExtension, Row, Transaction, params, types};
 pub use secrets::Secrets;
 
 use rusqlite::{OpenFlags, TransactionBehavior, functions::FunctionFlags};
@@ -84,7 +82,7 @@ fn connect_with(path: &Path, flags: OpenFlags) -> Result<Connection> {
     db.pragma_update(None, "temp_store", "MEMORY")?;
     db.pragma_update(None, "cache_size", -16_000)?;
     db.pragma_update(None, "mmap_size", 268_435_456_i64)?;
-    // The schema itself calls the first two, from views and triggers.
+    // The schema itself calls both functions from views and triggers.
     let pure = FunctionFlags::SQLITE_UTF8
         | FunctionFlags::SQLITE_DETERMINISTIC
         | FunctionFlags::SQLITE_INNOCUOUS;
@@ -93,13 +91,6 @@ fn connect_with(path: &Path, flags: OpenFlags) -> Result<Connection> {
     })?;
     db.create_scalar_function("search_form", 1, pure, |c| {
         Ok(text::search_forms(c.get_raw(0).as_str().unwrap_or_default()).join(" ¦ "))
-    })?;
-    db.create_scalar_function("similarity", 2, pure, |c| {
-        let (a, b) = (c.get_raw(0), c.get_raw(1));
-        Ok(f64::from(text::similarity(
-            a.as_str().unwrap_or_default(),
-            b.as_str().unwrap_or_default(),
-        )))
     })?;
     Ok(db)
 }

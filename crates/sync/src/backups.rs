@@ -204,13 +204,30 @@ impl Backups {
         ctl: &Ctl,
         step: Option<Step>,
     ) -> Result<RestoreReport> {
-        let report = self
-            .work(ctl, move |i, ctl| {
-                restore_backup(&i.db, &i.paths, &path, &choice, files, ctl, step.as_ref())
-            })
-            .await?;
-        self.changed();
-        Ok(report)
+        let backups = self.clone();
+        let notify: Step = Arc::new(move |done, total| {
+            // The first step commits all records. Pictures follow separately.
+            if done == 1 {
+                backups.changed();
+            }
+            if let Some(step) = &step {
+                step(done, total);
+            }
+        });
+        // Wait for the worker even if cancellation races the commit.
+        let check = ctl.clone();
+        self.work(&Ctl::new(ctl.priority()), move |i, _| {
+            restore_backup(
+                &i.db,
+                &i.paths,
+                &path,
+                &choice,
+                files,
+                &check,
+                Some(&notify),
+            )
+        })
+        .await
     }
 
     pub async fn inspect_mihon(&self, path: PathBuf, ctl: &Ctl) -> Result<MihonContents> {

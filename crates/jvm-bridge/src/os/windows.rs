@@ -733,6 +733,7 @@ mod tests {
                 args: &["hello".into(), dir.path().join(file).into()],
                 env: &env,
                 folder: &system,
+                code: None,
                 pipes: [&a, &b],
                 isolation,
                 container: name,

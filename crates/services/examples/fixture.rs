@@ -1,7 +1,7 @@
 //! Fills an empty folder with a made-up profile, covers included, to try the interface
 //! and to measure it. `cargo run -p sumiya-services --example fixture -- FOLDER [small|large]`
 use std::path::Path;
-use sumiya_core::{Paths, Result, Timestamp};
+use sumiya_core::{MangaId, Paths, Result, Timestamp};
 use sumiya_database::Database;
 use sumiya_library::fixture::{Size, fill};
 
@@ -26,8 +26,9 @@ fn main() -> Result<()> {
     })?;
     // One title in forty stays without a cover.
     let covered: Vec<i64> = ids.into_iter().filter(|id| id % 40 != 0).collect();
-    let folder = paths.covers().join("custom");
-    std::fs::create_dir_all(&folder)?;
+    let first = paths.custom_cover(MangaId(covered[0]), 1);
+    let folder = first.parent().expect("cover folder");
+    std::fs::create_dir_all(folder)?;
     for design in 0..DESIGNS {
         draw(design, &folder.join(format!("design-{design}.jpg")))?;
     }
@@ -38,7 +39,7 @@ fn main() -> Result<()> {
                 [id],
             )?;
             let design = folder.join(format!("design-{}.jpg", n as u32 % DESIGNS));
-            std::fs::hard_link(design, folder.join(format!("{id}-1.img")))?;
+            std::fs::hard_link(design, paths.custom_cover(MangaId(*id), 1))?;
         }
         Ok(())
     })?;

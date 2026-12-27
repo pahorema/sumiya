@@ -30,7 +30,7 @@ impl Fetcher {
     }
     fn build(loopback: bool) -> Result<Self> {
         let client = Client::builder()
-            .user_agent("Sumiya/0.3")
+            .user_agent(concat!("Sumiya/", env!("CARGO_PKG_VERSION")))
             .https_only(!loopback)
             .redirect(Policy::limited(5))
             .connect_timeout(Duration::from_secs(20))

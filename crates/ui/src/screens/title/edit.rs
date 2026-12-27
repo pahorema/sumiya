@@ -7,12 +7,19 @@ use crate::{
     screens::library::act,
 };
 use rune::{Image, TextEdit};
-use std::collections::HashSet;
+use std::{
+    collections::HashSet,
+    io::Read,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use sumiya_core::{
-    Alias, Chapter, ContentKind, Ctl, Manga, MangaId, NoticeLevel, PageId, Priority, Publication,
+    Alias, CancellationToken, Chapter, ContentKind, Ctl, Error, ErrorKind, Manga, MangaId,
+    NoticeLevel, PageId, Priority, Publication,
 };
 use sumiya_i18n::{Named, language_name, t, t_args};
-use sumiya_library::{FieldEdit, MangaField};
+use sumiya_library::{FieldEdit, Library, MangaField};
+use sumiya_reader::MAX_PAGE_BYTES;
 use sumiya_services::Undo;
 
 /// Languages offered besides the one a title already has.
@@ -30,7 +37,8 @@ struct Before {
     custom_cover: bool,
 }
 pub struct Edit {
-    before: Vec<Before>,
+    before: Arc<[Before]>,
+    saving: Option<Arc<()>>,
     title: TextEdit,
     author: TextEdit,
     artist: TextEdit,
@@ -124,7 +132,8 @@ impl Edit {
             touched: HashSet::new(),
             named: false,
             returned: HashSet::new(),
-            before,
+            before: before.into(),
+            saving: None,
         }
     }
     fn many(&self) -> bool {
@@ -200,6 +209,9 @@ fn save(ui: &mut Ui) {
     let Some(d) = ui.overlays().dialog_mut::<Edit>() else {
         return;
     };
+    if d.saving.is_some() {
+        return;
+    }
     let Some(edits) = d.edits() else { return };
     let returned: Vec<MangaField> = d.returned.iter().copied().collect();
     let names = d.named.then(|| {
@@ -218,62 +230,111 @@ fn save(ui: &mut Ui) {
             })
             .collect::<Vec<_>>()
     });
-    let before = std::mem::take(&mut d.before);
-    ui.overlays().close_dialog();
     if edits.is_empty() && returned.is_empty() && names.is_none() {
+        ui.overlays().close_dialog();
         return;
     }
+    let save = Arc::new(());
+    d.saving = Some(save.clone());
+    let before = d.before.clone();
     let app = ui.app.clone();
-    let count = before.len();
-    ui.act(
+    ui.work(
+        &CancellationToken::new(),
         async move {
-            app.query(move |library| {
-                for b in &before {
-                    if !edits.is_empty() {
-                        library.edit(b.manga.id, edits.clone())?;
-                    }
-                    if !returned.is_empty() {
-                        library.reset(b.manga.id, &returned)?;
-                    }
-                    if let Some(names) = &names {
-                        library.set_aliases(b.manga.id, names)?;
+            app.query(move |library| write(library, before, edits, returned, names))
+                .await
+        },
+        move |ui, result, _| {
+            if let Some(d) = ui.overlays().dialog_mut::<Edit>()
+                && d.saving.as_ref().is_some_and(|s| Arc::ptr_eq(s, &save))
+            {
+                d.saving = None;
+                if matches!(result, Ok((_, _, None))) {
+                    ui.overlays().close_dialog();
+                }
+            }
+            match result {
+                Ok((count, undo, failure)) => {
+                    act::done(
+                        ui,
+                        t_args("notice-titles-changed", &[("count", &count.to_string())]),
+                        undo,
+                    );
+                    if let Some(e) = failure {
+                        ui.report(&e);
                     }
                 }
-                let fields: Vec<MangaField> =
-                    edits.iter().map(FieldEdit::field).chain(returned).collect();
-                let renamed = names.is_some();
-                Ok(Undo::new(move |library| {
-                    for b in &before {
-                        let (mine, theirs): (Vec<MangaField>, Vec<MangaField>) =
-                            fields.iter().partition(|f| b.edited.contains(f));
-                        if !mine.is_empty() {
-                            library.edit(
-                                b.manga.id,
-                                mine.iter()
-                                    .map(|f| FieldEdit::current(&b.manga, *f))
-                                    .collect(),
-                            )?;
-                        }
-                        if !theirs.is_empty() {
-                            library.reset(b.manga.id, &theirs)?;
-                        }
-                        if renamed {
-                            library.set_aliases(b.manga.id, &b.aliases)?;
-                        }
-                    }
-                    Ok(())
-                }))
-            })
-            .await
-        },
-        move |ui, undo, _| {
-            act::done(
-                ui,
-                t_args("notice-titles-changed", &[("count", &count.to_string())]),
-                undo,
-            );
+                Err(e) => ui.report(&e),
+            }
         },
     );
+}
+
+/// Each operation commits separately. Even the last title can be partly changed.
+fn write(
+    library: &Library,
+    before: Arc<[Before]>,
+    edits: Vec<FieldEdit>,
+    returned: Vec<MangaField>,
+    names: Option<Vec<Alias>>,
+) -> sumiya_core::Result<(usize, Undo, Option<Error>)> {
+    let fields: Vec<_> = edits
+        .iter()
+        .map(FieldEdit::field)
+        .chain(returned.iter().copied())
+        .collect();
+    let mut count = 0;
+    let mut last_fields = 0;
+    let mut renamed = 0;
+    let result = before.iter().enumerate().try_for_each(|(i, b)| {
+        if !edits.is_empty() {
+            library.edit(b.manga.id, edits.clone())?;
+            count = i + 1;
+            last_fields = edits.len();
+        }
+        if !returned.is_empty() {
+            library.reset(b.manga.id, &returned)?;
+            count = i + 1;
+            last_fields = fields.len();
+        }
+        if let Some(names) = &names {
+            library.set_aliases(b.manga.id, names)?;
+            count = i + 1;
+            renamed = count;
+        }
+        Ok(())
+    });
+    let failure = match result {
+        Err(e) if count == 0 => return Err(e),
+        other => other.err(),
+    };
+    let undo = Undo::new(move |library| {
+        for (i, b) in before[..count].iter().enumerate() {
+            let written = if i + 1 == count {
+                &fields[..last_fields]
+            } else {
+                &fields[..]
+            };
+            let (mine, theirs): (Vec<MangaField>, Vec<MangaField>) =
+                written.iter().partition(|f| b.edited.contains(f));
+            if !mine.is_empty() {
+                library.edit(
+                    b.manga.id,
+                    mine.iter()
+                        .map(|f| FieldEdit::current(&b.manga, *f))
+                        .collect(),
+                )?;
+            }
+            if !theirs.is_empty() {
+                library.reset(b.manga.id, &theirs)?;
+            }
+            if i < renamed {
+                library.set_aliases(b.manga.id, &b.aliases)?;
+            }
+        }
+        Ok(())
+    });
+    Ok((count, undo, failure))
 }
 
 impl Dialog for Edit {
@@ -560,6 +621,8 @@ impl Dialog for Edit {
             }
             None => form,
         };
+        let saving = self.saving.is_some();
+        let content = if saving { content.inert() } else { content };
         let title = if many {
             t_args(
                 "title-edit-many",
@@ -590,7 +653,8 @@ impl Dialog for Edit {
                 }),
                 button("confirm", t("save"))
                     .primary()
-                    .disabled(self.edits().is_none())
+                    .busy(saving)
+                    .disabled(saving || self.edits().is_none())
                     .on(|ui, _| save(ui)),
             ],
         )
@@ -670,7 +734,7 @@ fn refreshed(ui: &mut Ui, id: MangaId) {
         },
         |ui, (revision, custom), _| {
             dialog_of(ui, |d| {
-                if let Some(b) = d.before.first_mut() {
+                if let Some(b) = Arc::make_mut(&mut d.before).first_mut() {
                     b.manga.cover_revision = revision;
                     b.custom_cover = custom;
                 }
@@ -696,24 +760,45 @@ fn use_cover(
         },
     );
 }
-fn from_file(_: &mut Ui, tx: &mut Tx, id: MangaId) {
+fn read_cover(path: &Path) -> sumiya_core::Result<Vec<u8>> {
+    let (file, meta) = sumiya_files::open(path)?;
+    let too_large = |size: u64| {
+        Error::new(ErrorKind::Invalid, format!("a cover of {size} bytes"))
+            .key("error-page-too-large")
+            .arg("mib", size >> 20)
+    };
+    if meta.size > MAX_PAGE_BYTES {
+        return Err(too_large(meta.size));
+    }
+    let mut bytes = Vec::with_capacity(meta.size as usize + 1);
+    file.take(MAX_PAGE_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_PAGE_BYTES {
+        return Err(too_large(bytes.len() as u64));
+    }
+    Ok(bytes)
+}
+fn from_path(ui: &mut Ui, id: MangaId, path: PathBuf, picked: bool) {
+    let exec = ui.app.exec().clone();
+    use_cover(ui, id, async move {
+        exec.disk(&Ctl::new(Priority::Visible), move || {
+            let result = read_cover(&path);
+            if picked && let Err(e) = crate::system::release(&path) {
+                tracing::warn!("releasing cover document: {e:#}");
+            }
+            result
+        })
+        .await
+    });
+}
+fn from_file(ui: &mut Ui, tx: &mut Tx, id: MangaId) {
     let options = crate::files::options("title-cover-change").filter(
         t("comic-files"),
-        &["jpg", "jpeg", "png", "webp", "gif", "bmp", "avif", "jxl"],
+        &[
+            "jpg", "jpeg", "png", "webp", "gif", "bmp", "avif", "jxl", "heic",
+        ],
     );
-    tx.open_file(options, move |ui: &mut Ui, result, _| match result {
-        Ok(Some(path)) => {
-            let app = ui.app.clone();
-            use_cover(ui, id, async move {
-                app.exec()
-                    .disk(&Ctl::new(Priority::Visible), move || {
-                        Ok(std::fs::read(path)?)
-                    })
-                    .await
-            });
-        }
-        Ok(None) => {}
-        Err(e) => tracing::warn!("file dialog: {e:?}"),
+    crate::system::ask_file(ui, tx, options, move |ui, path, _| {
+        from_path(ui, id, path, true);
     });
 }
 fn from_clipboard(_: &mut Ui, tx: &mut Tx, id: MangaId) {
@@ -722,14 +807,7 @@ fn from_clipboard(_: &mut Ui, tx: &mut Tx, id: MangaId) {
             let png = image.png().to_vec();
             use_cover(ui, id, async move { Ok(png) });
         } else if let [path, ..] = content.files() {
-            let (app, path) = (ui.app.clone(), path.clone());
-            use_cover(ui, id, async move {
-                app.exec()
-                    .disk(&Ctl::new(Priority::Visible), move || {
-                        Ok(std::fs::read(path)?)
-                    })
-                    .await
-            });
+            from_path(ui, id, path.clone(), false);
         } else {
             ui.overlays()
                 .toast(NoticeLevel::Warning, t("notice-no-image-copied"));
@@ -890,6 +968,78 @@ impl Dialog for PageCover {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::screens::testing::{book, until};
+
+    #[test]
+    fn a_failed_save_keeps_the_correction_in_the_editor() {
+        crate::test_window(crate::Route::Library, |window| {
+            let id = book(&window.state.app, "Spring");
+            open(&mut window.state, vec![id]);
+            until(window, "editor", |w| {
+                w.state.window().overlays.dialog::<Edit>().is_some()
+            });
+            window.state.app.library().delete_titles(&[id]).unwrap();
+            dialog_of(&mut window.state, |d| {
+                d.title = TextEdit::new("Late spring");
+                d.touched.insert(MangaField::Title);
+            });
+            save(&mut window.state);
+            until(window, "editable", |w| {
+                w.state
+                    .window()
+                    .overlays
+                    .dialog::<Edit>()
+                    .is_none_or(|d| d.saving.is_none())
+            });
+            let editor = window.state.window().overlays.dialog::<Edit>().unwrap();
+            assert_eq!(editor.title.text, "Late spring");
+            assert_eq!(
+                editor.edits(),
+                Some(vec![FieldEdit::Title("Late spring".into())])
+            );
+        });
+    }
+
+    #[test]
+    fn a_partial_save_can_be_undone_without_the_missing_title() {
+        crate::test_window(crate::Route::Library, |window| {
+            let app = &window.state.app;
+            let first = book(app, "Spring");
+            let second = book(app, "Autumn");
+            let library = app.library();
+            let titles: Vec<_> = [first, second]
+                .into_iter()
+                .map(|id| Before {
+                    manga: library.manga(id).unwrap(),
+                    ..before("", None, &[])
+                })
+                .collect();
+            library.delete_titles(&[second]).unwrap();
+            let (count, undo, failure) = write(
+                library,
+                titles.into(),
+                vec![FieldEdit::Year(Some(2000))],
+                Vec::new(),
+                None,
+            )
+            .unwrap();
+            assert!(failure.is_some());
+            assert_eq!(count, 1);
+            assert_eq!(library.manga(first).unwrap().year, Some(2000));
+            app.exec().block_on(app.undo(undo)).unwrap();
+            assert_eq!(library.manga(first).unwrap().year, None);
+            assert!(library.edited(first).unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn covers_larger_than_one_page_are_rejected_before_decoding() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        file.as_file().set_len(MAX_PAGE_BYTES + 1).unwrap();
+        let error = read_cover(file.path()).unwrap_err();
+        assert_eq!(error.message_key(), "error-page-too-large");
+    }
 
     fn before(title: &str, author: Option<&str>, edited: &[MangaField]) -> Before {
         Before {

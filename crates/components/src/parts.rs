@@ -435,7 +435,8 @@ impl Components {
         checked
     }
 
-    /// Remove an installed part. Libraries in use stay on disk until the next start.
+    /// Remove an installed part. The next installation or cleanup tries again to
+    /// remove any files still in use.
     pub async fn remove(&self, id: &str, ctl: &Ctl) -> Result<()> {
         let _turn = self.0.busy.lock().await;
         let (shared, name) = (self.0.clone(), id.to_owned());
@@ -511,8 +512,8 @@ impl Components {
             })
             .await
     }
-    /// Throw away unfinished downloads and folders nothing points to. Meant for the
-    /// start, before any library is loaded.
+    /// The cleanup button in the settings discards unfinished downloads and folders
+    /// nothing points to.
     pub async fn clean(&self, ctl: &Ctl) -> Result<()> {
         let _turn = self.0.busy.lock().await;
         let shared = self.0.clone();

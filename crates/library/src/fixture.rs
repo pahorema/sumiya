@@ -624,7 +624,7 @@ fn book(
     for (alias, language) in &aliases {
         row::execute(
             tx,
-            "INSERT OR IGNORE INTO manga_alias VALUES(?,?,?)",
+            "INSERT INTO manga_alias VALUES(?,?,?) ON CONFLICT DO NOTHING",
             &[&id, alias, language],
         )?;
     }
@@ -839,6 +839,23 @@ mod tests {
         assert!(stats.totals.chapters > 100 && !stats.genres.is_empty());
         assert!(one.lib.collections().unwrap().iter().all(|c| c.count > 0));
         assert!(!one.lib.search("garden", 10).unwrap().titles.is_empty());
+        let matches = one
+            .lib
+            .database()
+            .read(|db| {
+                let (id, alias): (i64, String) = db.query_row(
+                    "SELECT manga,title FROM manga_alias WHERE language='en' LIMIT 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                row::count(
+                    db,
+                    "SELECT count(*) FROM manga_fts WHERE rowid=? AND manga_fts MATCH ?",
+                    params![id, format!("alias : \"{alias}\"")],
+                )
+            })
+            .unwrap();
+        assert_eq!(matches, 1);
         assert!(
             !one.lib
                 .releases(None, 10, &Zone::fixed(0))

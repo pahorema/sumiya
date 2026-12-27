@@ -27,11 +27,10 @@ pub struct Hand {
     moved: bool,
     /// A finger moves the page sideways to turn it: how far, in pixels.
     pub swipe: Option<f64>,
-    /// The zoom to go back to when the key or the button is let go, and where the window
-    /// was.
-    peek: Option<(f64, Xy)>,
-    /// A click in the middle waits to see whether another follows.
-    click: Option<(f64, Xy)>,
+    /// The zoom to restore when the key or button is released.
+    peek: Option<f64>,
+    /// When a click in the middle stops waiting for a second click.
+    click: Option<f64>,
     /// The pointer over the pages, in pixels of the area.
     pub pointer: Option<Xy>,
 }
@@ -263,7 +262,7 @@ impl Reader {
             Zone::Middle => {
                 // One click shows the bars, unless it is the first of two.
                 let wait = tx.double_click_interval().min(0.3);
-                self.hand.click = Some((self.clock + wait, at));
+                self.hand.click = Some(self.clock + wait);
                 tx.wake_after(std::time::Duration::from_secs_f64(wait));
                 tx.live_only();
             }
@@ -291,7 +290,7 @@ impl Reader {
     /// A single click has been alone long enough. True when it did something.
     pub(super) fn click_due(&mut self) -> bool {
         match self.hand.click {
-            Some((due, _)) if self.clock >= due => {
+            Some(due) if self.clock >= due => {
                 self.hand.click = None;
                 self.toggle_bars();
                 true
@@ -446,10 +445,10 @@ impl Reader {
         let camera = &mut self.stage.get_mut().camera;
         match (on, self.hand.peek) {
             (true, None) => {
-                self.hand.peek = Some((camera.zoom(), camera.at()));
+                self.hand.peek = Some(camera.zoom());
                 camera.zoom_by(PEEK, at, frame().motion);
             }
-            (false, Some((zoom, _))) => {
+            (false, Some(zoom)) => {
                 self.hand.peek = None;
                 camera.zoom_to(zoom, at, frame().motion);
             }
@@ -576,7 +575,7 @@ impl Reader {
         if key.key != Key::Escape {
             return false;
         }
-        if self.go_field.take().is_some() || self.close_something(ui, tx) {
+        if self.go_field.take().is_some() || self.close_something(tx) {
             return true;
         }
         if ui.can_go(false) {
@@ -589,7 +588,7 @@ impl Reader {
         true
     }
     /// Close the topmost thing the reader opened. False when there was nothing.
-    pub(super) fn close_something(&mut self, ui: &mut Ui, tx: &mut Tx) -> bool {
+    pub(super) fn close_something(&mut self, tx: &mut Tx) -> bool {
         if self.chrome.panel.take().is_some() {
             return true;
         }
@@ -606,7 +605,7 @@ impl Reader {
             return true;
         }
         if self.chrome.present {
-            self.present(ui, tx, false);
+            self.present(tx, false);
             return true;
         }
         if self.full.get() {
@@ -615,7 +614,7 @@ impl Reader {
         }
         false
     }
-    pub(super) fn released_key(&mut self, _: &KeyEvent, tx: &mut Tx) -> bool {
+    pub(super) fn released_key(&mut self, tx: &mut Tx) -> bool {
         if !self.hand.peeking() || tx.button() == PointerButton::Middle {
             return false;
         }

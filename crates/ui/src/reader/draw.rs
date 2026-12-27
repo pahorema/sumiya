@@ -1,13 +1,14 @@
 //! Turning what is laid out into something to look at.
 use super::{
-    DOCK, Reader, TOP, act,
+    Reader, act,
     compare::{Compare, Kind, Version},
+    dock,
     flow::Part,
     input,
     nav::Leaf,
     spread::Placed,
     stage::{Room, Stage},
-    text,
+    text, top,
 };
 use crate::{Route, Ui, kit::*};
 use rune::{Spring, Transition};
@@ -16,7 +17,7 @@ use sumiya_core::{
 };
 use sumiya_i18n::{t, t_args};
 use sumiya_renderer::{PageTexture, adjusted, adjustment};
-use sumiya_services::reading::{Drawing, Enhanced, Fitted, Layers, View};
+use sumiya_services::reading::{Drawing, Enhanced, Fitted, View};
 
 /// Ink that can be read on the ground around the pages.
 #[derive(Clone, Copy)]
@@ -60,7 +61,11 @@ impl Reader {
                 bottom: false,
             };
         }
-        let away = ui.settings().reader.immersive || self.full.get() || self.chrome.tucked;
+        // A small screen belongs to the page: the bars come over it when asked.
+        let away = ui.settings().reader.immersive
+            || self.full.get()
+            || self.chrome.tucked
+            || frame().mobile;
         // Without a book the way back must be in sight.
         if !away || self.book().is_none() {
             return Bars {
@@ -115,7 +120,7 @@ impl Reader {
         self.full.set(cx.is_full_screen());
         let bars = self.bars(ui);
         let (top, bottom) = if bars.fixed {
-            (TOP, if bars.bottom { DOCK } else { 0. })
+            (top(), if bars.bottom { dock() } else { 0. })
         } else {
             (0., 0.)
         };
@@ -193,7 +198,7 @@ impl Reader {
                                 Some(made) => rendition(&placed, made.as_ref(), room, ground),
                                 None => self.paper(
                                     &placed,
-                                    &self.engine.view(pane.page),
+                                    self.engine.view(pane.page).as_ref(),
                                     &pane.version,
                                     rows,
                                     0.,
@@ -276,7 +281,7 @@ impl Reader {
             let rows = stage.rows(placed, 0.);
             sheet = sheet.child(self.paper(
                 placed,
-                &self.engine.view(placed.page),
+                self.engine.view(placed.page).as_ref(),
                 version,
                 rows,
                 origin,
@@ -329,15 +334,7 @@ impl Reader {
                 (-moved.y).max(0.) as u32,
                 (room.area[1] - moved.y).clamp(0., moved.h) as u32,
             );
-            let mut page = self.paper(
-                &moved,
-                &Some(view.clone()),
-                &version,
-                rows,
-                0.,
-                room,
-                ground,
-            );
+            let mut page = self.paper(&moved, Some(view), &version, rows, 0., room, ground);
             page = page.key(format!("old-{}-{}", placed.page.chapter, placed.page.index));
             old = old.child(page);
         }
@@ -348,7 +345,7 @@ impl Reader {
     fn paper(
         &self,
         placed: &Placed,
-        view: &Option<View<PageTexture>>,
+        view: Option<&View<PageTexture>>,
         version: &Version,
         rows: (u32, u32),
         origin: f64,
@@ -366,20 +363,10 @@ impl Reader {
             .absolute(point(placed.x), point(placed.y - origin))
             .size(point(placed.shown()), h)
             .transition(Transition::none());
-        let drawing = view.as_ref().and_then(|v| {
-            let better = *version == Version::Better
-                && matches!(v.enhanced, Enhanced::Ready(_))
-                && !v.better.is_empty();
-            drawn(
-                if better { &v.better } else { &v.plain },
-                placed,
-                rows,
-                room,
-            )
-        });
+        let drawing = view.and_then(|v| drawn(v, version, placed, rows, room));
         let Some(drawing) = drawing else {
             // Not here yet: its place is, so nothing will move when it arrives.
-            let failed = view.as_ref().is_some_and(|v| v.failed.is_some());
+            let failed = view.is_some_and(|v| v.failed.is_some());
             place = place.fill(ground.ink.alpha(0.045));
             if !failed {
                 place = place.center().child(
@@ -427,7 +414,7 @@ impl Reader {
             );
         }
         if self.leaf == Leaf::End && !stage.is_strip() {
-            return layer.center().child(self.end_card(ui, ground, w));
+            return layer.center().child(self.end_card(ground, w));
         }
         let origin = stage.origin();
         let mut sheet = el()
@@ -466,7 +453,7 @@ impl Reader {
                         .absolute(0., room.points(seen.top - origin))
                         .size(width, room.points(seen.height))
                         .center()
-                        .child(self.end_card(ui, ground, width)),
+                        .child(self.end_card(ground, width)),
                 );
             }
         }
@@ -571,7 +558,7 @@ impl Reader {
     }
 
     /// The end of a chapter: where to go from here.
-    fn end_card(&self, ui: &Ui, ground: Ground, width: f32) -> El {
+    fn end_card(&self, ground: Ground, width: f32) -> El {
         let Some(book) = self.book() else { return el() };
         let manga: MangaId = book.open.manga.id;
         let next: Option<&Chapter> = book.open.next.as_ref();
@@ -655,7 +642,6 @@ impl Reader {
                     )),
             );
         }
-        let _ = ui;
         card
     }
 
@@ -774,7 +760,7 @@ impl Reader {
                 }
                 _ => self.paper(
                     &big,
-                    &self.engine.view(placed.page),
+                    self.engine.view(placed.page).as_ref(),
                     &version,
                     rows,
                     0.,
@@ -989,43 +975,86 @@ fn gap(before: f64, after: f64) -> Option<u32> {
     (1. ..1000.).contains(&missing).then_some(missing as u32)
 }
 
-/// The best there is of a page at the size of its place.
+/// A scroll can bring more of the page into sight without a redraw. Keep plain bands
+/// underneath wherever the enhanced ones do not reach yet.
+fn drawings<'a, T: Clone>(
+    view: &'a View<T>,
+    version: &Version,
+    target: (u32, u32),
+    rows: (u32, u32),
+) -> [Option<Drawing<'a, T>>; 2] {
+    let better = if *version == Version::Better && matches!(view.enhanced, Enhanced::Ready(_)) {
+        view.better.best(target, rows)
+    } else {
+        None
+    };
+    let underneath = match &better {
+        None => true,
+        Some(Drawing::Full(_)) => false,
+        Some(Drawing::Exact(f) | Drawing::Other(f)) => match &view.plain.fitted {
+            Some(p) if p.size == f.size && view.plain.full.is_none() => {
+                p.bands.iter().any(|b| !f.covers((b.from, b.to)))
+            }
+            _ => !f.covers((0, f.size.1)),
+        },
+    };
+    let plain = if underneath {
+        view.plain.best(target, rows)
+    } else {
+        None
+    };
+    [plain, better]
+}
+
 fn drawn(
-    layers: &Layers<PageTexture>,
+    view: &View<PageTexture>,
+    version: &Version,
     placed: &Placed,
     rows: (u32, u32),
     room: Room,
 ) -> Option<El> {
     let (w, h) = (room.points(placed.w), room.points(placed.h));
-    let scale = room.scale as f32;
-    let (page, opaque) = match layers.best(placed.target(), rows)? {
-        // Drawn at the size it was made for, not one pixel more or less.
-        Drawing::Exact(f) => bands(f, f64::from(f.size.0), f64::from(f.size.1), room),
-        Drawing::Other(f) => bands(f, placed.w, placed.h, room),
-        Drawing::Full(image) => (image.paint(w, h, scale), image.is_opaque()),
-    };
-    // Ink drawn on nothing was meant for paper.
-    Some(if opaque {
+    let mut layers = drawings(view, version, placed.target(), rows)
+        .into_iter()
+        .flatten()
+        .map(|drawing| match drawing {
+            // Drawn at the size it was made for, not one pixel more or less.
+            Drawing::Exact(f) => bands(f, f64::from(f.size.0), f64::from(f.size.1), room),
+            Drawing::Other(f) => bands(f, placed.w, placed.h, room),
+            Drawing::Full(image) => paint(image, w, h, room),
+        });
+    let page = layers.next()?;
+    Some(match layers.next() {
+        Some(above) => el()
+            .size(w, h)
+            .child(page.absolute(0., 0.))
+            .child(above.absolute(0., 0.)),
+        None => page,
+    })
+}
+/// Ink drawn on nothing was meant for paper.
+fn paint(image: &PageTexture, w: f32, h: f32, room: Room) -> El {
+    let page = image.paint(w, h, room.scale as f32);
+    if image.is_opaque() {
         page
     } else {
         el().size(w, h)
             .fill(Color::WHITE)
             .child(page.absolute(0., 0.))
-    })
+    }
 }
-fn bands(f: &Fitted<PageTexture>, w: f64, h: f64, room: Room) -> (El, bool) {
+fn bands(f: &Fitted<PageTexture>, w: f64, h: f64, room: Room) -> El {
     let k = h / f64::from(f.size.1);
     let mut page = el().size(room.points(w), room.points(h));
     let snap = |v: u32| (f64::from(v) * k).round();
     for band in &f.bands {
         let (from, to) = (snap(band.from), snap(band.to));
         page = page.child(
-            band.image
-                .paint(room.points(w), room.points(to - from), room.scale as f32)
+            paint(&band.image, room.points(w), room.points(to - from), room)
                 .absolute(0., room.points(from)),
         );
     }
-    (page, f.bands.iter().all(|b| b.image.is_opaque()))
+    page
 }
 /// A page made by a chosen network, or the wait for it.
 fn rendition(placed: &Placed, made: Option<&PageTexture>, room: Room, ground: Ground) -> El {
@@ -1045,6 +1074,54 @@ fn rendition(placed: &Placed, made: Option<&PageTexture>, room: Room, ground: Gr
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scrolling_past_an_enhanced_band_keeps_the_plain_page_underneath() {
+        use sumiya_services::reading::{BAND, Band, Layers};
+
+        let size = (900, 6 * BAND);
+        let band = |from, image| Band {
+            from,
+            to: from + BAND,
+            image,
+        };
+        let mut view = View {
+            plain: Layers {
+                fitted: Some(Fitted {
+                    size,
+                    bands: vec![band(0, 1), band(BAND, 2)],
+                }),
+                full: None,
+            },
+            better: Layers {
+                fitted: Some(Fitted {
+                    size,
+                    bands: vec![band(0, 3)],
+                }),
+                full: None,
+            },
+            enhanced: Enhanced::Ready(2),
+            ..View::default()
+        };
+        let rows = (BAND - 100, BAND + 100);
+        let [Some(Drawing::Exact(plain)), Some(Drawing::Exact(better))] =
+            drawings(&view, &Version::Better, size, rows)
+        else {
+            panic!("both versions should be visible");
+        };
+        assert!(plain.covers(rows));
+        assert_eq!(better.bands[0].image, 3);
+        view.better
+            .fitted
+            .as_mut()
+            .unwrap()
+            .bands
+            .push(band(BAND, 4));
+        let [None, Some(Drawing::Exact(better))] = drawings(&view, &Version::Better, size, rows)
+        else {
+            panic!("the enhanced page is complete");
+        };
+        assert!(better.covers(rows));
+    }
     #[test]
     fn missing_chapters_are_counted() {
         assert_eq!(gap(3., 4.), None);

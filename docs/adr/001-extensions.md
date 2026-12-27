@@ -33,5 +33,5 @@ which file they are for. Packages that come as Android code only are converted i
 - A source that is a server on this computer cannot be reached until the reader allows it for that extension.
 - Isolation limits the damage, it does not prove that an extension is harmless: the publisher's signature and the digest are always
   checked before it runs, and trust is given by a person.
-- Checks by sites (Cloudflare and the like) stay manual, in a separate window with WebView2 or WebKitGTK. Extensions that need an embedded browser do not
-  work.
+- Checks by sites (Cloudflare and the like) stay manual, in a separate window with WebView2, WebKitGTK or the WebView of Android. Extensions that need an embedded
+  browser do not work.

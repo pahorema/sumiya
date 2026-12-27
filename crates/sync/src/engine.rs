@@ -8,13 +8,19 @@
 //!   made after seeing another always counts as later, whatever the clocks say;
 //! - a title removed from the library, a deleted category or a chapter put back to unread
 //!   are changes like any other;
-//! - reading sessions only ever add up.
+//! - reading sessions travel between devices, as do their removals.
 use crate::{
     record::{Field, Fields, INFO, Kind, Record, Section, merge},
-    tables::{Row, Scope, Tables, Values, Want, chapters_prefix, reads, title_of, within},
+    tables::{
+        Reading, Row, Scope, Tables, Values, Want, chapters_prefix, reads, same_setting, title_of,
+        within,
+    },
 };
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::{
+    cell::OnceCell,
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+};
 use sumiya_core::{Result, Timestamp};
 use sumiya_database::{Connection, OptionalExtension, Transaction, params, rusqlite};
 
@@ -29,6 +35,7 @@ pub(crate) struct Engine<'a> {
     pub now: i64,
     /// Changes above this number have not left this computer yet.
     pub exported: i64,
+    pub expired: OnceCell<Result<Option<i64>>>,
 }
 struct Kept {
     fields: Fields,
@@ -136,9 +143,60 @@ impl Engine<'_> {
         }
     }
 
+    /// Expiry is local. A chapter can still move without another visit, for
+    /// example when the reader marks it as read.
+    fn change(
+        &self,
+        kind: Kind,
+        key: &str,
+        name: &str,
+        here: &Value,
+        old: Option<&Field>,
+    ) -> Result<Option<Value>> {
+        let before = old.map_or(&Value::Null, |f| &f.value);
+        if before == here
+            || kind == Kind::Setting
+                && name == "value"
+                && !before.is_null()
+                && same_setting(key, here, before)?
+        {
+            return Ok(None);
+        }
+        let mut next = here.clone();
+        if kind == Kind::Chapter
+            && name == "read"
+            && here.get("visited").and_then(Value::as_i64).unwrap_or(0) == 0
+            && let Some(visited) = before.get("visited").and_then(Value::as_i64)
+            && visited != 0
+        {
+            let through = self
+                .expired
+                .get_or_init(|| {
+                    Ok(self
+                        .tx
+                        .prepare_cached(
+                            "SELECT json_extract(value,'$') FROM setting WHERE key='history:expired'",
+                        )?
+                        .query_row([], |r| r.get(0))
+                        .optional()?)
+                })
+                .clone()?;
+            if through.is_some_and(|t| visited <= t) {
+                if next.is_null() {
+                    next = serde_json::to_value(Reading::default())?;
+                }
+                next["visited"] = visited.into();
+                if before == &next {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(next))
+    }
+
     /// Fields of the record that differ from what the tables hold, stamped as changes
     /// made here.
-    fn differences(&self, kind: Kind, row: &Row, fields: &mut Fields) -> bool {
+    fn differences(&self, kind: Kind, row: &Row, fields: &mut Fields) -> Result<bool> {
         let mut changed = false;
         let names: BTreeSet<String> = row
             .fields
@@ -148,11 +206,11 @@ impl Engine<'_> {
             .cloned()
             .collect();
         for name in names {
-            let here = row.fields.get(&name).cloned().unwrap_or_default();
+            let here = row.fields.get(&name).unwrap_or(&Value::Null);
             let old = fields.get(&name);
-            if old.map_or(&Value::Null, |f| &f.value) == &here {
+            let Some(here) = self.change(kind, &row.key, &name, here, old)? else {
                 continue;
-            }
+            };
             let written = if row.modified > 0 {
                 row.modified
             } else {
@@ -164,20 +222,20 @@ impl Engine<'_> {
             fields.insert(name, self.field(here, at));
             changed = true;
         }
-        changed
+        Ok(changed)
     }
     /// The first meeting of a row with a record that came from elsewhere: whatever is
     /// not the usual value competes with its own date.
-    fn join(&self, kind: Kind, row: &Row, fields: &mut Fields) -> bool {
+    fn join(&self, kind: Kind, row: &Row, fields: &mut Fields) -> Result<bool> {
         let mut own = Fields::new();
         for (name, value) in &row.fields {
-            if within(kind, name, self.sections) {
-                own.insert(name.clone(), self.field(value.clone(), moment(row.since)));
+            if within(kind, name, self.sections)
+                && let Some(next) = self.change(kind, &row.key, name, value, fields.get(name))?
+            {
+                own.insert(name.clone(), self.field(next, moment(row.since)));
             }
         }
-        // The same value from two sides is no news to anyone.
-        own.retain(|n, f| fields.get(n).is_none_or(|old| old.value != f.value));
-        !merge(fields, &own).is_empty()
+        Ok(!merge(fields, &own).is_empty())
     }
     /// Values the tables should hold but do not.
     fn owed(&self, kind: Kind, row: &Row, fields: &Fields) -> Values {
@@ -258,7 +316,7 @@ impl Engine<'_> {
                     }
                 }
                 let mut fields = Fields::new();
-                self.join(kind, row, &mut fields);
+                self.join(kind, row, &mut fields)?;
                 if fields.is_empty() && kind != Kind::Manga {
                     // A marked page needs its chapter even after progress was reset.
                     if kind != Kind::Chapter
@@ -287,9 +345,9 @@ impl Engine<'_> {
             }
         };
         let changed = if record.here {
-            self.differences(kind, row, &mut record.fields)
+            self.differences(kind, row, &mut record.fields)?
         } else {
-            let changed = self.join(kind, row, &mut record.fields);
+            let changed = self.join(kind, row, &mut record.fields)?;
             let owed = self.owed(kind, row, &record.fields);
             // A collection can exist before all its titles do. Do not interpret
             // the missing items as local removals during the next capture.
@@ -364,7 +422,7 @@ impl Engine<'_> {
             ..Row::default()
         };
         record.here = kind != Kind::Manga;
-        Ok(self.differences(kind, &empty, &mut record.fields))
+        self.differences(kind, &empty, &mut record.fields)
     }
     fn chapter_of(mark: &str) -> Result<String> {
         let mut parts: Vec<Value> = serde_json::from_str(mark)?;
@@ -401,7 +459,7 @@ impl Engine<'_> {
                 })
             {
                 local = match tables.find(record.kind, &record.key)? {
-                    Some(row) => self.differences(record.kind, &row, &mut mine.fields),
+                    Some(row) => self.differences(record.kind, &row, &mut mine.fields)?,
                     None => self.missing(&mut tables, record.kind, &record.key, &mut mine)?,
                 };
                 if local {
@@ -459,7 +517,7 @@ impl Engine<'_> {
                 (owed, true)
             }
             Some(row) => {
-                if self.join(kind, row, &mut record.fields) {
+                if self.join(kind, row, &mut record.fields)? {
                     record.serial = last_serial(self.tx)? + 1;
                 }
                 (self.owed(kind, row, &record.fields), true)
@@ -750,6 +808,7 @@ mod tests {
                         sections: &all,
                         now: Timestamp::now().0 * 1000 + self.skew,
                         exported,
+                        expired: OnceCell::new(),
                     })
                 })
                 .unwrap()
@@ -1014,6 +1073,131 @@ mod tests {
     }
 
     #[test]
+    fn reading_presets_travel_and_reset_independently() {
+        use sumiya_core::{ContentKind, Preferences};
+
+        let sides = [Side::new("a", 0), Side::new("b", 0)];
+        let [a, b] = &sides;
+        let preset = |kind, gap| Preferences {
+            gap,
+            ..Preferences::preset(kind)
+        };
+        let manga = preset(ContentKind::Manga, 12);
+        let comic = preset(ContentKind::Comic, 18);
+        let save = |side: &Side, p: &Preferences| {
+            let map = BTreeMap::from([(p.preset.code(), p)]);
+            side.db.set("presets", &map).unwrap();
+        };
+        let read = |side: &Side| {
+            side.db
+                .get::<BTreeMap<i64, Preferences>>("presets")
+                .unwrap()
+                .unwrap_or_default()
+        };
+        save(a, &manga);
+        save(b, &comic);
+        settle(&sides);
+        assert_eq!(read(a)[&comic.preset.code()], comic);
+        assert_eq!(read(b)[&manga.preset.code()], manga);
+        save(a, &comic);
+        a.give(b);
+        assert_eq!(read(b), BTreeMap::from([(comic.preset.code(), comic)]));
+        b.db.forget("presets").unwrap();
+        b.give(a);
+        assert!(read(a).is_empty());
+    }
+
+    #[test]
+    fn unknown_settings_are_ignored_without_publishing_a_deletion() {
+        use crate::restore::{Choice, RestoreReport, restore};
+
+        let side = Side::new("here", 0);
+        side.db.set("future 7", "local").unwrap();
+        for kind in [Kind::Setting, Kind::Preference] {
+            let record = Record {
+                kind,
+                key: "future 7".to_owned(),
+                fields: [(
+                    "value".to_owned(),
+                    Field {
+                        value: serde_json::json!({"gap": 8}),
+                        at: 20,
+                        by: "away".to_owned(),
+                    },
+                )]
+                .into(),
+            };
+            side.with(0, |e| {
+                let mut tables = Tables::new(
+                    e.tx,
+                    Scope {
+                        files: true,
+                        ..Scope::default()
+                    },
+                );
+                let mut report = RestoreReport::default();
+                restore(&mut tables, &record, &Choice::default(), e.now, &mut report)?;
+                assert_eq!(report.others, 0);
+                let mut touched = Touched::default();
+                e.absorb(vec![record.clone()], "away", &mut touched)?;
+                e.retry(kind, &waiting(e.tx, kind)?, &mut touched)?;
+                e.capture(None)?;
+                assert_eq!(e.outgoing(kind, true, "", 10)?, [record]);
+                Ok(())
+            });
+        }
+        assert_eq!(
+            side.db.get::<String>("future 7").unwrap().as_deref(),
+            Some("local")
+        );
+    }
+
+    #[test]
+    fn settings_from_another_version_are_only_sent_back_after_an_edit() {
+        use serde_json::json;
+
+        let side = Side::new("here", 0);
+        let incoming = [
+            ("ai", json!({"future_option": true})),
+            ("shortcuts", json!({"page-next": ["n"]})),
+            ("preset 1", json!({"gap": 200, "future_option": true})),
+        ]
+        .map(|(key, value)| Record {
+            kind: Kind::Setting,
+            key: key.to_owned(),
+            fields: [(
+                "value".to_owned(),
+                Field {
+                    value,
+                    at: 10,
+                    by: "away".to_owned(),
+                },
+            )]
+            .into(),
+        });
+        side.with(0, |e| {
+            e.absorb(incoming.into(), "away", &mut Touched::default())
+        });
+        let mut settings = side.db.settings().unwrap();
+        assert_eq!(settings.shortcuts.0["reader-next"], ["N"]);
+        let presets = side.db.get::<Value>("presets").unwrap().unwrap();
+        assert_eq!(presets["1"]["gap"], 64);
+        let pending = || {
+            side.with(0, |e| {
+                e.capture(None)?;
+                e.outgoing(Kind::Setting, false, "", 10)
+            })
+        };
+        assert!(pending().is_empty());
+        settings.ai.from = "ko".into();
+        side.db.save_settings(&settings).unwrap();
+        let edits = pending();
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].key, "ai");
+        assert_eq!(edits[0].fields["value"].value["from"], "ko");
+    }
+
+    #[test]
     fn portable_settings_leave_disconnected_drives_alone() {
         let [a, b] = [Side::new("a", 0), Side::new("b", 0)];
         let folder = b._dir.path().join("disconnected");
@@ -1033,6 +1217,74 @@ mod tests {
         assert_eq!(received.downloads.folder, local.downloads.folder);
         assert_eq!(received.cache.folder, local.cache.folder);
         assert_eq!(received.backup.folder, local.backup.folder);
+    }
+
+    #[test]
+    fn expiring_history_does_not_replace_unsent_reading_but_manual_clearing_travels() {
+        use sumiya_core::{ChapterId, Paths};
+        use sumiya_exec::{Exec, ExecConfig};
+        use sumiya_library::Library;
+
+        let [a, b] = [Side::new("a", 0), Side::new("b", 0)];
+        let exec = Exec::new(ExecConfig {
+            async_threads: 1,
+            cpu_threads: 1,
+            disk_threads: 1,
+        })
+        .unwrap();
+        let library = Library::new(a.db.clone(), exec, Paths::single(a._dir.path()));
+        let mut settings = a.db.settings().unwrap();
+        settings.privacy.history_days = Some(7);
+        a.db.save_settings(&settings).unwrap();
+        sql(
+            &a.db,
+            "UPDATE chapter SET progress=3,visited=10,modified=100 WHERE id=1;
+             UPDATE chapter SET visited=10,modified=100 WHERE id=2;",
+        );
+        a.give(&b);
+        let sent = a.with(0, |e| last_serial(e.tx));
+        let recent = Timestamp::now().0;
+        sql(
+            &b.db,
+            &format!("UPDATE chapter SET progress=9,visited={recent},modified=200 WHERE id=1;"),
+        );
+        assert_eq!(library.prune_history().unwrap(), 2);
+        settings.privacy.history_days = None;
+        a.db.save_settings(&settings).unwrap();
+        for since in [Some(1), None] {
+            a.with(sent, |e| {
+                e.capture(since)?;
+                assert_eq!(last_serial(e.tx)?, sent);
+                Ok(())
+            });
+        }
+        a.give(&b);
+        assert_eq!(number(&b.db, "SELECT progress FROM chapter WHERE id=1"), 9);
+        assert_eq!(number(&b.db, "SELECT visited FROM chapter WHERE id=2"), 10);
+        b.give(&a);
+        assert_eq!(
+            number(&a.db, "SELECT visited FROM chapter WHERE id=1"),
+            recent
+        );
+        library.forget_visits(&[ChapterId(1)]).unwrap();
+        a.give(&b);
+        assert_eq!(
+            number(&b.db, "SELECT visited IS NULL FROM chapter WHERE id=1"),
+            1
+        );
+        assert_eq!(number(&b.db, "SELECT progress FROM chapter WHERE id=1"), 9);
+
+        sql(
+            &a.db,
+            "UPDATE chapter SET finished=1,modified=300 WHERE id=2;",
+        );
+        a.give(&b);
+        assert_eq!(number(&b.db, "SELECT finished FROM chapter WHERE id=2"), 1);
+        assert_eq!(number(&b.db, "SELECT visited FROM chapter WHERE id=2"), 10);
+        assert_eq!(
+            number(&b.db, "SELECT modified FROM chapter WHERE id=2"),
+            300
+        );
     }
 
     #[test]

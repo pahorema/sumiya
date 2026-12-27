@@ -1,7 +1,7 @@
 //! The chapter at a glance: all its pages as small copies, and the list of the other
 //! chapters.
 use super::{
-    Aim, DOCK, Panel, Reader, TOP, act, bars::small, options::side_panel, showing, thumbs::TALL,
+    Aim, Panel, Reader, act, bars::small, dock, options::side_panel, showing, thumbs::TALL, top,
 };
 use crate::{Ui, kit::*};
 use sumiya_core::{Chapter, ChapterId, MarkKind, PageId};
@@ -14,7 +14,7 @@ const CAPTION: f32 = 26.;
 
 impl Reader {
     /// All the pages, over the whole stage.
-    pub(super) fn overview(&self, ui: &Ui) -> El {
+    pub(super) fn overview(&self) -> El {
         let c = p();
         let f = frame();
         let Some(book) = self.book() else { return el() };
@@ -79,13 +79,12 @@ impl Reader {
             move |ui, i, width| page_cell(ui, i as u32, width, height),
             |_, _| false,
         );
-        let _ = ui;
         col()
             .key("overview")
             .role("dialog")
             .label(t("reader-thumbnails"))
-            .absolute(0., TOP)
-            .size(f.w, f.h - TOP - DOCK)
+            .absolute(0., top())
+            .size(f.w, f.h - top() - dock())
             .fill(c.bg)
             .transition(transition(false))
             .child(head)
@@ -108,7 +107,7 @@ impl Reader {
         let (cols, cell) = columns(width, CELL * f.text.min(1.2), gap);
         let line = (cell * SHAPE).min(TALL).round() + CAPTION + gap;
         let at = self.reading_pages().map_or(0, |p| p.0) as usize / cols;
-        (at as f32 * line - (f.h - TOP - DOCK - 56. - line) / 2.).max(0.)
+        (at as f32 * line - (f.h - top() - dock() - 56. - line) / 2.).max(0.)
     }
     pub(super) fn list_place(&self) -> f32 {
         let at = self
@@ -118,11 +117,11 @@ impl Reader {
             .position(|ch| ch.id == self.chapter)
             .unwrap_or(0);
         let height = (52. * frame().text).round();
-        (at as f32 * height - (frame().h - TOP - DOCK - 72. - height) / 2.).max(0.)
+        (at as f32 * height - (frame().h - top() - dock() - 72. - height) / 2.).max(0.)
     }
 
     /// The other chapters of the title.
-    pub(super) fn chapters_panel(&self, _: &Ui) -> El {
+    pub(super) fn chapters_panel(&self) -> El {
         let c = p();
         let width = 400f32.min(frame().w - 20.);
         let mut panel = side_panel("chapters", t("reader-chapters"), false, width);

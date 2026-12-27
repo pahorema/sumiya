@@ -34,7 +34,7 @@ pub(super) fn scroll_margin() -> f32 {
     (tools_height() + volume_height()).max(96.)
 }
 
-pub fn row_height() -> f32 {
+fn row_height() -> f32 {
     (dense(64., 56., 42.) * frame().text).round()
 }
 fn chapter_key(id: ChapterId) -> String {
@@ -715,7 +715,7 @@ impl TitleScreen {
                         false,
                     );
                 })
-                .glyph(&icons::TAB_NEW),
+                .in_tab(),
             );
             items.push(Item::rule());
         }

@@ -23,14 +23,12 @@ pub use bytes::Bytes;
 pub use cbz::{WrittenBook, write_cbz};
 pub use image::{
     DecodeOptions, ImageFormat, ImageHead, Margins, Rows, decode, decode_scaled, is_page_name,
-    margins, probe, rows, shrink, system_codecs, thumbnail_size, trimmed,
+    margins, probe, rows, shrink, thumbnail_size, trimmed,
 };
 pub use info::{ComicInfo, MangaFlag, PageInfo};
 pub use limits::{MAX_ENTRIES, MAX_HEIGHT, MAX_PAGE_BYTES, MAX_PAGES, MAX_PIXELS, MAX_WIDTH};
 pub use naming::{NameGuess, guess, order_key};
-pub use scan::{
-    KnownFile, KnownFiles, ScanReport, ScannedBook, ScannedSeries, fingerprint, scan, series_info,
-};
+pub use scan::{KnownFile, KnownFiles, ScanReport, ScannedBook, ScannedSeries, fingerprint, scan};
 pub use shelf::{KEEP_INDEXES, Shelf};
 pub use source::{ReadAt, Stamp};
 pub use watch::{FolderChange, FolderWatch, watch};

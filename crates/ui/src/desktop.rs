@@ -25,8 +25,6 @@ const RECENT: usize = 6;
 #[derive(Default)]
 pub struct Desktop {
     pub(crate) handle: Option<AppHandle<Ui>>,
-    /// The main window is open, not just kept for later.
-    open: bool,
     /// The last look at the queue has not come back yet.
     busy: bool,
     tray: Option<Tray>,
@@ -39,8 +37,7 @@ pub struct Desktop {
     jump_again: bool,
 }
 
-/// What a right click on the icon of the application offers on Linux, which has no jump
-/// list: the same, as part of its desktop entry.
+/// Outside Windows, the application icon offers shortcuts in place of a jump list.
 #[cfg(not(windows))]
 async fn on_icon(app: &sumiya_services::App, recent: &[sumiya_core::MangaSummary]) {
     let mut tasks = vec![
@@ -92,7 +89,8 @@ impl Ui {
         if self.headless {
             return;
         }
-        let wanted = self.settings().windows.close == CloseAction::Tray;
+        let wanted =
+            crate::system::HAS_WINDOWS && self.settings().windows.close == CloseAction::Tray;
         if wanted && self.desktop.tray.is_none() {
             let Some(handle) = self.desktop.handle.clone() else {
                 return;
@@ -151,29 +149,28 @@ impl Ui {
     /// Show the main window again, or bring it to the front.
     pub fn come_forward(&mut self, tx: &mut Tx) {
         self.enter(Some(MAIN));
-        if self.desktop.open {
+        if self.window().open {
             tx.focus_window(MAIN);
         } else if let Some(handle) = &self.desktop.handle {
-            self.desktop.open = true;
             handle.open();
+            self.window_mut().open = true;
             self.with_current(|screen, ui| screen.shown(ui));
         }
     }
     pub fn opened(&mut self) {
-        self.desktop.open = true;
+        self.window_mut().open = true;
         self.desktop_setup();
     }
     /// The main window closed. The application goes on in the notification area or in
     /// its other windows, or ends.
     pub fn closed(&mut self, tx: &mut Tx) {
-        self.desktop.open = false;
-        self.with_current(|screen, ui| screen.hidden(ui));
+        self.enter(Some(MAIN));
+        self.hide_window();
         self.app.close_books();
         self.quit_if_alone(tx);
     }
     pub fn quit_if_alone(&mut self, tx: &mut Tx) {
-        let others = self.windows.keys().any(|k| k != MAIN);
-        if !self.desktop.open && !others && self.desktop.tray.is_none() {
+        if self.desktop.tray.is_none() && !self.windows.values().any(|w| w.open) {
             tx.quit();
         }
     }
@@ -197,7 +194,7 @@ impl Ui {
         }
         self.desktop.busy = true;
         let app = self.app.clone();
-        let desk = self.desk();
+        let desk = self.application_desk();
         self.app.exec().spawn(async move {
             // Pages arrive many times a second; the bar moves twice.
             app.pause_for(std::time::Duration::from_millis(500)).await;
@@ -244,7 +241,7 @@ impl Ui {
         let settings = self.settings();
         let private = settings.privacy.incognito || !settings.windows.jump_list;
         let app = self.app.clone();
-        let desk = self.desk();
+        let desk = self.application_desk();
         self.app.exec().spawn(async move {
             let recent = if private {
                 Vec::new()

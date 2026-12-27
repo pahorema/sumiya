@@ -1,5 +1,5 @@
 //! Books that come from the disk: dialogs and files dropped on the window.
-use crate::Ui;
+use crate::{Ui, system};
 use rune::{FileDialogOptions, Tx};
 use std::path::PathBuf;
 use sumiya_i18n::t;
@@ -19,17 +19,12 @@ pub fn options(title: &str) -> FileDialogOptions {
 
 pub fn open(ui: &mut Ui, tx: &mut Tx, folder: bool) {
     ui.overlays().close();
-    let answer = |ui: &mut Ui, result: rune::FileDialogResult, _: &mut Tx| match result {
-        Ok(Some(path)) => open_path(ui, path),
-        Ok(None) => {}
-        Err(e) => {
-            tracing::warn!("file dialog: {e:?}");
-        }
-    };
+    let answer = |ui: &mut Ui, path, _: &mut Tx| open_path(ui, path);
     if folder {
-        tx.open_folder(options("open-folder"), answer);
+        system::ask_folder(ui, tx, options("open-folder"), answer);
     } else {
-        tx.open_file(options("open-file").filter(t("comic-files"), KINDS), answer);
+        let options = options("open-file").filter(t("comic-files"), KINDS);
+        system::ask_file(ui, tx, options, answer);
     }
 }
 
@@ -86,31 +81,24 @@ pub fn drop(ui: &mut Ui, files: &[PathBuf]) {
 /// Ask for a folder and make it part of the library.
 pub fn follow(ui: &mut Ui, tx: &mut Tx) {
     ui.overlays().close();
-    tx.open_folder(
-        options("library-folder-add"),
-        |ui: &mut Ui, result, _| match result {
-            Ok(Some(path)) => {
-                let app = ui.app.clone();
-                ui.act(
-                    async move { app.follow_folder(path).await },
-                    |ui, scan, _| {
-                        let count = scan.added.to_string();
-                        ui.overlays().toast(
-                            sumiya_core::NoticeLevel::Success,
-                            sumiya_i18n::t_args("imported-books", &[("count", &count)]),
-                        );
-                        if !scan.failed.is_empty() {
-                            let count = scan.failed.len().to_string();
-                            ui.overlays().toast(
-                                sumiya_core::NoticeLevel::Warning,
-                                sumiya_i18n::t_args("imported-books-failed", &[("count", &count)]),
-                            );
-                        }
-                    },
+    system::ask_folder(ui, tx, options("library-folder-add"), |ui, path, _| {
+        let app = ui.app.clone();
+        ui.act(
+            async move { app.follow_folder(path).await },
+            |ui, scan, _| {
+                let count = scan.added.to_string();
+                ui.overlays().toast(
+                    sumiya_core::NoticeLevel::Success,
+                    sumiya_i18n::t_args("imported-books", &[("count", &count)]),
                 );
-            }
-            Ok(None) => {}
-            Err(e) => tracing::warn!("folder dialog: {e:?}"),
-        },
-    );
+                if !scan.failed.is_empty() {
+                    let count = scan.failed.len().to_string();
+                    ui.overlays().toast(
+                        sumiya_core::NoticeLevel::Warning,
+                        sumiya_i18n::t_args("imported-books-failed", &[("count", &count)]),
+                    );
+                }
+            },
+        );
+    });
 }

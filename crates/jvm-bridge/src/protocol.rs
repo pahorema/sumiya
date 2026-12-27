@@ -89,8 +89,9 @@ pub(crate) enum Op {
     Cancel,
     /// Save everything and leave.
     Quit,
-    /// Give unused memory back to Windows.
+    /// Give unused memory back to the system.
     Trim,
+    #[cfg(not(target_os = "android"))]
     Verify {
         apk: PathBuf,
         jar: Option<PathBuf>,
@@ -99,6 +100,7 @@ pub(crate) enum Op {
         version: i64,
     },
     /// Make a JAR from the Android code of a verified package.
+    #[cfg(not(target_os = "android"))]
     Convert {
         apk: PathBuf,
         out: PathBuf,
@@ -154,7 +156,9 @@ impl Op {
     pub fn repeatable(&self) -> bool {
         match self {
             Self::Preferences { edits, .. } => edits.is_empty(),
-            Self::Cookies { .. } | Self::Convert { .. } => false,
+            Self::Cookies { .. } => false,
+            #[cfg(not(target_os = "android"))]
+            Self::Convert { .. } => false,
             _ => true,
         }
     }
@@ -233,6 +237,7 @@ pub(crate) struct Imported {
 pub(crate) struct Loaded {
     pub sources: Vec<LoadedSource>,
 }
+#[cfg(not(target_os = "android"))]
 #[derive(Debug, Deserialize)]
 pub(crate) struct Checked {
     pub classes: String,

@@ -1,5 +1,5 @@
 //! A work of the public catalogue: enough to decide, and the way to where it can be read.
-use super::{DiscoverScreen, screen};
+use super::DiscoverScreen;
 use crate::{
     Route, Ui,
     kit::*,
@@ -12,16 +12,14 @@ use sumiya_metadata::{Asked, Brief, Entry, Format, RelationKind};
 
 pub struct Card {
     brief: Brief,
-    kept: bool,
     entry: Option<Entry>,
     failed: Option<Error>,
     scope: CancellationToken,
 }
-pub fn open(ui: &mut Ui, brief: Brief, kept: bool) {
+pub fn open(ui: &mut Ui, brief: Brief) {
     let (id, scope) = (brief.id, CancellationToken::new());
     ui.overlays().show(Card {
         brief,
-        kept,
         entry: None,
         failed: None,
         scope: scope.clone(),
@@ -84,7 +82,7 @@ fn search(ui: &mut Ui, tx: &Tx, name: String) {
     }
 }
 impl Card {
-    fn words(&self, title: &str, narrow: bool) -> El {
+    fn words(&self, ui: &Ui, title: &str, narrow: bool) -> El {
         let c = p();
         let b = &self.brief;
         let mut facts: Vec<String> = Vec::new();
@@ -136,13 +134,17 @@ impl Card {
                     .w_full()
                     .wrap(),
             )
-            .children(self.kept.then(|| {
-                row()
-                    .gap(6.)
-                    .center_y()
-                    .child(icon(&icons::CHECK, 14.).color(c.accent_ink))
-                    .child(label(t("library-in"), body(12.5, 600.), c.accent_ink))
-            }))
+            .children(
+                ui.screen::<DiscoverScreen>()
+                    .filter(|s| s.is_own(b))
+                    .map(|_| {
+                        row()
+                            .gap(6.)
+                            .center_y()
+                            .child(icon(&icons::CHECK, 14.).color(c.accent_ink))
+                            .child(label(t("library-in"), body(12.5, 600.), c.accent_ink))
+                    }),
+            )
             .child(
                 row().w_full().pt(8.).child(
                     button("confirm", t("discover-find-source"))
@@ -179,9 +181,7 @@ impl Card {
                     .child(chevron())
                     .on_press(move |ui: &mut Ui| {
                         ui.overlays().close_dialog();
-                        let mut kept = false;
-                        screen(ui, |s, _| kept = s.is_own(&brief));
-                        open(ui, brief.clone(), kept);
+                        open(ui, brief.clone());
                     })
             })
             .collect();
@@ -209,7 +209,7 @@ impl Dialog for Card {
             .gap(if narrow { 14. } else { 22. })
             .items_start()
             .child(cover(picture, &title, art_w, art_h))
-            .child(self.words(&title, narrow));
+            .child(self.words(ui, &title, narrow));
         let mut content = col().w_full().gap(18.).pr(8.).child(head);
         if all.len() > 1 {
             // Sources may know it only by another name.
@@ -298,9 +298,10 @@ impl Dialog for Card {
             foot,
         )
     }
-    fn dismiss(&mut self, _: &mut Ui) -> bool {
+}
+impl Drop for Card {
+    fn drop(&mut self) {
         self.scope.cancel();
-        true
     }
 }
 
@@ -308,6 +309,20 @@ impl Dialog for Card {
 mod tests {
     use super::*;
     use sumiya_metadata::Titles;
+
+    #[test]
+    fn closing_a_card_cancels_the_catalogue_request() {
+        let mut overlays = crate::overlay::Overlays::default();
+        let scope = CancellationToken::new();
+        overlays.show(Card {
+            brief: Brief::default(),
+            entry: None,
+            failed: None,
+            scope: scope.clone(),
+        });
+        overlays.close_dialog();
+        assert!(scope.is_cancelled());
+    }
 
     #[test]
     fn every_name_once_and_the_best_first() {

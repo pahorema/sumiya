@@ -96,14 +96,6 @@ impl Unit {
     pub fn pages(self) -> impl Iterator<Item = u32> {
         self.first()..=self.last()
     }
-    /// The pages from left to right.
-    pub fn on_screen(self, rtl: bool) -> (u32, Option<u32>) {
-        match self {
-            Self::Pair(a, b) if rtl => (b, Some(a)),
-            Self::Pair(a, b) => (a, Some(b)),
-            Self::Page(p) | Self::Half(p, _) => (p, None),
-        }
-    }
 }
 
 /// What is known about a page before it is decoded.
@@ -198,28 +190,6 @@ impl Plan {
         unit.checked_sub(1)
             .map(|p| p.min(self.len().saturating_sub(1)))
             .filter(|_| !self.is_empty())
-    }
-    /// Pages worth loading, the most urgent first: those on screen, then the ones
-    /// ahead mixed with a few behind.
-    pub fn around(&self, unit: u32, ahead: u32, behind: u32) -> Vec<u32> {
-        let mut out: Vec<u32> = Vec::new();
-        let mut add = |n: Option<u32>| {
-            for page in n
-                .and_then(|n| self.get(n))
-                .into_iter()
-                .flat_map(Unit::pages)
-            {
-                if !out.contains(&page) {
-                    out.push(page);
-                }
-            }
-        };
-        add(Some(unit));
-        for step in 1..=ahead.max(behind) {
-            add(unit.checked_add(step).filter(|_| step <= ahead));
-            add(unit.checked_sub(step).filter(|_| step <= behind));
-        }
-        out
     }
 }
 
@@ -398,11 +368,6 @@ impl StripLayout {
         }
         changed
     }
-    pub fn resize(&mut self, width: f32, gap: f32) {
-        self.width = width.max(1.);
-        self.gap = gap.max(0.);
-        self.arrange();
-    }
 
     /// What is at an offset. In the gap under a cell, the end of that cell.
     pub fn anchor_at(&self, offset: f64) -> Anchor {
@@ -443,10 +408,6 @@ impl StripLayout {
             start += 1;
         }
         (start.min(end)) as u32..end as u32
-    }
-    /// The furthest the strip can scroll in a window `view` tall.
-    pub fn max_offset(&self, view: f32) -> f64 {
-        (self.total() - f64::from(view)).max(0.)
     }
 }
 fn ratio((w, h): Size) -> f32 {
@@ -599,8 +560,6 @@ mod tests {
         assert_eq!(Half::First.columns(1601, true), (800, 801));
         assert_eq!(Half::Second.columns(1601, true), (0, 800));
         assert_eq!(Half::First.columns(1601, false), (0, 800));
-        assert_eq!(Pair(3, 4).on_screen(true), (4, Some(3)));
-        assert_eq!(plan.around(1, 2, 1), [1, 0, 2]);
         assert_eq!(
             (plan.next(3), plan.previous(0), plan.next(0)),
             (None, None, Some(1))

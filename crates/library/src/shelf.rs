@@ -259,32 +259,6 @@ impl Library {
     pub fn shuffle(&self) {
         self.0.seed.fetch_add(7919, Ordering::Relaxed);
     }
-    pub fn groups(&self, query: &LibraryQuery, by: GroupBy) -> Result<Vec<Group>> {
-        let list = self.summaries(query)?;
-        let categories: Vec<String> = match by {
-            GroupBy::Category => self.categories()?.into_iter().map(|c| c.name).collect(),
-            _ => Vec::new(),
-        };
-        let mut groups = group(&list, by, &categories);
-        if by == GroupBy::Work {
-            let names: HashMap<String, String> = self
-                .0
-                .db
-                .read(|db| {
-                    row::collect(db, "SELECT id,title FROM work", [], |r| {
-                        Ok((r.get::<_, i64>(0)?.to_string(), r.get(1)?))
-                    })
-                })?
-                .into_iter()
-                .collect();
-            for g in &mut groups {
-                if let Some(name) = names.get(&g.key).filter(|n| !n.is_empty()) {
-                    g.title.clone_from(name);
-                }
-            }
-        }
-        Ok(groups)
-    }
     /// How many titles a question finds, without loading them.
     pub fn count(&self, query: &LibraryQuery) -> Result<u32> {
         self.read(|db| {
@@ -387,9 +361,16 @@ mod tests {
         let t = Fixture::new();
         t.varied(40);
         t.lib.set_favorite(&t.all(), true).unwrap();
-        let query = LibraryQuery::default();
+        let list = t.lib.summaries(&LibraryQuery::default()).unwrap();
+        let categories: Vec<_> = t
+            .lib
+            .categories()
+            .unwrap()
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
         for by in GroupBy::ALL {
-            let groups = t.lib.groups(&query, *by).unwrap();
+            let groups = group(&list, *by, &categories);
             let mut ids: Vec<_> = groups.iter().flat_map(|g| g.ids.clone()).collect();
             ids.sort();
             ids.dedup();
@@ -399,7 +380,7 @@ mod tests {
             keys.dedup();
             assert_eq!(keys.len(), groups.len(), "{by:?}");
         }
-        let years = t.lib.groups(&query, GroupBy::Year).unwrap();
+        let years = group(&list, GroupBy::Year, &[]);
         assert!(years.windows(2).all(|w| w[0].key > w[1].key));
         assert_eq!(years.last().unwrap().key, "");
     }

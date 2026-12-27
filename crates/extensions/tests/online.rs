@@ -424,7 +424,7 @@ fn altered_packages_are_refused() {
     let p = Profile::new();
     let x = &p.extensions;
     p.exec.block_on(async {
-        let store = ext_repo::fetch(x.http().client(), INDEX, &Default::default())
+        let store = ext_repo::fetch(x.http(), INDEX, &Default::default(), &now())
             .await
             .unwrap()
             .unwrap()

@@ -53,7 +53,7 @@ const DEPTH: usize = 3;
 
 #[derive(Clone, Debug)]
 pub struct UpscaleRequest {
-    /// Digest of the file the picture was decoded from.
+    /// The services use a digest of the size and pixels of the picture.
     pub content: ContentHash,
     pub picture: Picture,
     /// 2 or 4.
@@ -215,7 +215,6 @@ struct Subscription {
 
 /// A page being worked on. Several requests for it share the work.
 struct Live {
-    content: ContentHash,
     cancel: CancellationToken,
     urgency: Urgency,
     state: Mutex<LiveState>,
@@ -575,7 +574,6 @@ impl Upscaler {
             let fresh = existing.is_none();
             let live = existing.unwrap_or_else(|| {
                 let live = Arc::new(Live {
-                    content: request.content,
                     cancel: CancellationToken::new(),
                     urgency: ctl.urgency.clone(),
                     state: Mutex::new(LiveState {
@@ -661,15 +659,6 @@ impl Upscaler {
                 .await?;
         }
         Ok(seat)
-    }
-    /// Look at another part of a page that is being made.
-    pub fn refocus(&self, content: ContentHash, focus: Area) {
-        // The table is small: only pages being worked on.
-        for live in lock(&self.0.live).values() {
-            if live.content == content {
-                lock(&live.state).focus = Some(focus);
-            }
-        }
     }
 
     async fn run(
@@ -1024,10 +1013,6 @@ impl Upscaler {
             }
         };
         self.0.saving.spawn_on(work, self.0.engine.exec().handle());
-    }
-    /// Give back the memory kept to make the next page faster.
-    pub fn trim_memory(&self) {
-        lock(&self.0.stock).clear();
     }
     /// Wait until every finished page is on disk.
     pub async fn settle(&self) {
@@ -1576,7 +1561,6 @@ mod tests {
             canvas.merge(tile, &output, 1).unwrap();
         }
         let live = Arc::new(Live {
-            content: ContentHash::of(b"page"),
             cancel: CancellationToken::new(),
             urgency: Urgency::new(Priority::Visible),
             state: Mutex::new(LiveState {

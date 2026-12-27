@@ -32,7 +32,7 @@ impl Folders {
                     .roots()?
                     .into_iter()
                     .map(|r| {
-                        let there = r.path.is_dir();
+                        let there = sumiya_files::is_dir(&r.path);
                         (r, there)
                     })
                     .collect::<Vec<_>>())
@@ -157,7 +157,7 @@ pub fn view(s: &SettingsScreen) -> El {
     let roots = f.roots.as_deref().unwrap_or_default();
     for (root, there) in roots {
         let id = root.id;
-        let path = root.path.display().to_string();
+        let path = sumiya_files::shown(&root.path).display().to_string();
         let name = root
             .path
             .file_name()
@@ -181,6 +181,16 @@ pub fn view(s: &SettingsScreen) -> El {
         let open = root.path.clone();
         let gone = root.clone();
         let on = root.enabled;
+        let look = crate::system::SHOWS_FOLDERS.then(|| {
+            tool(
+                format!("{key}-open"),
+                &icons::OPEN,
+                t("open-folder"),
+                move |ui, tx| {
+                    crate::screens::downloads::space::open_folder(ui, tx, &open);
+                },
+            )
+        });
         block = block.child(
             row()
                 .key(key.clone())
@@ -240,14 +250,7 @@ pub fn view(s: &SettingsScreen) -> El {
                     .disabled(!there || !on)
                     .opacity(if *there && on { 1. } else { 0.35 }),
                 )
-                .child(tool(
-                    format!("{key}-open"),
-                    &icons::OPEN,
-                    t("open-folder"),
-                    move |ui, tx| {
-                        crate::screens::downloads::space::open_folder(ui, tx, &open);
-                    },
-                ))
+                .children(look)
                 .child(tool(
                     format!("{key}-remove"),
                     &icons::CLOSE,
@@ -348,7 +351,7 @@ impl Dialog for Remove {
                 .gap(4.)
                 .child(
                     label(
-                        self.root.path.display().to_string(),
+                        sumiya_files::shown(&self.root.path).display().to_string(),
                         mono(12.5).lh(18.),
                         p().ink2,
                     )
@@ -390,10 +393,7 @@ impl Dialog for Remove {
                         ui.overlays().close_dialog();
                         let app = ui.app.clone();
                         ui.act(
-                            async move {
-                                app.query(move |library| library.remove_root(id, !keep))
-                                    .await
-                            },
+                            async move { app.unfollow_folder(id, !keep).await },
                             |_, (), _| {},
                         );
                     }),

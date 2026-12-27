@@ -3,7 +3,7 @@ use crate::{App, Change, Undo};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use sumiya_core::{
-    Ctl, Error, Feed, Field, FieldControl, FieldValue, MangaDetails, MangaId, MangaSummary,
+    Ctl, Error, Event, Feed, Field, FieldControl, FieldValue, MangaDetails, MangaId, MangaSummary,
     PackageName, Priority, RepoId, Result, SourceGateway, SourceId, SourceInfo, SourceManga,
     Timestamp, text,
 };
@@ -515,20 +515,33 @@ impl App {
         edits: Vec<(String, FieldValue)>,
         ctl: &Ctl,
     ) -> Result<Vec<Field>> {
-        #[cfg(feature = "fake-sources")]
-        if let Some(fake) = self.fake() {
-            return fake.keep_fields(source, edits, ctl).await;
+        let fields = async {
+            #[cfg(feature = "fake-sources")]
+            if let Some(fake) = self.fake() {
+                return fake.keep_fields(source, edits, ctl).await;
+            }
+            self.extensions().set_preferences(source, edits, ctl).await
         }
-        self.extensions().set_preferences(source, edits, ctl).await
+        .await?;
+        self.exec().emit(Event::SourcePreferences(source));
+        Ok(fields)
     }
     /// Open the site of a source in a window of its own, for a check only the reader can
     /// pass. Returns once they have closed it and agreed.
-    pub async fn check_site(&self, source: SourceId, texts: WebTexts, ctl: &Ctl) -> Result<u32> {
+    pub async fn check_site(
+        &self,
+        source: SourceId,
+        page: Option<String>,
+        texts: WebTexts,
+        ctl: &Ctl,
+    ) -> Result<u32> {
         #[cfg(feature = "fake-sources")]
         if let Some(fake) = self.fake() {
             return fake.check(ctl).await;
         }
-        self.extensions().web_check(source, None, &texts, ctl).await
+        self.extensions()
+            .web_check(source, page.as_deref(), &texts, ctl)
+            .await
     }
 }
 

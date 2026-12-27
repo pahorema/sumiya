@@ -1,5 +1,5 @@
-//! The client for requests Sumiya makes itself: catalogues, packages, components. Pages
-//! and covers of a source go through its extension instead.
+//! The client for extension catalogues and packages. Pages and covers of a source go
+//! through its extension instead.
 //!
 //! Connections are kept and shared. Only HTTPS, also after a redirect. Failed requests
 //! are repeated when that can help, hosts that ask for a pause get one, bodies have a
@@ -37,8 +37,6 @@ const BUFFER: usize = 256 << 10;
 
 struct Host {
     places: Arc<Semaphore>,
-    /// The least time between two requests.
-    every: Duration,
     next: Instant,
 }
 struct Inner {
@@ -159,13 +157,6 @@ impl Http {
     pub fn client(&self) -> &reqwest::Client {
         &self.0.client
     }
-    /// Leave at least this much time between two requests to a host.
-    pub fn pace(&self, host: &str, every: Duration) {
-        lock(&self.0.hosts)
-            .entry(host.to_owned())
-            .or_insert_with(new_host)
-            .every = every;
-    }
 
     fn address(&self, raw: &str) -> Result<Url> {
         let url = Url::parse(raw).or_kind(ErrorKind::Invalid, "address")?;
@@ -180,6 +171,19 @@ impl Http {
     /// Send a request and return its answer if the status says it worked. Requests that
     /// only read are repeated after passing failures.
     pub async fn send(&self, request: Request, ctl: &Ctl) -> Result<Response> {
+        self.send_and(request, ctl, |response| {
+            std::future::ready(response.error_for_status().map_err(error))
+        })
+        .await
+    }
+
+    /// The head and the part of the body we need share one allowance for retries.
+    pub(super) async fn send_and<T, F: Future<Output = Result<T>>>(
+        &self,
+        request: Request,
+        ctl: &Ctl,
+        read: impl Fn(Response) -> F,
+    ) -> Result<T> {
         let again = matches!(*request.method(), Method::GET | Method::HEAD);
         let tries = if again {
             u32::from(self.0.retries.load(Ordering::Relaxed))
@@ -208,7 +212,10 @@ impl Http {
                 () = ctl.cancel.cancelled() => return Err(Error::cancelled()),
             };
             let (e, wait) = match result {
-                Ok(response) => return Ok(response),
+                Ok(response) => match read(response).await {
+                    Ok(value) => return Ok(value),
+                    Err(e) => (e, None),
+                },
                 Err(failed) => failed,
             };
             let wait = wait.unwrap_or(Duration::from_millis(400 << (2 * attempt).min(6)));
@@ -232,9 +239,7 @@ impl Http {
         let (places, turn) = {
             let mut hosts = lock(&self.0.hosts);
             let entry = hosts.entry(host.clone()).or_insert_with(new_host);
-            let turn = entry.next.max(Instant::now());
-            entry.next = turn + entry.every;
-            (entry.places.clone(), turn)
+            (entry.places.clone(), entry.next.max(Instant::now()))
         };
         let ahead = turn.saturating_duration_since(Instant::now());
         if ahead > PATIENCE {
@@ -261,14 +266,18 @@ impl Http {
                 entry.next = entry.next.max(until);
             }
         }
+        // A repository can move its index. Only a 404 invites looking elsewhere.
+        if status == StatusCode::NOT_FOUND {
+            return Ok(response);
+        }
         Err((refusal(status, wait), wait))
     }
 
     /// A whole answer of at most `limit` bytes.
     pub async fn bytes(&self, url: &str, limit: usize, ctl: &Ctl) -> Result<Vec<u8>> {
         let request = self.0.client.get(self.address(url)?);
-        let response = self.send(request.build().map_err(error)?, ctl).await?;
-        collect(response, limit, ctl).await
+        let mut response = self.send(request.build().map_err(error)?, ctl).await?;
+        collect(&mut response, limit, ctl).await
     }
 
     /// The answer to a request that is asked again and again. Kept in the database, and
@@ -330,7 +339,7 @@ impl Http {
                 request = request.header(header::IF_MODIFIED_SINCE, modified);
             }
         }
-        let response = match self.send(request.build().map_err(error)?, ctl).await {
+        let mut response = match self.send(request.build().map_err(error)?, ctl).await {
             Ok(response) => response,
             Err(e)
                 if e.kind().is_transient() && old.as_ref().is_some_and(|row| row.expires != 0) =>
@@ -370,7 +379,7 @@ impl Http {
             modified = modified.or(row.modified);
             (row.body, false)
         } else {
-            let body = collect(response, limit, ctl).await?;
+            let body = collect(&mut response, limit, ctl).await?;
             let same = old.is_some_and(|o| o.body == body);
             (body, !same)
         };
@@ -670,7 +679,6 @@ async fn restart(exec: &Exec, mut file: File, ctl: &Ctl) -> Result<(File, Sha256
 fn new_host() -> Host {
     Host {
         places: Arc::new(Semaphore::new(PER_HOST)),
-        every: Duration::ZERO,
         next: Instant::now(),
     }
 }
@@ -727,7 +735,7 @@ impl CachePolicy {
     }
 }
 
-async fn collect(mut response: Response, limit: usize, ctl: &Ctl) -> Result<Vec<u8>> {
+pub(super) async fn collect(response: &mut Response, limit: usize, ctl: &Ctl) -> Result<Vec<u8>> {
     ensure!(
         response.status() == StatusCode::OK,
         Integrity,
@@ -886,6 +894,59 @@ mod tests {
     }
 
     #[test]
+    fn an_interrupted_catalogue_uses_the_same_retries_as_its_headers() {
+        let count = AtomicUsize::new(0);
+        let (base, seen) = serve(move |_, s| match count.fetch_add(1, Ordering::SeqCst) {
+            0 | 3 => {
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nETag: \"cut\"\r\n\r\ncat");
+            }
+            2 => say(s, "503 Service Unavailable", "Retry-After: 0\r\n", b""),
+            _ => say(s, "200 OK", "ETag: \"whole\"\r\n", b"catalogue"),
+        });
+        with_http(async |http, _| {
+            http.configure(&NetworkSettings {
+                retries: 1,
+                ..NetworkSettings::default()
+            });
+            let url = Url::parse(&format!("{base}/index.pb")).unwrap();
+            let headers = crate::Validators::default();
+            let (data, saved) = crate::first_index(&http, &url, &headers, &now())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(data, b"catalogue");
+            assert_eq!(saved.etag.as_deref(), Some("\"whole\""));
+            let e = crate::first_index(&http, &url, &headers, &now())
+                .await
+                .unwrap_err();
+            assert_eq!(Error::from(e).kind(), ErrorKind::Network);
+            assert_eq!(lock(&seen).len(), 4);
+        });
+    }
+
+    #[test]
+    fn a_catalogue_observes_the_pause_requested_for_its_host() {
+        let (base, seen) = serve(|_, s| {
+            say(s, "429 Too Many Requests", "Retry-After: 90\r\n", b"");
+        });
+        with_http(async |http, _| {
+            http.configure(&NetworkSettings {
+                retries: 0,
+                ..NetworkSettings::default()
+            });
+            let e = http.bytes(&base, 10, &now()).await.unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::RateLimited);
+            let url = Url::parse(&format!("{base}/index.pb")).unwrap();
+            let e = crate::first_index(&http, &url, &crate::Validators::default(), &now())
+                .await
+                .unwrap_err();
+            assert_eq!(Error::from(e).kind(), ErrorKind::RateLimited);
+            assert_eq!(lock(&seen).len(), 1);
+        });
+    }
+
+    #[test]
     fn migrated_repository_uses_only_the_original_urls_validators() {
         let (base, seen) = serve(|head, s| {
             if head.starts_with("GET /repo/index.pb ") {
@@ -907,7 +968,7 @@ mod tests {
                 modified: None,
             };
             let url = Url::parse(&format!("{base}/repo/index.min.json")).unwrap();
-            let (data, validators) = crate::first_index(http.client(), &url, &saved)
+            let (data, validators) = crate::first_index(&http, &url, &saved, &now())
                 .await
                 .unwrap()
                 .unwrap();
@@ -915,7 +976,7 @@ mod tests {
             assert!(validators.etag.is_none());
             let url = Url::parse(&format!("{base}/blocked/index.min.json")).unwrap();
             assert!(
-                crate::first_index(http.client(), &url, &saved)
+                crate::first_index(&http, &url, &saved, &now())
                     .await
                     .is_err()
             );

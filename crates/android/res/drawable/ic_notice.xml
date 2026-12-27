@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- An open book. Android paints it in one colour. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M3,5C6,4 9,4.2 11.2,5.8V19.6C9,18.2 6,18 3,18.8ZM21,5C18,4 15,4.2 12.8,5.8V19.6C15,18.2 18,18 21,18.8Z" />
+</vector>

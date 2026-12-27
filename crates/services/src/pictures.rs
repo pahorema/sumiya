@@ -122,7 +122,7 @@ impl Wash {
 }
 
 /// Paint the backdrop of a cover. Text in `look.ink` keeps a contrast of 4.5 anywhere.
-pub fn backdrop(cover: &Picture, look: Backdrop) -> Result<Picture> {
+pub(crate) fn backdrop(cover: &Picture, look: Backdrop) -> Result<Picture> {
     let (w, h) = (look.width, look.height);
     ensure!(
         (16..=4096).contains(&w) && (16..=4096).contains(&h),

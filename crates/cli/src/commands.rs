@@ -340,22 +340,18 @@ pub async fn run(app: &App, command: Command) -> Result<Answer> {
                     .iter()
                     .any(|k| e.eq_ignore_ascii_case(k))
             });
-            told(if mihon {
-                app.import_mihon(path).await?
-            } else {
-                let rule = if replace {
+            let choice = Choice {
+                rule: if replace {
                     Rule::Replace
                 } else {
                     Rule::Combine
-                };
-                app.restore(
-                    path,
-                    Choice {
-                        rule,
-                        ..Choice::default()
-                    },
-                )
-                .await?
+                },
+                ..Choice::default()
+            };
+            told(if mihon {
+                app.import_mihon(path, choice).await?
+            } else {
+                app.restore(path, choice).await?
             })
         }
         Command::Export { path } => told(app.export_mihon(path).await?),

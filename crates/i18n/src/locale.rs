@@ -5,9 +5,14 @@ use std::borrow::Cow;
 
 /// Messages that refer to messages; more than this is a circle.
 const DEPTH: usize = 8;
-/// On Linux a message with this at the end of its name takes the place of the one without:
-/// `error-permission-linux` of `error-permission`. Elsewhere it does not exist.
-pub(crate) const VARIANT: &str = "-linux";
+/// On Linux a message with the first of these at the end of its name takes the place of the
+/// one without: `error-permission-linux` of `error-permission`. Android says the same, unless
+/// a message with the second has words of its own. Elsewhere they do not exist.
+pub(crate) const VARIANTS: [&str; 2] = ["-linux", "-android"];
+const SPOKEN: [bool; 2] = [
+    cfg!(any(target_os = "linux", target_os = "android")),
+    cfg!(target_os = "android"),
+];
 
 /// Where to look for what a language lacks. Asked only then: a complete language does not
 /// cost the reading of another one at every start.
@@ -43,17 +48,16 @@ impl Locale {
         mut messages: FxHashMap<&'static str, Pattern>,
         fallback: Option<Fallback>,
     ) -> Self {
-        let variants: Vec<&'static str> = messages
-            .keys()
-            .copied()
-            .filter(|key| key.ends_with(VARIANT))
-            .collect();
-        for key in variants {
-            let pattern = messages.remove(key);
-            if cfg!(target_os = "linux")
-                && let Some(pattern) = pattern
-            {
-                messages.insert(&key[..key.len() - VARIANT.len()], pattern);
+        for (variant, spoken) in VARIANTS.into_iter().zip(SPOKEN) {
+            let keys: Vec<(&'static str, &'static str)> = messages
+                .keys()
+                .filter_map(|key| Some((*key, key.strip_suffix(variant)?)))
+                .collect();
+            for (key, base) in keys {
+                let pattern = messages.remove(key);
+                if spoken && let Some(pattern) = pattern {
+                    messages.insert(base, pattern);
+                }
             }
         }
         let mut commands = FxHashMap::default();

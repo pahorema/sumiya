@@ -15,8 +15,19 @@ use sumiya_reader::{FolderChange, KnownFile, KnownFiles, ScannedBook, Stamp};
 
 /// How long a folder has to be quiet before it is looked at again.
 const QUIET: Duration = Duration::from_secs(2);
-/// Folders that cannot be watched, such as some network shares, are looked at this often.
+/// Revisit every followed folder after this long without a change.
 const REVISIT: Duration = Duration::from_secs(30 * 60);
+/// A look this recent still holds when something else asks for one. Nothing tells of changes
+/// to the documents of Android: there every return to the window asks.
+const RECENT: Duration = if cfg!(target_os = "android") {
+    Duration::from_secs(60)
+} else {
+    REVISIT
+};
+
+fn due(visited: Timestamp, now: Timestamp) -> bool {
+    now.since(visited) >= RECENT.as_secs() as i64
+}
 
 /// What a look at a folder changed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -91,7 +102,7 @@ impl App {
                 let open = app.0.pages.shelf.open(&path, &inner)?;
                 ensure!(!open.is_empty(), Invalid, "no pages in {}", path.display());
                 book.pages = Some(open.len());
-                if path.is_file() {
+                if sumiya_files::is_file(&path) {
                     book.fingerprint = sumiya_reader::fingerprint(&path)?.to_string();
                 }
                 if let Some(said) = open.info() {
@@ -145,17 +156,15 @@ impl App {
         let path = path.to_owned();
         self.exec()
             .disk(&Ctl::new(Priority::Visible), move || {
-                if !path.is_dir() {
+                if !sumiya_files::is_dir(&path) {
                     return Ok(false);
                 }
                 let mut pages = false;
-                for entry in std::fs::read_dir(&path)?.flatten() {
-                    let name = entry.file_name();
-                    let name = name.to_string_lossy();
-                    if entry.path().is_dir() || sumiya_reader::is_archive_name(&name) {
+                for entry in sumiya_files::list(&path)? {
+                    if entry.meta.is_dir() || sumiya_reader::is_archive_name(&entry.name) {
                         return Ok(true);
                     }
-                    pages |= sumiya_reader::is_page_name(&name);
+                    pages |= sumiya_reader::is_page_name(&entry.name);
                 }
                 Ok(!pages)
             })
@@ -167,6 +176,23 @@ impl App {
         let id = self.query(move |library| library.add_root(&path)).await?;
         self.0.folders.notify_one();
         self.scan_folder(id, &Ctl::new(Priority::Adjacent)).await
+    }
+    /// Stop following a folder. With `forget` its titles leave the library too.
+    pub async fn unfollow_folder(&self, id: RootId, forget: bool) -> Result<()> {
+        self.query(move |library| {
+            #[cfg(target_os = "android")]
+            let gone = library.roots()?.into_iter().find(|r| r.id == id);
+            library.remove_root(id, forget)?;
+            // Android remembers only so many permissions. Titles that stay need theirs.
+            #[cfg(target_os = "android")]
+            if let Some(root) = gone.filter(|_| forget)
+                && let Err(e) = sumiya_platform::activity::release(&root.path)
+            {
+                tracing::warn!("giving a folder back: {e:#}");
+            }
+            Ok(())
+        })
+        .await
     }
     /// Look at every followed folder now.
     pub async fn scan_folders(&self, ctl: &Ctl) -> Result<FolderScan> {
@@ -201,7 +227,7 @@ impl App {
         if !library.check_root(id)? {
             return Err(Error::new(ErrorKind::Storage, "the folder does not answer")
                 .key("error-library-unreachable")
-                .arg("path", root.path.display()));
+                .arg("path", sumiya_files::shown(&root.path).display()));
         }
         let mut known = KnownFiles::default();
         for f in library.known_files(id)? {
@@ -316,11 +342,9 @@ impl App {
                 } else {
                     None
                 };
-                if wanted
-                    && !paths.is_empty()
-                    && Timestamp::now().0 - visited.0 > REVISIT.as_secs() as i64
-                {
-                    visited = Timestamp::now();
+                let now = Timestamp::now();
+                if wanted && !paths.is_empty() && due(visited, now) {
+                    visited = now;
                     if let Err(e) = app.scan_folders(&ctl).await
                         && !e.is_cancelled()
                     {
@@ -374,9 +398,18 @@ pub(crate) type Turn = tokio::sync::Mutex<()>;
 
 #[cfg(test)]
 mod tests {
+    use super::{RECENT, due};
     use crate::App;
     use std::io::Write;
-    use sumiya_core::{Ctl, Paths, Priority};
+    use sumiya_core::{Ctl, Paths, Priority, Timestamp};
+
+    #[test]
+    fn folders_are_due_the_moment_the_interval_ends() {
+        let last = Timestamp(42);
+        let next = last.0 + RECENT.as_secs() as i64;
+        assert!(!due(last, Timestamp(next - 1)));
+        assert!(due(last, Timestamp(next)));
+    }
 
     fn cbz(path: &std::path::Path, color: u8) {
         let mut png = Vec::new();

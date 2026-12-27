@@ -7,7 +7,8 @@ pub enum Event {
     Manga(Vec<MangaId>),
     /// Titles were added to or removed from the library, or many changed at once.
     Library,
-    /// Reading state of single chapters.
+    /// Changes to chapters, including reading state, hidden groups and page marks.
+    /// An empty list means the whole title.
     Chapters(MangaId, Vec<ChapterId>),
     Categories,
     Collections,
@@ -17,6 +18,8 @@ pub enum Event {
     /// Repositories, extensions or sources changed.
     Extensions,
     SourceHealth(SourceId),
+    /// The preferences of a source were saved: what it lists may be different now.
+    SourcePreferences(SourceId),
     Component {
         id: String,
         phase: ComponentPhase,
@@ -41,7 +44,7 @@ pub enum Event {
     Settings,
     /// Available RAM changed the automatic page budget.
     Memory,
-    /// The counters of the sidebar changed.
+    /// The counters of the sidebar or the link to Discord changed.
     Status,
     Notice(Notice),
 }
