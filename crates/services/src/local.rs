@@ -711,7 +711,8 @@ mod tests {
             self.app.library().add_root(&other).unwrap()
         }
         fn at(&self, name: &str) -> sumiya_core::Chapter {
-            let path = self.root.join(name);
+            // With the separators of the system, as the library keeps it.
+            let path: PathBuf = self.root.join(name).components().collect();
             let id = self
                 .app
                 .database()
