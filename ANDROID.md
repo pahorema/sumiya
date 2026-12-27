@@ -11,14 +11,14 @@ Everything runs in a terminal, natively on Linux ARM64 as well. There is no Grad
 | --- | --- |
 | Rust | 1.100.1, with the target `aarch64-linux-android` |
 | Android SDK | platform 36, build-tools 37.0.0, platform-tools |
-| Android NDK | 31.0.16996043 |
+| Android NDK | 31.0.16996043 (r31 beta 1, in the beta channel) |
 | JDK | Temurin 27 |
 | Kotlin | `kotlinc` 2.5.0 |
 | Rune CLI | the revision in `Cargo.toml` |
 
 ```sh
 rustup target add aarch64-linux-android
-sdkmanager "platforms;android-36" "build-tools;37.0.0" "platform-tools" "ndk;31.0.16996043"
+sdkmanager --channel=1 "platforms;android-36" "build-tools;37.0.0" "platform-tools" "ndk;31.0.16996043"
 cargo install --locked --git https://github.com/anomalyco/rune --rev b1de20d20882d32aeaf7be6b646fb0d399c9e357 rune-cli
 
 export ANDROID_HOME=~/Android/Sdk ANDROID_NDK_HOME=~/Android/Sdk/ndk/31.0.16996043 JAVA_HOME=~/Android/jdk
@@ -30,8 +30,8 @@ rune android run --release          # the same, then installs and starts it with
 ```
 
 - **`bridge.jar`** is not in the repository, and the package cannot be built without it. Make it again after a change in `crates/jvm-bridge/java`.
-- **Linux ARM64.** Google publishes the NDK for x86-64 only. Its Clang has to be a native one, with
-  `toolchains/llvm/prebuilt/linux-x86_64` leading to it; the SDK tools that are Java run as they are.
+- **Linux ARM64.** The NDK has to be the one for this processor, which Google publishes since r31, with
+  `toolchains/llvm/prebuilt/linux-x86_64` leading to `linux-arm64`; the SDK tools that are Java run as they are.
 - **Platform names.** The CLI of Rune reads whole numbers only: `android-36` is found, `android-37.0` is not.
 - **D8** prints `Unexpected error during rewriting of Kotlin metadata` with Kotlin 2.5. They are warnings about reflection on Kotlin classes, which nothing here does.
 - **Signature.** Without a key the CLI makes a debug one, good for trying and not for publishing. For a release:
