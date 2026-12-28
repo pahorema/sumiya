@@ -22,7 +22,7 @@ fn tools_height() -> f32 {
     54_f32.max((touch(34., 44.) * frame().text).round() + 12.)
 }
 fn volume_height() -> f32 {
-    40_f32.max((28. * frame().text).round() + 8.)
+    touch(40., 48.).max((28. * frame().text).round() + 8.)
 }
 fn gap_height() -> f32 {
     30_f32.max((20. * frame().text).round() + 10.)
@@ -35,7 +35,9 @@ pub(super) fn scroll_margin() -> f32 {
 }
 
 fn row_height() -> f32 {
-    (dense(64., 56., 42.) * frame().text).round()
+    (dense(64., 56., 42.) * frame().text)
+        .round()
+        .max(touch(0., 48.))
 }
 fn chapter_key(id: ChapterId) -> String {
     format!("chapter-{id}")
@@ -61,11 +63,12 @@ impl TitleScreen {
         if self.page.is_none() {
             return col().w_full().pt(tools_height()).child(skeleton());
         }
-        let mut block = col().w_full();
+        let pins = Pins::new(true);
+        let mut block = pins.group(col().w_full());
         if tabs {
-            block = block.child(self.tabs(width));
+            block = block.child(pins.row(self.tabs(width)));
         }
-        block = block.child(self.controls(ui, width));
+        block = block.child(pins.pin(self.controls(ui, width), 0.));
         if self.listing.rows.is_empty() {
             let bare = self.chapters().is_empty();
             let mut actions = Vec::new();
@@ -105,14 +108,16 @@ impl TitleScreen {
                 "empty-chapters-filter"
             });
             return block.child(
-                col()
-                    .w_full()
-                    .pt(56.)
-                    .pb(80.)
-                    .gap(16.)
-                    .items_start()
-                    .child(label(title, display(22., 620.), c.ink2))
-                    .children(actions),
+                pins.row(
+                    col()
+                        .w_full()
+                        .pt(56.)
+                        .pb(80.)
+                        .gap(16.)
+                        .items_start()
+                        .child(label(title, display(22., 620.), c.ink2))
+                        .children(actions),
+                ),
             );
         }
         let rows = self.listing.rows.clone();
@@ -145,13 +150,13 @@ impl TitleScreen {
                                 number,
                                 count,
                                 unread,
-                            }) => s.volume(i, *number, *count, *unread),
-                            Some(Row::Gap(n)) => gap(*n, width),
+                            }) => pins.pin(s.volume(i, *number, *count, *unread), tools_height()),
+                            Some(Row::Gap(n)) => pins.row(gap(*n, width)),
                             Some(Row::Chapter(n)) => {
                                 // The list gives its own name to whatever it holds.
-                                s.chapters()
-                                    .get(*n)
-                                    .map_or_else(el, |c| el().w_full().child(s.line(c, width)))
+                                s.chapters().get(*n).map_or_else(el, |c| {
+                                    pins.row(el().w_full().child(s.line(c, width)))
+                                })
                             }
                             None => el(),
                         }
@@ -195,7 +200,6 @@ impl TitleScreen {
             .h(tools_height())
             .gap(8.)
             .center_y()
-            .sticky_top(0.)
             .fill(c.bg)
             .border_sides([0., 0., 1., 0.], c.line)
             .child(
@@ -504,7 +508,13 @@ impl TitleScreen {
                     if frame().hover { 0. } else { 1. },
                 ),
         );
-        if active || frame().hover {
+        if active && frame().mobile {
+            line = line.child(
+                tick_mark(chosen.then_some(true))
+                    .absolute(side - 16., (row_height() - 16.) / 2.)
+                    .inert(),
+            );
+        } else if active || frame().hover {
             let check = tick(format!("{key}-tick"), t("select"), chosen, move |ui, _| {
                 screen(ui, |s, _| s.selection.toggle(id))
             })
@@ -1109,7 +1119,6 @@ impl TitleScreen {
         };
         let mut head = row()
             .key(format!("row-{i}"))
-            .sticky_top(tools_height())
             .w_full()
             .h(volume_height())
             .gap(10.)

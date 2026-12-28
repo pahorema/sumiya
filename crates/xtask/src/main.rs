@@ -25,7 +25,7 @@ struct Update {
     /// Text shown to those who are offered this version.
     #[arg(long, value_name = "FILE")]
     notes: Option<PathBuf>,
-    /// Published update*.json for this target, with its .sig beside it. Without it
+    /// The update.json of the last release, with its .sig beside it. Without it
     /// the update removes no files.
     #[arg(long, value_name = "FILE")]
     previous: Option<PathBuf>,
@@ -48,8 +48,8 @@ enum Task {
         #[arg(long, value_name = "FILE")]
         previous: PathBuf,
     },
-    /// Build the program and make the archives (ZIP on Windows, tar.gz on Linux),
-    /// update files and checksums.
+    /// Build the program and make the archives (ZIP on Windows, tar.gz on Linux), their
+    /// part of the update and the checksums.
     Dist {
         /// Also the archive that needs no downloads.
         #[arg(long)]
@@ -68,17 +68,33 @@ enum Task {
         #[arg(long)]
         target: Option<String>,
     },
-    /// Sign an update from a small Windows or Linux archive built with --public-key.
+    /// Add a small Windows or Linux archive built with --public-key to the signed update.
     Sign {
         archive: PathBuf,
-        /// SHA-256 from the summary of the Release archives run, not the download.
+        /// SHA-256 of the archive as it was built.
         #[arg(long, value_name = "DIGEST")]
         sha256: ContentHash,
         #[command(flatten)]
         update: Update,
     },
-    /// Build and sign the package for Android, with its update files and checksums.
-    Android(Update),
+    /// Build and sign the package for Android, with its part of the update and the checksums.
+    Android {
+        #[command(flatten)]
+        update: Update,
+        /// Build a package for `sign-android`. Embed only this public key, sign it with a
+        /// key good for nothing, and read none of ours.
+        #[arg(long, conflicts_with_all = ["notes", "previous"])]
+        public_key: Option<String>,
+    },
+    /// Sign a package built with `android --public-key`, and add it to the signed update.
+    SignAndroid {
+        package: PathBuf,
+        /// SHA-256 of the package as it was built.
+        #[arg(long, value_name = "DIGEST")]
+        sha256: ContentHash,
+        #[command(flatten)]
+        update: Update,
+    },
     /// Extract an archive elsewhere and look at everything that can go wrong with it.
     Verify { archive: PathBuf },
     /// Collect the licences of every crate the program is made of.
@@ -123,7 +139,16 @@ fn main() -> ExitCode {
             sha256,
             update,
         } => verify::sign(&archive, sha256, update),
-        Task::Android(update) => android::dist(update),
+        Task::Android { update, public_key } => public_key
+            .as_deref()
+            .map(str::parse)
+            .transpose()
+            .and_then(|public| android::dist(update, public)),
+        Task::SignAndroid {
+            package,
+            sha256,
+            update,
+        } => android::sign(&package, sha256, update),
         Task::Verify { archive } => verify::verify(&archive),
         Task::Licences { output } => {
             dist::Target::new(None).and_then(|target| licences::write(&output, &target))

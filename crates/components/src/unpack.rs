@@ -273,6 +273,13 @@ struct Output<'a> {
 impl Output<'_> {
     /// Say that a file can be run, where a file has to say it.
     fn finish(&self, path: &Path, program: bool) -> Result<()> {
+        #[cfg(target_os = "android")]
+        if path.extension().is_some_and(|ext| ext == "so") {
+            use std::os::unix::fs::PermissionsExt;
+            // Android maps a library from private storage; it is not a program.
+            fs::set_permissions(self.folder.join(path), fs::Permissions::from_mode(0o400))?;
+            return Ok(());
+        }
         if program {
             crate::unpack::runnable(&self.folder.join(path))?;
         }

@@ -57,41 +57,46 @@ impl Dialog for Name {
     fn view(&self, _: &Ui, _: &mut Cx<Ui>) -> El {
         let c = p();
         let empty = self.name.text.trim().is_empty();
+        let content = col()
+            .w_full()
+            .gap(12.)
+            .child(
+                label(
+                    t("filter-set-text"),
+                    body(13.5, 450.).lh((20. * frame().text).round()),
+                    c.ink2,
+                )
+                .w_full()
+                .wrap(),
+            )
+            .child(row().w_full().child(field(
+                Field {
+                    key: "filter-set-name",
+                    glyph: None,
+                    hint: t("name"),
+                    edit: &self.name,
+                },
+                |ui: &mut Ui| ui.overlays().dialog_mut::<Self>().map(|d| &mut d.name),
+                |_, _| {},
+                Self::save,
+            )));
+        let save = button("confirm", t("save"))
+            .primary()
+            .disabled(empty)
+            .on(Self::save);
+        if frame().mobile {
+            return crate::overlay::form("filter-set", t("filter-set-save"), content, Some(save));
+        }
         dialog(
             "filter-set",
             t("filter-set-save"),
             440.,
-            col()
-                .w_full()
-                .gap(12.)
-                .child(
-                    label(
-                        t("filter-set-text"),
-                        body(13.5, 450.).lh((20. * frame().text).round()),
-                        c.ink2,
-                    )
-                    .w_full()
-                    .wrap(),
-                )
-                .child(row().w_full().child(field(
-                    Field {
-                        key: "filter-set-name",
-                        glyph: None,
-                        hint: t("name"),
-                        edit: &self.name,
-                    },
-                    |ui: &mut Ui| ui.overlays().dialog_mut::<Self>().map(|d| &mut d.name),
-                    |_, _| {},
-                    Self::save,
-                ))),
+            content,
             vec![
                 button("dismiss", t("cancel")).quiet().on(|ui, _| {
                     ui.dismiss();
                 }),
-                button("confirm", t("save"))
-                    .primary()
-                    .disabled(empty)
-                    .on(Self::save),
+                save,
             ],
         )
     }

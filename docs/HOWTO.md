@@ -41,7 +41,7 @@ Tests: `sumiya-core`, `sumiya-i18n`, `sumiya-ui settings`. None of them can tell
    again in `tick`.
 3. `ui/src/screens/mod.rs`: the module and the arm of `open`.
 4. A place in the sidebar: `PLACES` in `shell.rs`, `CLOSEST` for the bar of a phone, an icon in `icons.rs`, a command, `nav-…` texts.
-   Use `Sheet` for the heading, `scroller_at` for the list. On phones keep one or two actions beside the title; use `overlay::options` for filters, `overlay::menu` for commands and `overlay::form` for a long editor. Use `Sheet::back` for details within a list. Links in More and settings sections go through `Ui::go` so Back returns to the list.
+   Use `Sheet` for the heading, `scroller_at` for the list, `under_heading` for rows that stay above it. The parents of a list keep the same keys whatever is shown: a list that is mounted again loses its place and its speed. On phones keep one or two actions beside the title; use `overlay::options` for filters, `overlay::menu` for commands and `overlay::form` for a long editor. Use `Sheet::back` for details within a list. Links in More and settings sections go through `Ui::go` so Back returns to the list.
 5. `first_route` in `app/src/main.rs`; `Launch` in `platform/src/launch.rs` if links or notifications lead there; `place` and `go_back_to` in `ui/src/system/android.rs` if it should survive the end of the process.
 
 Tests: a journey in `app/tests`.

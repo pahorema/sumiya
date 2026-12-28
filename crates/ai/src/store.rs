@@ -887,6 +887,24 @@ mod tests {
             store.page(&page_key(&content, None, true, true)).unwrap(),
             Some(raw)
         );
+        store
+            .correct_translation(saved.regions[1].id, "mine", Language::English)
+            .unwrap();
+        let translated = exec
+            .block_on(ai.translated(
+                id,
+                &picture,
+                None,
+                true,
+                Language::English,
+                &Ctl::new(Priority::Visible),
+            ))
+            .unwrap();
+        assert_eq!(
+            translated.regions[0].translation.as_deref(),
+            Some("old answer")
+        );
+        assert_eq!(translated.regions[1].translation.as_deref(), Some("mine"));
         exec.shutdown(std::time::Duration::from_secs(5));
     }
 

@@ -27,6 +27,7 @@ mod tests;
 mod text;
 mod thumbs;
 
+pub(crate) use bars::{cancel_clock, clock_changed};
 pub use commands::COMMANDS;
 
 use crate::{
@@ -158,6 +159,8 @@ struct Goal {
     chapter: ChapterId,
     aim: Aim,
     since: f64,
+    /// Turns made before the destination chapter's page plan arrived.
+    turns: i16,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Aim {
@@ -200,11 +203,7 @@ struct Chrome {
     moved: f64,
     cursor_off: bool,
     tab: options::Tab,
-    /// The clock on the bar, as last drawn.
-    minute: String,
-    clock_due: f64,
-    battery: Option<(u8, bool)>,
-    power_asked: f64,
+    facts: bars::Facts,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Panel {
@@ -294,10 +293,6 @@ pub struct Reader {
     /// Show pages as they came although a better version is here.
     original: bool,
     hand: input::Hand,
-    /// How far a finger has pushed the page aside, in points.
-    pushed: Live<[f32; 2]>,
-    /// The same as a share of the window, for the turn that follows.
-    swiped_from: f64,
     /// The page number being typed.
     go_field: Option<TextEdit>,
     /// Size and power of the lens, as last drawn.
@@ -378,6 +373,7 @@ pub fn open(ui: &mut Ui, reading: Reading, ctx: Ctx) -> Reader {
                 At::End => Aim::Last { end: false },
             },
             since: 0.,
+            turns: 0,
         }),
         prefs: Preferences::default(),
         prefs_from: None,
@@ -401,8 +397,6 @@ pub fn open(ui: &mut Ui, reading: Reading, ctx: Ctx) -> Reader {
         asked: HashMap::new(),
         original: false,
         hand: input::Hand::default(),
-        pushed: Live::new([0.; 2]),
-        swiped_from: 0.,
         go_field: None,
         glass: Cell::new((260., 2.5)),
         edge: Cell::new(None),
@@ -589,8 +583,8 @@ impl Reader {
             },
         );
     }
-    /// Sizes of pages became known. What is on screen stays in place.
-    fn learn(&mut self, mut sizes: Vec<(PageId, Size)>, sure: bool) {
+    /// Sizes of pages became known. True when the visible layout changed.
+    fn learn(&mut self, mut sizes: Vec<(PageId, Size)>, sure: bool) -> bool {
         let mut touched = HashSet::new();
         sizes.retain(|&(page, size)| {
             let Some(book) = self.books.get_mut(&page.chapter) else {
@@ -608,20 +602,30 @@ impl Reader {
             true
         });
         if sizes.is_empty() {
-            return;
+            return false;
         }
         self.stale = true;
         if self.is_strip() {
             // Strip units are always single pages: sizes only affect their heights.
             let stage = self.stage.get_mut();
-            if stage.learn(&sizes) {
-                stage.look();
-                stage.publish();
+            if !stage.learn(&sizes) {
+                return false;
             }
-            return;
+            let changed = stage.look();
+            stage.publish();
+            return changed;
         }
+        let mut changed = false;
         for chapter in touched {
             let mine = chapter == self.chapter;
+            let mut arrange = mine
+                && self
+                    .stage
+                    .get_mut()
+                    .sheet
+                    .pages
+                    .iter()
+                    .any(|p| sizes.iter().any(|(page, _)| p.page == *page));
             let Some(book) = self.books.get_mut(&chapter) else {
                 continue;
             };
@@ -633,12 +637,17 @@ impl Reader {
                 && book.replan(&self.prefs)
                 && let Some(unit) = unit
             {
-                self.leaf = Leaf::Unit(book.plan.find(unit));
+                let index = book.plan.find(unit);
+                self.leaf = Leaf::Unit(index);
+                arrange |= book.plan.get(index) != Some(unit);
             }
-            if mine && self.goal.is_none_or(|g| g.chapter != chapter) {
+            // Learning the next page must not stop motion on this one.
+            if arrange && self.goal.is_none_or(|g| g.chapter != chapter) {
                 self.lay(Some(Keep::Place));
+                changed = true;
             }
         }
+        changed
     }
     fn sides(&self) -> Sides {
         let Some(book) = self.book() else {
@@ -842,6 +851,15 @@ impl Reader {
 impl Reader {
     /// The size a page will have when its turn comes.
     fn target_of(&self, stage: &Stage, page: PageId) -> Option<(u32, u32)> {
+        // Keep neighbours, too, at one size throughout a pinch or window resize.
+        if self.settle.is_some()
+            && let Some(want) = self
+                .wanted
+                .iter()
+                .find(|w| w.page == page && w.target.is_some())
+        {
+            return want.target;
+        }
         let book = self.books.get(&page.chapter)?;
         let size = book.size(page.index)?;
         if let Some(flow) = &stage.flow {
@@ -880,7 +898,8 @@ impl Reader {
         let ratio = target.map_or(1., |t| f64::from(t.0) / f64::from(size.0.max(1)));
         let wanted = match self.asked.get(&page) {
             Some(asked) => *asked,
-            None if !ui.app.may_enhance() => false,
+            // A hot card cannot run, but a prepared page may be on disk.
+            None if !ui.app.may_enhance() && !ui.app.graphics_hot() => false,
             None => match settings.mode {
                 AutoMode::Off => false,
                 AutoMode::Needed => ratio > 1.001,
@@ -988,6 +1007,9 @@ impl Reader {
             if priority == Priority::Visible && !around.is_empty() {
                 continue;
             }
+            if out.iter().any(|want| want.page == page) {
+                continue;
+            }
             let target = self.target_of(&stage, page);
             // A tall page is entered from the side the reader comes from.
             let rows = target.map(|(_, h)| {
@@ -1000,7 +1022,7 @@ impl Reader {
                     (0, span)
                 }
             });
-            add(Want {
+            out.push(Want {
                 page,
                 priority,
                 trim,
@@ -1142,7 +1164,7 @@ impl Reader {
             self.wanted.clear();
             self.recipe = recipe;
         }
-        self.chrome.clock_due = 0.;
+        self.chrome.facts.refresh();
     }
 }
 
@@ -1427,6 +1449,12 @@ impl Screen for Reader {
                 if matches!(event, Event::Settings) {
                     self.follow_settings(ui);
                 }
+                if !self.closed && !self.app.graphics_hot() {
+                    self.engine
+                        .resume_enhancements(matches!(event, Event::Memory));
+                    self.text.retry_interrupted();
+                    self.guided.retry_interrupted();
+                }
             }
             Event::Library => self.invalidate_chapters(&[]),
             Event::Chapters(manga, ids)
@@ -1457,6 +1485,8 @@ impl Screen for Reader {
         let room = self.laid_for.get();
         if room != self.room {
             if self.room != Room::default() {
+                dirty |= self.turn.take().is_some();
+                self.hand.cancel_drag();
                 self.resized();
             }
             self.room = room;
@@ -1483,25 +1513,30 @@ impl Screen for Reader {
 
         let stage = self.stage.get_mut();
         let was_zooming = stage.camera.is_stretched();
-        let moved = stage.camera.step(dt);
+        // Rune polls before dispatching the press. Leave the displayed pixel in
+        // place for the finger to catch, even on a frame carrying down and up.
+        let catching = tx.input_waiting()
+            && (tx.pressing() || !frame().hover)
+            && stage.camera.coasting().is_some();
+        let moved = !catching && stage.camera.step(dt);
         let still = !stage.camera.is_moving();
         if moved {
             stage.hold = None;
         }
         if moved || self.moving {
-            let mut note = still;
+            let mut note = still && !self.hand.dragging();
             if stage.is_strip() {
                 dirty |= stage.look();
                 let drifting = stage.camera.is_drifting();
                 let changed = self.follow_strip(ui);
                 dirty |= changed;
-                note |= drifting && changed;
+                note |= (drifting || self.hand.dragging()) && changed;
             }
             self.stage.get_mut().publish();
             let stage = self.stage.get_mut();
             if stage.camera.is_stretched() && (stage.camera.is_zooming() || !was_zooming) {
+                self.stale |= self.settle.is_none();
                 self.settle = Some(now + SETTLE);
-                self.stale = true;
             }
             if !self.stale && !stage.bands().eq(self.bands.iter().copied()) {
                 self.stale = true;
@@ -1512,7 +1547,7 @@ impl Screen for Reader {
             self.lens_follow();
         }
         self.moving = !still;
-        dirty |= self.turning(dt);
+        dirty |= self.turning(passed);
 
         if let Some(due) = self.settle {
             if now >= due && still {
@@ -1530,7 +1565,7 @@ impl Screen for Reader {
             self.make_renditions(ui);
         }
         self.polish_lens(ui);
-        if self.moving || self.turn.is_some() {
+        if self.moving || self.turn.as_ref().is_some_and(|t| !t.held) {
             tx.wake_after(Duration::ZERO);
         }
         if dirty {
@@ -1544,7 +1579,8 @@ impl Screen for Reader {
         self.stale = true;
         self.wanted.clear();
         self.told = None;
-        self.pad.set_active(true);
+        self.pad.set_active(ui.window().focused);
+        self.chrome.facts.refresh();
         // Returning to a tab starts a new stretch, not a new page turn.
         // Metadata alone does not mean the requested page has landed.
         if self.noted.is_some() || self.goal.is_none() {
@@ -1580,6 +1616,7 @@ impl Screen for Reader {
         }
     }
     fn put_away(&mut self, _: &mut Ui) {
+        self.chrome.facts.refresh();
         // As when closing: a strip that still moves counts, a page not reached yet does not.
         if self.noted.is_some() {
             self.note();
@@ -1594,6 +1631,7 @@ impl Reader {
             return;
         }
         self.focused = focused;
+        self.chrome.facts.refresh();
         self.app.library().track(
             self.ctx.page,
             if focused {
@@ -1608,11 +1646,20 @@ impl Reader {
         if std::mem::replace(&mut self.closed, true) {
             return;
         }
+        if let Some(goal) = &mut self.goal {
+            goal.turns = 0;
+        }
         // A document provider can spend minutes opening a book. On return `arrive`
         // asks again for the goal; the page and its other work stay in history.
         #[cfg(any(target_os = "android", test))]
         for (_, ctl) in self.loading.drain() {
             ctl.cancel.cancel();
+        }
+        if let Some(zoom) = self.hand.peek.take() {
+            let around = self.middle();
+            self.stage.get_mut().camera.zoom_to(zoom, around, false);
+            self.settled();
+            self.stage.get_mut().publish();
         }
         // Capture a moving strip, but never save a provisional first page
         // while resume is loading, or replay a stationary window's position.
@@ -1624,6 +1671,8 @@ impl Reader {
             self.app.reading_now(self.ctx.page, None);
         }
         self.pad.set_active(false);
+        self.chrome.facts.refresh();
+        self.hand = input::Hand::default();
         self.stop_advance();
         self.text.forget(|_| false);
         self.thumbs.clear();
@@ -1640,36 +1689,44 @@ impl Reader {
         let trimmed = self.prefs.style.crop;
         let mut sizes = Vec::new();
         for want in &self.wanted {
+            let page = want.page;
             if want.trim == trimmed
-                && let Some(size) = self.engine.size(want.page)
+                && let Some(size) = self.engine.size(page)
             {
-                sizes.push((want.page, size));
+                if let Some(compare) = &mut self.compare {
+                    compare.learn(page, size);
+                }
+                if self
+                    .books
+                    .get(&page.chapter)
+                    .is_some_and(|b| b.size(page.index) != Some(size))
+                {
+                    sizes.push((page, size));
+                }
             }
         }
-        let before = self.stage.get_mut().sheet.clone();
-        if let Some(compare) = &mut self.compare {
-            for (page, size) in &sizes {
-                compare.learn(*page, *size);
-            }
-        }
-        self.learn(sizes, true);
-        let stage = self.stage.get_mut();
-        if stage.sheet != before {
-            stage.publish();
-        }
-        let mut drawn: Vec<u64> = self
-            .stage
-            .borrow()
+        let mut changed = self.learn(sizes, true);
+        let stage = self.stage.borrow();
+        let pages = stage
             .sheet
             .pages
             .iter()
-            .map(|p| self.look_of(p.page))
-            .collect();
-        if let Some(compare) = &self.compare {
-            drawn.extend(compare.pages_shown().map(|p| self.look_of(p)));
+            .map(|p| p.page)
+            .chain(self.compare.iter().flat_map(|c| c.pages_shown()));
+        let mut count = 0;
+        for page in pages {
+            let look = self.look_of(page);
+            if let Some(previous) = self.drawn.get_mut(count) {
+                changed |= *previous != look;
+                *previous = look;
+            } else {
+                self.drawn.push(look);
+                changed = true;
+            }
+            count += 1;
         }
-        let changed = drawn != self.drawn || self.stage.get_mut().sheet != before;
-        self.drawn = drawn;
+        changed |= self.drawn.len() != count;
+        self.drawn.truncate(count);
         changed
     }
     /// A zoom or a resize has come to rest: lay out for the size it ended at.

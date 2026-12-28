@@ -8,6 +8,7 @@ use std::{
     ffi::{OsStr, OsString},
     fmt::Write as _,
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 use sumiya_core::{ChapterId, MangaId, digest};
 
@@ -16,6 +17,13 @@ pub const SCHEME: &str = "sumiya";
 /// Chapters one link can carry: beyond this a system may start cutting.
 const CHAPTERS: usize = 100;
 const LONGEST: usize = 8192;
+
+/// The profile actually open, not the one a switch has chosen for the next start.
+static PROFILE: OnceLock<String> = OnceLock::new();
+
+fn profile() -> &'static str {
+    PROFILE.get().map_or("", String::as_str)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Launch {
@@ -44,6 +52,39 @@ pub enum Launch {
 }
 
 impl Launch {
+    pub fn set_profile(paths: &sumiya_core::Paths) -> sumiya_core::Result<()> {
+        let id = if paths.root() == paths.base() {
+            ""
+        } else {
+            paths
+                .root()
+                .file_name()
+                .and_then(OsStr::to_str)
+                .expect("profile id")
+        };
+        sumiya_core::ensure!(
+            PROFILE.get_or_init(|| id.to_owned()) == id,
+            Conflict,
+            "a different profile is already open"
+        );
+        #[cfg(target_os = "android")]
+        os::activity::use_profile(id)?;
+        Ok(())
+    }
+    /// The tag keeps old notices, saved pages and pinned shortcuts in their own library.
+    #[cfg(target_os = "android")]
+    pub fn qualify(link: &str) -> String {
+        format!("{link}?profile={}", profile())
+    }
+    #[cfg(target_os = "android")]
+    pub fn belongs_here(link: &str) -> bool {
+        tag(link).unwrap_or_default() == profile()
+    }
+    #[cfg(target_os = "android")]
+    pub fn for_another_profile(link: &str) -> bool {
+        tag(link).is_some_and(|id| id != profile())
+    }
+
     /// Whether this changes something by itself, or reaches into the disk. Such links are
     /// signed, since any web page can open a `sumiya:` link.
     fn acts(&self) -> bool {
@@ -84,10 +125,18 @@ impl Launch {
         } else {
             format!("{SCHEME}://{path}")
         };
+        // This action goes straight to the Android service, not through the window.
+        #[cfg(target_os = "android")]
+        if matches!(self, Self::PauseDownloads) {
+            return Some(Self::qualify(&link));
+        }
         (link.len() <= LONGEST).then_some(link)
     }
     /// Reads a link without touching the disk.
     pub fn from_link(link: &str) -> Option<Self> {
+        Self::parse(link, profile())
+    }
+    fn parse(link: &str, profile: &str) -> Option<Self> {
         if link.len() > LONGEST {
             return None;
         }
@@ -107,8 +156,11 @@ impl Launch {
             return None;
         }
         let id = || value?.parse::<i64>().ok().filter(|id| *id > 0);
+        if verb != "oauth" && verb != "open" && tag(link).is_some_and(|id| id != profile) {
+            return None;
+        }
         let signed = |path: &str, seal: Option<&str>| {
-            (seal.is_some() && seal == signature(path).as_deref()).then_some(())
+            (seal.is_some() && seal == signature_for(path, profile).as_deref()).then_some(())
         };
         Some(match verb {
             "home" => Self::Home,
@@ -197,12 +249,29 @@ fn list(ids: &[ChapterId]) -> Option<String> {
     Some(ids.join(","))
 }
 
+fn tag(link: &str) -> Option<&str> {
+    link.split_once('?')?
+        .1
+        .trim_end_matches('/')
+        .split('&')
+        .find_map(|s| s.strip_prefix("profile="))
+}
+
 /// Proves that a link was made on this computer by this user. A web page does not know
 /// the number the system gave to the installation.
 fn signature(path: &str) -> Option<String> {
+    signature_for(path, profile())
+}
+fn signature_for(path: &str, profile: &str) -> Option<String> {
     let machine = os::machine::installation()?;
     let user = os::machine::user();
-    let mut proof = digest(format!("sumiya link\0{machine}\0{user}\0{path}").as_bytes());
+    let mut message = format!("sumiya link\0{machine}\0{user}\0{path}");
+    // Chapter numbers can be reused. Keep the original proof for the main profile.
+    if !profile.is_empty() && (path.starts_with("read/") || path.starts_with("save/")) {
+        message.push('\0');
+        message.push_str(profile);
+    }
+    let mut proof = digest(message.as_bytes());
     proof.truncate(24);
     Some(proof)
 }
@@ -356,6 +425,33 @@ mod tests {
                 query: "access_token=x&state=y".into()
             })
         );
+    }
+    #[test]
+    fn chapter_actions_are_bound_to_the_library_not_the_query() {
+        let (one, two) = ("1111111111111111", "2222222222222222");
+        for verb in ["save", "read"] {
+            let path = format!("{verb}/8");
+            let link = |id| format!("sumiya://{path}/{}", signature_for(&path, id).unwrap());
+            let main = link("");
+            assert!(Launch::parse(&main, "").is_some());
+            assert_eq!(Launch::parse(&main, one), None);
+            let first = link(one);
+            assert!(Launch::parse(&first, one).is_some());
+            assert_eq!(Launch::parse(&first, ""), None);
+            assert_eq!(Launch::parse(&format!("{first}?profile={two}"), two), None);
+            assert_eq!(Launch::parse(&format!("{main}?profile={two}"), two), None);
+        }
+        assert_eq!(
+            Launch::parse(&format!("sumiya://chapter/8?profile={one}"), two),
+            None
+        );
+        assert_eq!(
+            Launch::parse("sumiya://chapter/8", two),
+            Some(Launch::Chapter(ChapterId(8)))
+        );
+        let file = Launch::Open(FILES[0].into());
+        let link = format!("{}?profile={one}", file.link().unwrap());
+        assert_eq!(Launch::parse(&link, two), Some(file));
     }
     #[test]
     fn command_lines() {

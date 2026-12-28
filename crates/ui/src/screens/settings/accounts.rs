@@ -14,6 +14,7 @@ pub struct Accounts {
     conflicts: Vec<Conflict>,
     unsent: Vec<Unsent>,
     loaded: bool,
+    failed: Option<sumiya_core::Error>,
     forms: HashMap<Service, Form>,
 }
 struct Form {
@@ -49,6 +50,7 @@ fn register(service: Service) -> &'static str {
 
 impl Accounts {
     pub fn load(&mut self, ui: &Ui, ctx: &Ctx) {
+        self.failed = None;
         for service in Service::ALL {
             let saved = ui
                 .settings()
@@ -73,9 +75,11 @@ impl Accounts {
             ui.with_page::<SettingsScreen, _>(page, |s, ui| match result {
                 Ok((list, conflicts, unsent)) => {
                     let a = &mut s.accounts;
+                    a.failed = None;
                     (a.list, a.conflicts, a.unsent, a.loaded) = (list, conflicts, unsent, true);
                 }
-                Err(e) => ui.report(&e),
+                Err(e) if s.accounts.loaded => ui.report(&e),
+                Err(e) => s.accounts.failed = Some(e),
             });
         });
     }
@@ -228,7 +232,7 @@ fn signed(
                     .screen::<SettingsScreen>()
                     .is_some_and(|s| s.section == "tracking" && s.search.text.trim().is_empty())
             {
-                tx.focus_when_shown(format!("code-{service}"), false);
+                tx.focus_when_shown_and_reveal(format!("code-{service}"), false);
             }
         }
         Ok(Some(account)) => {
@@ -268,6 +272,54 @@ fn pasted(ui: &mut Ui, service: Service) {
         let ctl = Ctl::new(Priority::Visible).cancel_with(stop.clone());
         let result = app.tracking().finish_paste(service, &text, &ctl).await;
         desk.put(move |ui, tx| signed(ui, tx, &stop, result.map(Some), true));
+    });
+}
+
+#[test]
+fn a_damaged_account_can_be_reloaded_after_repair() {
+    use crate::{Route, screens::testing::until};
+
+    crate::test_window(Route::Settings(None), |window| {
+        let app = window.state.app.clone();
+        let db = app.database();
+        db.write(|tx| {
+            tx.execute("INSERT INTO track_account(service,user,name,scale) VALUES ('anilist','1','Emilia','bad')", [])?;
+            Ok(())
+        }).unwrap();
+        window.state.go(Route::Settings(Some("tracking")));
+        until(window, "account error", |w| {
+            w.find("accounts-retry").is_some()
+        });
+        db.write(|tx| {
+            tx.execute("UPDATE track_account SET scale=0", [])?;
+            Ok(())
+        })
+        .unwrap();
+        window.click("accounts-retry");
+        until(window, "connected account", |w| {
+            w.find("anilist-out").is_some()
+        });
+    });
+}
+
+#[test]
+fn reconnecting_an_expired_account_can_be_cancelled() {
+    use crate::{Route, screens::testing::until};
+
+    crate::test_window(Route::Settings(None), |window| {
+        window.state.app.database().write(|tx| {
+            tx.execute("INSERT INTO track_account(service,user,name,expired) VALUES ('anilist','1','Emilia',1)", [])?;
+            Ok(())
+        }).unwrap();
+        window.state.go(Route::Settings(Some("tracking")));
+        until(window, "reconnect", |w| w.find("anilist-open").is_some());
+        window.click("anilist-open");
+        window.frame(1. / 60.);
+        assert!(window.find("client-anilist").is_some());
+        window.click("anilist-close");
+        window.frame(1. / 60.);
+        assert!(window.find("client-anilist").is_none());
+        assert!(window.find("anilist-open").is_some());
     });
 }
 
@@ -322,11 +374,17 @@ fn signing_in_survives_leaving_settings_and_shows_the_answer_on_return() {
 fn finder<F: for<'s> Fn(&'s mut Ui) -> Option<&'s mut TextEdit> + Clone + 'static>(f: F) -> F {
     f
 }
+#[derive(Clone, Copy)]
+enum Credential {
+    Client,
+    Secret,
+    Code,
+}
 fn typed(
     key: String,
     hint: Cow<'static, str>,
     edit: &TextEdit,
-    secret: bool,
+    credential: Credential,
     pick: impl Fn(&mut Form) -> &mut TextEdit + Copy + 'static,
     service: Service,
 ) -> El {
@@ -346,10 +404,28 @@ fn typed(
         hint,
         edit,
     };
-    let input = if secret {
-        secret_field(shape, find, |_, _| {}, |_, _| {})
-    } else {
-        field(shape, find, |_, _| {}, |_, _| {})
+    let input = match credential {
+        Credential::Secret => secret_field(shape, find, |_, _| {}, |_, _| {}),
+        Credential::Client => field(
+            shape.keyboard(rune::InputMode::Text, rune::EnterKeyHint::Next),
+            find,
+            |_, _| {},
+            move |_, tx| {
+                if frame().mobile {
+                    tx.focus_when_shown_and_reveal(format!("secret-{service}"), false);
+                }
+            },
+        ),
+        Credential::Code => field(
+            shape.keyboard(rune::InputMode::Text, rune::EnterKeyHint::Go),
+            find,
+            |_, _| {},
+            move |ui, _| {
+                if frame().mobile {
+                    pasted(ui, service);
+                }
+            },
+        ),
     };
     row().w_full().child(input)
 }
@@ -414,7 +490,7 @@ fn service(s: &SettingsScreen, ui: &Ui, service: Service, width: f32) -> El {
     );
     let form_now = s.accounts.forms.get(&service);
     let attempt = active(ui, service);
-    let open = form_now.is_some_and(|f| f.open) || bad || attempt.is_some();
+    let open = form_now.is_some_and(|f| f.open) || attempt.is_some();
     match account {
         Some(a) if !a.expired => {
             head = head
@@ -500,7 +576,7 @@ fn service(s: &SettingsScreen, ui: &Ui, service: Service, width: f32) -> El {
             t_args("tracking-step-register", &[("service", name)]).into(),
         ))
         .child(
-            row().pl(23.).child(
+            row().w_full().pl(touch(23., 0.)).child(
                 button(format!("{service}-register"), t("tracking-register"))
                     .glyph(&icons::OPEN)
                     .on(move |_, tx| {
@@ -515,7 +591,7 @@ fn service(s: &SettingsScreen, ui: &Ui, service: Service, width: f32) -> El {
             row().pl(23.).w_full().child(
                 row()
                     .w_full()
-                    .h(36.)
+                    .min_h(touch(36., 48.))
                     .pl(11.)
                     .pr(3.)
                     .gap(8.)
@@ -528,7 +604,7 @@ fn service(s: &SettingsScreen, ui: &Ui, service: Service, width: f32) -> El {
                             .selectable(true)
                             .grow(1.)
                             .shrink()
-                            .truncate(),
+                            .wrap_anywhere(),
                     )
                     .child(tool(
                         format!("{service}-copy"),
@@ -552,7 +628,7 @@ fn service(s: &SettingsScreen, ui: &Ui, service: Service, width: f32) -> El {
                     format!("client-{service}"),
                     t("tracking-client"),
                     &f.client,
-                    false,
+                    Credential::Client,
                     |f| &mut f.client,
                     service,
                 ))
@@ -560,12 +636,17 @@ fn service(s: &SettingsScreen, ui: &Ui, service: Service, width: f32) -> El {
                     format!("secret-{service}"),
                     t("tracking-secret"),
                     &f.secret,
-                    true,
+                    Credential::Secret,
                     |f| &mut f.secret,
                     service,
                 )),
         );
-    let mut actions = row().pl(23.).pt(4.).gaps(8., 8.).flex_wrap();
+    let mut actions = row()
+        .w_full()
+        .pl(touch(23., 0.))
+        .pt(4.)
+        .gaps(8., 8.)
+        .flex_wrap();
     if waiting {
         actions = actions
             .child(
@@ -617,7 +698,7 @@ fn service(s: &SettingsScreen, ui: &Ui, service: Service, width: f32) -> El {
                     format!("code-{service}"),
                     t("tracking-code"),
                     &f.code,
-                    false,
+                    Credential::Code,
                     |f| &mut f.code,
                     service,
                 )))
@@ -675,6 +756,14 @@ pub fn view(s: &SettingsScreen, ui: &Ui, width: f32) -> El {
             t("tracking-importing"),
             task,
             sumiya_services::TaskKind::TrackerImport,
+        ));
+    }
+    if let Some(e) = &s.accounts.failed {
+        return block.child(note(
+            "accounts-failed",
+            &icons::WARNING,
+            sumiya_i18n::error(e),
+            Some(button("accounts-retry", t("retry")).on(|ui, _| reload(ui))),
         ));
     }
     if !s.accounts.loaded {

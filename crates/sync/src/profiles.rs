@@ -190,16 +190,23 @@ impl Profiles {
     /// Choose the profile to open. The caller closes the services of the old one and
     /// opens the new one, or restarts.
     pub fn switch(&self, id: &str) -> Result<Paths> {
+        self.open_selected(id, Ok)
+    }
+
+    /// Open a requested library before committing to it. A failed migration or a
+    /// process lost mid-switch leaves the old selection on disk. The caller starts
+    /// background work only once the selection has been saved.
+    pub fn open_selected<T>(&self, id: &str, open: impl FnOnce(Paths) -> Result<T>) -> Result<T> {
         let (_lock, mut document) = self.for_update()?;
         let profile = document
             .profiles
             .iter()
             .find(|p| p.id == id)
-            .cloned()
             .ok_or_else(unknown)?;
+        let opened = open(self.paths(profile)?)?;
         id.clone_into(&mut document.current);
         self.save(&document)?;
-        self.paths(&profile)
+        Ok(opened)
     }
 
     /// The first step of a deletion: what would be lost. Reads the whole folder.
@@ -398,6 +405,39 @@ mod tests {
         assert!(profiles.delete(&token).is_err());
         assert!(elsewhere.join(&profile.id).is_dir());
         assert!(profiles.list().unwrap().contains(&profile));
+    }
+
+    #[test]
+    fn a_switch_commits_only_after_the_new_library_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let profiles = Profiles::new(dir.path());
+        let next = profiles.create("Other").unwrap();
+        let previous = fs::read(profiles.file()).unwrap();
+        let failed = profiles.open_selected(&next.id, |paths| {
+            assert_eq!(paths, profiles.paths(&next)?);
+            assert!(Profiles::new(dir.path()).current()?.is_first());
+            fs::write(paths.database(), b"incomplete")?;
+            Err::<(), _>(Error::new(ErrorKind::Corrupt, "interrupted migration"))
+        });
+        assert_eq!(failed.unwrap_err().kind(), ErrorKind::Corrupt);
+        assert_eq!(fs::read(profiles.file()).unwrap(), previous);
+        assert!(Profiles::new(dir.path()).current().unwrap().is_first());
+        let opened = profiles
+            .open_selected(&next.id, |paths| {
+                assert!(profiles.current()?.is_first());
+                Ok(paths)
+            })
+            .unwrap();
+        assert_eq!(profiles.current().unwrap(), next);
+        assert_eq!(opened, profiles.paths(&next).unwrap());
+        profiles
+            .open_selected("", |paths| {
+                assert_eq!(profiles.current()?, next);
+                assert_eq!(paths.root(), dir.path());
+                Ok(())
+            })
+            .unwrap();
+        assert!(profiles.current().unwrap().is_first());
     }
 
     #[test]

@@ -31,6 +31,8 @@ const TOGETHER: usize = 24;
 /// Graphics memory of an open network, and the smallest card it makes sense on.
 const NEEDED: u64 = 3800 << 20;
 const SMALLEST: u64 = 5 << 30;
+/// About 1.6 GiB on the card, plus the active part of the weights while opening.
+const SHARED: u64 = 2 << 30;
 /// Cards with less memory than this hold one translation network at a time.
 const ROOMY: u64 = 10 << 30;
 /// Longest text of a single balloon, in tokens.
@@ -110,7 +112,8 @@ impl Translator {
     /// The network that goes on from English. The general one writes better Italian,
     /// where the card holds both.
     fn second(&self) -> Voice {
-        let both = self.folders[Voice::General as usize].is_some()
+        let both = !cfg!(target_os = "android")
+            && self.folders[Voice::General as usize].is_some()
             && self.engine.gpu().vram_total >= ROOMY;
         if both { Voice::General } else { Voice::Manga }
     }
@@ -121,9 +124,17 @@ impl Translator {
                 let folder = self.folders[which].as_ref().ok_or_else(|| {
                     Error::new(ErrorKind::Component, "the network is not installed")
                 })?;
+                self.engine.check_temperature()?;
                 let usable = self.engine.available()?;
                 let card = self.engine.gpu();
-                if card.vram_total < SMALLEST {
+                if !card.halves {
+                    return Err(Error::new(
+                        ErrorKind::Unsupported,
+                        "external half-precision weights",
+                    )
+                    .key("error-gpu-precision"));
+                }
+                if !cfg!(target_os = "android") && card.vram_total < SMALLEST {
                     return Err(Error::new(
                         ErrorKind::Unsupported,
                         format!("{} MiB of graphics memory", card.vram_total >> 20),
@@ -134,6 +145,15 @@ impl Translator {
                 // everything would crawl.
                 if card.vram_free < NEEDED {
                     self.engine.release(ctl).await?;
+                }
+                // The packed weights alone occupy 1.3 GiB. On Android the GPU shares
+                // memory with the reader, the system and every other application.
+                if cfg!(target_os = "android") && self.engine.gpu().vram_free < SHARED {
+                    return Err(Error::new(
+                        ErrorKind::Gpu,
+                        "not enough shared memory for translation",
+                    )
+                    .key("error-translation-memory"));
                 }
                 let mut last = None;
                 // TensorRT-RTX does not know matrices in four bits.

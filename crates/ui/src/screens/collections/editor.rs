@@ -437,7 +437,7 @@ impl Editor {
         block
     }
     fn leaf(&self, ui: &Ui, id: NodeId, c: &Condition, width: f32) -> El {
-        let narrow = width < 560.;
+        let narrow = width < touch(560., 600. * frame().text);
         let mut fields: Vec<RuleField> = FIELDS.to_vec();
         if !fields.contains(&c.field) {
             fields.push(c.field);
@@ -449,7 +449,7 @@ impl Editor {
         let current = fields.iter().position(|f| *f == c.field);
         let op = choices.iter().position(|o| *o == c.op);
         let field_w = if narrow {
-            (width - 40.).max(150.)
+            (width - touch(40., 56.)).max(120.)
         } else {
             196.
         };
@@ -466,7 +466,7 @@ impl Editor {
             },
         );
         let op_w = if narrow {
-            (width * 0.42).max(120.)
+            (width * 0.42).max(touch(120., 120. * frame().text))
         } else {
             142.
         };
@@ -487,7 +487,8 @@ impl Editor {
         } else {
             width - 196. - 142. - 32. - 24.
         };
-        let value = self.value(ui, id, c, left.max(110.));
+        let stacked = frame().mobile && (left < 150. || input(c.field) == Input::Stars);
+        let value = self.value(ui, id, c, if stacked { width } else { left.max(110.) });
         let gone = tool(
             format!("remove-{id}"),
             &icons::CLOSE,
@@ -501,15 +502,10 @@ impl Editor {
                 .gap(6.)
                 .child(row().w_full().gap(8.).center_y().child(what).child(gone))
                 .child(
-                    row()
+                    (if stacked { col() } else { row().center_y() })
                         .w_full()
                         .gap(8.)
-                        .center_y()
-                        .child(if input(c.field) == Input::Flag {
-                            el()
-                        } else {
-                            how
-                        })
+                        .children((input(c.field) != Input::Flag).then_some(how))
                         .child(value),
                 );
         }
@@ -539,7 +535,15 @@ impl Editor {
                     glyph: None,
                     hint,
                     edit,
-                },
+                }
+                .keyboard(
+                    if input(c.field) == Input::Number {
+                        rune::InputMode::Decimal
+                    } else {
+                        rune::InputMode::Text
+                    },
+                    rune::EnterKeyHint::Done,
+                ),
                 move |ui: &mut Ui| {
                     ui.overlays()
                         .dialog_mut::<Self>()
@@ -661,7 +665,7 @@ impl Editor {
                 row()
                     .gap(8.)
                     .center_y()
-                    .child(typed("0".into(), 92., read))
+                    .child(typed("0".into(), touch(92., 120.), read))
                     .children(unit.map(|u: Cow<'static, str>| label(u, body(12.5, 480.), p().ink3)))
             }
             Input::Flag => {
@@ -701,17 +705,26 @@ impl Dialog for Editor {
         let mut form = col()
             .w_full()
             .gap(12.)
-            .child(row().w_full().child(field(
-                Field {
-                    key: "collection-name",
-                    glyph: None,
-                    hint: t("collection-name"),
-                    edit: &self.name,
-                },
-                |ui: &mut Ui| ui.overlays().dialog_mut::<Self>().map(|d| &mut d.name),
-                |ui, _| with(ui, |d| d.changed = true),
-                |ui, _| save(ui),
-            )))
+            .child(
+                row().w_full().child(field(
+                    Field {
+                        key: "collection-name",
+                        glyph: None,
+                        hint: t("collection-name"),
+                        edit: &self.name,
+                    }
+                    .keyboard(rune::InputMode::Text, rune::EnterKeyHint::Next),
+                    |ui: &mut Ui| ui.overlays().dialog_mut::<Self>().map(|d| &mut d.name),
+                    |ui, _| with(ui, |d| d.changed = true),
+                    |ui, tx| {
+                        if frame().mobile {
+                            tx.focus_when_shown_and_reveal("collection-description", false);
+                        } else {
+                            save(ui);
+                        }
+                    },
+                )),
+            )
             .child(row().w_full().child(field(
                 Field {
                     key: "collection-description",
@@ -766,11 +779,14 @@ impl Dialog for Editor {
             let mut below = col().w_full().gap(10.).child(rule()).child(
                 row()
                     .w_full()
-                    .h(24.)
+                    .min_h(24.)
                     .gap(10.)
                     .center_y()
                     .child(
-                        label(told, body(13., 600.), c.ink).live_region(rune::LiveRegion::Polite),
+                        label(told, body(13., 600.), c.ink)
+                            .shrink()
+                            .wrap()
+                            .live_region(rune::LiveRegion::Polite),
                     )
                     .children(self.asked.then(|| spinner(14., c.ink3))),
             );

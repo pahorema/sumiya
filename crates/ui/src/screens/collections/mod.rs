@@ -305,15 +305,7 @@ fn card(ui: &Ui, g: &Gathered, i: usize, w: f32, landing: bool) -> El {
                 .inert(),
         );
     }
-    face.on_press(move |ui: &mut Ui, tx: &mut Tx| {
-        if tx.mods().cmd {
-            ui.open_tab(Route::Collection(id), false);
-        } else {
-            ui.go(Route::Collection(id));
-        }
-    })
-    .on_middle_press(move |ui: &mut Ui| ui.open_tab(Route::Collection(id), false))
-    .on_secondary_press(move |ui: &mut Ui, at, _| {
+    let menu = move |ui: &mut Ui, x, y| {
         let (edit, gone) = (about.clone(), about.clone());
         let last = ui
             .screen::<CollectionsScreen>()
@@ -353,8 +345,31 @@ fn card(ui: &Ui, g: &Gathered, i: usize, w: f32, landing: bool) -> El {
             .glyph(&icons::TRASH)
             .danger(),
         ];
-        ui.overlays().context_menu(at.x, at.y, items);
+        ui.overlays().context_menu(x, y, items);
+    };
+    // A hold lifts the card for reordering, so the menu needs its own entrance.
+    if frame().mobile {
+        let open = menu.clone();
+        face = face.child(
+            tool(
+                format!("collection-{id}-more"),
+                &icons::MORE,
+                t("more"),
+                move |ui, _| open(ui, 0., 0.),
+            )
+            .absolute(w - 52., 4.)
+            .fill(c.surface),
+        );
+    }
+    face.on_press(move |ui: &mut Ui, tx: &mut Tx| {
+        if tx.mods().cmd {
+            ui.open_tab(Route::Collection(id), false);
+        } else {
+            ui.go(Route::Collection(id));
+        }
     })
+    .on_middle_press(move |ui: &mut Ui| ui.open_tab(Route::Collection(id), false))
+    .on_secondary_press(move |ui: &mut Ui, at, _| menu(ui, at.x, at.y))
     .draggable(move |_: &Ui| Some(DragPayload::new(Moved(id))))
     .drag_preview_label(name)
     .accepts_payload(|_: &Ui, payload| payload.is::<Moved>())
@@ -457,6 +472,9 @@ impl Screen for CollectionsScreen {
         ) {
             self.stale = true;
         }
+    }
+    fn takes_back(&self) -> bool {
+        self.naming.is_some()
     }
     fn key(&mut self, ui: &mut Ui, e: &KeyEvent, tx: &mut Tx) -> bool {
         if e.key == Key::Escape && self.naming.is_some() {

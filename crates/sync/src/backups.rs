@@ -6,17 +6,46 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    fs,
+    io::{Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
 };
-use sumiya_core::{Ctl, Event, Notice, Paths, Priority, Result, Timestamp};
+use sumiya_core::{Ctl, Event, Paths, Priority, Result, Timestamp};
 use sumiya_database::Database;
 use sumiya_exec::Exec;
 
 const AUTO: &str = "sumiya-auto-";
 const STATE: &str = "backup/auto";
+
+/// Moving a profile or copying a portable installation must never give its new
+/// owner the right to rotate the old one's copies. Only the digest leaves here.
+fn suffix(paths: &Paths, machine: Option<&str>) -> Result<String> {
+    let path = paths.base().join("backup-installation");
+    let file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut temp = tempfile::NamedTempFile::new_in(paths.base())?;
+            temp.write_all(&crate::crypt::random::<16>()?)?;
+            temp.as_file().sync_all()?;
+            if let Err(e) = temp.persist_noclobber(&path)
+                && e.error.kind() != std::io::ErrorKind::AlreadyExists
+            {
+                return Err(e.error.into());
+            }
+            std::fs::File::open(&path)?
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let mut installation = [0; 16];
+    file.take(16).read_exact(&mut installation)?;
+    let root = std::path::absolute(paths.root())?;
+    let mark = sumiya_core::ContentHash::of_parts([
+        installation.as_slice(),
+        root.as_os_str().as_encoded_bytes(),
+        machine.unwrap_or_default().as_bytes(),
+    ]);
+    Ok(format!("-p{}.{EXTENSION}", &mark.to_string()[..16]))
+}
 
 /// `2026-12-21-153000`, in the time of this computer.
 pub(crate) fn stamp(now: Timestamp) -> String {
@@ -43,7 +72,13 @@ pub(crate) fn next_path(
     let base = format!("{prefix}{}", stamp(now));
     let mut path = folder.join(format!("{base}{suffix}"));
     let mut n = 1u32;
-    while path.try_exists()? {
+    while sumiya_files::exists(&path)? {
+        if n == 1000 {
+            return Err(sumiya_core::Error::new(
+                sumiya_core::ErrorKind::Conflict,
+                "no free backup name",
+            ));
+        }
         n += 1;
         path = folder.join(format!("{base}-{n}{suffix}"));
     }
@@ -73,24 +108,50 @@ fn ours<'a>(name: &'a str, prefix: &str, suffix: &str) -> Option<(&'a str, u32)>
     };
     shape.then_some((date, count))
 }
-fn managed(
-    folder: &Path,
-    prefix: &str,
-    suffix: &str,
-    newest: Option<&Path>,
-) -> Result<Vec<PathBuf>> {
-    let entries = match fs::read_dir(folder) {
+enum Copies<'a> {
+    All,
+    Ours { suffix: &'a str, private: bool },
+    Safety { prefix: &'a str, suffix: &'a str },
+}
+impl Copies<'_> {
+    fn date<'a>(&self, name: &'a str) -> Option<(&'a str, u32)> {
+        match self {
+            Self::All => {
+                let plain = name.strip_suffix(".sumiya")?;
+                let dated = plain
+                    .rsplit_once("-p")
+                    .filter(|(_, mark)| {
+                        mark.len() == 16 && mark.bytes().all(|c| c.is_ascii_hexdigit())
+                    })
+                    .map_or(plain, |(date, _)| date);
+                ours(dated, AUTO, "")
+            }
+            Self::Ours { suffix, private } => ours(name, AUTO, suffix).or_else(|| {
+                if *private {
+                    ours(name, AUTO, ".sumiya")
+                } else {
+                    None
+                }
+            }),
+            Self::Safety { prefix, suffix } => ours(name, prefix, suffix),
+        }
+    }
+}
+
+fn managed(folder: &Path, copies: Copies<'_>, newest: Option<&Path>) -> Result<Vec<PathBuf>> {
+    let entries = match sumiya_files::files(folder) {
         Ok(entries) => entries,
+        Err(e) if sumiya_files::documents(folder).is_some() => {
+            return Err(sumiya_core::Error::from(e).key("error-backup-folder"));
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e.into()),
     };
     let mut found: Vec<_> = entries
-        .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .into_iter()
         .filter_map(|e| {
-            let name = e.file_name();
-            let (date, count) = ours(name.to_str()?, prefix, suffix)?;
-            let path = e.path();
+            let (date, count) = copies.date(&e.name)?;
+            let path = folder.join(&e.name);
             // The clock may have gone back since the previous backup.
             Some((Some(path.as_path()) == newest, date.to_owned(), count, path))
         })
@@ -107,7 +168,7 @@ pub(crate) fn keep_newest(
     keep: usize,
     newest: &Path,
 ) -> Result<()> {
-    let found = managed(folder, prefix, suffix, Some(newest))?;
+    let found = managed(folder, Copies::Safety { prefix, suffix }, Some(newest))?;
     if found.first().is_none_or(|path| path != newest) {
         // The new copy disappeared or could not be enumerated. Don't rotate.
         return Ok(());
@@ -117,7 +178,7 @@ pub(crate) fn keep_newest(
 }
 fn remove_old(paths: impl Iterator<Item = PathBuf>) {
     for path in paths {
-        if let Err(e) = fs::remove_file(&path) {
+        if let Err(e) = sumiya_files::remove_file(&path) {
             tracing::warn!("old backup not deleted: {e}");
         }
     }
@@ -137,17 +198,25 @@ struct Inner {
     db: Database,
     paths: Paths,
     settings: SettingsSource,
+    machine: Option<String>,
 }
 #[derive(Clone)]
 pub struct Backups(Arc<Inner>);
 
 impl Backups {
-    pub fn new(exec: Exec, db: Database, paths: Paths, settings: SettingsSource) -> Self {
+    pub fn new(
+        exec: Exec,
+        db: Database,
+        paths: Paths,
+        settings: SettingsSource,
+        machine: Option<String>,
+    ) -> Self {
         Self(Arc::new(Inner {
             exec,
             db,
             paths,
             settings,
+            machine,
         }))
     }
     async fn work<T: Send + 'static>(
@@ -262,12 +331,7 @@ impl Backups {
         let folder = self.folder();
         self.work(ctl, move |i, _| {
             let state: AutomaticBackup = i.db.get(STATE)?.unwrap_or_default();
-            managed(
-                &folder,
-                AUTO,
-                &format!(".{EXTENSION}"),
-                state.path.as_deref(),
-            )
+            managed(&folder, Copies::All, state.path.as_deref())
         })
         .await
     }
@@ -290,16 +354,55 @@ impl Backups {
         if every == 0 || !due {
             return Ok(None);
         }
-        let folder = self.folder();
+        let private = settings.backup.folder.is_none();
+        let folder = settings
+            .backup
+            .folder
+            .clone()
+            .unwrap_or_else(|| self.0.paths.backups());
         let keep = usize::from(settings.backup.keep);
+        let check = ctl.clone();
         let result = self
-            .work(ctl, move |i, ctl| {
-                let suffix = format!(".{EXTENSION}");
+            .work(&Ctl::new(ctl.priority()), move |i, _| {
+                let ctl = &check;
+                ctl.check()?;
+                let _grant = sumiya_files::hold(&folder);
+                if let Some(provider) = sumiya_files::documents(&folder) {
+                    provider
+                        .writable(&folder)
+                        .map_err(|e| sumiya_core::Error::from(e).key("error-backup-folder"))?;
+                }
+                let suffix = suffix(&i.paths, i.machine.as_deref())?;
+                // A failed listing prevents rotation, not creation. Take the snapshot
+                // before the write so concurrent copies cannot erase one another.
+                let older = managed(
+                    &folder,
+                    Copies::Ours {
+                        suffix: &suffix,
+                        private,
+                    },
+                    None,
+                );
                 let target = next_path(&folder, AUTO, &suffix, now)?;
-                let options = BackupOptions::default();
-                create_backup(&i.db, &i.paths, &target, &options, ctl, None)?;
-                if let Err(e) = keep_newest(&folder, AUTO, &suffix, keep, &target) {
-                    tracing::warn!("could not list old backups: {e:#}");
+                Ctl::in_job(ctl.cancel.clone(), || {
+                    create_backup(
+                        &i.db,
+                        &i.paths,
+                        &target,
+                        &BackupOptions::default(),
+                        ctl,
+                        None,
+                    )
+                })?;
+                match older {
+                    Ok(older) if sumiya_files::is_file(&target) => remove_old(
+                        older
+                            .into_iter()
+                            .skip(keep.saturating_sub(1))
+                            .filter(|path| *path != target),
+                    ),
+                    Err(e) => tracing::warn!("old backups not listed: {e:#}"),
+                    Ok(_) => {}
                 }
                 Ok(target)
             })
@@ -310,7 +413,8 @@ impl Backups {
                 path: Some(path.clone()),
                 error: None,
             },
-            // Tried again at the next look, not at every one of them.
+            Err(e) if e.is_cancelled() => return Err(e.clone()),
+            // Try again after an hour, not at every look.
             Err(e) => AutomaticBackup {
                 last: Some(Timestamp(now.0 - every + every.min(3600))),
                 error: Some(format!("{}\n{e}", e.message_key())),
@@ -323,32 +427,13 @@ impl Backups {
         .await?;
         result.map(Some)
     }
-    pub fn start(&self) {
-        let me = self.clone();
-        self.0.exec.service("backups", move |stop| async move {
-            let ctl = Ctl::new(Priority::Background).cancel_with(stop.clone());
-            let mut wait = Duration::from_secs(120);
-            loop {
-                tokio::select! {
-                    () = stop.cancelled() => return,
-                    () = tokio::time::sleep(wait) => {}
-                }
-                wait = Duration::from_secs(600);
-                if let Err(e) = me.run_if_due(&ctl).await
-                    && !e.is_cancelled()
-                {
-                    tracing::warn!("automatic backup: {e:#}");
-                    me.0.exec.emit(Event::Notice(Notice::from_error(&e)));
-                }
-            }
-        });
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::testing::{Shared, fill, profile, source, sql};
+    use std::{fs, time::Duration};
     use sumiya_exec::ExecConfig;
 
     #[test]
@@ -422,6 +507,99 @@ mod tests {
     }
 
     #[test]
+    fn a_shared_folder_keeps_each_profiles_copies_and_legacy_names() {
+        let home = tempfile::tempdir().unwrap();
+        let shared = tempfile::tempdir().unwrap();
+        let exec = Exec::new(ExecConfig::default()).unwrap();
+        let make = |paths: Paths| {
+            let db = profile(paths.root());
+            fill(&db);
+            let settings = Shared::default();
+            {
+                let mut s = settings.lock().unwrap();
+                s.backup.folder = Some(shared.path().to_owned());
+                s.backup.keep = 1;
+            }
+            Backups::new(exec.clone(), db, paths, source(&settings), None)
+        };
+        let a = make(Paths::single(home.path()));
+        let b = make(Paths::profile(home.path(), "other"));
+        let old = shared.path().join("sumiya-auto-2025-01-02-000000.sumiya");
+        fs::write(&old, b"reader's earlier copy").unwrap();
+        let ctl = Ctl::new(Priority::Background);
+        exec.block_on(async {
+            let first = a.run_if_due(&ctl).await.unwrap().unwrap();
+            let other = b.run_if_due(&ctl).await.unwrap().unwrap();
+            sql(&a.0.db, "DELETE FROM setting WHERE key='backup/auto'");
+            let last = a.run_if_due(&ctl).await.unwrap().unwrap();
+            assert!(!first.exists());
+            assert!(last.is_file() && other.is_file());
+            assert_eq!(fs::read(&old).unwrap(), b"reader's earlier copy");
+            assert_eq!(a.automatic(&ctl).await.unwrap(), [last, other.clone(), old]);
+            crate::verify_backup(&other, &ctl).unwrap();
+        });
+        exec.shutdown(Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_copied_profile_never_rotates_another_installations_backups() {
+        let home = tempfile::tempdir().unwrap();
+        let copy = tempfile::tempdir().unwrap();
+        let shared = tempfile::tempdir().unwrap();
+        let exec = Exec::new(ExecConfig::default()).unwrap();
+        let settings = Shared::default();
+        {
+            let mut s = settings.lock().unwrap();
+            s.backup.folder = Some(shared.path().to_owned());
+            s.backup.keep = 1;
+        }
+        let paths = Paths::single(home.path());
+        let db = profile(home.path());
+        fill(&db);
+        let run = |paths: &Paths, db: &Database, machine: Option<&str>| {
+            sql(db, "DELETE FROM setting WHERE key='backup/auto'");
+            let backups = Backups::new(
+                exec.clone(),
+                db.clone(),
+                paths.clone(),
+                source(&settings),
+                machine.map(str::to_owned),
+            );
+            exec.block_on(backups.run_if_due(&Ctl::new(Priority::Background)))
+                .unwrap()
+                .unwrap()
+        };
+        let first = run(&paths, &db, None);
+        let copied = Paths::single(copy.path());
+        db.copy_to(&copied.database()).unwrap();
+        fs::copy(
+            home.path().join("backup-installation"),
+            copy.path().join("backup-installation"),
+        )
+        .unwrap();
+        let second = run(&copied, &Database::open(&copied.database()).unwrap(), None);
+        assert!(first.is_file() && second.is_file());
+        let other = run(&paths, &db, Some("other-machine"));
+        let latest = run(&paths, &db, None);
+        assert!(!first.exists());
+        assert!(other.is_file() && second.is_file() && latest.is_file());
+        let reinstalled = Backups::new(
+            exec.clone(),
+            db,
+            paths,
+            source(&settings),
+            Some("new-machine".into()),
+        );
+        let listed = exec
+            .block_on(reinstalled.automatic(&Ctl::new(Priority::Visible)))
+            .unwrap();
+        for path in [other, second, latest] {
+            assert!(listed.contains(&path));
+        }
+        exec.shutdown(Duration::from_secs(5));
+    }
+
+    #[test]
     fn made_when_due() {
         let dir = tempfile::tempdir().unwrap();
         let db = profile(dir.path());
@@ -434,11 +612,21 @@ mod tests {
             db.clone(),
             Paths::single(dir.path()),
             source(&settings),
+            None,
         );
         let ctl = Ctl::new(Priority::Background);
         exec.block_on(async {
+            let cancelled = Ctl::new(Priority::Background);
+            cancelled.cancel.cancel();
+            assert!(backups.run_if_due(&cancelled).await.unwrap_err().is_cancelled());
+            assert_eq!(backups.automatic_state().await.unwrap(), AutomaticBackup::default());
+            let private = dir.path().join("backups");
+            fs::create_dir_all(&private).unwrap();
+            let old = private.join("sumiya-auto-2025-01-02-000000.sumiya");
+            fs::write(&old, b"older private copy").unwrap();
             let first = backups.run_if_due(&ctl).await.unwrap().unwrap();
-            assert!(first.starts_with(dir.path().join("backups")));
+            assert!(first.starts_with(&private));
+            assert!(!old.exists());
             assert_eq!(backups.run_if_due(&ctl).await.unwrap(), None);
             sql(&db, "UPDATE setting SET value=json_set(value,'$.last',json_extract(value,'$.last')-90000) WHERE key='backup/auto';");
             let second = backups.run_if_due(&ctl).await.unwrap().unwrap();

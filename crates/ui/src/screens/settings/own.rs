@@ -153,6 +153,14 @@ impl Own {
             Self::Database => &["diagnostics-database", "diagnostics-database-check"],
             Self::Logs if is_mobile() => &["diagnostics-logs"],
             Self::Logs => &["diagnostics-logs", "diagnostics-open-logs"],
+            Self::Parts if is_mobile() => &[
+                "components-title",
+                "components-hint",
+                "component-onnxruntime",
+                "component-models-manga",
+                "component-models-illustration",
+                "component-webgpu",
+            ],
             Self::Parts => &[
                 "components-title",
                 "components-hint",
@@ -345,9 +353,10 @@ fn sample(pattern: &str) -> String {
         chapter: t_args("chapter-number", &[("number", "7")]),
         group: Some("Scan".into()),
     };
-    format!("{}.cbz", expand(pattern, &parts).join(" \\ "))
+    let separator = if is_mobile() { " / " } else { " \\ " };
+    format!("{}.cbz", expand(pattern, &parts).join(separator))
 }
-fn usable(pattern: &str) -> bool {
+pub(super) fn usable(pattern: &str) -> bool {
     pattern.contains("{chapter}") || pattern.contains("{number}")
 }
 fn pattern(own: Own, s: &SettingsScreen, ui: &Ui) -> El {

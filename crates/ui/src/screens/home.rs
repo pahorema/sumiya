@@ -29,20 +29,6 @@ const MAX: f32 = 2800.;
 
 pub(super) struct MovedSection(pub HomeSection);
 
-/// How far a row of covers is, and how much of it can be seen.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Slide {
-    at: f32,
-    max: f32,
-    view: f32,
-}
-impl Slide {
-    /// Whether there is more on either side.
-    fn ends(self) -> (bool, bool) {
-        (self.at > 1., self.at < self.max - 1.)
-    }
-}
-
 pub struct HomeScreen {
     ctx: Ctx,
     page: Option<Rc<HomePage>>,
@@ -95,9 +81,22 @@ impl HomeScreen {
             .collect();
         let app = ui.app.clone();
         let page = self.ctx.page;
+        let first = (is_mobile() && self.page.is_none()).then(|| ui.desk());
         ui.work(
             &self.ctx.scope,
-            async move { app.home_page(sections).await },
+            async move {
+                let Some(desk) = first else {
+                    return app.home_page(sections).await;
+                };
+                app.home_in_stages(sections, move |ready| {
+                    desk.put(move |ui, _| {
+                        ui.with_page::<Self, _>(page, |s, _| {
+                            s.page = Some(Rc::new(ready));
+                        });
+                    });
+                })
+                .await
+            },
             move |ui, result, _| {
                 ui.with_page::<Self, _>(page, |s, _| {
                     s.busy = false;
@@ -290,43 +289,10 @@ impl HomeScreen {
             .w_full()
             .gap(10.)
             .child(heading(section, Some(tail)).px(g))
-            .child(
-                row()
-                    .key(key)
-                    .w_full()
-                    .scroll_x()
-                    .scroll_mouse_drag(true)
-                    .scroll_margin(g)
-                    .on_scroll_offset_state(move |ui: &mut Ui, at, tx| {
-                        if frame().mobile {
-                            tx.live_only();
-                            return;
-                        }
-                        let now = Slide {
-                            at: at.offset[0],
-                            max: at.max[0],
-                            view: at.viewport[0],
-                        };
-                        let changed = ui.with::<Self, _>(|s, _| {
-                            let before = s.slides.insert(section, now).unwrap_or_default();
-                            before.ends() != now.ends() || (before.max > 1.) != (now.max > 1.)
-                        });
-                        // Only the arrows depend on it, and only at the ends.
-                        if changed != Some(true) {
-                            tx.live_only();
-                        }
-                    })
-                    .child(
-                        row()
-                            .px(g)
-                            .pb(4.)
-                            .pt(2.)
-                            .gap(dense(22., 18., 14.))
-                            .items_start()
-                            .focus_group()
-                            .children(tiles),
-                    ),
-            )
+            .child(cover_rail(key, tiles, g, move |ui, _, now| {
+                ui.with::<Self, _>(|s, _| s.slides.insert(section, now))
+                    .flatten()
+            }))
     }
 
     /// The band at the top: the book one was in the middle of, and the ones before it.
@@ -741,7 +707,9 @@ fn shelf(ui: &Ui, g: &Gathered, w: f32) -> El {
         .gap(8.)
         .hover_group()
         .press_scale(0.985)
-        .child(mosaic(ui, &g.titles, w))
+        .child(ui.strip_cover(format!("mosaic-{id}"), |visible| {
+            mosaic(ui, if visible { &g.titles } else { &[] }, w)
+        }))
         .child(legend(&g.collection))
         .on_press(move |ui: &mut Ui, tx: &mut Tx| {
             if tx.mods().cmd {

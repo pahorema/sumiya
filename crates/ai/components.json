@@ -200,7 +200,8 @@
    "models-ai/translation/tokenizer.json"
   ],
   "needs": {
-   "gpu": true
+   "gpu": true,
+   "halves": true
   },
   "depends": [
    [
@@ -266,7 +267,8 @@
    "models-ai/translation-manga/tokenizer.json"
   ],
   "needs": {
-   "gpu": true
+   "gpu": true,
+   "halves": true
   },
   "depends": [
    [

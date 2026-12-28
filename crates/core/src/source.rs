@@ -81,17 +81,15 @@ pub struct Ctl {
     pub cancel: CancellationToken,
     pub timeout: Option<Duration>,
 }
-#[cfg(any(target_os = "android", test))]
 thread_local! {
     static CURRENT: std::cell::RefCell<Option<CancellationToken>> = const { std::cell::RefCell::new(None) };
 }
 
 impl Ctl {
-    /// Android document providers can block inside an ordinary file operation. Let them
-    /// check the cancellation of the job that made the call, on that job's own thread.
+    /// Let a document provider check the cancellation of the job that reached it
+    /// through an ordinary file operation, on that job's own thread.
     #[inline]
     pub fn in_job<T>(cancel: CancellationToken, work: impl FnOnce() -> T) -> T {
-        #[cfg(any(target_os = "android", test))]
         let _scope = {
             struct Scope(Option<CancellationToken>);
             impl Drop for Scope {
@@ -101,12 +99,10 @@ impl Ctl {
             }
             Scope(CURRENT.replace(Some(cancel)))
         };
-        #[cfg(not(any(target_os = "android", test)))]
-        drop(cancel);
         work()
     }
 
-    #[cfg(any(target_os = "android", test))]
+    #[inline]
     pub fn job_cancelled() -> bool {
         CURRENT.with_borrow(|current| {
             current

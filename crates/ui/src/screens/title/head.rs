@@ -386,15 +386,29 @@ impl TitleScreen {
         let c = p();
         let id = m.id;
         let local = m.source.is_local();
-        let mut actions = row().gap(touch(8., 4.)).center_y().child(if m.favorite {
-            button("title-kept", t("library-in"))
-                .glyph(&icons::CHECK)
-                .on(move |ui, _| act::remove(ui, vec![id]))
+        let kept = m.favorite;
+        let (key, caption, glyph) = if kept {
+            ("title-kept", t("library-in"), &icons::CHECK)
         } else {
-            button("title-keep", t("library-add"))
-                .glyph(&icons::PLUS)
-                .on(move |ui, _| act::change(ui, vec![id], Change::Kept(true)))
-        });
+            ("title-keep", t("library-add"), &icons::PLUS)
+        };
+        let press = move |ui: &mut Ui, _: &mut Tx| {
+            if kept {
+                act::remove(ui, vec![id]);
+            } else {
+                act::change(ui, vec![id], Change::Kept(true));
+            }
+        };
+        // Reserve Back and the trailing tools before deciding whether the label fits.
+        let space = room() - 56. - if local { 1. } else { 3. } * (48. + 4.);
+        let keep = if frame().mobile
+            && rune::text::measure(&caption, &[], body(13., 600.), None).0 + 45. > space
+        {
+            tool_state(key, glyph, caption, kept, press)
+        } else {
+            button(key, caption).glyph(glyph).on(press)
+        };
+        let mut actions = row().gap(touch(8., 4.)).center_y().child(keep);
         if !local {
             actions = actions.child(tool(
                 "title-download",
@@ -409,7 +423,8 @@ impl TitleScreen {
                 },
             ));
             actions = actions.child(if self.refreshing {
-                row().size(32., 32.).center().child(spinner(17., c.ink2))
+                let side = touch(32., 48.);
+                row().size(side, side).center().child(spinner(17., c.ink2))
             } else {
                 tool(
                     "title-refresh",

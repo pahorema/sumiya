@@ -61,7 +61,7 @@ jobs:
     timeout-minutes: 75
     env:
       # What Cargo.toml has: the CLI and the Kotlin half of Rune belong together.
-      RUNE_REV: b1de20d20882d32aeaf7be6b646fb0d399c9e357
+      RUNE_REV: b78a8852b1348eb025400c1cc30b784f3bc2955b
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: grep --quiet "rev = \"$RUNE_REV\"" Cargo.toml
@@ -87,6 +87,11 @@ jobs:
       - run: cargo xtask setup && cargo xtask bridge
       - run: rune android build --release
         working-directory: crates/android
+      - name: Tests of the Kotlin half
+        run: |
+          kotlinc crates/android/java/com/sumiya/mangareader/{DocumentIO,RequestQueue,WindowStart}.kt crates/android/tests/Native.kt \
+            -include-runtime -d target/native-tests.jar
+          java -jar target/native-tests.jar
       # Signed with a key made here: for trying, not for publishing.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

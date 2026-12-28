@@ -74,6 +74,9 @@ impl App {
     pub fn text(&self) -> TextService {
         TextService::new(self.clone(), self.0.text.clone())
     }
+    pub fn has_panel_finder(&self) -> bool {
+        self.0.text.ai.has(Part::Panels)
+    }
 }
 impl TextService {
     pub fn new(app: App, state: Arc<TextState>) -> Self {
@@ -161,8 +164,14 @@ impl TextService {
         let about = self
             .about(page.chapter, Some((page.index, picture)), ctl)
             .await?;
-        self.networks()
-            .text(page, picture, about.language.as_deref(), about.rtl, ctl)
+        self.app
+            .on_graphics(self.networks().text(
+                page,
+                picture,
+                about.language.as_deref(),
+                about.rtl,
+                ctl,
+            ))
             .await
     }
     /// The page in the language of the reader: its text, and what to draw over it.
@@ -177,8 +186,15 @@ impl TextService {
             .await?;
         let to = self.target();
         let (text, sheet) = self
-            .networks()
-            .lettered(page, picture, about.language.as_deref(), about.rtl, to, ctl)
+            .app
+            .on_graphics(self.networks().lettered(
+                page,
+                picture,
+                about.language.as_deref(),
+                about.rtl,
+                to,
+                ctl,
+            ))
             .await?;
         Ok(Translated {
             from: text.language,
@@ -195,10 +211,13 @@ impl TextService {
     pub async fn file(&self, picture: &Picture, translate: bool, ctl: &Ctl) -> Result<PageText> {
         let (page, ai) = (PageId::new(ChapterId(0), 0), self.networks());
         if translate {
-            ai.translated(page, picture, None, true, self.target(), ctl)
+            self.app
+                .on_graphics(ai.translated(page, picture, None, true, self.target(), ctl))
                 .await
         } else {
-            ai.text(page, picture, None, true, ctl).await
+            self.app
+                .on_graphics(ai.text(page, picture, None, true, ctl))
+                .await
         }
     }
     /// The language translations are written in.
@@ -289,8 +308,14 @@ impl TextService {
             self.say(chapter, already + i as u32, about.pages);
             let page = PageId::new(chapter, *index);
             let picture = self.picture(page, &ctl).await?;
-            self.networks()
-                .text(page, &picture, about.language.as_deref(), about.rtl, &ctl)
+            self.app
+                .on_graphics(self.networks().text(
+                    page,
+                    &picture,
+                    about.language.as_deref(),
+                    about.rtl,
+                    &ctl,
+                ))
                 .await?;
         }
         self.say(chapter, about.pages, about.pages);
@@ -309,6 +334,8 @@ impl TextService {
 
     async fn quiet(&self) -> bool {
         self.app.settings().ai.index_saved
+            && !self.app.graphics_paused()
+            && self.app.can_run_networks()
             && self.state.ai.has(Part::Text)
             && !self.app.is_saving()
             && self.app.is_idle(QUIET).await
@@ -379,12 +406,18 @@ impl ReadText for TextService {
         let language = about.language.as_deref();
         let ai = self.networks();
         let (text, mut sheet) = if translate {
-            let (text, sheet) = ai
-                .lettered(page, picture, language, rtl, self.target(), ctl)
+            let (text, sheet) = self
+                .app
+                .on_graphics(ai.lettered(page, picture, language, rtl, self.target(), ctl))
                 .await?;
             (text, Some(sheet))
         } else {
-            (ai.text(page, picture, language, rtl, ctl).await?, None)
+            (
+                self.app
+                    .on_graphics(ai.text(page, picture, language, rtl, ctl))
+                    .await?,
+                None,
+            )
         };
         // Corrections and recognition always use the full page. Only the overlay
         // belongs to the cropped picture, including the baselines of its letters.
@@ -439,13 +472,17 @@ impl ReadText for TextService {
 impl FindPanels for TextService {
     async fn panels(&self, page: PageId, picture: &Picture, ctl: &Ctl) -> Result<Vec<Area>> {
         // The order is decided later, by whoever knows how the book is read.
-        match self.networks().layout(page, picture, true, ctl).await {
+        match self
+            .app
+            .on_graphics(self.networks().layout(page, picture, true, ctl))
+            .await
+        {
             Ok(layout) => Ok(layout
                 .panels
                 .iter()
                 .map(|r| part(r, picture.width(), picture.height()))
                 .collect()),
-            Err(e) if e.is_cancelled() => Err(e),
+            Err(e) if e.is_cancelled() || e.kind() == ErrorKind::Busy => Err(e),
             Err(e) => {
                 tracing::warn!("panels: {e:#}");
                 let picture = picture.clone();

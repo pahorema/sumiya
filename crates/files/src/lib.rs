@@ -6,10 +6,19 @@
 //! still be kept, joined and compared by everybody, and only what touches a file of the
 //! reader has to go through here. Files of Sumiya itself never do.
 //!
-//! Nothing here writes.
+//! A new file is staged and checked before it takes its final name.
 #![forbid(unsafe_code)]
 
+mod grants;
+mod readback;
+pub use grants::{Grant, Sweep, hold, tree};
+mod write;
+pub use write::{
+    Pending, clear_transfers, create_folders, finish, recover, remove_file, retain_folder,
+};
+
 use std::{
+    collections::HashMap,
     fs::File,
     io,
     path::{Path, PathBuf},
@@ -74,6 +83,39 @@ pub struct Entry {
     pub meta: Meta,
 }
 
+/// Resolve provider IDs by display name, remembering collisions for direct lookups.
+pub fn document_index<'a>(
+    rows: impl Iterator<Item = (&'a str, Entry)>,
+) -> (HashMap<String, Option<String>>, Vec<Entry>) {
+    use std::collections::hash_map::Entry as Slot;
+    let mut ids = HashMap::new();
+    let mut entries = Vec::new();
+    let mut ambiguous = false;
+    for (number, entry) in rows {
+        match ids.entry(entry.name.clone()) {
+            Slot::Vacant(slot) => {
+                slot.insert(Some(number.to_owned()));
+                entries.push(entry);
+            }
+            Slot::Occupied(mut slot) => {
+                slot.insert(None);
+                ambiguous = true;
+            }
+        }
+    }
+    // A duplicated name is still present. Force the scanner to try opening it
+    // even if the first entry happens to have exactly the old book's stamp.
+    if ambiguous {
+        for entry in &mut entries {
+            if ids[&entry.name].is_none() {
+                entry.meta.size = 0;
+                entry.meta.modified = 0;
+            }
+        }
+    }
+    (ids, entries)
+}
+
 /// A system that hands out documents. Errors are those a file would give: `NotFound` for
 /// what is gone, `PermissionDenied` for what was taken back.
 pub trait Documents: Send + Sync {
@@ -81,6 +123,53 @@ pub trait Documents: Send + Sync {
     fn list(&self, folder: &Path) -> io::Result<Vec<Entry>>;
     /// The file and its description from the same lookup.
     fn open(&self, path: &Path) -> io::Result<(File, Meta)>;
+    /// Open without using a cached copy, even if the date and length still match.
+    fn open_fresh(&self, path: &Path) -> io::Result<(File, Meta)> {
+        self.open(path)
+    }
+    /// Private, local storage for staging. The following operations are optional on
+    /// read-only systems. Creating and renaming must never overwrite or accept a new name.
+    fn scratch(&self) -> io::Result<PathBuf> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    /// Private receipts must survive pressure on the device's cache.
+    fn journal(&self) -> io::Result<PathBuf> {
+        self.scratch()
+    }
+    /// `None` makes a directory. Otherwise copy the local file; discard a failed copy.
+    fn create(&self, _path: &Path, _source: Option<&Path>) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    fn rename(&self, _path: &Path, _target: &Path) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    /// An expired request can still be changing the file on the provider's thread.
+    fn pending(&self, _path: &Path) -> io::Result<bool> {
+        Ok(false)
+    }
+    fn remove_file(&self, _path: &Path) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    /// Require persistent write permission and a reachable folder. Free space may be unknown.
+    fn writable(&self, _folder: &Path) -> io::Result<Option<u64>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    /// Reclaim a picked library tree under the same hold as registration.
+    fn retain_read(&self, folder: &Path) -> io::Result<()> {
+        self.meta(folder).map(drop)
+    }
+    /// Claim the write access handed out by a folder picker.
+    fn retain_write(&self, _folder: &Path) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    /// Tree permissions of this installation, including those from previous runs.
+    fn trees(&self) -> io::Result<Vec<PathBuf>> {
+        Ok(Vec::new())
+    }
+    /// Release all access, or just write access if the library still follows the tree.
+    fn release(&self, _tree: &Path, _keep_read: bool) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
     /// Whether a separately granted folder lies below another.
     fn contains_tree(&self, _parent: &Path, _child: &Path) -> bool {
         false
@@ -125,6 +214,46 @@ pub fn open(path: &Path) -> io::Result<(File, Meta)> {
         }
     }
 }
+/// Reads for conflict checks and verification cannot use a cached pipe.
+pub fn open_fresh(path: &Path) -> io::Result<File> {
+    match documents(path) {
+        Some(provider) => provider.open_fresh(path).map(|p| p.0),
+        None => File::open(path),
+    }
+}
+
+/// A listing for writers. Don't follow links or mistake a partial answer for a full one.
+pub fn files(folder: &Path) -> io::Result<Vec<Entry>> {
+    let mut files = Vec::new();
+    if let Some(provider) = documents(folder) {
+        files = provider.list(folder)?;
+        files.retain(|entry| entry.meta.is_file());
+    } else {
+        for (index, item) in std::fs::read_dir(folder)?.enumerate() {
+            if index >= 100_000 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "too many documents",
+                ));
+            }
+            let item = item?;
+            let meta = match item.metadata() {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                other => other?,
+            };
+            if meta.is_file()
+                && let Ok(name) = item.file_name().into_string()
+            {
+                files.push(Entry {
+                    name,
+                    meta: Meta::from(&meta),
+                });
+            }
+        }
+    }
+    Ok(files)
+}
+
 /// The files and folders in a folder, in no order. Links stand for what they lead to, and
 /// what cannot be looked at is left out.
 pub fn list(folder: &Path) -> io::Result<Box<dyn Iterator<Item = Entry>>> {

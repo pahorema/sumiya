@@ -1,5 +1,6 @@
-//! New versions of the application: a signed list of files, only the changed ones
-//! downloaded, swapped in at the next start, the old ones kept to go back to.
+//! New versions of the application: a signed list of files, the changed ones taken out of
+//! the archive everybody downloads, swapped in at the next start, the old ones kept to go
+//! back to.
 //!
 //! Windows allows renaming a program that runs, but not replacing it. So nothing is
 //! ever overwritten: the old file moves away, the new one takes its name.
@@ -7,18 +8,18 @@
 //! Android replaces an application itself: there the only file is its package, and the
 //! system is asked to install it.
 //!
-//! Every system has a manifest of its own, so that none is offered the programs of another.
+//! A version has one list, with a part for each system.
 use crate::{
-    catalogue::PLATFORM,
+    catalogue::{Archive, PLATFORM, Take},
     fetch::Fetcher,
     packages::files_below,
     signed::{PublicKey, SecretKey},
-    unpack::{digest_file, directory, document, regular, runnable, safe},
+    unpack::{digest_file, directory, document, plain_name, regular, runnable, safe, unpack},
 };
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     fs,
     io::ErrorKind as Io,
     path::{Path, PathBuf},
@@ -28,17 +29,12 @@ use sumiya_core::{
 };
 use sumiya_exec::Exec;
 
-/// Windows was the only one when this was the name of it.
-const fn manifest_of(platform: &str) -> &'static str {
-    match platform.as_bytes() {
-        b"linux-x64" => "update-linux-x64.json",
-        b"linux-aarch64" => "update-linux-aarch64.json",
-        b"android-arm64" => "update-android-arm64.json",
-        _ => "update.json",
-    }
-}
-const MANIFEST: &str = manifest_of(PLATFORM);
+const MANIFEST: &str = "update.json";
 const MAX_MANIFEST: usize = 8 << 20;
+/// 1 had a list for each system, and every file published by itself.
+const FORMAT: u32 = 2;
+/// The folder everything is in, in an archive.
+const TOP: &str = "Sumiya/";
 /// Lives in the application's own folder: renames only work on one disk.
 const FOLDER: &str = ".update";
 const STATE: &str = "state.json";
@@ -54,14 +50,44 @@ pub struct UpdateManifest {
     /// Page with the release notes.
     #[serde(default)]
     pub notes: Option<String>,
+    /// By platform, as [`PLATFORM`] calls them.
+    pub systems: BTreeMap<String, UpdateSystem>,
+}
+/// The application on one system.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UpdateSystem {
+    pub archive: UpdateArchive,
     /// Every file of the application.
     pub files: Vec<UpdateFile>,
     /// Files of earlier versions that are no longer part of it.
     #[serde(default)]
     pub remove: Vec<String>,
 }
-/// Published beside the manifest, under its SHA-256: places such as the releases of
-/// GitHub have no folders.
+/// Where the files are: the archive for new readers, published beside the list.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UpdateArchive {
+    pub name: String,
+    pub format: Archive,
+    pub size: u64,
+    pub sha256: ContentHash,
+}
+impl UpdateArchive {
+    pub fn new(name: &str, size: u64, sha256: ContentHash) -> Self {
+        let format = if name.ends_with(".zip") {
+            Archive::Zip
+        } else if name.ends_with(".tar.gz") {
+            Archive::Tgz
+        } else {
+            Archive::Plain
+        };
+        Self {
+            name: name.to_owned(),
+            format,
+            size,
+            sha256,
+        }
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateFile {
     pub path: String,
@@ -72,14 +98,8 @@ pub struct UpdateFile {
     pub program: bool,
 }
 impl UpdateManifest {
-    /// A published update and the signature beside it, for the same target.
-    pub fn published(platform: &str, path: &Path, key: &PublicKey) -> Result<Self> {
-        let name = manifest_of(platform);
-        ensure!(
-            path.file_name().is_some_and(|file| file == name),
-            Invalid,
-            "the manifest for {platform} is named {name}"
-        );
+    /// A published list and the signature beside it.
+    pub fn published(path: &Path, key: &PublicKey) -> Result<Self> {
         let raw = document(path, MAX_MANIFEST)?;
         let signature = document(&path.with_added_extension("sig"), 1024)?;
         key.verify(&raw, &String::from_utf8_lossy(&signature))?;
@@ -89,25 +109,39 @@ impl UpdateManifest {
     fn parse(raw: &[u8]) -> Result<Self> {
         let manifest: Self = serde_json::from_slice(raw)?;
         ensure!(
-            manifest.format == 1,
+            manifest.format == FORMAT,
             Unsupported,
             "update format {}",
             manifest.format
         );
-        ensure!(
-            !manifest.files.is_empty(),
-            Corrupt,
-            "an update without files"
-        );
-        let names = manifest.files.iter().map(|f| &f.path);
-        let mut seen = HashSet::new();
-        for name in names.chain(&manifest.remove) {
-            Self::file_path(name)?;
-            #[cfg(windows)]
-            let name = name.to_lowercase();
-            ensure!(seen.insert(name), Integrity, "a file is listed twice");
+        for (platform, system) in &manifest.systems {
+            ensure!(!system.files.is_empty(), Corrupt, "an update without files");
+            ensure!(
+                plain_name(&system.archive.name),
+                Integrity,
+                "refused archive {:?}",
+                system.archive.name
+            );
+            let names = system.files.iter().map(|f| &f.path);
+            let mut seen = HashSet::new();
+            for name in names.chain(&system.remove) {
+                Self::file_path(name)?;
+                let name = if platform.starts_with("win") {
+                    name.to_lowercase()
+                } else {
+                    name.clone()
+                };
+                ensure!(seen.insert(name), Integrity, "a file is listed twice");
+            }
         }
         Ok(manifest)
+    }
+    /// The part for this system.
+    fn here(&self) -> Result<&UpdateSystem> {
+        self.systems.get(PLATFORM).or_kind(
+            ErrorKind::NotFound,
+            format!("no {} for {PLATFORM}", self.version),
+        )
     }
 
     /// The same names are safe in a release archive and in a signed update.
@@ -143,6 +177,7 @@ pub struct Available {
     pub size: u64,
     raw: Vec<u8>,
     signature: String,
+    archive: UpdateArchive,
     feed: String,
 }
 
@@ -230,33 +265,29 @@ impl Installation {
             if skipped.trim_ascii() == manifest.version.to_string().as_bytes() {
                 return Ok(None);
             }
+            let system = manifest.here()?;
             let mut changed = Vec::new();
-            let mut seen = HashSet::new();
-            let mut size = 0u64;
-            for file in &manifest.files {
+            for file in &system.files {
                 if !same(&folder, &safe(&file.path)?, file, &inner)? {
-                    if seen.insert(file.sha256) {
-                        size = size
-                            .checked_add(file.size)
-                            .or_kind(ErrorKind::Corrupt, "update too large")?;
-                    }
                     changed.push(file.clone());
                 }
             }
+            let archive = system.archive.clone();
             Ok(Some(Available {
-                size,
+                size: archive.size,
                 changed,
                 manifest,
                 raw,
                 signature,
+                archive,
                 feed,
             }))
         })
         .await
     }
 
-    /// Download the changed files and prepare the swap. `progress` receives bytes done
-    /// and bytes in all.
+    /// Download the archive, take the changed files out of it and prepare the swap.
+    /// `progress` receives bytes done and bytes in all.
     pub async fn download(
         &self,
         update: &Available,
@@ -265,9 +296,9 @@ impl Installation {
         ctl: &Ctl,
         progress: impl Fn(u64, u64),
     ) -> Result<()> {
-        let root = self.folder.join(FOLDER);
-        let store = root.join("files");
-        let create = store.clone();
+        let swap = Swap::new(&self.folder);
+        let arrivals = swap.root.join("archive");
+        let create = arrivals.clone();
         exec.disk(ctl, move || {
             directory(create.parent().unwrap())?;
             directory(&create)?;
@@ -278,26 +309,48 @@ impl Installation {
             })
         })
         .await?;
-        let mut before = 0;
-        let mut seen = HashSet::new();
-        for file in &update.changed {
-            if !seen.insert(file.sha256) {
-                continue;
-            }
-            let url = format!("{}/{}", update.feed, file.sha256);
-            fetcher
-                .file(exec, &url, file.sha256, file.size, &store, ctl, |bytes| {
-                    progress(before + bytes, update.size);
-                })
-                .await
-                .map_err(|e| e.context(file.path.clone()))?;
-            before += file.size;
-        }
-        let (raw, signature) = (update.raw.clone(), update.signature.clone());
+        let Available {
+            archive: UpdateArchive {
+                name, size, sha256, ..
+            },
+            feed,
+            ..
+        } = update;
+        let url = format!("{feed}/{name}");
+        let archive = fetcher
+            .file(exec, &url, *sha256, *size, &arrivals, ctl, |bytes| {
+                progress(bytes, *size);
+            })
+            .await
+            .map_err(|e| e.context(name.clone()))?;
+        let (update, inner) = (update.clone(), ctl.clone());
         exec.disk(ctl, move || {
-            write(&root.join(format!("{MANIFEST}.sig")), signature.as_bytes())?;
+            // What waited from another time does not mix with this.
+            swap.forget_pending();
+            let store = swap.root.join("files");
+            fs::create_dir(&store)?;
+            if update.archive.format == Archive::Plain {
+                fs::rename(&archive, store.join(update.archive.sha256.to_string()))?;
+            } else {
+                let mut seen = HashSet::new();
+                let mut takes = Vec::new();
+                let mut limit = 0u64;
+                for file in update.changed.iter().filter(|f| seen.insert(f.sha256)) {
+                    limit = limit.saturating_add(file.size);
+                    takes.push(Take {
+                        from: format!("{TOP}{}", file.path),
+                        to: file.sha256.to_string(),
+                        sha256: Some(file.sha256),
+                    });
+                }
+                let format = update.archive.format;
+                unpack(&archive, format, &takes, &store, limit, &inner)?;
+            }
+            clear(&arrivals)?;
+            let signature = swap.root.join(format!("{MANIFEST}.sig"));
+            write(&signature, update.signature.as_bytes())?;
             // Written last: its presence says that everything is there.
-            write(&root.join(MANIFEST), &raw)
+            write(&swap.root.join(MANIFEST), &update.raw)
         })
         .await
     }
@@ -314,7 +367,7 @@ impl Installation {
             "{} is not newer",
             manifest.version
         );
-        let [file] = manifest.files.as_slice() else {
+        let [file] = manifest.here()?.files.as_slice() else {
             return Err(Error::new(ErrorKind::Corrupt, "more than a package"));
         };
         let store = swap.root.join("files");
@@ -619,6 +672,7 @@ fn prepare(
         swap.forget_pending();
         return Ok(None);
     }
+    let system = manifest.here()?;
     let ctl = Ctl::new(Priority::Visible);
     let store = swap.root.join("files");
     directory(&store)?;
@@ -668,10 +722,10 @@ fn prepare(
         ));
         Ok(())
     };
-    for file in &manifest.files {
+    for file in &system.files {
         record(&file.path, Some(file))?;
     }
-    for name in &manifest.remove {
+    for name in &system.remove {
         record(name, None)?;
     }
     // Programs last: as long as they are untouched, the old version still starts.
@@ -793,84 +847,71 @@ fn is_program(path: &Path) -> Result<bool> {
     }
 }
 
-/// Release side: publish a folder as a version. `out` receives the signed manifest and
-/// the files, named after their digests, ready to be uploaded as they are.
-pub fn pack_update(
-    platform: &str,
-    folder: &Path,
-    version: Version,
-    notes: Option<String>,
-    earlier: Option<&UpdateManifest>,
-    out: &Path,
-    key: &SecretKey,
-) -> Result<UpdateManifest> {
-    UpdateManifest::pack(
-        platform,
-        folder,
-        version,
-        notes,
-        earlier,
-        out,
-        key,
-        |_, path| is_program(path),
-    )
-}
-
-impl UpdateManifest {
-    /// An archive can carry executable bits that the signing computer cannot store.
-    pub fn pack(
-        platform: &str,
+// The side of a release.
+impl UpdateSystem {
+    /// The files of `folder`, which are those of `archive`. An archive can carry executable
+    /// bits that the signing computer cannot store, so `program` says which have them.
+    pub fn of(
         folder: &Path,
-        version: Version,
-        notes: Option<String>,
-        earlier: Option<&Self>,
-        out: &Path,
-        key: &SecretKey,
-        program: impl Fn(&str, &Path) -> Result<bool>,
+        archive: UpdateArchive,
+        program: impl Fn(&str) -> bool,
     ) -> Result<Self> {
-        fs::create_dir_all(out)?;
         let ctl = Ctl::new(Priority::Background);
         let mut files = Vec::new();
         for (path, _) in files_below(folder)? {
-            let source = folder.join(&path);
-            let (sha256, size) = digest_file(&source, &ctl)?;
-            let target = out.join(sha256.to_string());
-            if !target.is_file() {
-                let temp = tempfile::NamedTempFile::new_in(out)?;
-                fs::copy(&source, temp.path())?;
-                temp.persist(&target).map_err(|e| e.error)?;
-            }
+            let (sha256, size) = digest_file(&folder.join(&path), &ctl)?;
             files.push(UpdateFile {
-                program: program(&path, &source)?,
+                program: program(&path),
                 path,
                 size,
                 sha256,
             });
         }
-        let remove = earlier
-            .map(|e| {
-                e.files
-                    .iter()
-                    .map(|f| &f.path)
-                    .chain(&e.remove)
-                    .filter(|p| !files.iter().any(|f| f.path.eq_ignore_ascii_case(p)))
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
-        let manifest = UpdateManifest {
-            format: 1,
-            version,
-            published: Timestamp::now(),
-            notes,
+        Ok(Self {
+            archive,
             files,
-            remove,
-        };
+            remove: Vec::new(),
+        })
+    }
+}
+impl UpdateManifest {
+    /// Sign the list in `out` with one more system. The list of another version starts anew.
+    pub fn publish(
+        platform: &str,
+        mut system: UpdateSystem,
+        version: Version,
+        notes: Option<String>,
+        earlier: Option<&Self>,
+        out: &Path,
+        key: &SecretKey,
+    ) -> Result<Self> {
+        if let Some(old) = earlier.and_then(|e| e.systems.get(platform)) {
+            let names = old.files.iter().map(|f| &f.path).chain(&old.remove);
+            system.remove = names
+                .filter(|p| !system.files.iter().any(|f| f.path.eq_ignore_ascii_case(p)))
+                .cloned()
+                .collect();
+        }
+        fs::create_dir_all(out)?;
+        let path = out.join(MANIFEST);
+        let mut manifest = Self::published(&path, &key.public())
+            .ok()
+            .filter(|m| m.version == version)
+            .unwrap_or_else(|| Self {
+                format: FORMAT,
+                version,
+                published: Timestamp::now(),
+                notes: None,
+                systems: BTreeMap::new(),
+            });
+        if notes.is_some() {
+            manifest.notes = notes;
+        }
+        manifest.systems.insert(platform.to_owned(), system);
         let raw = serde_json::to_vec_pretty(&manifest)?;
-        UpdateManifest::parse(&raw)?;
-        let name = manifest_of(platform);
-        write(&out.join(format!("{name}.sig")), key.sign(&raw).as_bytes())?;
-        write(&out.join(name), &raw)?;
+        Self::parse(&raw)?;
+        write(&path.with_added_extension("sig"), key.sign(&raw).as_bytes())?;
+        write(&path, &raw)?;
         Ok(manifest)
     }
 }

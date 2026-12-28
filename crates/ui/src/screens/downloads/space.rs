@@ -313,9 +313,7 @@ impl Space {
                     );
                 }),
         ));
-        if system::SHOWS_FOLDERS || ui.app.task(TaskKind::Move).is_some() {
-            block = block.child(rule()).child(folder(ui));
-        }
+        block = block.child(rule()).child(folder(ui));
         if any {
             block = block
                 .child(rule())
@@ -643,12 +641,14 @@ pub fn folder(ui: &Ui) -> El {
     if let Some(task) = ui.app.task(TaskKind::Move) {
         return working_on("move", t("space-moving"), task, TaskKind::Move);
     }
-    if !system::SHOWS_FOLDERS {
-        return el();
-    }
     let own = ui.settings().downloads.folder.clone();
-    let shown = own.clone().unwrap_or_else(|| ui.app.paths().chapters());
-    let mut buttons = row().gaps(6., 6.).center_y().flex_wrap().child(
+    let shown = crate::files::destination(own.as_deref(), ui.app.paths().chapters());
+    let controls = if frame().mobile {
+        row().w_full()
+    } else {
+        row()
+    };
+    let mut buttons = controls.gaps(6., 6.).center_y().flex_wrap().child(
         button("downloads-folder", t("choose-folder"))
             .glyph(&icons::FOLDER)
             .on(choose_folder),
@@ -660,18 +660,22 @@ pub fn folder(ui: &Ui) -> El {
                 .on(|ui, _| set_folder(ui, None)),
         );
     }
-    let open = shown.clone();
-    buttons = buttons.child(tool(
-        "downloads-folder-open",
-        &icons::OPEN,
-        t("open-folder"),
-        move |ui, tx| open_folder(ui, tx, &open),
-    ));
-    option(
-        t("set-downloads-folder"),
-        shown.display().to_string(),
-        buttons,
-    )
+    if system::SHOWS_FOLDERS {
+        let open = own.unwrap_or_else(|| ui.app.paths().chapters());
+        buttons = buttons.child(tool(
+            "downloads-folder-open",
+            &icons::OPEN,
+            t("open-folder"),
+            move |ui, tx| open_folder(ui, tx, &open),
+        ));
+    } else {
+        buttons = buttons.child(
+            button("downloads-folder-move", t("downloads-move-here"))
+                .quiet()
+                .on(|ui, _| offer_move(ui, None)),
+        );
+    }
+    option(t("set-downloads-folder"), shown, buttons)
 }
 pub fn open_folder(ui: &mut Ui, tx: &mut Tx, path: &Path) {
     // Nothing was saved yet, so nobody made the folder.
@@ -684,30 +688,38 @@ pub fn open_folder(ui: &mut Ui, tx: &mut Tx, path: &Path) {
     }
 }
 fn choose_folder(ui: &mut Ui, tx: &mut Tx) {
-    let options = crate::files::options("set-downloads-folder");
-    crate::system::ask_folder(ui, tx, options, |ui, path, _| set_folder(ui, Some(path)));
+    crate::files::writable(ui, tx, "set-downloads-folder", |ui, path, _| {
+        set_folder(ui, Some(path))
+    });
 }
 fn set_folder(ui: &mut Ui, path: Option<PathBuf>) {
-    if ui.settings().downloads.folder == path {
-        return;
-    }
     let previous = ui.settings().downloads.folder.clone();
-    ui.change(move |s| s.downloads.folder = path);
+    if previous != path {
+        ui.change(move |s| s.downloads.folder = path);
+    } else if system::SHOWS_FOLDERS {
+        return;
+    } else {
+        ui.app.downloads().nudge();
+    }
+    offer_move(ui, previous);
+}
+fn offer_move(ui: &mut Ui, previous: Option<PathBuf>) {
     let app = ui.app.clone();
     ui.act(
-        async move { app.downloads().usage().await },
-        move |ui, usage, _| {
-            if usage.chapters == 0 {
+        async move { app.downloads().remaining_move().await },
+        move |ui, (chapters, size), _| {
+            if chapters == 0 {
+                if !system::SHOWS_FOLDERS {
+                    ui.overlays()
+                        .toast(NoticeLevel::Info, t("downloads-none-to-move").into_owned());
+                }
                 return;
             }
             ui.confirm(Question::new(
                 t("dialog-move-downloads"),
                 t_args(
                     "dialog-move-downloads-body",
-                    &[
-                        ("count", &usage.chapters.to_string()),
-                        ("size", &bytes(usage.bytes)),
-                    ],
+                    &[("count", &chapters.to_string()), ("size", &bytes(size))],
                 ),
                 t("dialog-move-downloads-yes"),
                 move |ui, _| {
@@ -902,4 +914,58 @@ fn write_export(ui: &mut Ui, tx: &mut Tx) {
         Some(folder) => write(ui, folder, tx),
         None => system::ask_save_folder(ui, tx, crate::files::options("export-where"), write),
     }
+}
+
+#[cfg(test)]
+#[path = "../../../../files/tests/common/mod.rs"]
+mod documents;
+
+#[test]
+fn unavailable_downloads_are_forgotten_only_after_confirmation() {
+    use crate::screens::testing::until;
+
+    crate::test_window(Route::Downloads, |window| {
+        let drive = documents::provide();
+        drive.lock().unwrap().absent = true;
+        let app = window.state.app.clone();
+        let db = app.database();
+        db.write(|tx| {
+            tx.execute_batch(
+                "INSERT INTO manga(id,package,source,url,title) VALUES(1,'source',1,'/a','A');
+                 INSERT INTO chapter(id,manga,url,position,title,offline,location,pages,progress)
+                 VALUES(1,1,'/a/1',1,'One',1,'/documents/b8ec/Drive/book.cbz',5,2);",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let saved = || {
+            db.read(|db| {
+                Ok(db.query_row(
+                    "SELECT offline,progress FROM chapter WHERE id=1",
+                    [],
+                    |row| Ok((row.get::<_, bool>(0)?, row.get::<_, i64>(1)?)),
+                )?)
+            })
+            .unwrap()
+        };
+        window.frame(0.);
+        for answer in ["dismiss", "confirm"] {
+            window.update(|ui, _| delete(ui, vec![ChapterId(1)], 500));
+            until(window, "delete confirmation", |w| {
+                w.find("confirm").is_some()
+            });
+            window.click("confirm");
+            until(window, "forget confirmation", |w| {
+                w.find("confirm").is_some()
+                    && w.state
+                        .overlays()
+                        .dialog_mut::<Question>()
+                        .is_some_and(|q| q.yes == t("dialog-forget-downloads-yes"))
+            });
+            assert_eq!(saved(), (true, 2));
+            window.click(answer);
+        }
+        until(window, "download forgotten", |_| !saved().0);
+        assert_eq!(saved(), (false, 2));
+    });
 }

@@ -752,18 +752,33 @@ impl Screen for SearchScreen {
     fn view(&self, ui: &Ui, _: &mut Cx<Ui>) -> El {
         self.page(ui)
     }
-    fn event(&mut self, _: &mut Ui, event: &Event) {
+    fn event(&mut self, ui: &mut Ui, event: &Event) {
         match event {
+            Event::Settings
+                if is_mobile()
+                    && (ui.settings().privacy.incognito
+                        || !ui.settings().privacy.search_history) =>
+            {
+                self.hints.close()
+            }
             Event::Library => self.kept_stale = true,
             Event::Extensions => self.sources_stale = true,
             _ => {}
         }
     }
+    fn takes_back(&self) -> bool {
+        self.side.is_some()
+    }
     fn key(&mut self, ui: &mut Ui, e: &KeyEvent, tx: &mut Tx) -> bool {
         let find = matches!(e.key, Key::Command('f')) && !e.mods.shift;
         if find || (!tx.text_focused() && matches!(&e.key, Key::Text(s) if s == "/")) {
-            tx.focus(FIELD, true);
-            tx.select_all_text(FIELD);
+            if frame().mobile && self.side.take().is_some() {
+                self.open = None;
+                tx.focus_when_shown(FIELD, true);
+            } else {
+                tx.focus(FIELD, true);
+                tx.select_all_text(FIELD);
+            }
             return true;
         }
         if tx.text_focused() {

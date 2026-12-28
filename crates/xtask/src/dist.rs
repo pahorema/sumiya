@@ -1,9 +1,7 @@
-//! Archives, component packages, update files and checksums. The same sources give the
+//! Archives, component packages, the list of the update and checksums. The same sources give the
 //! same archives: names are sorted and times are fixed.
-use crate::{Update, VERSION, licences, root, runtime, runtime::copy};
-use serde::Serialize;
+use crate::{Update, VERSION, licences, root, runtime, runtime::copy, verify::ForSigning};
 use std::{
-    collections::HashSet,
     env, fs,
     io::Write,
     path::{Path, PathBuf},
@@ -11,7 +9,7 @@ use std::{
 };
 use sumiya_components::{
     BRIDGE_VERSION, PLATFORM, Package, PackageList, PublicKey, SecretKey, UpdateManifest,
-    pack_folder, pack_update, write_packages,
+    UpdateSystem, pack_folder, write_packages,
 };
 use sumiya_core::{ContentHash, Context, ErrorKind, Result, ensure};
 
@@ -97,7 +95,7 @@ impl Target {
             .chain([CRATES, PORTABLE, SUMS])
     }
 
-    fn archive_name(&self, full: bool) -> String {
+    pub fn archive_name(&self, full: bool) -> String {
         let ending = if self.windows() { "zip" } else { "tar.gz" };
         let kind = if full { "-full" } else { "" };
         format!("Sumiya-{VERSION}-{}{kind}.{ending}", self.platform)
@@ -354,7 +352,7 @@ fn write_zip(folder: &Path, target: &Path) -> Result<()> {
     }
     Ok(zip.finish().map_err(bad)?.flush()?)
 }
-fn hash(path: &Path) -> Result<ContentHash> {
+pub fn hash(path: &Path) -> Result<ContentHash> {
     Ok(ContentHash::of(&fs::read(path)?))
 }
 fn checksums(folder: &Path, skip: &str) -> Result<String> {
@@ -368,36 +366,18 @@ fn checksums(folder: &Path, skip: &str) -> Result<String> {
     Ok(text)
 }
 
-#[derive(Serialize)]
-struct Published {
-    name: String,
-    size: u64,
-    sha256: ContentHash,
-}
-
 impl Update {
-    pub fn write(
-        self,
-        platform: &str,
-        folder: &Path,
-        out: &Path,
-        key: &SecretKey,
-    ) -> Result<UpdateManifest> {
-        self.publish(platform, folder, out, key, None)
-    }
-
     pub fn publish(
         self,
         platform: &str,
-        folder: &Path,
+        system: UpdateSystem,
         out: &Path,
         key: &SecretKey,
-        archived_programs: Option<&HashSet<String>>,
     ) -> Result<UpdateManifest> {
         let version = VERSION.parse().or_kind(ErrorKind::Internal, "version")?;
         let notes = self.notes.map(fs::read_to_string).transpose()?;
         let earlier = if let Some(path) = self.previous {
-            let old = UpdateManifest::published(platform, &path, &key.public())?;
+            let old = UpdateManifest::published(&path, &key.public())?;
             ensure!(
                 old.version < version,
                 Invalid,
@@ -408,24 +388,7 @@ impl Update {
             eprintln!("No --previous FILE given: this update will remove no files.");
             None
         };
-        if let Some(programs) = archived_programs {
-            return UpdateManifest::pack(
-                platform,
-                folder,
-                version,
-                notes,
-                earlier.as_ref(),
-                out,
-                key,
-                |name, _| Ok(programs.contains(name)),
-            );
-        }
-        // The previous manifest may itself be in the output folder. Other targets
-        // put their files beside those of this computer, named after their content.
-        if platform == PLATFORM {
-            empty(out)?;
-        }
-        pack_update(platform, folder, version, notes, earlier.as_ref(), out, key)
+        UpdateManifest::publish(platform, system, version, notes, earlier.as_ref(), out, key)
     }
 }
 
@@ -449,7 +412,7 @@ pub fn dist(
         Unsupported,
         "the full archive needs the parts of the same system: run it there"
     );
-    let (platform, mut build) = (target.platform, vec!["build", "--release", "--locked"]);
+    let mut build = vec!["build", "--release", "--locked"];
     if target.foreign {
         build.extend(["--target", target.triple]);
     }
@@ -482,17 +445,13 @@ pub fn dist(
     copy(&root.join("docs/licenses"), &base.join("licenses"))?;
     licences::write(&base.join(CRATES), target)?;
 
-    // What an installed copy updates to: the same files, without the mark of the portable
-    // version, so that both kinds can use them.
-    if let Some(key) = signing {
-        update.write(platform, &base, &out.join("update"), &key)?;
-    }
-
     fs::write(base.join(PORTABLE), "")?;
     fs::write(base.join(SUMS), checksums(&base, SUMS)?)?;
     let small = out.join(target.archive_name(false));
     write_archive(stage.path(), &small)?;
-    let mut archives = vec![small];
+    if let Some(key) = signing {
+        ForSigning::open(&small, hash(&small)?)?.publish(update, &out, &key)?;
+    }
     if full {
         let parts = runtime::installed()?;
         for &id in INCLUDED {
@@ -522,50 +481,35 @@ pub fn dist(
             }
         }
         fs::write(base.join(SUMS), checksums(&base, SUMS)?)?;
-        let large = out.join(target.archive_name(true));
-        write_archive(stage.path(), &large)?;
-        archives.push(large);
+        write_archive(stage.path(), &out.join(target.archive_name(true)))?;
     }
-    publish(platform, &archives)
+    list(&out)
 }
 
-/// Sizes and digests of what goes into a release.
-pub fn publish(platform: &str, archives: &[PathBuf]) -> Result<()> {
-    let out = output()?;
-    let mut list = Vec::new();
-    let mut sums = String::new();
-    for path in archives {
-        let name = path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
-        let sha256 = hash(path)?;
-        println!("{name}: {} bytes", path.metadata()?.len());
-        sums.push_str(&format!("{sha256}  {name}\n"));
-        list.push(Published {
-            name,
-            size: path.metadata()?.len(),
-            sha256,
-        });
+/// The digests of everything in `out` that people download in this version, in one file.
+pub fn list(out: &Path) -> Result<()> {
+    let ours = format!("Sumiya-{VERSION}-");
+    let mut sums = Vec::new();
+    for entry in fs::read_dir(out)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(&ours) {
+            println!("{name}: {} bytes", entry.metadata()?.len());
+            sums.push((name, hash(&entry.path())?));
+        }
     }
-    // A release has the files of every system side by side.
-    let of = if platform == "win-x64" {
-        String::new()
-    } else {
-        format!("-{platform}")
-    };
-    fs::write(out.join(format!("SHA256SUMS{of}.txt")), sums)?;
-    fs::write(
-        out.join(format!("manifest{of}.json")),
-        serde_json::to_vec_pretty(&serde_json::json!({ "version": VERSION, "files": list }))?,
-    )?;
-    Ok(())
+    sums.sort();
+    let text: String = sums
+        .iter()
+        .map(|(name, sha256)| format!("{sha256}  {name}\n"))
+        .collect();
+    Ok(fs::write(out.join(format!("{SUMS}.txt")), text)?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sumiya_components::UpdateArchive;
     fn stage(folder: &Path, target: &Target, key: &SecretKey) -> PathBuf {
         let root = folder.join("Sumiya");
         fs::create_dir_all(root.join("licenses")).unwrap();
@@ -610,45 +554,42 @@ mod tests {
         .unwrap();
     }
 
+    /// A version from before this one, with the files of `folder`.
+    fn earlier(platform: &str, folder: &Path, out: &Path, key: &SecretKey) {
+        let archive = UpdateArchive::new("Sumiya-0.1.0", 0, ContentHash::of(b""));
+        UpdateManifest::publish(
+            platform,
+            UpdateSystem::of(folder, archive, |_| false).unwrap(),
+            "0.1.0".parse().unwrap(),
+            None,
+            None,
+            out,
+            key,
+        )
+        .unwrap();
+    }
+
     #[test]
-    fn signing_each_small_archive_gives_the_same_update_as_the_folder() {
+    fn signing_each_small_archive_makes_one_list_for_every_system() {
         let folder = tempfile::tempdir().unwrap();
-        let out = folder.path().join("update");
-        fs::create_dir(&out).unwrap();
-        fs::write(out.join("other-target"), "kept").unwrap();
+        let out = folder.path().join("dist");
         let key = SecretKey::generate().unwrap();
         let notes = folder.path().join("notes");
         fs::write(&notes, "new release").unwrap();
+        // What another version left there does not stay.
+        let old = tempfile::tempdir().unwrap();
+        fs::write(old.path().join("retired"), "gone").unwrap();
+        earlier("another-system", old.path(), &out, &key);
+        let mut all = Vec::new();
         for target in Target::all().filter(|t| t.windows() || cfg!(unix)) {
             let from = tempfile::tempdir().unwrap();
             let root = stage(from.path(), &target, &key);
-            let name = if target.windows() {
-                "update.json".into()
-            } else {
-                format!("update-{}.json", target.platform)
-            };
-            let old = tempfile::tempdir().unwrap();
-            let before = old.path().join("app");
-            fs::create_dir(&before).unwrap();
-            fs::write(before.join("retired"), "gone").unwrap();
-            pack_update(
-                target.platform,
-                &before,
-                "0.1.0".parse().unwrap(),
-                None,
-                None,
-                old.path(),
-                &key,
-            )
-            .unwrap();
+            let before = tempfile::tempdir().unwrap();
+            earlier(target.platform, old.path(), before.path(), &key);
             let options = || Update {
                 notes: Some(notes.clone()),
-                previous: Some(old.path().join(&name)),
+                previous: Some(before.path().join("update.json")),
             };
-            let direct = folder.path().join("direct");
-            let expected = options()
-                .write(target.platform, &root, &direct, &key)
-                .unwrap();
             portable(&root);
             let archive = folder.path().join(target.archive_name(false));
             if target.windows() {
@@ -657,12 +598,18 @@ mod tests {
                 write_archive(from.path(), &archive).unwrap();
             }
             sign_to(&archive, options(), &out, &key).unwrap();
-            let signed =
-                UpdateManifest::published(target.platform, &out.join(name), &key.public()).unwrap();
-            assert_eq!(signed.files, expected.files);
-            assert_eq!(signed.remove, ["retired"]);
+            let mut signed =
+                UpdateManifest::published(&out.join("update.json"), &key.public()).unwrap();
+            all.push(target.platform.to_owned());
+            all.sort();
+            assert!(signed.systems.keys().eq(&all));
             assert_eq!(signed.notes.as_deref(), Some("new release"));
-            for file in signed.files {
+            let system = signed.systems.remove(target.platform).unwrap();
+            assert_eq!(system.remove, ["retired"]);
+            assert_eq!(system.archive.name, target.archive_name(false));
+            assert_eq!(system.archive.sha256, hash(&archive).unwrap());
+            assert_eq!(system.files.len(), 8);
+            for file in system.files {
                 assert!(!matches!(
                     file.path.as_str(),
                     "portable.flag" | "SHA256SUMS"
@@ -671,13 +618,14 @@ mod tests {
                     file.program,
                     !target.windows() && target.programs().contains(&file.path.as_str())
                 );
-                assert_eq!(
-                    fs::read(out.join(file.sha256.to_string())).unwrap(),
-                    fs::read(root.join(file.path)).unwrap()
-                );
+                assert_eq!(file.sha256, hash(&root.join(file.path)).unwrap());
             }
         }
-        assert_eq!(fs::read(out.join("other-target")).unwrap(), b"kept");
+        assert_eq!(
+            fs::read_dir(out).unwrap().count(),
+            2,
+            "the list and its signature"
+        );
     }
 
     #[test]
@@ -834,7 +782,7 @@ mod tests {
         let signed = approved
             .publish(update, &folder.path().join("update"), &key)
             .unwrap();
-        let helper = signed
+        let helper = signed.systems["win-x64"]
             .files
             .iter()
             .find(|f| f.path == "sumiya_thumbnails.dll")
@@ -929,35 +877,54 @@ mod tests {
     fn only_a_signed_previous_release_can_remove_old_files() {
         let folder = tempfile::tempdir().unwrap();
         let base = folder.path().join("app");
-        let out = folder.path().join("update");
+        let out = folder.path().join("dist");
         fs::create_dir(&base).unwrap();
         fs::write(base.join("sumiya"), "old").unwrap();
         fs::write(base.join("retired"), "unused").unwrap();
         let key = SecretKey::generate().unwrap();
         let platform = "linux-x64";
-        pack_update(
-            platform,
-            &base,
-            "0.1.0".parse().unwrap(),
-            None,
-            None,
-            &out,
-            &key,
-        )
-        .unwrap();
+        earlier(platform, &base, &out, &key);
         fs::write(base.join("sumiya"), "new").unwrap();
         fs::remove_file(base.join("retired")).unwrap();
         let publish = |key| {
+            let archive = UpdateArchive::new("Sumiya.tar.gz", 0, ContentHash::of(b""));
             Update {
                 notes: None,
-                previous: Some(out.join("update-linux-x64.json")),
+                previous: Some(out.join("update.json")),
             }
-            .write(platform, &base, &out, key)
+            .publish(
+                platform,
+                UpdateSystem::of(&base, archive, |_| false).unwrap(),
+                &out,
+                key,
+            )
         };
         let other = SecretKey::generate().unwrap();
         assert_eq!(publish(&other).unwrap_err().kind(), ErrorKind::Integrity);
         let manifest = publish(&key).unwrap();
-        assert_eq!(manifest.remove, ["retired"]);
+        assert_eq!(manifest.systems[platform].remove, ["retired"]);
+    }
+
+    #[test]
+    fn a_release_has_one_list_of_digests() {
+        let folder = tempfile::tempdir().unwrap();
+        let out = folder.path();
+        let (one, two) = (
+            format!("Sumiya-{VERSION}-android-arm64.apk"),
+            format!("Sumiya-{VERSION}-win-x64.zip"),
+        );
+        for name in [&two, &one, "Sumiya-0.1.0-win-x64.zip", "update.json"] {
+            fs::write(out.join(name), name).unwrap();
+        }
+        list(out).unwrap();
+        assert_eq!(
+            fs::read_to_string(out.join("SHA256SUMS.txt")).unwrap(),
+            format!(
+                "{}  {one}\n{}  {two}\n",
+                ContentHash::of(one.as_bytes()),
+                ContentHash::of(two.as_bytes())
+            )
+        );
     }
 
     #[test]

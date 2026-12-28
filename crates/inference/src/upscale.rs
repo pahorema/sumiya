@@ -39,17 +39,25 @@ use tokio::sync::Notify;
 const MAX_OUTPUT: u64 = 160_000_000;
 /// Results up to this many pixels are one picture. Taller ones come in bands, whose
 /// memory is only asked for when a tile needs it.
-const WHOLE: u64 = 24_000_000;
+const WHOLE: u64 = if cfg!(target_os = "android") {
+    8_000_000
+} else {
+    24_000_000
+};
 /// Rows per band. No texture is taller, so nobody has to cut them again.
 const TALL_BAND: usize = 4096;
 /// Results over this many pixels are not kept in memory at all: compressed on disk
 /// while they are made, and read in pieces.
-const IN_MEMORY: u64 = 64_000_000;
+const IN_MEMORY: u64 = if cfg!(target_os = "android") {
+    16_000_000
+} else {
+    64_000_000
+};
 /// Rows per band of such a result. A multiple of the rows in a stored segment.
 const DISK_BAND: usize = ROWS * 12;
 /// Tiles of one page on their way at the same time: one being put into the page, one
 /// on the card, one ready to follow it.
-const DEPTH: usize = 3;
+const DEPTH: usize = if cfg!(target_os = "android") { 2 } else { 3 };
 
 #[derive(Clone, Debug)]
 pub struct UpscaleRequest {
@@ -76,6 +84,9 @@ pub enum OutputLimit {
     Export(u64),
 }
 impl OutputLimit {
+    /// Absolute ceiling when the reader must display the whole result.
+    pub const READING: u64 = 64_000_000;
+
     fn pixels(self, choice: &ModelChoice, overrides: &Overrides, area: u64) -> u64 {
         let selected = if choice.gray {
             &overrides.gray_model
@@ -91,6 +102,15 @@ impl OutputLimit {
             }
             Self::Exact(limit) | Self::Fit(limit) | Self::Export(limit) => limit.min(MAX_OUTPUT),
         }
+    }
+}
+
+fn oversized(pixels: u64, limit: u64, mobile: bool) -> Error {
+    let detail = format!("{pixels} pixels exceed the limit of {limit}");
+    if mobile && pixels <= OutputLimit::READING {
+        Error::new(ErrorKind::Busy, detail).key("error-gpu-memory")
+    } else {
+        Error::new(ErrorKind::Unsupported, detail).key("error-page-too-tall")
     }
 }
 
@@ -395,6 +415,15 @@ impl Upscaler {
     pub fn engine(&self) -> &Engine {
         &self.0.engine
     }
+    /// Release cached tile buffers and cancel any page still in flight.
+    #[cfg(target_os = "android")]
+    pub fn interrupt(&self) {
+        lock(&self.0.stock).clear();
+        for page in lock(&self.0.live).values() {
+            page.cancel.cancel();
+        }
+        self.0.engine.interrupt();
+    }
     pub fn results(&self) -> &DiskCache {
         &self.0.results
     }
@@ -606,11 +635,8 @@ impl Upscaler {
             )?;
         }
         if !fits(choice.model.factor) {
-            return Err(Error::new(
-                ErrorKind::Unsupported,
-                format!("the result would exceed {limit} pixels"),
-            )
-            .key("error-page-too-tall"));
+            let pixels = request.picture.area() * u64::from(choice.model.factor).pow(2);
+            return Err(oversized(pixels, limit, cfg!(target_os = "android")));
         }
         let key = result_key(request, &choice);
         if !again && let Some(found) = self.read(key, &choice, request, ctl).await? {
@@ -756,6 +782,7 @@ impl Upscaler {
         ctl: &Ctl,
     ) -> Result<Arc<Upscaled>> {
         let engine = &self.0.engine;
+        engine.check_temperature()?;
         let _pass = self.0.gate.enter(ctl).await?;
         let start = Instant::now();
         engine.prepare(ctl).await?;
@@ -1325,6 +1352,7 @@ impl TileNetwork {
             file: self.file.clone(),
             sha: self.model.sha,
             provider,
+            min_free: 0,
             dimensions: self
                 .sides
                 .iter()
@@ -1602,6 +1630,10 @@ impl Upscaler {
                 .is_ok_and(|list| list.contains(&entry.provider));
             if !usable
                 || !(160..=1024).contains(&entry.tile)
+                || (cfg!(target_os = "android")
+                    && model.tile.is_none()
+                    && !crate::plan::phone_sizes(model, engine.loader().gpu.halves())
+                        .contains(&entry.tile))
                 || engine.profiles().all().iter().any(|m| {
                     m.provider == entry.provider
                         && m.model == entry.model
@@ -1640,6 +1672,24 @@ struct Recent {
 mod tests {
     use super::*;
     use crate::tiles::Margins;
+
+    #[test]
+    fn only_memory_limited_pages_can_be_tried_again_on_recovery() {
+        let busy = oversized(20_000_000, 16_000_000, true);
+        assert_eq!(
+            (busy.kind(), busy.message_key()),
+            (ErrorKind::Busy, "error-gpu-memory")
+        );
+        let absolute = oversized(80_000_000, 16_000_000, true);
+        assert_eq!(
+            (absolute.kind(), absolute.message_key()),
+            (ErrorKind::Unsupported, "error-page-too-tall")
+        );
+        assert_eq!(
+            oversized(20_000_000, 16_000_000, false).message_key(),
+            "error-page-too-tall"
+        );
+    }
 
     #[test]
     fn only_a_hand_picked_network_can_export_above_the_readers_budget() {

@@ -11,7 +11,7 @@ use std::{
     path::Path,
     process::Command,
 };
-use sumiya_components::{SecretKey, UpdateManifest};
+use sumiya_components::{SecretKey, UpdateArchive, UpdateManifest, UpdateSystem};
 use sumiya_core::{ContentHash, Context, Error, ErrorKind, Result, ensure};
 
 fn bad(e: zip::result::ZipError) -> Error {
@@ -213,7 +213,7 @@ fn checked(
 
 pub fn sign(archive: &Path, sha256: ContentHash, update: Update) -> Result<()> {
     let archive = ForSigning::open(archive, sha256)?;
-    archive.publish(update, &dist::output()?.join("update"), &dist::key()?)?;
+    archive.publish(update, &dist::output()?, &dist::key()?)?;
     Ok(())
 }
 
@@ -221,6 +221,7 @@ pub fn sign(archive: &Path, sha256: ContentHash, update: Update) -> Result<()> {
 pub struct ForSigning {
     target: Target,
     bytes: Vec<u8>,
+    sha256: ContentHash,
 }
 
 impl ForSigning {
@@ -241,10 +242,19 @@ impl ForSigning {
             Integrity,
             "the archive does not match the SHA-256 from the build"
         );
-        Ok(Self { target, bytes })
+        Ok(Self {
+            target,
+            bytes,
+            sha256,
+        })
     }
 
     pub fn publish(self, update: Update, out: &Path, key: &SecretKey) -> Result<UpdateManifest> {
+        let archive = UpdateArchive::new(
+            &self.target.archive_name(false),
+            self.bytes.len() as u64,
+            self.sha256,
+        );
         // Never run a downloaded program on the computer that holds the signing key.
         let folder = tempfile::tempdir()?;
         let root = folder.path().join("Sumiya");
@@ -255,15 +265,13 @@ impl ForSigning {
             false,
             Some(&key.public().to_string()),
         )?;
-        let programs = files
-            .into_iter()
-            .filter_map(|(name, mode)| {
-                (!self.target.windows() && mode & 0o111 != 0).then_some(name)
-            })
-            .collect();
+        // Installed copies that are not portable use the same update.
         fs::remove_file(root.join(PORTABLE))?;
         fs::remove_file(root.join(SUMS))?;
-        update.publish(self.target.platform, &root, out, key, Some(&programs))
+        let system = UpdateSystem::of(&root, archive, |name| {
+            !self.target.windows() && files.get(name).is_some_and(|mode| mode & 0o111 != 0)
+        })?;
+        update.publish(self.target.platform, system, out, key)
     }
 }
 

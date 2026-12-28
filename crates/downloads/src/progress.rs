@@ -5,7 +5,7 @@ use std::{
     collections::{HashMap, VecDeque},
     time::{Duration, Instant},
 };
-use sumiya_core::{ChapterId, Download, DownloadProgress, DownloadState, MangaId};
+use sumiya_core::{ChapterId, Download, DownloadProgress, DownloadState, MangaId, Timestamp};
 
 const WINDOW: Duration = Duration::from_secs(10);
 
@@ -180,6 +180,8 @@ pub enum Hold {
     Metered,
     /// The disk is nearly full.
     Space,
+    /// The chosen folder or its permission is unavailable.
+    Folder,
     /// Android may stop the network and freeze the application out of sight.
     Away,
 }
@@ -190,6 +192,11 @@ pub struct QueueProgress {
     pub titles: Vec<(MangaId, Totals)>,
     pub all: Totals,
     pub hold: Option<Hold>,
+    /// Earliest eligible queued chapter between workers, once conditions are known.
+    /// Zero means immediately. Running jobs can still occupy a source or worker slot.
+    pub next_ready: Option<Timestamp>,
+    /// For Android's download service only: last lease of this process in the snapshot.
+    pub own_lease: Option<Timestamp>,
 }
 
 /// Chapters of one title in the same state. Active chapters stand alone so that
@@ -198,6 +205,7 @@ pub(crate) struct Group {
     pub manga: MangaId,
     pub state: DownloadState,
     pub active: Option<ChapterId>,
+    pub ready: Timestamp,
     pub count: u32,
     pub known: u32,
     pub pages: u32,
@@ -213,6 +221,7 @@ impl From<&Download> for Group {
             manga: row.manga,
             state: row.state,
             active: (row.state == DownloadState::Active).then_some(row.chapter),
+            ready: row.ready.unwrap_or_default(),
             count: 1,
             known: u32::from(row.pages.is_some()),
             pages: row.pages.unwrap_or(0),
@@ -238,6 +247,7 @@ pub(crate) fn summarise(
     let mut length = 0u64;
     let mut page_count = 0u64;
     let mut size = 0u64;
+    let mut next_ready = None;
     for mut row in groups {
         if let Some(id) = row.active
             && let Some(p) = live.progress(id, now)
@@ -252,6 +262,9 @@ pub(crate) fn summarise(
             row.measured_bytes = if p.completed > 0 { p.bytes } else { 0 };
             *speeds.entry(row.manga).or_default() += p.bytes_per_second;
             chapters.push(p);
+        }
+        if row.state == DownloadState::Queued {
+            next_ready = Some(row.ready.min(next_ready.unwrap_or(row.ready)));
         }
         page_count += row.completed;
         size += row.measured_bytes;
@@ -296,6 +309,8 @@ pub(crate) fn summarise(
         titles,
         all,
         hold: None,
+        next_ready: if all.active == 0 { next_ready } else { None },
+        own_lease: None,
     }
 }
 

@@ -617,3 +617,116 @@ fn three_hundred_sources_and_small_windows() {
         assert!(wide.is_none(), "{screen}: {wide:?}");
     }
 }
+
+#[test]
+fn phone_controls_choose_a_language_and_add_a_whole_source_selection() {
+    let stage = Stage::new();
+    let scene = stage.render(
+        "source/1010",
+        json!([
+            tap(1.6, "source-more"),
+            tap(2.2, "source-language"),
+            tap(2.8, "source-language-1011"),
+            tap(4.4, "source-more"),
+            tap(5., "source-select"),
+            tap(5.6, "bulk-all"),
+            tap(6.2, "bulk-more"),
+            tap(6.8, "bulk-add"),
+        ]),
+        "360x640",
+        true,
+    );
+    assert!(scene.has("source-search") && !scene.has("bulk"));
+    let added = stage.app(|app| app.library().summaries(&Default::default()).unwrap());
+    assert!(
+        added.len() > 1
+            && added
+                .iter()
+                .all(|m| m.favorite && m.source == SourceId(1011))
+    );
+}
+
+#[test]
+fn phone_controls_source_filters_have_names_and_room_for_fingers() {
+    let stage = Stage::new();
+    let scene = stage.render(
+        "source/1010",
+        json!([tap(1.4, "source-filters")]),
+        "412x915",
+        true,
+    );
+    assert_eq!(scene.label("filter-author"), "Author");
+    let gap = scene.top("filter-status.1") - scene.top("filter-status.0");
+    assert!(gap >= 48., "two filters only {gap} points apart");
+}
+
+#[test]
+fn phone_controls_back_from_an_extension_returns_to_the_filtered_sources() {
+    let stage = Stage::new();
+    let scene = stage.render(
+        "sources",
+        json!([
+            tap(1.2, "sources-search"),
+            typed(1.6, "Lantern"),
+            tap(2.4, "source-1000-more"),
+            tap(3., "source-extension"),
+            tap(3.8, "go-back"),
+            tap(4.5, "go-back")
+        ]),
+        "412x915",
+        true,
+    );
+    assert!(scene.has("sources-search-clear") && scene.has("source-1000"));
+    assert!(!scene.has("source-1020"));
+}
+
+#[test]
+fn phone_controls_blocked_sources_leave_room_for_local_discovery() {
+    let stage = Stage::new().mood("missing");
+    let scene = stage.render("discover", json!([]), "412x915", true);
+    assert!(scene.has("online-install"));
+    // A row that cannot be requested must not leave the invitation behind loading strips.
+    assert!(scene.top("catalogue-now") < scene.top("nav-library"));
+}
+
+#[test]
+fn phone_controls_offer_recovery_instead_of_no_matches_when_every_site_fails() {
+    let stage = Stage::new().mood("down");
+    let scene = stage.render(
+        "search/Garden",
+        json!([tap(3., "search-recover")]),
+        "412x915",
+        true,
+    );
+    assert!(scene.has("search-status") && scene.has("status-1010-way-0"));
+}
+
+#[test]
+fn phone_controls_keep_catalogue_consent_and_site_checks_in_reach() {
+    let stage = Stage::new();
+    stage.app(|app| {
+        let mut settings = app.database().settings().unwrap();
+        settings.appearance.text_scale = 160;
+        settings.language = "it".into();
+        app.database().save_settings(&settings).unwrap();
+    });
+    let fits = |scene: &Scene, key: &str| {
+        let rect = &scene.find(key).unwrap_or_else(|| panic!("no {key}"))["rect"];
+        assert!(
+            rect[0].as_f64().unwrap() + rect[2].as_f64().unwrap() <= 360.,
+            "{key}: {rect}"
+        );
+    };
+    let scene = stage.render(
+        "search/Garden",
+        json!([tap(2., "search-sources")]),
+        "360x640",
+        true,
+    );
+    fits(&scene, "status-1070-way-0");
+    let scene = stage
+        .mood("missing")
+        .render("discover", json!([]), "360x640", true);
+    fits(&scene, "catalogue-now");
+    fits(&scene, "catalogue-always");
+}

@@ -247,6 +247,7 @@ open-file = Apri file
 open-folder = Apri cartella
 show-in-folder = Mostra nella cartella
 choose-folder = Scegli cartella
+folder-in-app = In Sumiya
 import = Importa
 export = Esporta
 install = Installa
@@ -381,6 +382,7 @@ comic-files = Fumetti e immagini
 
 # Shown in the palette, in menus and in the list of shortcuts.
 palette-hint = Cerca un titolo o un comando
+palette-hint-android = Titolo o comando
 search-everywhere-for = Cerca “{ $text }” in tutte le fonti
 command-palette = Cerca titoli e comandi
 command-home = Vai all’inizio
@@ -478,6 +480,7 @@ shortcuts-title = Scorciatoie da tastiera
 shortcuts-general = Generali
 shortcuts-reader = Lettura
 shortcuts-hint = Premi un tasto per sostituirlo
+shortcuts-hint-android = Collega una tastiera, tocca una scorciatoia e premi i nuovi tasti
 shortcuts-press = Premi i nuovi tasti
 shortcuts-none = Nessun tasto
 shortcuts-add = Aggiungi tasti
@@ -508,7 +511,9 @@ shortcuts-remove = Togli questi tasti
 shortcuts-take = Usali qui
 shortcuts-shared = Durante la lettura { $keys } fa “{ $command }”
 shortcuts-filter = Cerca un comando o un tasto
+shortcuts-filter-android = Comando o tasto
 shortcuts-print = Versione da stampare
+shortcuts-print-android = Salva la versione da stampare
 shortcuts-reset-body = I tasti che hai scelto tornano quelli iniziali.
 
 ## Home
@@ -969,6 +974,7 @@ calendar-more = Mostra gli altri { NUMBER($count) }
 ## Search, discover and sources
 
 search-title = Titolo da cercare
+search-title-android = Titolo
 search-everywhere = Cerca in tutte le fonti
 search-running = Ricerca in { $done } fonti su { $total }
 search-recent = Ricerche recenti
@@ -1109,6 +1115,7 @@ search-asking = In attesa della risposta
 search-slow = Ci mette più del solito
 search-stopped = Fermata prima della risposta
 search-sources-title = Risposte delle fonti
+search-all-failed = Nessuna fonte ha completato la ricerca
 search-preview = Anteprima
 search-all-sources = Tutte le fonti
 search-sort-relevance = Più pertinenti
@@ -1174,6 +1181,7 @@ search-more-sources = { $count ->
 ## Extensions
 
 extensions-search = Filtra per nome o lingua
+extensions-search-android = Nome o lingua
 extensions-installed = Installate
 extensions-available = Disponibili
 extensions-update-all = Aggiorna tutte
@@ -1362,6 +1370,9 @@ downloads-go-online = Torna online
 downloads-go-anyway = Scarica comunque
 downloads-make-room = Libera spazio
 downloads-folder-profile = Usa la cartella del profilo
+downloads-folder-profile-android = Usa lo spazio di Sumiya
+downloads-move-here = Sposta qui i capitoli salvati
+downloads-none-to-move = Nessun capitolo salvato da spostare
 space-used = Spazio usato
 space-free = Liberi sul disco
 space-titles = Titoli
@@ -1587,6 +1598,7 @@ upscaling-compare = Confronta
 upscaling-paused = Miglioramento in pausa dopo un errore. Premi per riprovare.
 upscaling-no-gpu = Serve una scheda grafica compatibile con DirectX 12
 upscaling-no-gpu-linux = Serve una scheda grafica con Vulkan
+upscaling-no-gpu-android = Serve un processore grafico Vulkan compatibile con WebGPU.
 upscaling-factor-value = { $factor }×
 upscaling-model-auto = Scelta automatica
 upscaling-calibrate = Misura questa scheda grafica
@@ -1952,6 +1964,14 @@ settings-languages-all = Tutte
 settings-models = Modelli
 app-name = Sumiya
 graphics-ready = Pronta
+graphics-on-battery = Con la batteria il miglioramento automatico è in pausa. Puoi comunque migliorare una pagina alla volta.
+graphics-allow-battery = Migliora anche con la batteria
+graphics-saving = Il miglioramento automatico è in pausa per risparmiare energia. Puoi comunque migliorare una pagina alla volta.
+graphics-allow-saving = Migliora anche in risparmio energetico
+graphics-installing = Installazione del miglioramento delle pagine in corso
+graphics-stopped-away = L’elaborazione si è interrotta quando Sumiya è passata in secondo piano. Riavviala quando vuoi.
+graphics-stopped-memory = L’elaborazione si è interrotta perché la memoria è scarsa. Chiudi altre app e riprova.
+graphics-stopped-hot = L’elaborazione si è interrotta perché il dispositivo è troppo caldo. Lascialo raffreddare e riprova.
 graphics-driver = Driver { $version }
 graphics-needed = Per migliorare le pagine servono ancora alcune parti
 graphics-more = Parti consigliate per questa scheda
@@ -1966,6 +1986,7 @@ model-gray = Bianco e nero
 model-colour = Colore
 model-add = Aggiungi un modello
 model-add-hint = Un file ONNX per l’ingrandimento, a 1 o 3 canali. Viene provato sulla tua scheda prima di essere copiato.
+model-add-hint-android = Un file ONNX fino a 256 MiB a 1 o 3 canali, con riquadri larghi fino a 256 pixel. Sumiya lo prova prima sul processore grafico.
 model-add-button = Scegli file
 model-remove-body = Il file viene tolto dal profilo. Le pagine già pronte restano.
 translation-draft = La traduzione automatica è sperimentale: aiuta a capire il senso, ma può sbagliare nomi, tempi e intere frasi.
@@ -2135,6 +2156,21 @@ set-reader-keep-awake = Tieni acceso lo schermo
 set-reader-keep-awake-hint = Lo schermo non si spegne mentre leggi
 set-reader-controller = Controller
 set-reader-controller-hint = Volta pagina e scorri con un controller da gioco
+controller-buttons = Pulsanti del controller
+controller-a = A
+controller-b = B
+controller-x = X
+controller-y = Y
+controller-left = Dorsale sinistro
+controller-right = Dorsale destro
+controller-start = Start
+controller-select = Select
+controller-l3 = Premi levetta sinistra
+controller-r3 = Premi levetta destra
+controller-up = Croce direzionale su
+controller-down = Croce direzionale giù
+controller-west = Croce direzionale a sinistra
+controller-east = Croce direzionale a destra
 wheel-scroll-then-turn = Scorri, poi volta pagina
 wheel-turn = Volta pagina
 wheel-zoom = Zoom
@@ -2166,6 +2202,8 @@ set-upscaling-download-factor = Ingrandimento dei download
 set-upscaling-download-factor-hint = Con 4× i file occupano più spazio
 set-upscaling-idle = Lavora quando il computer è libero
 set-upscaling-idle-hint = Prepara i capitoli scaricati quando non usi il computer
+set-upscaling-idle-android = Lavora nei momenti di pausa
+set-upscaling-idle-hint-android = Prepara i capitoli scaricati quando Sumiya è aperta ma non la usi
 set-upscaling-schedule = Orario
 set-upscaling-schedule-hint = Prepara i capitoli scaricati solo in queste ore
 set-upscaling-on-battery = Anche con la batteria
@@ -2294,7 +2332,9 @@ set-power-always-save-hint = Riduce il lavoro in secondo piano in ogni caso
 set-windows-close = Alla chiusura della finestra
 set-windows-close-hint = Restare nell’area di notifica tiene attivi download e aggiornamenti
 set-windows-jump-list = Titoli recenti nella barra delle applicazioni
+set-windows-jump-list-android = Titoli recenti sull’icona dell’app
 set-windows-jump-list-hint = Si vedono con il tasto destro sull’icona di Sumiya
+set-windows-jump-list-hint-android = Tieni premuta l’icona di Sumiya per vederli
 set-windows-jump-list-hint-linux = Si vedono con il tasto destro sull’icona di Sumiya, quando è nel menu delle applicazioni
 set-windows-taskbar-progress = Avanzamento nella barra delle applicazioni
 set-windows-taskbar-progress-hint = Mostra i download sull’icona di Sumiya
@@ -2334,7 +2374,6 @@ set-backup-folder = Cartella dei backup
 set-backup-folder-hint = Meglio su un altro disco
 set-backup-sync-target = Dove sincronizzare
 set-backup-sync-target-hint = Una cartella condivisa oppure un indirizzo WebDAV
-set-backup-sync-target-hint-android = Un indirizzo WebDAV
 set-backup-sync-minutes = Frequenza
 set-backup-sync-minutes-hint = Minuti tra una sincronizzazione e l’altra
 set-backup-sync-library = Libreria
@@ -2422,6 +2461,11 @@ backup-create = Crea un backup
 backup-restore = Ripristina un backup
 backup-last = Ultimo backup { $date }
 backup-none = Nessun backup
+backup-last-failed = L’ultimo backup automatico non è riuscito
+backup-available = { $count ->
+    [one] 1 backup disponibile
+   *[other] { NUMBER($count) } backup disponibili
+}
 backup-created = Backup creato
 backup-contents = Contenuto del backup
 backup-merge = Unisci ai dati attuali
@@ -2503,6 +2547,16 @@ sync-met-hint-android = Quando la stessa cosa cambia su due dispositivi vince la
 sync-kept-here = Tenuta quella di qui, non di { $device }
 sync-kept-there = Tenuta quella di { $device }
 profile-switch-body = Sumiya si riavvia con il profilo scelto.
+profile-switch-android = Passa
+profile-switch-title = Passare a «{ $name }»?
+profile-restart = Riavvia
+profile-switch-body-android = Sumiya si riaprirà con questo profilo. Gli scaricamenti aspetteranno il tuo ritorno.
+profile-switching = Cambio di profilo…
+profile-switch-refused = Sumiya sta cambiando profilo. Riprova ad aprire il contenuto quando la nuova libreria è pronta.
+error-profile-export = Salvataggio in corso. Attendi la fine dell’esportazione prima di cambiare profilo.
+profile-switch-failed = Non è stato possibile cambiare profilo. È aperto il profilo precedente.
+profile-other = Per aprire il collegamento, passa al profilo a cui appartiene.
+profile-deleted = Il profilo di questo collegamento è stato eliminato.
 
 ## Components
 
@@ -2540,6 +2594,7 @@ component-directml = DirectML
 component-directml-text = Migliora le pagine su qualsiasi scheda grafica recente
 component-webgpu = WebGPU
 component-webgpu-text = Migliora le pagine su qualsiasi scheda grafica con Vulkan: AMD, Intel, NVIDIA, Apple, Qualcomm
+component-webgpu-text-android = ONNX Runtime per migliorare le pagine, riconoscere e tradurre il testo sul processore grafico del dispositivo
 component-onnxruntime = ONNX Runtime
 component-onnxruntime-text = Il motore che fa lavorare i modelli
 component-tensorrt-rtx = TensorRT per schede RTX
@@ -2555,6 +2610,7 @@ component-models-illustration-text = IllustrationJaNai, solo per uso non commerc
 component-needs-nvidia = Serve una scheda NVIDIA
 component-needs-gpu = Serve una scheda grafica con DirectX 12
 component-needs-gpu-linux = Serve una scheda grafica con Vulkan
+component-needs-gpu-android = Serve un processore grafico Vulkan compatibile con WebGPU
 component-needs-compute = La scheda NVIDIA è troppo vecchia
 component-needs-driver = Serve un driver NVIDIA più recente
 component-bundled = Incluso in Sumiya
@@ -2572,6 +2628,7 @@ component-leftovers = Download interrotti
 component-leftovers-hint = Occupano { $size }. Se li tieni, la prossima installazione riparte da lì.
 component-ocr-text = Legge giapponese, cinese, coreano, inglese e italiano sulla scheda grafica
 component-translation-text = Traduce tra tutte queste lingue sulla scheda grafica. Le pagine restano sul computer.
+component-translation-text-android = Traduce tra queste lingue. Le pagine restano sul dispositivo. Per la prima traduzione serve circa 1,3 GB di spazio in più.
 component-translation-manga = Traduzione dal giapponese
 component-translation-manga-text = Un secondo modello, addestrato sui dialoghi dei manga
 component-panels-text = Trova le vignette guardando il disegno
@@ -2720,6 +2777,7 @@ notify-download-done = { $count ->
 }
 notify-downloads-away = Riapri Sumiya per continuare i download
 notify-download-retry = In attesa di riprovare
+notify-download-folder = In attesa della cartella dei download
 notify-download-failed = { $count ->
     [one] 1 capitolo non scaricato
    *[other] { NUMBER($count) } capitoli non scaricati
@@ -2797,6 +2855,12 @@ dialog-delete-chapters = { $count ->
    *[other] Eliminare { NUMBER($count) } capitoli scaricati?
 }
 dialog-delete-chapters-body = Potrai scaricarli di nuovo finché la fonte li offre.
+dialog-forget-downloads = { $count ->
+    [one] Dimenticare 1 download non disponibile?
+   *[other] Dimenticare { NUMBER($count) } download non disponibili?
+}
+dialog-forget-downloads-body = Sumiya non riesce a raggiungere la cartella dei download. Gli eventuali file rimarranno dove sono. I progressi di lettura saranno conservati.
+dialog-forget-downloads-yes = Dimentica
 dialog-remove-extension = Rimuovere “{ $name }”?
 dialog-remove-repository = Rimuovere il repository “{ $name }”?
 dialog-remove-folder = Smettere di seguire questa cartella?
@@ -2896,6 +2960,10 @@ notice-marked-unread = { $count ->
 notice-deleted-chapters = { $count ->
     [one] 1 capitolo eliminato, { $size } liberati
    *[other] { NUMBER($count) } capitoli eliminati, { $size } liberati
+}
+notice-forgot-downloads = { $count ->
+    [one] 1 download dimenticato
+   *[other] { NUMBER($count) } download dimenticati
 }
 notice-exported = Esportato in { $path }
 notice-extension-installed = “{ $name }” è installata
@@ -3007,6 +3075,10 @@ error-keyring = Il portachiavi del desktop è chiuso o non è attivo. Sbloccalo 
 error-keyring-android = Android non è riuscito ad accedere alle credenziali salvate. Sblocca il dispositivo e riprova.
 error-chapter-changed = La fonte ha cambiato le pagine di questo capitolo. Scaricalo di nuovo.
 error-download-place = Impossibile usare la cartella dei download. Scegline un’altra.
+error-download-place-android = In attesa della cartella dei download. Ricollegala o selezionala di nuovo per ripristinare l’accesso.
+error-download-source = Impossibile raggiungere { $path }. Il capitolo è rimasto dov’era.
+error-folder-write = Sumiya ha bisogno di una cartella in cui creare, rinominare ed eliminare file. Scegline un’altra o controlla i permessi.
+error-backup-folder = Impossibile raggiungere i backup. Ricollega la cartella o selezionala di nuovo per ripristinare l’accesso.
 error-download-space = Spazio insufficiente sul disco dei download
 error-name-empty = Serve un nome
 error-name-taken = “{ $name }” esiste già
@@ -3047,8 +3119,13 @@ error-gpu-component = Per usare { $provider } installa prima il suo componente
 error-gpu-driver = Il driver della scheda grafica è troppo vecchio. Hai la versione { $driver }, serve almeno la { $needed }.
 error-gpu-failed = { $provider } non funziona su questa scheda grafica
 error-gpu-memory = Memoria grafica insufficiente. Chiudi altri programmi o scegli una qualità più bassa.
+error-gpu-memory-android = Al momento non c’è abbastanza memoria libera. Chiudi altre app e riprova.
 error-gpu-none = Nessuna scheda grafica compatibile con DirectX 12
 error-gpu-none-linux = Nessuna scheda grafica con Vulkan
+error-gpu-none-android = Nessun processore grafico Vulkan compatibile con WebGPU
+error-gpu-hot = Il dispositivo è troppo caldo. Lascialo raffreddare prima di riprovare.
+error-gpu-partial = Questo modello non può funzionare interamente sul processore grafico. Scegline un altro.
+error-gpu-writable = La libreria WebGPU non è in sola lettura. Verificala nei componenti e installala di nuovo.
 error-gpu-precision = Questa rete richiede una scheda grafica con il calcolo a 16 bit
 error-gpu-provider = { $provider } non è compatibile con questa scheda grafica
 error-models-missing = Il modello { $model } non è installato
@@ -3099,6 +3176,7 @@ error-webview-empty-android = Il sito non ha salvato nessun cookie. Completa la 
 error-webview-missing = Serve Microsoft Edge WebView2. Installalo dal sito di Microsoft.
 error-webview-missing-linux = Serve la libreria WebKitGTK 4.1. Installala dalla tua distribuzione.
 error-sync-folder = La cartella { $path } non è raggiungibile. Controlla che il disco sia collegato.
+error-sync-folder-android = Impossibile raggiungere { $path }. Ricollega la cartella o selezionala di nuovo per ripristinare l’accesso.
 error-sync-insecure = L’indirizzo deve iniziare con https, altrimenti la password viaggerebbe in chiaro
 error-sync-login = Nome utente o password non accettati
 error-sync-passphrase = La frase segreta manca o non è giusta
@@ -3115,7 +3193,9 @@ error-text-component = Per leggere il testo installa “Riconoscimento del testo
 error-translation-component = Per tradurre installa “Traduzione” dai componenti
 error-translation-provider = La traduzione funziona con DirectML o CUDA. Installane uno dai componenti.
 error-translation-provider-linux = La traduzione funziona con WebGPU o CUDA. Installane uno dai componenti.
+error-translation-provider-android = Per tradurre le pagine installa WebGPU dai componenti.
 error-translation-memory = La traduzione richiede una scheda grafica con almeno 5 GB di memoria
+error-translation-memory-android = Non c’è abbastanza memoria libera per tradurre. Chiudi altre app e riprova.
 error-panels-component = Per trovare le vignette installa il componente dedicato
 error-dictionary-component = Per cercare le parole installa il dizionario dai componenti
 
@@ -3128,6 +3208,7 @@ about-data-folder = Cartella dei dati
 about-content = Sumiya non contiene e non distribuisce opere. Rispetta i diritti degli autori.
 about-packages = Tutti i pacchetti
 about-packages-search = Cerca un pacchetto o una licenza
+about-packages-search-android = Pacchetto o licenza
 about-work-rune = Disegna l’interfaccia
 about-work-inter = Il carattere dei testi
 about-work-sqlite = Conserva la libreria

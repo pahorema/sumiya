@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.sumiya.mangareader"
-    android:versionCode="400"
-    android:versionName="0.4.0">
+    android:versionCode="500"
+    android:versionName="0.5.0">
 
     <uses-sdk
         android:minSdkVersion="29"
@@ -138,6 +138,20 @@
                 <data android:mimeType="application/epub+zip" />
             </intent-filter>
         </activity>
+        <!-- Only our handover window can request opening a different profile. -->
+        <activity-alias
+            android:name="com.sumiya.mangareader.ProfileWindow"
+            android:exported="false"
+            android:targetActivity="com.sumiya.mangareader.MainActivity">
+            <meta-data
+                android:name="dev.rune.lib_name"
+                android:value="sumiya_android" />
+        </activity-alias>
+        <activity
+            android:name=".SwitchActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|keyboard|keyboardHidden|navigation|density|fontScale|locale|layoutDirection|colorMode"
+            android:exported="false"
+            android:process=":switch" />
         <!-- Sites that ask for a person. -->
         <activity
             android:name=".CheckActivity"

@@ -19,6 +19,7 @@ impl Graphics {
     pub fn load(&mut self, ui: &Ui, ctx: &Ctx) {
         let (app, page) = (ui.app.clone(), ctx.page);
         let work = async move {
+            app.wait_for_graphics().await?;
             let mut speed = app.measurements().await.unwrap_or_default();
             order_measurements(&mut speed);
             let own = app.custom_models().await.unwrap_or_default();
@@ -66,6 +67,27 @@ fn install(ui: &mut Ui, ids: Vec<String>) {
     );
 }
 
+impl Ui {
+    /// Also used in the reader, without leaving the chapter.
+    pub(crate) fn enhancement_note(&self) -> Option<El> {
+        if !frame().mobile {
+            return None;
+        }
+        let why = self.app.enhancement_pause()?;
+        let action = why.allow().map(|key| {
+            button("graphics-allow", t(key)).primary().on(|ui, _| {
+                ui.change(|s| s.upscaling.on_battery = true);
+            })
+        });
+        Some(note(
+            "graphics-paused",
+            &icons::INFO,
+            t(why.message()),
+            action,
+        ))
+    }
+}
+
 /// The card, and what stands between it and better pages.
 pub fn engine(s: &SettingsScreen, ui: &Ui) -> El {
     let c = p();
@@ -77,29 +99,33 @@ pub fn engine(s: &SettingsScreen, ui: &Ui) -> El {
         return note("engine-missing", &icons::INFO, t("upscaling-no-gpu"), None);
     };
     let ready = ui.app.can_enhance();
+    let pause = if ready { ui.enhancement_note() } else { None };
     let facts = [
         bytes(card.vram_total),
         t_args("graphics-driver", &[("version", &card.driver)]),
     ];
-    let mut block = col().w_full().child(
-        row()
-            .w_full()
-            .py(16.)
-            .gap(14.)
-            .center_y()
-            .border_sides([0., 0., 1., 0.], c.line)
-            .child(icon(&icons::CHIP, 24.).color(if ready { c.accent_ink } else { c.ink3 }))
-            .child(
-                col()
-                    .grow(1.)
-                    .shrink()
-                    .min_w(0.)
-                    .gap(2.)
-                    .child(label(card.name.clone(), body(14.5, 600.), c.ink).wrap())
-                    .child(label(facts.join(" · "), body(12.5, 450.), c.ink3).wrap()),
-            )
-            .children(ready.then(|| tag(t("graphics-ready")))),
-    );
+    let mut block = col()
+        .w_full()
+        .child(
+            row()
+                .w_full()
+                .py(16.)
+                .gap(14.)
+                .center_y()
+                .border_sides([0., 0., 1., 0.], c.line)
+                .child(icon(&icons::CHIP, 24.).color(if ready { c.accent_ink } else { c.ink3 }))
+                .child(
+                    col()
+                        .grow(1.)
+                        .shrink()
+                        .min_w(0.)
+                        .gap(2.)
+                        .child(label(card.name.clone(), body(14.5, 600.), c.ink).wrap())
+                        .child(label(facts.join(" · "), body(12.5, 450.), c.ink3).wrap()),
+                )
+                .children((ready && pause.is_none()).then(|| tag(t("graphics-ready")))),
+        )
+        .children(pause);
     let missing = wanted(&ui.app, &g.parts);
     let running = missing.iter().find_map(|x| {
         let phase = ui.app.component_phase(&x.id)?;
@@ -257,7 +283,7 @@ pub fn models(s: &SettingsScreen, ui: &Ui) -> El {
         button("model-add", t("model-add-button"))
             .glyph(&icons::PLUS)
             .busy(g.adding)
-            .disabled(g.adding || !ui.app.can_enhance())
+            .disabled(g.adding || !ui.app.can_run_networks())
             .on(|ui, tx| {
                 let page = ui.page().key;
                 crate::system::ask_copy(
@@ -427,6 +453,14 @@ pub fn text_parts(s: &SettingsScreen, ui: &Ui) -> El {
         t("translation-draft"),
         None,
     ));
+    if ui.app.graphics_hot() {
+        block = block.child(note(
+            "translation-hot",
+            &icons::INFO,
+            t("error-gpu-hot"),
+            None,
+        ));
+    }
     for x in s
         .graphics
         .parts
@@ -462,8 +496,12 @@ pub fn text_parts(s: &SettingsScreen, ui: &Ui) -> El {
                 ))
         } else if let PartState::Incompatible(why) = x.state {
             label(t(why), body(12.5, 480.), c.ink3)
+                .shrink()
+                .min_w(0.)
+                .wrap()
         } else {
-            button(format!("{id}-install"), parts::install_label(x.download))
+            let size = parts::download(x, &s.graphics.parts);
+            button(format!("{id}-install"), parts::install_label(size))
                 .glyph(&icons::DOWNLOAD)
                 .on(move |ui, _| install(ui, vec![id.clone()]))
         };

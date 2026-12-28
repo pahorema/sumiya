@@ -333,7 +333,7 @@ impl AddRepository {
                 if *ui.route() == crate::Route::Extensions {
                     screen(ui, |s, _| s.tab = super::Tab::Available);
                 } else {
-                    ui.start(crate::Route::Extensions);
+                    ui.go(crate::Route::Extensions);
                 }
             },
         );
@@ -370,33 +370,31 @@ impl Dialog for AddRepository {
         match &self.preview {
             None => {
                 title = t("repository-add");
-                content =
-                    content
-                        .child(words(t("repository-add-text")))
-                        .child(row().w_full().child(field(
-                            Field {
-                                key: "repository-address",
-                                glyph: Some(&icons::GLOBE),
-                                hint: t("repository-address"),
-                                edit: &self.address,
-                            },
-                            |ui: &mut Ui| {
-                                ui.overlays().dialog_mut::<Self>().map(|d| &mut d.address)
-                            },
-                            |ui, _| {
-                                if let Some(d) = ui.overlays().dialog_mut::<Self>() {
-                                    // Never show the certificate for an address the reader
-                                    // has already replaced while waiting for the preview.
-                                    if d.busy {
-                                        d.scope.cancel();
-                                        d.scope = CancellationToken::new();
-                                        d.busy = false;
-                                    }
-                                    d.failed = None;
+                content = content.child(words(t("repository-add-text"))).child(
+                    row().w_full().child(field(
+                        Field {
+                            key: "repository-address",
+                            glyph: Some(&icons::GLOBE),
+                            hint: t("repository-address"),
+                            edit: &self.address,
+                        }
+                        .keyboard(rune::InputMode::Url, rune::EnterKeyHint::Go),
+                        |ui: &mut Ui| ui.overlays().dialog_mut::<Self>().map(|d| &mut d.address),
+                        |ui, _| {
+                            if let Some(d) = ui.overlays().dialog_mut::<Self>() {
+                                // Never show the certificate for an address the reader
+                                // has already replaced while waiting for the preview.
+                                if d.busy {
+                                    d.scope.cancel();
+                                    d.scope = CancellationToken::new();
+                                    d.busy = false;
                                 }
-                            },
-                            Self::look,
-                        )));
+                                d.failed = None;
+                            }
+                        },
+                        Self::look,
+                    )),
+                );
                 actions.push(
                     button("confirm", t("continue"))
                         .primary()

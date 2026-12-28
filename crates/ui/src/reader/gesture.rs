@@ -155,12 +155,29 @@ impl Advance {
     }
 }
 
-/// What a finger dragging the page sideways does when it lets go: whether the next page
-/// comes in. A quick flick counts as much as a long drag.
+/// A second quick flick in the same direction carries half the remaining speed.
+/// As in Rune's touch scroll, speeds here are in points per second.
+pub fn chained(speed: Xy, caught: Option<(f64, Xy)>, now: f64) -> Xy {
+    let Some((at, previous)) = caught.filter(|(at, _)| now - at <= 0.45) else {
+        return speed;
+    };
+    std::array::from_fn(|i| {
+        if now >= at && speed[i].abs() >= 250. && speed[i] * previous[i] > 0. {
+            (speed[i] + previous[i] * 0.5).clamp(-8000., 8000.)
+        } else {
+            speed[i]
+        }
+    })
+}
+
+/// A quick flick counts as much as a long drag. A flick back takes it back.
 pub fn swiped(moved: f64, speed: f64, width: f64) -> Option<bool> {
-    let far = moved.abs() > width * 0.33;
-    let quick = speed.abs() > 420. && moved.abs() > 24. && speed.signum() == moved.signum();
-    (far || quick).then_some(moved < 0.)
+    let turn = if speed.abs() > 420. {
+        moved.abs() > 24. && speed.signum() == moved.signum()
+    } else {
+        moved.abs() > width * 0.33
+    };
+    turn.then_some(moved < 0.)
 }
 
 #[cfg(test)]

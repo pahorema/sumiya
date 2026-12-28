@@ -307,7 +307,7 @@ pub static COMMANDS: &[Command] = &[
         id: "reader-immersive",
         keys: &["I"],
         glyph: &icons::EXPAND,
-        when: reading,
+        when: |ui| !crate::theme::is_mobile() && reading(ui),
         run: |ui, _| ui.change(|s| s.reader.immersive ^= true),
     },
     Command {
@@ -370,7 +370,7 @@ pub static COMMANDS: &[Command] = &[
         id: "reader-compare-pages",
         keys: &["Q"],
         glyph: &icons::SPLIT,
-        when: |ui| !crate::theme::is_mobile() && reading(ui),
+        when: reading,
         run: |ui, _| act(ui, |r, _| r.compare_with_next()),
     },
     Command {

@@ -301,7 +301,9 @@ impl App {
             let events = app
                 .exec()
                 .bus()
-                .subscribe(Some(Arc::new(move || ring.notify_one())));
+                .subscribe_to(Some(Arc::new(move || ring.notify_one())), |event| {
+                    matches!(event, Event::Component { .. })
+                });
             loop {
                 tokio::select! {
                     () = stop.cancelled() => return,

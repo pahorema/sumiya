@@ -1,6 +1,6 @@
 use super::*;
 use crate::Ui;
-use rune::{ScrollSpec, TextEdit, text_input};
+use rune::{EnterKeyHint, InputMode, ScrollSpec, TextEdit, text_input};
 use std::rc::Rc;
 
 /// The mobile reader already uses the whole display. Preserve an imported desktop
@@ -17,11 +17,13 @@ pub fn double_taps(
 
 const SEGMENT_PAD: f32 = 2.;
 fn segment_height() -> f32 {
-    (touch(30., 44.) * frame().text).round()
+    (touch(30., 44.) * frame().text)
+        .round()
+        .max(touch(0., 48. + 2. * SEGMENT_PAD))
 }
 /// Height of one line of an open list.
 fn option_height() -> f32 {
-    (touch(30., 48.) * frame().text).round()
+    (touch(30., 48.) * frame().text).round().max(touch(0., 48.))
 }
 
 fn track(key: &str, count: usize, current: Option<usize>, seg: f32, segments: El) -> El {
@@ -57,13 +59,14 @@ pub fn segmented(
     pick: impl Fn(&mut Ui, usize) + Clone + 'static,
 ) -> El {
     let c = p();
-    let seg = (seg * frame().text).round();
+    let seg = (seg * frame().text).round().max(touch(0., 48.));
     let phone = frame().phone();
     let mut segments = if phone {
         row()
             .key(key.to_owned())
             .role("radiogroup")
             .w_full()
+            .flex_wrap()
             .padding(SEGMENT_PAD)
             .radius(6.)
             .fill(c.raised)
@@ -74,10 +77,12 @@ pub fn segmented(
         let on = Some(i) == current;
         let pick = pick.clone();
         let cell = if phone {
+            // Reserve the widest word even before selection changes its weight.
+            let word = rune::text::measure(name, &[], body(12.5, 620.), Some(0.)).0;
             row()
                 .grow(1.)
                 .shrink()
-                .min_w(0.)
+                .min_w((word.ceil() + 8.).max(48.))
                 .flex_basis(0.)
                 .min_h(segment_height() - 2. * SEGMENT_PAD)
                 .fill(if on { c.thumb } else { Color::TRANSPARENT })
@@ -95,6 +100,7 @@ pub fn segmented(
                 .radius(3.)
                 .cursor(Cursor::Pointer)
                 .hover(if on { Color::TRANSPARENT } else { c.hover })
+                .press(c.press)
                 .child({
                     let text = label(
                         name.clone(),
@@ -129,7 +135,7 @@ pub fn segmented_icons(
     pick: impl Fn(&mut Ui, usize) + Clone + 'static,
 ) -> El {
     let c = p();
-    let seg = touch(34., 44.);
+    let seg = touch(34., 48.);
     let mut segments = row();
     for (i, (suffix, glyph, tip)) in options.iter().enumerate() {
         let on = Some(i) == current;
@@ -147,6 +153,7 @@ pub fn segmented_icons(
                 .radius(3.)
                 .cursor(Cursor::Pointer)
                 .hover(if on { Color::TRANSPARENT } else { c.hover })
+                .press(c.press)
                 .child(icon(glyph, 16.).color(if on { c.ink } else { c.ink3 }))
                 .on_press(move |ui: &mut Ui| pick(ui, i)),
         );
@@ -182,7 +189,7 @@ pub fn switch(
                 .a11y_hidden(),
         );
     let hit = if frame().mobile {
-        el().size(w, 46.).center().child(face)
+        el().size(48., 48.).center().press_scale(0.94).child(face)
     } else {
         face
     };
@@ -247,6 +254,7 @@ pub fn slider(
     };
     let (drag, step, exact, reset) = (set.clone(), set.clone(), set.clone(), set);
     let (lo, hi) = (at.min(from), at.max(from));
+    let height = touch(28., 48.);
     el().key(key.to_owned())
         .role("slider")
         .label(title.into())
@@ -254,30 +262,36 @@ pub fn slider(
         .range_step(f64::from(range.step))
         .focusable(true)
         .no_window_drag()
-        .size(width, 28.)
+        .size(width, height)
         .cursor(Cursor::Pointer)
         .child(
-            el().absolute(0., 12.5)
+            el().absolute(0., (height - 3.) / 2.)
                 .size(width, 3.)
                 .radius(1.5)
                 .fill(c.line_strong),
         )
         .child(
-            el().absolute(width * lo, 12.5)
+            el().absolute(width * lo, (height - 3.) / 2.)
                 .size(width * (hi - lo), 3.)
                 .fill(c.accent),
         )
         .child(
-            el().absolute((width - 6.) * at, 6.)
+            el().absolute((width - 6.) * at, (height - 16.) / 2.)
                 .size(6., 16.)
                 .radius(1.)
                 .fill(c.accent),
         )
+        .touch_drag_axis(true)
         .on_drag(move |ui: &mut Ui, d, tx| {
+            // Rune waits for the axis before sending a touch move. A tap only has Up.
+            if d.cancelled() || (d.touch() && d.phase == rune::Phase::Down) {
+                tx.live_only();
+                return;
+            }
             tx.instant();
             if d.clicks >= 2 {
                 reset(ui, range.neutral);
-            } else if !d.cancelled {
+            } else {
                 drag(
                     ui,
                     snap(range.min + (d.x / d.w.max(1.)).clamp(0., 1.) * span),
@@ -307,7 +321,7 @@ pub fn stepper(
             ))
             .focusable(on)
             .disabled(!on)
-            .size(touch(28., 38.), touch(28., 38.))
+            .size(touch(28., 48.), touch(28., 48.))
             .center()
             .radius(3.)
             .hover(c.hover)
@@ -327,7 +341,7 @@ pub fn stepper(
     row()
         .key(key.to_owned())
         .no_window_drag()
-        .h(touch(32., 42.))
+        .h(touch(32., 48.))
         .px(2.)
         .gap(2.)
         .center_y()
@@ -420,7 +434,7 @@ pub fn select(
         .focusable(true)
         .no_window_drag()
         .w(width)
-        .h((touch(32., 42.) * frame().text).round())
+        .h((touch(32., 42.) * frame().text).round().max(touch(0., 48.)))
         .pl(11.)
         .pr(8.)
         .gap(8.)
@@ -486,6 +500,7 @@ fn option_row(
         .center_y()
         .radius(3.)
         .hover(c.hover)
+        .press(c.press)
         .focus_fill(c.hover)
         .cursor(Cursor::Pointer)
         .child(icon(&icons::CHECK, 14.).color(if on { c.accent_ink } else { Color::TRANSPARENT }))
@@ -537,7 +552,7 @@ fn filter_field(ui: &Ui) -> El {
     let c = p();
     row()
         .w_full()
-        .h((touch(34., 46.) * frame().text).round())
+        .h((touch(34., 46.) * frame().text).round().max(touch(0., 48.)))
         .px(8.)
         .gap(8.)
         .center_y()
@@ -558,8 +573,15 @@ fn filter_field(ui: &Ui) -> El {
             .single_line()
             .grow(1.)
             .shrink()
-            .h((touch(30., 42.) * frame().text).round())
+            .input_mode(InputMode::Search)
+            .enter_key_hint(EnterKeyHint::Search)
+            .h((touch(30., 42.) * frame().text).round().max(touch(0., 48.)))
             .py(5.)
+            .on_submit(|_: &mut Ui, tx: &mut Tx| {
+                if frame().mobile {
+                    tx.blur();
+                }
+            })
             .on_edit(|ui: &mut Ui| &mut ui.overlays().filter),
         )
 }
@@ -626,6 +648,7 @@ pub fn pick_many(
                             .center_y()
                             .radius(3.)
                             .hover(p().hover)
+                            .press(p().press)
                             .focus_fill(p().hover)
                             .cursor(Cursor::Pointer)
                             .child(tick_mark(Some(o.on).filter(|on| *on)))
@@ -665,7 +688,7 @@ pub fn pick_many(
         .focusable(true)
         .no_window_drag()
         .max_w(width)
-        .h((touch(32., 42.) * frame().text).round())
+        .h((touch(32., 42.) * frame().text).round().max(touch(0., 48.)))
         .pl(11.)
         .pr(8.)
         .gap(8.)
@@ -730,38 +753,65 @@ pub struct Field<'a> {
     pub hint: Cow<'static, str>,
     pub edit: &'a TextEdit,
 }
+/// Single-line input with an explicit keyboard layout and return key.
+pub struct Input<'a> {
+    field: Field<'a>,
+    mode: InputMode,
+    action: EnterKeyHint,
+}
+impl<'a> Field<'a> {
+    pub fn keyboard(self, mode: InputMode, action: EnterKeyHint) -> Input<'a> {
+        Input {
+            field: self,
+            mode,
+            action,
+        }
+    }
+    pub fn search(self) -> Input<'a> {
+        self.keyboard(InputMode::Search, EnterKeyHint::Search)
+    }
+}
+impl<'a> From<Field<'a>> for Input<'a> {
+    fn from(field: Field<'a>) -> Self {
+        field.keyboard(InputMode::Text, EnterKeyHint::Done)
+    }
+}
 /// A single line of text. `pick` finds the edited value again inside the state;
 /// `change` runs after every keystroke, `submit` on Return.
-pub fn field(
-    f: Field<'_>,
+pub fn field<'a>(
+    f: impl Into<Input<'a>>,
     pick: impl for<'s> Fn(&'s mut Ui) -> Option<&'s mut TextEdit> + Clone + 'static,
     change: impl Fn(&mut Ui, &mut Tx) + Clone + 'static,
     submit: impl Fn(&mut Ui, &mut Tx) + 'static,
 ) -> El {
-    field_kind(f, false, |_, _, _| false, pick, change, submit)
+    field_kind(f.into(), false, |_, _, _| false, pick, change, submit)
 }
 /// The same for a field whose arrows mean something: `keys` sees every key before the text
 /// does, and says whether it took it.
-pub fn field_with_keys(
-    f: Field<'_>,
+pub fn field_with_keys<'a>(
+    f: impl Into<Input<'a>>,
     keys: impl Fn(&mut Ui, &rune::KeyEvent, &mut Tx) -> bool + 'static,
     pick: impl for<'s> Fn(&'s mut Ui) -> Option<&'s mut TextEdit> + Clone + 'static,
     change: impl Fn(&mut Ui, &mut Tx) + Clone + 'static,
     submit: impl Fn(&mut Ui, &mut Tx) + 'static,
 ) -> El {
-    field_kind(f, false, keys, pick, change, submit)
+    field_kind(f.into(), false, keys, pick, change, submit)
 }
 /// The same for a password: what is typed shows as dots and cannot be copied.
-pub fn secret_field(
-    f: Field<'_>,
+pub fn secret_field<'a>(
+    f: impl Into<Input<'a>>,
     pick: impl for<'s> Fn(&'s mut Ui) -> Option<&'s mut TextEdit> + Clone + 'static,
     change: impl Fn(&mut Ui, &mut Tx) + Clone + 'static,
     submit: impl Fn(&mut Ui, &mut Tx) + 'static,
 ) -> El {
-    field_kind(f, true, |_, _, _| false, pick, change, submit)
+    field_kind(f.into(), true, |_, _, _| false, pick, change, submit)
 }
 fn field_kind(
-    f: Field<'_>,
+    Input {
+        field: f,
+        mode,
+        action,
+    }: Input<'_>,
     secret: bool,
     keys: impl Fn(&mut Ui, &rune::KeyEvent, &mut Tx) -> bool + 'static,
     pick: impl for<'s> Fn(&'s mut Ui) -> Option<&'s mut TextEdit> + Clone + 'static,
@@ -770,13 +820,15 @@ fn field_kind(
 ) -> El {
     let c = p();
     let key = f.key.to_owned();
+    let height = (32. * frame().text).round().max(touch(0., 48.));
+    let line = (20. * frame().text).round();
     let mut shell = row()
         .key(format!("{key}-field"))
         .no_window_drag()
         .grow(1.)
         .shrink()
         .min_w(120.)
-        .h((touch(34., 42.) * frame().text).round())
+        .h((touch(34., 42.) * frame().text).round().max(height))
         .pl(10.)
         .pr(3.)
         .gap(8.)
@@ -790,7 +842,7 @@ fn field_kind(
     }
     let changed = change.clone();
     let find = pick.clone();
-    let mut input = text_input(f.edit, body(13.5, 450.).lh((20. * frame().text).round()))
+    let mut input = text_input(f.edit, body(13.5, 450.).lh(line))
         .key(key.clone())
         .label(f.hint.clone())
         .placeholder(f.hint, c.ink3)
@@ -800,12 +852,19 @@ fn field_kind(
         .single_line()
         .grow(1.)
         .shrink()
-        .h((32. * frame().text).round())
-        .py((6. * frame().text).round())
+        .input_mode(mode)
+        .enter_key_hint(action)
+        .h(height)
+        .py((height - line) / 2.)
         .on_edit_opt(move |ui: &mut Ui| find(ui))
         .on_input_change(changed)
         .on_input_key(keys)
-        .on_submit(submit);
+        .on_submit(move |ui: &mut Ui, tx: &mut Tx| {
+            if frame().mobile && action != EnterKeyHint::Next {
+                tx.blur();
+            }
+            submit(ui, tx);
+        });
     if secret {
         input = input.secure();
     }
@@ -816,7 +875,8 @@ fn field_kind(
                 .key(format!("{key}-clear"))
                 .role("button")
                 .label(sumiya_i18n::t("clear"))
-                .size(touch(26., 38.), touch(26., 38.))
+                .size(touch(26., 48.), touch(26., 48.))
+                .press(c.press)
                 .center()
                 .radius(3.)
                 .hover(c.hover)

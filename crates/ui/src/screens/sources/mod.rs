@@ -535,7 +535,8 @@ impl SourcesScreen {
                     glyph: Some(&icons::SEARCH),
                     hint: t("sources-search"),
                     edit: &self.search,
-                },
+                }
+                .search(),
                 |ui: &mut Ui| ui.edit::<Self>(|s| &mut s.search),
                 |ui, _| screen(ui, |s, _| s.narrow()),
                 |ui, tx| {

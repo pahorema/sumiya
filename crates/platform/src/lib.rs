@@ -53,6 +53,7 @@ pub use machine::{
     system_memory,
 };
 pub use network::{Connection, NetworkWatch, connection};
+pub use os::machine::installation;
 pub use os::process::refresh_time_zone;
 pub use os::shell::Shell;
 #[cfg(windows)]

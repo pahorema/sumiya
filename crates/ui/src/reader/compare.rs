@@ -336,6 +336,10 @@ impl Reader {
             self.compare = None;
         } else if let Some((first, _)) = self.pages_on_screen() {
             let page = PageId::new(self.chapter, first);
+            if crate::theme::is_mobile() {
+                // A comparison is an explicit request for this page, not prefetch.
+                self.asked.insert(page, true);
+            }
             let mut compare = Compare::versions(kind, vec![page]);
             self.teach(&mut compare);
             self.compare = Some(compare);

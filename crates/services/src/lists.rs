@@ -22,15 +22,31 @@ pub struct ShelfUpdate {
     key: String,
 }
 
-fn shelf_key(m: &MangaSummary, aliases: &HashMap<MangaId, Vec<String>>) -> String {
+fn add_forms(key: &mut String, name: &str) {
+    for form in text::search_forms(name) {
+        key.push('\n');
+        key.push_str(&form);
+    }
+}
+
+fn shelf_key<'a>(
+    m: &'a MangaSummary,
+    aliases: &HashMap<MangaId, Vec<String>>,
+    mut people: Option<&mut HashMap<&'a str, String>>,
+) -> String {
     let mut key = String::new();
-    let names = std::iter::once(&m.title)
-        .chain(aliases.get(&m.id).into_iter().flatten())
-        .chain([&m.author, &m.artist].into_iter().flatten());
-    for name in names {
-        for form in text::search_forms(name) {
-            key.push('\n');
-            key.push_str(&form);
+    for name in std::iter::once(&m.title).chain(aliases.get(&m.id).into_iter().flatten()) {
+        add_forms(&mut key, name);
+    }
+    for name in [&m.author, &m.artist].into_iter().flatten() {
+        if let Some(cache) = &mut people {
+            key.push_str(cache.entry(name).or_insert_with(|| {
+                let mut forms = String::new();
+                add_forms(&mut forms, name);
+                forms
+            }));
+        } else {
+            add_forms(&mut key, name);
         }
     }
     key
@@ -38,7 +54,11 @@ fn shelf_key(m: &MangaSummary, aliases: &HashMap<MangaId, Vec<String>>) -> Strin
 
 impl Shelf {
     fn new(titles: Vec<MangaSummary>, aliases: &HashMap<MangaId, Vec<String>>) -> Self {
-        let keys = titles.iter().map(|m| shelf_key(m, aliases)).collect();
+        let mut people = HashMap::new();
+        let keys = titles
+            .iter()
+            .map(|m| shelf_key(m, aliases, Some(&mut people)))
+            .collect();
         Self { titles, keys }
     }
     /// Places of the titles that contain every word of `typed`, in their order.
@@ -190,13 +210,17 @@ fn gather(library: &Library, collection: Collection, count: usize) -> Result<Gat
     Ok(Gathered { collection, titles })
 }
 
-fn home(library: &Library, sections: &[HomeSection]) -> Result<HomePage> {
+fn home(
+    library: &Library,
+    sections: &[HomeSection],
+    mut first: Option<impl FnOnce(HomePage)>,
+) -> Result<HomePage> {
     let zone = Zone::local();
     let mut page = HomePage {
         kept: library.count(&LibraryQuery::default())?,
         ..HomePage::default()
     };
-    for section in sections {
+    for (index, section) in sections.iter().enumerate() {
         match section {
             HomeSection::Continue => {
                 for (title, resume) in library.continue_reading(9)? {
@@ -288,6 +312,26 @@ fn home(library: &Library, sections: &[HomeSection]) -> Result<HomePage> {
                 });
             }
         }
+        // A phone can show the first two rows while suggestions and statistics load.
+        if first.is_some()
+            && index + 1 < sections.len()
+            && (page.kept > 0 || !page.reading.is_empty())
+        {
+            let rows = [
+                !page.reading.is_empty(),
+                !page.releases.is_empty(),
+                !page.added.is_empty(),
+                !page.favourites.is_empty(),
+                !page.collections.is_empty(),
+                !page.suggestions.is_empty(),
+                page.week.is_some(),
+            ];
+            if rows.into_iter().filter(|row| *row).count() >= 2
+                && let Some(show) = first.take()
+            {
+                show(page.clone());
+            }
+        }
     }
     Ok(page)
 }
@@ -320,7 +364,7 @@ impl App {
             Ok(titles
                 .into_iter()
                 .map(|title| {
-                    let key = shelf_key(&title, &aliases);
+                    let key = shelf_key(&title, &aliases, None);
                     (title.id, ShelfUpdate { title, key })
                 })
                 .collect())
@@ -402,7 +446,17 @@ impl App {
     }
 
     pub async fn home_page(&self, sections: Vec<HomeSection>) -> Result<HomePage> {
-        self.query(move |library| home(library, &sections)).await
+        self.query(move |library| home(library, &sections, None::<fn(HomePage)>))
+            .await
+    }
+    /// Deliver the first screenful before finishing the rest of the same request.
+    pub async fn home_in_stages(
+        &self,
+        sections: Vec<HomeSection>,
+        partial: impl FnOnce(HomePage) + Send + 'static,
+    ) -> Result<HomePage> {
+        self.query(move |library| home(library, &sections, Some(partial)))
+            .await
     }
     /// Every collection with the covers of its first titles.
     pub async fn gathered(&self, covers: usize) -> Result<Vec<Gathered>> {
@@ -620,6 +674,38 @@ mod tests {
         assert_eq!(page.added.len(), ROW);
         assert_eq!(page.added[0].id, b.titles[ROW]);
         assert!(!page.added.iter().any(|m| m.pinned));
+        b.app.shutdown();
+    }
+
+    #[test]
+    fn home_starts_with_visible_rows_in_the_chosen_order() {
+        use HomeSection::{Added, Continue, Favourites, Statistics};
+        let b = Bench::new(2);
+        b.run(b.app.change_titles(vec![b.titles[0]], Change::Pinned(true)))
+            .unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        let full = b
+            .run(b.app.home_in_stages(
+                vec![Continue, Favourites, Added, Statistics],
+                move |first| {
+                    send.send(first).unwrap();
+                },
+            ))
+            .unwrap();
+        let first = receive.try_recv().unwrap();
+        assert_eq!(first.favourites[0].id, b.titles[0]);
+        assert_eq!(first.added.len(), 2);
+        assert!(first.week.is_none());
+        assert_eq!(full.added, first.added);
+        assert!(full.week.is_some());
+        // The first row is empty; if the next two finish the page there is no intermediate view.
+        b.run(
+            b.app
+                .home_in_stages(vec![Continue, Added, Favourites], |_| {
+                    panic!("already complete")
+                }),
+        )
+        .unwrap();
         b.app.shutdown();
     }
 

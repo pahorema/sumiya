@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use sumiya_core::{MangaId, SourceId};
 use sumiya_i18n::{language_name, number, t, t_args};
 use sumiya_library::{ChapterHit, PageHit};
-use sumiya_metadata::Edition;
+use sumiya_metadata::{Edition, SourceState};
 use sumiya_services::online::{FoundAs, Offer, Work};
 
 const MAX: f32 = 1500.;
@@ -155,7 +155,7 @@ impl SearchScreen {
             edit: &self.field,
         };
         field_with_keys(
-            f,
+            f.search(),
             |ui: &mut Ui, e, tx| {
                 ui.with::<Self, _>(|s, ui| match e.key {
                     Key::Down if s.hints.step(1) => true,
@@ -323,7 +323,7 @@ impl SearchScreen {
             }
             return scroller("search-before", pad(self.before(ui)).pb(40.));
         }
-        let mut head = col().w_full().pl(left).pr(right);
+        let mut head = col().key("search-summary").w_full().pl(left).pr(right);
         let blocked = barrier(ui);
         if let Some(banner) = barrier_note(ui) {
             head = head.child(el().w_full().pb(12.).child(banner));
@@ -375,7 +375,11 @@ impl SearchScreen {
                 );
                 scroller(format!("search-pages-{}", self.turn), pad(list).pb(40.))
             }
-            _ if self.shown.is_empty() => pad(self.nothing(blocked)).grow(1.),
+            _ if self.shown.is_empty() => pad(self.nothing(blocked))
+                .key("search-empty")
+                .grow(1.)
+                .shrink()
+                .min_h(0.),
             _ => {
                 let mut content = col().w_full();
                 if !self.asked && blocked.is_none() {
@@ -412,7 +416,18 @@ impl SearchScreen {
             ui.with::<Self, _>(|s, ui| s.keys(ui, e, tx))
                 .unwrap_or(false)
         });
-        col().w_full().h_full().min_h(0.).child(head).child(list)
+        let head = if self.kind == Kind::Works && !self.shown.is_empty() {
+            under_heading(head)
+        } else {
+            head
+        };
+        col()
+            .key("search-body")
+            .w_full()
+            .h_full()
+            .min_h(0.)
+            .child(head)
+            .child(list)
     }
     fn kinds(&self, width: f32) -> El {
         let all = [
@@ -509,6 +524,15 @@ impl SearchScreen {
                 .children(self.invitation())
                 .child(label(t("search-not-in-library"), body(13., 450.), p().ink3).pt(10.));
         }
+        // The mobile empty state owns its scroller and needs the remaining height.
+        let message = |title, hint, actions| {
+            let block = empty(title, hint, actions, false);
+            if frame().mobile {
+                block
+            } else {
+                el().w_full().pt(70.).child(block)
+            }
+        };
         if self.kept_only && !self.works.is_empty() {
             let all = button("search-show-all", t("filter-clear")).on(|ui, _| {
                 screen(ui, |s, _| {
@@ -516,18 +540,30 @@ impl SearchScreen {
                     s.arrange();
                 });
             });
-            return el()
-                .w_full()
-                .pt(70.)
-                .child(empty(t("search-none-kept"), "", vec![all], false));
+            return message(t("search-none-kept"), "".into(), vec![all]);
         }
         let mut ways = Vec::new();
+        let failed = frame().mobile
+            && blocked.is_none()
+            && !self.statuses.is_empty()
+            && self
+                .statuses
+                .iter()
+                .all(|s| matches!(s.state, SourceState::Failed(_)));
+        if failed {
+            ways.push(
+                button("search-recover", t("search-sources-title"))
+                    .primary()
+                    .glyph(&icons::SOURCES)
+                    .on(Self::toggle_status),
+            );
+        }
         if self.sources.is_empty() && self.known && blocked != Some(Barrier::Component) {
             ways.push(
                 button("to-extensions", t("start-extension-go"))
                     .primary()
                     .glyph(&icons::EXTENSIONS)
-                    .on(|ui, _| ui.start(Route::Extensions)),
+                    .on(|ui, _| ui.go(Route::Extensions)),
             );
         }
         if self.only.is_some() || self.only_favourites || !self.languages.is_empty() {
@@ -544,12 +580,13 @@ impl SearchScreen {
                     }),
             );
         }
-        el().w_full().pt(70.).child(empty(
-            t("empty-search"),
-            t("empty-search-hint"),
-            ways,
-            false,
-        ))
+        if failed {
+            message(t("search-all-failed"), t("search-not-in-library"), ways)
+        } else if frame().mobile && blocked.is_some() {
+            message(t("search-not-in-library"), "".into(), ways)
+        } else {
+            message(t("empty-search"), t("empty-search-hint"), ways)
+        }
     }
 
     // ── A work ───────────────────────────────────────────────────────────────────────
@@ -574,7 +611,7 @@ impl SearchScreen {
     fn work_row(&self, ui: &Ui, w: &Work, width: f32) -> El {
         let c = p();
         let h = row_height();
-        let art_h = h - 24.;
+        let art_h = (h - 24.).min(touch(f32::INFINITY, 100.));
         let art_w = (art_h / 1.5).round();
         let key = w.key;
         let face = self
@@ -663,19 +700,20 @@ impl SearchScreen {
             .cursor(Cursor::Pointer)
             .w_full()
             .h(h)
-            .pl(10.)
-            .pr(12.)
-            .gap(16.)
+            .pl(touch(10., 4.))
+            .pr(touch(12., 0.))
+            .gap(touch(16., 8.))
             .center_y()
             .border_sides([0., 0., 1., 0.], c.line)
             .hover(c.hover)
+            .press(c.press)
             .hover_group()
             .child(cover(face, &w.title, art_w, art_h))
             .child(words)
             .children(wide.then(|| el().w(places).child(self.places_line(w, places))))
             .child(
                 row()
-                    .w(if width > 560. { 112. } else { 34. })
+                    .w(if width > 560. { 112. } else { touch(34., 48.) })
                     .justify_end()
                     .child(state),
             );

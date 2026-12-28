@@ -307,7 +307,12 @@ impl Ui {
                 crate::shell::open_window(ui, tx, route);
             } else {
                 ui.come_forward(tx);
-                ui.go(route);
+                // A link to a place is the same as its button at the bottom of a phone.
+                if crate::shell::primary(&route) {
+                    ui.start(route);
+                } else {
+                    ui.go(route);
+                }
             }
         };
         let route = match launch {

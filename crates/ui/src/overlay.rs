@@ -826,7 +826,8 @@ fn toasts(list: &[Toast]) -> El {
                     .role("button")
                     .label(title.clone())
                     .focusable(true)
-                    .h(28.)
+                    .min_w(touch(0., 48.))
+                    .h(touch(28., 48.))
                     .px(10.)
                     .center()
                     .radius(3.)
@@ -912,6 +913,36 @@ fn landing() -> El {
 mod tests {
     use super::*;
     use crate::Route;
+
+    #[test]
+    fn phone_messages_take_taps_near_both_edges_of_an_action() {
+        crate::test_window(Route::Settings(None), |root| {
+            let mut window = rune::Runtime::new(
+                Ui::new(root.state.app.clone(), Route::Settings(None), true),
+                |ui: &Ui, cx| {
+                    crate::theme::set(ui, cx, false);
+                    on_phone([0.; 4], || toasts(&ui.window().overlays.toasts))
+                },
+                (412., 915.),
+                rune::Env::new(true, 1.),
+            );
+            for (key, offset) in [("toast-1-close", -20.), ("toast-2-act", 20.)] {
+                window.update(|ui, _| {
+                    ui.overlays()
+                        .toast_with(NoticeLevel::Success, "Saved", "Undo", |ui, _| {
+                            ui.go(Route::Settings(Some("home")));
+                        });
+                });
+                window.frame(0.);
+                let (x, y) = window.find(key).unwrap();
+                window.pointer_down(x, y + offset);
+                window.pointer_up(x, y + offset);
+                window.frame(0.);
+                assert!(window.state.window().overlays.toasts.is_empty());
+            }
+            assert_eq!(window.state.route(), &Route::Settings(Some("home")));
+        });
+    }
 
     #[test]
     fn a_repeated_message_offers_the_latest_action() {

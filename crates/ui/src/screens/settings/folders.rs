@@ -131,7 +131,12 @@ pub fn view(s: &SettingsScreen) -> El {
                         .gap(10.)
                         .center_y()
                         .child(spinner(15., c.accent_ink))
-                        .child(label(t("folders-scanning"), body(13., 540.), c.ink).grow(1.))
+                        .child(
+                            label(t("folders-scanning"), body(13., 540.), c.ink)
+                                .grow(1.)
+                                .shrink()
+                                .wrap(),
+                        )
                         .child(label(
                             t_args(
                                 "of-total",
@@ -191,9 +196,20 @@ pub fn view(s: &SettingsScreen) -> El {
                 },
             )
         });
+        let mobile = frame().phone();
+        let mut entry = row().key(key.clone());
+        if mobile {
+            entry = entry.flex_wrap().justify_end();
+        }
+        let words = |label: El| {
+            if mobile {
+                label.w_full().wrap_anywhere()
+            } else {
+                label.truncate()
+            }
+        };
         block = block.child(
-            row()
-                .key(key.clone())
+            entry
                 .w_full()
                 .min_h((62. * frame().text).round())
                 .py(8.)
@@ -216,29 +232,31 @@ pub fn view(s: &SettingsScreen) -> El {
                     col()
                         .grow(1.)
                         .shrink()
-                        .min_w(0.)
+                        .min_w(if mobile {
+                            room() - 2. * gutter(super::MAX) - 33.
+                        } else {
+                            0.
+                        })
                         .gap(2.)
-                        .child(
-                            label(
-                                name.clone(),
-                                body(13.5, 580.),
-                                if on { c.ink } else { c.ink3 },
-                            )
-                            .truncate(),
-                        )
-                        .child(
+                        .child(words(label(
+                            name.clone(),
+                            body(13.5, 580.),
+                            if on { c.ink } else { c.ink3 },
+                        )))
+                        .child(if mobile {
+                            label(path, body(12., 450.), c.ink3)
+                                .w_full()
+                                .wrap_anywhere()
+                        } else {
                             label(path.clone(), body(12., 450.), c.ink3)
                                 .truncate_head()
-                                .help_when_truncated(path),
-                        )
-                        .child(
-                            label(
-                                facts.join(" · "),
-                                body(12., 450.),
-                                if *there { c.ink3 } else { c.danger },
-                            )
-                            .truncate(),
-                        ),
+                                .help_when_truncated(path)
+                        })
+                        .child(words(label(
+                            facts.join(" · "),
+                            body(12., 450.),
+                            if *there { c.ink3 } else { c.danger },
+                        ))),
                 )
                 .child(
                     tool(
@@ -272,11 +290,13 @@ pub fn view(s: &SettingsScreen) -> El {
         );
     }
     if f.roots.as_ref().is_some_and(Vec::is_empty) {
-        block = block.child(row().w_full().h(52.).center_y().child(label(
-            t("folders-none"),
-            body(13., 480.),
-            c.ink2,
-        )));
+        block = block.child(
+            row().w_full().min_h(52.).center_y().child(
+                label(t("folders-none"), body(13., 480.), c.ink2)
+                    .shrink()
+                    .wrap(),
+            ),
+        );
     }
     let mut actions = row().w_full().py(14.).gaps(8., 8.).flex_wrap().child(
         button("folder-add", t("library-folder-add"))

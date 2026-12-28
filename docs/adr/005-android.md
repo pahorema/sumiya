@@ -57,8 +57,22 @@ downloaded or converted.
 ## Enhancement
 
 Models run on ONNX Runtime with WebGPU. The official package for Android (`onnxruntime-android`, on Maven Central) has that provider built in, where on a computer it is
-a library beside it: the engine has to ask for it by name instead of registering it. The rest is ready: the crates compile, Vulkan is asked for the
-card as on Linux, and `android-arm64` is a platform of the catalogue. When there is a library, a part in `catalogue.json` turns the settings on.
+a library beside it: the engine asks for it by name instead of registering it, and forbids the processor as everywhere. The library is a part of the catalogue, kept in the private folder and made
+read-only: one that can be written to is not loaded. The card is shared with the drawing and the memory with everything, so tiles are smaller, two at a time, and sessions go after a minute of rest, when the window goes, or when the phone is
+too warm.
+
+## Writing
+
+Sync, backups and downloads write in folders of the reader's. A permission to write is asked for only there; the folders of the library stay read-only. It is given back when nothing in any profile needs it. Only complete
+files with their final name count, so programs that cannot give a file a name are refused.
+
+## Profiles
+
+One process has one profile open. Changing it means ending the process, and Android has no way to start again by itself: a small activity in another process waits for the end and opens the new window.
+
+## Hardware acceleration
+
+It stays on in every window.
 
 ## Consequences
 

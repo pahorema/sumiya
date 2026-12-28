@@ -232,7 +232,7 @@ impl Dialog for Check {
                             .selectable(true)
                             .grow(1.)
                             .shrink()
-                            .truncate(),
+                            .wrap_anywhere(),
                     ),
             );
         }
@@ -269,6 +269,20 @@ impl Dialog for Check {
                 .on(|ui, _| Self::start(ui))
                 .autofocus()
         });
+        if frame().mobile {
+            let actions = row()
+                .w_full()
+                .gaps(8., 8.)
+                .flex_wrap()
+                .justify_end()
+                .children(actions);
+            return crate::overlay::form(
+                "web-check",
+                t("dialog-challenge"),
+                content.child(actions),
+                None,
+            );
+        }
         dialog("web-check", t("dialog-challenge"), 500., content, actions)
     }
 }

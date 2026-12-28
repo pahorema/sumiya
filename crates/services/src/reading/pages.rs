@@ -31,6 +31,32 @@ pub(crate) fn write_picture(
 }
 
 impl App {
+    /// Wake the page when the phone is plugged in or unplugged. Use the same
+    /// reading as the other services, after the system callback has published it.
+    #[cfg(target_os = "android")]
+    pub fn watch_reader_power(
+        &self,
+        cancel: sumiya_core::CancellationToken,
+        wake: impl Fn() + Send + 'static,
+    ) {
+        let app = self.clone();
+        let mut on_battery = self.conditions().power.on_battery;
+        self.exec().spawn(async move {
+            loop {
+                let changed = app.0.changed.notified();
+                let now = app.conditions().power.on_battery;
+                if on_battery != now {
+                    on_battery = now;
+                    wake();
+                }
+                tokio::select! {
+                    () = cancel.cancelled() => break,
+                    () = changed => {}
+                }
+            }
+        });
+    }
+
     /// Whether pages can be enhanced on this computer.
     pub fn can_enhance(&self) -> bool {
         self.gpu().is_some_and(crate::enhance::Gpu::is_ready)

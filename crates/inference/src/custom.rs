@@ -18,7 +18,16 @@ use std::{
 use sumiya_core::{ContentHash, Context, Ctl, Error, ErrorKind, Picture, Provider, Result, ensure};
 
 /// Larger files are not networks for single pages.
-const MAX_FILE: u64 = 1 << 30;
+const MAX_FILE: u64 = if cfg!(target_os = "android") {
+    256 << 20
+} else {
+    1 << 30
+};
+const MAX_SIDE: i64 = if cfg!(target_os = "android") {
+    256
+} else {
+    2048
+};
 /// Tile sizes to try, for networks that accept only some.
 const TRIALS: [u32; 3] = [256, 192, 128];
 
@@ -301,7 +310,7 @@ fn fixed_side(signature: &onnx::Signature) -> Result<Option<u32>> {
     match shape.get(2..4) {
         Some([onnx::Dimension::Fixed(h), onnx::Dimension::Fixed(w)]) => {
             ensure!(
-                h == w && (64..=2048).contains(h),
+                h == w && (64..=MAX_SIDE).contains(h),
                 Unsupported,
                 "it only accepts pictures of {w}×{h}"
             );

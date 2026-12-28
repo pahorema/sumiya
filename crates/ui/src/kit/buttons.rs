@@ -91,7 +91,8 @@ impl Button {
             .focusable(!self.disabled)
             .disabled(self.disabled)
             .no_window_drag()
-            .h((touch(32., 42.) * frame().text).round())
+            .min_w(touch(0., 48.))
+            .min_h((touch(32., 42.) * frame().text).round().max(touch(0., 48.)))
             .px(if self.glyph.is_some() || self.busy {
                 11.
             } else {
@@ -116,7 +117,14 @@ impl Button {
         } else if let Some(glyph) = self.glyph {
             face = face.child(icon(glyph, 16.).color(ink));
         }
-        face = face.child(label(self.title, body(13., 600.), ink).nowrap());
+        let caption = label(self.title, body(13., 600.), ink);
+        if frame().mobile {
+            face = face
+                .max_w(room() - 32.)
+                .child(caption.shrink().wrap().align(Align::Center));
+        } else {
+            face = face.child(caption.nowrap());
+        }
         if self.menu {
             face = face
                 .has_popup(rune::HasPopup::Menu)
@@ -144,7 +152,7 @@ pub fn tool_state(
 ) -> El {
     let c = p();
     let tip = tip.into();
-    let side = touch(32., 44.);
+    let side = touch(32., 48.);
     let tool = row().key(key.into()).role("button").label(tip.clone());
     (if frame().mobile { tool } else { tool.help(tip) })
         .focusable(true)
@@ -230,7 +238,8 @@ pub fn chip(
         .checked(on)
         .focusable(true)
         .no_window_drag()
-        .h((touch(28., 36.) * frame().text).round())
+        .min_w(touch(0., 48.))
+        .h((touch(28., 36.) * frame().text).round().max(touch(0., 48.)))
         .px(touch(10., 12.))
         .center()
         .radius(3.)
@@ -338,21 +347,43 @@ pub fn stars(
         let next = (i32::from(current) + by * 10).clamp(0, 100) as u8;
         step(ui, (next > 0).then_some(next));
     });
+    let (width, height, size) = if frame().mobile {
+        (40., 48., 32.)
+    } else {
+        (22., 24., 20.)
+    };
+    let (x, y) = ((width - size) / 2., (height - size) / 2.);
+    if frame().mobile {
+        let rate = set.clone();
+        line = line
+            .range_step(10.)
+            .press_scale(0.98)
+            .on_press(move |ui: &mut Ui, tx: &mut Tx| {
+                if let Some(at) = tx.press_point() {
+                    let score = ((at.x / at.w * 10.).floor() as u8).min(9) * 10 + 10;
+                    rate(ui, (score != current).then_some(score));
+                }
+            });
+    }
     for star in 0..5u8 {
         let filled = |half: u8| current >= star * 20 + half * 10;
-        let mut cell = el().size(22., 24.).child(
-            icon(&icons::STAR, 20.)
+        let mut cell = el().size(width, height).child(
+            icon(&icons::STAR, size)
                 .color(if filled(1) { c.accent } else { c.ink3 })
-                .absolute(1., 2.),
+                .absolute(x, y),
         );
         if filled(1) {
             // Half a star is the solid glyph behind a clip.
             cell = cell.child(
-                el().absolute(1., 2.)
-                    .size(if filled(2) { 20. } else { 10. }, 20.)
+                el().absolute(x, y)
+                    .size(if filled(2) { size } else { size / 2. }, size)
                     .clip_rounded(0.)
-                    .child(icon(&icons::STAR_ON, 20.).color(c.accent)),
+                    .child(icon(&icons::STAR_ON, size).color(c.accent)),
             );
+        }
+        if frame().mobile {
+            line = line.child(cell);
+            continue;
         }
         for half in 1..=2u8 {
             let score = star * 20 + half * 10;

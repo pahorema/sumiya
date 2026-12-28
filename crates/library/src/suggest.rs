@@ -1,6 +1,9 @@
 //! What to read next, from what was read most.
 use crate::{Library, row, titles};
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    rc::Rc,
+};
 use sumiya_core::{MangaId, MangaSummary, ReadingState, Result, text};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -15,7 +18,7 @@ pub struct Suggestion {
 }
 
 /// Traits of a title: genres and people, folded, with the name to show.
-type Traits = HashMap<String, (String, bool)>;
+type Traits = HashMap<Rc<str>, Rc<str>>;
 
 impl Library {
     /// Titles of the library not opened yet that resemble those read most.
@@ -26,9 +29,26 @@ impl Library {
                 ("SELECT g.manga,g.genre FROM manga_genre g JOIN manga m ON m.id=g.manga WHERE m.favorite=1", false),
                 ("SELECT p.manga,p.name FROM manga_person p JOIN manga m ON m.id=p.manga WHERE m.favorite=1", true),
             ] {
-                for (id, name) in row::collect(db, sql, [], |r| Ok((MangaId(r.get(0)?), r.get::<_, String>(1)?)))? {
-                    let key = format!("{}{}", if person { "@" } else { "" }, text::title_key(&name));
-                    traits.entry(id).or_default().insert(key, (name, person));
+                // Thousands of titles share the same few genres and authors. Fold each
+                // spelling once, keeping the spelling of the suggested title for display.
+                let mut names: HashMap<Rc<str>, Rc<str>> = HashMap::new();
+                let mut statement = db.prepare_cached(sql)?;
+                let mut rows = statement.query([])?;
+                while let Some(row) = rows.next()? {
+                    let id = MangaId(row.get(0)?);
+                    let raw = row.get_ref(1)?.as_str().map_err(sumiya_database::rusqlite::Error::from)?;
+                    let (key, name) = if let Some((name, key)) = names.get_key_value(raw) {
+                        (key.clone(), name.clone())
+                    } else {
+                        let mut folded = text::title_key(raw);
+                        if person {
+                            folded.insert(0, '@');
+                        }
+                        let (key, name) = (Rc::<str>::from(folded), Rc::<str>::from(raw));
+                        names.insert(name.clone(), key.clone());
+                        (key, name)
+                    };
+                    traits.entry(id).or_default().insert(key, name);
                 }
             }
             // Liking a title: time spent, chapters read, and what the reader said of it.
@@ -85,7 +105,7 @@ impl Library {
                 .into_iter()
                 .filter_map(|id| {
                     let own = traits.get(&id)?;
-                    let dot: f32 = own.keys().filter_map(|k| Some(taste.get(k.as_str())? * weigh(k))).sum();
+                    let dot: f32 = own.keys().filter_map(|k| Some(taste.get(k.as_ref())? * weigh(k))).sum();
                     let score = dot / (taste_length * length(&mut own.keys().map(|k| weigh(k))));
                     (score > 0.05).then_some((id, score.min(1.)))
                 })
@@ -103,7 +123,7 @@ impl Library {
                         .iter()
                         .filter_map(|(other, weight)| {
                             let common: HashSet<&str> =
-                                traits.get(other)?.keys().filter(|k| own.contains_key(*k)).map(String::as_str).collect();
+                                traits.get(other)?.keys().filter(|k| own.contains_key(*k)).map(AsRef::as_ref).collect();
                             let strength = common.iter().map(|k| weigh(k)).sum::<f32>() * weight;
                             (!common.is_empty()).then_some((*other, strength, common))
                         })
@@ -118,7 +138,7 @@ impl Library {
                         title,
                         score,
                         because: reasons.iter().map(|r| r.0).collect(),
-                        shared: shared.into_iter().take(5).map(|k| own[k].0.clone()).collect(),
+                        shared: shared.into_iter().take(5).map(|k| own[k].to_string()).collect(),
                     }
                 })
                 .collect())
@@ -154,11 +174,14 @@ mod tests {
         let author = title("Same author", &["Sport", "Manga"], "Anna");
         let far = title("Far", &["Cooking", "Manga"], "Carl");
         let dropped = title("Dropped", &["Samurai", "Drama", "Manga"], "Anna");
+        // A person and a genre of the same name are not a shared interest.
+        let unrelated = title("Other", &["Anna"], "Drama");
         t.lib.set_state(&[dropped], ReadingState::Dropped).unwrap();
         let c = t.lib.chapters(read).unwrap();
         t.lib.mark(&[c[0].id, c[1].id], Mark::Read).unwrap();
         let list = t.lib.suggestions(5).unwrap();
         let ids: Vec<_> = list.iter().map(|s| s.title.id).collect();
+        assert!(!ids.contains(&unrelated));
         assert_eq!(ids.len(), 3);
         assert_eq!(ids[2], far);
         assert!(ids[..2].contains(&near) && ids[..2].contains(&author));

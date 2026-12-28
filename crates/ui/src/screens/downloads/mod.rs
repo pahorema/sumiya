@@ -143,7 +143,7 @@ fn job_height() -> f32 {
     } else {
         dense(48., 42., 34.)
     };
-    (height * frame().text).round().max(34.)
+    (height * frame().text).round().max(touch(34., 48.))
 }
 
 fn retry_notice(job: &Download, now: Timestamp) -> Option<String> {
@@ -534,6 +534,17 @@ impl DownloadsScreen {
         if known {
             face = face.child(col().w(150.).child(meter(done as f32 / pages as f32)));
         }
+        let flip = *key;
+        let fold = move |ui: &mut Ui, _: &mut Tx| {
+            screen(ui, |s, _| {
+                s.open.insert(flip, !open);
+                s.arrange();
+            });
+        };
+        if frame().mobile {
+            face = face.child(feed::fold(format!("{name}-fold"), open, fold));
+            return self.finish(face, name, first.chapter, ids, part == Part::Waiting, fold);
+        }
         let mut actions = Vec::new();
         let on = |action: Control| {
             let ids = ids.clone();
@@ -588,30 +599,12 @@ impl DownloadsScreen {
                 move |ui, _| cancel(ui, gone.to_vec()),
             )
         });
-        let flip = *key;
         face = face.child(reveal(name.clone(), actions)).child(feed::fold(
             format!("{name}-fold"),
             open,
-            move |ui, _| {
-                screen(ui, |s, _| {
-                    s.open.insert(flip, !open);
-                    s.arrange();
-                });
-            },
+            fold,
         ));
-        self.finish(
-            face,
-            name,
-            first.chapter,
-            ids,
-            part == Part::Waiting,
-            move |ui, _| {
-                screen(ui, |s, _| {
-                    s.open.insert(flip, !open);
-                    s.arrange();
-                });
-            },
-        )
+        self.finish(face, name, first.chapter, ids, part == Part::Waiting, fold)
     }
 
     fn job(&self, line: &Line) -> El {
@@ -720,6 +713,35 @@ impl DownloadsScreen {
         if !compact {
             face = face.child(el().grow(1.).min_w(0.));
         }
+        let actions = if frame().mobile {
+            el()
+        } else {
+            self.job_actions(job, &key)
+        };
+        face = face
+            .child(actions)
+            .children(told.map(|text| text.shrink().max_w((room() - 2. * gutter(MAX)) * 0.46)))
+            .children(progress.map(|bar| el().w(120.).child(bar)));
+        self.finish(
+            face,
+            key,
+            id,
+            Rc::new(vec![id]),
+            !matches!(job.state, DownloadState::Done | DownloadState::Failed),
+            move |ui, tx| {
+                feed::open(
+                    ui,
+                    tx,
+                    Route::Read(Reading {
+                        chapter: id,
+                        at: At::Resume,
+                    }),
+                );
+            },
+        )
+    }
+    fn job_actions(&self, job: &Download, key: &str) -> El {
+        let id = job.chapter;
         let mut actions = Vec::new();
         let act_on = |action: Control| {
             move |ui: &mut Ui, _: &mut Tx| control(ui, Target::Chapters(vec![id]), action)
@@ -787,27 +809,7 @@ impl DownloadsScreen {
                 act_on(Control::Cancel),
             )
         });
-        face = face
-            .child(reveal(key.clone(), actions))
-            .children(told.map(|text| text.shrink().max_w((room() - 2. * gutter(MAX)) * 0.46)))
-            .children(progress.map(|bar| el().w(120.).child(bar)));
-        self.finish(
-            face,
-            key,
-            id,
-            Rc::new(vec![id]),
-            !matches!(job.state, DownloadState::Done | DownloadState::Failed),
-            move |ui, tx| {
-                feed::open(
-                    ui,
-                    tx,
-                    Route::Read(Reading {
-                        chapter: id,
-                        at: At::Resume,
-                    }),
-                );
-            },
-        )
+        reveal(key, actions)
     }
     /// The state of a job in words, and the figures that go with it.
     fn told(&self, job: &Download) -> (&'static str, String) {
@@ -885,15 +887,32 @@ impl DownloadsScreen {
         let c = p();
         let active = self.selection.is_active();
         let chosen = ids.iter().all(|id| self.selection.has(*id));
-        let ticked = ids.clone();
-        face = face.child(
-            tick(format!("{key}-tick"), t("select"), chosen, move |ui, _| {
-                screen(ui, |s, _| s.choose(&ticked, false, true))
-            })
-            .absolute(4., 4.)
-            .focusable(false)
-            .group_opacity(if active { 1. } else { 0. }, 1.),
-        );
+        if frame().mobile {
+            let menu = ids.clone();
+            face = face.checked(chosen).press(c.press).child(tool(
+                format!("{key}-more"),
+                &icons::MORE,
+                t("more"),
+                move |ui, _| {
+                    screen(ui, |s, ui| {
+                        ui.overlays().context_menu(0., 0., s.menu(&s.meant(&menu)));
+                    });
+                },
+            ));
+            if active {
+                face = face.child(tick_mark(chosen.then_some(true)).absolute(4., 4.).inert());
+            }
+        } else {
+            let ticked = ids.clone();
+            face = face.child(
+                tick(format!("{key}-tick"), t("select"), chosen, move |ui, _| {
+                    screen(ui, |s, _| s.choose(&ticked, false, true))
+                })
+                .absolute(4., 4.)
+                .focusable(false)
+                .group_opacity(if active { 1. } else { 0. }, 1.),
+            );
+        }
         if self.landing == Some(first) {
             face = face.child(
                 el().absolute(0., -1.)
@@ -990,6 +1009,15 @@ impl DownloadsScreen {
     fn menu(&self, ids: &[ChapterId]) -> Vec<Item> {
         let jobs = self.jobs_for(ids);
         let mut items = Vec::new();
+        if frame().mobile && !self.selection.is_active() {
+            let selected = ids.to_vec();
+            items.push(
+                Item::new("jobs-select", t("select"), move |ui, _| {
+                    screen(ui, |s, _| s.choose(&selected, false, true));
+                })
+                .glyph(&icons::SELECT),
+            );
+        }
         if let [one] = jobs.as_slice() {
             let (chapter, manga) = (one.chapter, one.manga);
             items.push(
@@ -1107,6 +1135,7 @@ impl DownloadsScreen {
             Hold::Battery => (t("downloads-battery"), &icons::BATTERY),
             Hold::Metered => (t("downloads-metered"), &icons::GLOBE),
             Hold::Space => (t("notice-download-space"), &icons::WARNING),
+            Hold::Folder => (t("error-download-place"), &icons::WARNING),
         };
         let action = match hold {
             Hold::Offline if ui.settings().network.offline => Some(
@@ -1114,6 +1143,9 @@ impl DownloadsScreen {
                     .on(|ui, _| ui.change(|s| s.network.offline = false)),
             ),
             Hold::Offline | Hold::Away => None,
+            Hold::Folder => Some(button("hold-folder", t("choose-folder")).on(|ui, _| {
+                screen(ui, |s, ui| s.show(ui, View::Space));
+            })),
             Hold::Space => Some(button("hold-space", t("downloads-make-room")).on(|ui, _| {
                 screen(ui, |s, ui| s.show(ui, View::Space));
             })),
@@ -1452,7 +1484,14 @@ impl Screen for DownloadsScreen {
         self.stale = true;
         self.space.stale = true;
     }
+    fn takes_back(&self) -> bool {
+        self.selection.is_active()
+    }
     fn key(&mut self, ui: &mut Ui, e: &KeyEvent, tx: &mut Tx) -> bool {
+        if e.key == Key::Escape && self.selection.is_active() {
+            self.selection.clear();
+            return true;
+        }
         if self.view == View::Space
             || tx.text_focused()
             || self.failed.is_some()
@@ -1461,7 +1500,6 @@ impl Screen for DownloadsScreen {
             return false;
         }
         match &e.key {
-            Key::Escape if self.selection.is_active() => self.selection.clear(),
             Key::Command('a') => self.selection.all(self.jobs.iter().map(|j| j.chapter)),
             Key::Delete | Key::Up | Key::Down if e.key == Key::Delete || e.mods.alt => {
                 let ids = if self.selection.is_active() {

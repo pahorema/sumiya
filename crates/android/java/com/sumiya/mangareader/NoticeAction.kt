@@ -46,11 +46,15 @@ class NoticeAction : BroadcastReceiver() {
     companion object {
         const val TAG = "com.sumiya.mangareader.tag"
 
+        // Include the profile in the PendingIntent identity, not only in its extras.
+        fun address(link: String): Uri =
+            Uri.parse(link).buildUpon().appendQueryParameter("profile", Host.profile).build()
+
         fun pending(context: Context, link: String, tag: String): PendingIntent =
             PendingIntent.getBroadcast(
                 context,
                 tag.hashCode(),
-                Intent(Intent.ACTION_VIEW, Uri.parse(link), context, NoticeAction::class.java)
+                Intent(Intent.ACTION_VIEW, address(link), context, NoticeAction::class.java)
                     .putExtra(TAG, tag),
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
             )

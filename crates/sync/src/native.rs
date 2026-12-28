@@ -243,17 +243,28 @@ pub fn create_backup(
     let exists = || {
         Error::new(ErrorKind::Conflict, "a file with this name exists")
             .key("error-file-exists")
-            .arg("path", target.display())
+            .arg("path", sumiya_files::shown(&target).display())
     };
     ensure_absent(&target, exists)?;
     let folder = target
         .parent()
         .or_kind(ErrorKind::Invalid, "a backup needs a folder")?;
-    fs::create_dir_all(folder)?;
+    let _grant = sumiya_files::hold(folder);
+    let provider = sumiya_files::documents(folder);
+    let stage = match provider {
+        Some(provider) => {
+            provider.writable(folder)?;
+            provider.scratch()?
+        }
+        None => {
+            fs::create_dir_all(folder)?;
+            folder.canonicalize()?
+        }
+    };
     let mut temp = tempfile::Builder::new()
         .prefix(".sumiya-")
         .suffix(".part")
-        .tempfile_in(folder.canonicalize()?)?;
+        .tempfile_in(stage)?;
     let total = 2 + options.chapters.len() as u32;
     let progress = |done: u32| {
         if let Some(step) = step {
@@ -411,18 +422,27 @@ pub fn create_backup(
     temp.as_file().sync_all()?;
     let mut contents = verify_backup(temp.path(), ctl)?;
     ctl.check()?;
-    temp.persist_noclobber(&target).map_err(|e| {
-        if e.error.kind() == std::io::ErrorKind::AlreadyExists {
+    if provider.is_some() {
+        let upload = sumiya_files::Pending::copy(&target, temp.path())?;
+        ctl.check()?;
+        upload.create()
+    } else {
+        temp.persist_noclobber(&target)
+            .map(drop)
+            .map_err(|e| e.error)
+    }
+    .map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
             exists()
         } else {
-            e.error.into()
+            e.into()
         }
     })?;
     contents.path = target;
     Ok(contents)
 }
 fn ensure_absent(target: &Path, error: impl FnOnce() -> Error) -> Result<()> {
-    if target.exists() {
+    if sumiya_files::exists(target)? {
         Err(error())
     } else {
         Ok(())
@@ -728,7 +748,7 @@ fn bytes(input: impl Read, name: &str) -> Result<Vec<u8>> {
     Ok(raw)
 }
 fn open(path: &Path) -> Result<(Zip, Manifest)> {
-    let file = File::open(path)?;
+    let file = sumiya_files::open_fresh(path)?;
     let mut zip = ZipArchive::new(BufReader::with_capacity(1 << 18, file)).map_err(from_zip)?;
     ensure!(zip.len() <= MAX_MEMBERS, Unsupported, "too many members");
     let manifest: Manifest = {
@@ -770,7 +790,7 @@ fn contents(path: &Path, mut zip: Zip, manifest: Manifest) -> Result<BackupConte
     let count = |kind: Kind| manifest.records.get(kind.as_str()).copied().unwrap_or(0);
     Ok(BackupContents {
         path: path.to_owned(),
-        bytes: path.metadata()?.len(),
+        bytes: zip.into_inner().get_ref().metadata()?.len(),
         app: manifest.app,
         created: manifest.created,
         titles: count(Kind::Manga),
@@ -1793,6 +1813,7 @@ mod tests {
             b.db.clone(),
             b.paths.clone(),
             source(&Shared::default()),
+            None,
         );
         let events = exec.bus().subscribe(None);
         let result = exec.block_on(backups.restore(
@@ -1838,28 +1859,28 @@ mod tests {
             b.db.clone(),
             b.paths.clone(),
             source(&Shared::default()),
+            None,
         );
-        let events = exec.bus().subscribe(None);
+        let events = Arc::new(exec.bus().subscribe(None));
+        let first = events.clone();
         let result = exec.block_on(backups.restore(
             file,
             Choice::default(),
             RestoreFiles::default(),
             &ctl(),
-            None,
+            Some(Arc::new(move |step, _| {
+                // A window can refresh after records, before any pictures arrive.
+                if step == 1 {
+                    assert!(first.drain().contains(&Event::Library));
+                }
+            })),
         ));
         assert!(result.is_err());
         assert_eq!(
             number(&b.db, "SELECT count(*) FROM manga WHERE custom_cover"),
             1
         );
-        assert_eq!(
-            events
-                .drain()
-                .iter()
-                .filter(|e| **e == Event::Library)
-                .count(),
-            2
-        );
+        assert!(events.drain().contains(&Event::Library));
         exec.shutdown(std::time::Duration::from_secs(5));
     }
 

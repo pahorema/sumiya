@@ -1,6 +1,7 @@
 //! Where saved chapters live: numbered files inside the profile, or a folder of
 //! pictures or a CBZ in a place chosen by the reader.
 mod remove;
+pub use remove::Unavailable;
 
 use crate::{
     Downloads, Inner,
@@ -12,7 +13,7 @@ use crate::{
 use serde::Serialize;
 use std::{
     fs,
-    io::Read,
+    io::{Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -195,13 +196,53 @@ fn listed(folder: &Path, pages: u32) -> Result<Vec<Option<PathBuf>>> {
     Ok(files)
 }
 
+/// A provider that can still see the tree may have lost just this book.
+fn document_exists(path: &Path) -> Result<bool> {
+    let Some(root) = sumiya_files::tree(path) else {
+        return Ok(path.try_exists()?);
+    };
+    match sumiya_files::meta(path) {
+        Ok(meta) if meta.is_file() => Ok(true),
+        Ok(_) => Err(Error::new(ErrorKind::Conflict, "chapter changed type")),
+        Err(e) if sumiya_files::is_dir(root) => {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                Ok(false)
+            } else {
+                Err(e.into())
+            }
+        }
+        Err(e) => Err(unreachable_place(root, &e.into())),
+    }
+}
+
+/// A bad file or series folder is one job's error, not a hold for the queue.
+fn writing_error(path: &Path, e: std::io::Error, ctl: &Ctl) -> Error {
+    if let Err(cancelled) = ctl.check() {
+        return cancelled;
+    }
+    if let Some(root) = sumiya_files::tree(path)
+        && let Some(provider) = sumiya_files::documents(root)
+        && provider.writable(root).is_err()
+    {
+        return ctl
+            .check()
+            .err()
+            .unwrap_or_else(|| unreachable_place(root, &e.into()));
+    }
+    if e.kind() == std::io::ErrorKind::StorageFull {
+        return Error::from(e).key("error-download-space");
+    }
+    e.into()
+}
+
 /// Relocation removes the old CBZ and repair replaces it. Do neither with
 /// another book or with extra pictures the reader may have put there.
 fn archive(path: &Path, pages: u32, ctl: &Ctl) -> Result<Option<Book>> {
     let book = match Book::open_with(path, ctl) {
         Ok(book) => book,
         Err(e) if e.is_cancelled() => return Err(e),
-        Err(e) if e.kind() == ErrorKind::Corrupt || !path.try_exists()? => return Ok(None),
+        Err(_) if !document_exists(path)? => return Ok(None),
+        Err(e) if e.kind() == ErrorKind::Corrupt => return Ok(None),
         Err(e) => return Err(e),
     };
     ensure!(
@@ -241,6 +282,7 @@ fn book_page(book: &Book, index: u32, ctl: &Ctl) -> Result<Bytes> {
     book.page(at, ctl)
 }
 fn unreachable_place(path: &Path, e: &Error) -> Error {
+    let path = sumiya_files::shown(path);
     Error::new(ErrorKind::Storage, format!("{}: {e}", path.display()))
         .key("error-download-place")
         .arg("path", path.display())
@@ -249,10 +291,18 @@ pub(crate) fn page_at(i: &Inner, spot: &Spot, index: u32, ctl: &Ctl) -> Result<P
     match spot {
         Spot::Profile(dir) => Ok(PageData::File(page_file(dir, index))),
         Spot::Folder(path) | Spot::Archive(path) => {
-            let book = i
-                .shelf
-                .open(path, ctl)
-                .map_err(|e| unreachable_place(path, &e))?;
+            let book = match i.shelf.open(path, ctl) {
+                Ok(book) => book,
+                Err(e) if e.is_cancelled() => return Err(e),
+                Err(e) if sumiya_files::documents(path).is_some() => {
+                    ctl.check()?;
+                    if !document_exists(path)? {
+                        return Err(e.with_kind(ErrorKind::NotFound).key("error-book-missing"));
+                    }
+                    return Err(e);
+                }
+                Err(e) => return Err(unreachable_place(path, &e)),
+            };
             Ok(PageData::Bytes(book_page(&book, index, ctl)?))
         }
     }
@@ -392,6 +442,106 @@ pub(crate) fn reading_preferences(i: &Inner, facts: &Facts) -> Result<Preference
         .0)
 }
 
+/// On a phone publish one complete archive, not a series of independently visible
+/// pictures. It also lets the reader seek all the pages through a single descriptor.
+fn save_cbz(
+    path: &Path,
+    pages: impl Iterator<Item = Result<Bytes>>,
+    info: &ComicInfo,
+    repair: Option<(&Inner, ChapterId)>,
+    ctl: &Ctl,
+) -> Result<(PathBuf, u64)> {
+    let Some(provider) = sumiya_files::documents(path) else {
+        let book = write_cbz(path, pages, Some(info), repair.is_some(), ctl)?;
+        return Ok((book.path, book.bytes));
+    };
+    let scratch = tempfile::tempdir_in(provider.scratch()?)?;
+    let book = write_cbz(
+        &scratch.path().join("chapter.cbz"),
+        pages,
+        Some(info),
+        false,
+        ctl,
+    )?;
+    let free = provider
+        .writable(
+            path.parent()
+                .or_kind(ErrorKind::Invalid, "missing archive folder")?,
+        )
+        .map_err(|e| writing_error(path, e, ctl))?;
+    ctl.check()?;
+    if free.is_some_and(|available| available.saturating_sub(book.bytes) < RESERVE) {
+        return Err(
+            Error::new(ErrorKind::Storage, "not enough room for the archive")
+                .key("error-download-space"),
+        );
+    }
+    let staged =
+        sumiya_files::Pending::copy(path, &book.path).map_err(|e| writing_error(path, e, ctl))?;
+    ctl.check()?;
+    if let Some((i, chapter)) = repair
+        && document_exists(path)?
+    {
+        let key = format!("downloads/repair/{chapter}");
+        let record = serde_json::to_string(path)?;
+        i.db.write_durable(|tx| {
+            tx.execute(
+                "INSERT INTO setting(key,value) VALUES(?,?)",
+                params![key, record],
+            )?;
+            Ok(())
+        })?;
+        sumiya_files::finish(|| {
+            if let Err(e) = staged.replace() {
+                if let Err(restore) = recover_repair(i, chapter, path) {
+                    tracing::warn!(
+                        chapter = chapter.0,
+                        "restoring interrupted repair: {restore:#}"
+                    );
+                }
+                return Err(writing_error(path, e, ctl));
+            }
+            i.db.forget(&key)
+        })?;
+    } else if let Err(e) = staged.create() {
+        if e.kind() == std::io::ErrorKind::AlreadyExists && sumiya_files::exists(path)? {
+            return Err(Error::from_cause(ErrorKind::Conflict, e));
+        }
+        return Err(writing_error(path, e, ctl));
+    }
+    Ok((path.to_owned(), book.bytes))
+}
+
+fn recover_repair(i: &Inner, chapter: ChapterId, path: &Path) -> Result<()> {
+    let key = format!("downloads/repair/{chapter}");
+    if i.db.get::<PathBuf>(&key)?.as_deref() == Some(path) {
+        sumiya_files::recover(path)?;
+        i.db.forget(&key)?;
+    }
+    Ok(())
+}
+
+fn recover_chapter(i: &Inner, chapter: ChapterId, spot: &Spot) -> Result<()> {
+    if let Some(path) = spot
+        .location()
+        .filter(|p| sumiya_files::documents(p).is_some())
+    {
+        sumiya_files::finish(|| {
+            remove::recover_chapter(i, chapter)?;
+            recover_repair(i, chapter, path)
+        })
+        .map_err(|e| {
+            if let Some(root) = sumiya_files::tree(path)
+                && !sumiya_files::is_dir(root)
+            {
+                return unreachable_place(root, &e);
+            }
+            e
+        })?;
+    }
+    Ok(())
+}
+
 /// Write a chapter into the reader's folder and return where it went and its size.
 /// Nothing is visible under its final name until it is complete.
 fn write_outside(
@@ -406,7 +556,8 @@ fn write_outside(
     let settings = (i.settings)();
     let facts = i.db.read(|db| facts(db, chapter))?;
     let info = describe(&facts, &reading_preferences(i, &facts)?, pages);
-    let as_cbz = settings.downloads.as_cbz;
+    let documents = sumiya_files::documents(folder);
+    let as_cbz = settings.downloads.as_cbz || documents.is_some();
     let parts = names::expand(&settings.downloads.name_pattern, &facts.names);
     let wanted = names::fit(folder, &parts)
         .iter()
@@ -414,8 +565,12 @@ fn write_outside(
     let parent = wanted
         .parent()
         .or_kind(ErrorKind::Invalid, "a chapter needs a folder")?;
-    fs::create_dir_all(parent).map_err(|e| unreachable_place(parent, &e.into()))?;
-    let parent = parent.canonicalize()?;
+    let parent = if documents.is_some() {
+        sumiya_files::create_folders(folder, parent).map_err(|e| writing_error(parent, e, ctl))?
+    } else {
+        fs::create_dir_all(parent)?;
+        parent.canonicalize()?
+    };
     let name = wanted
         .file_name()
         .or_kind(ErrorKind::Invalid, "a chapter needs a name")?
@@ -441,18 +596,18 @@ fn write_outside(
         };
         for n in 1..1000 {
             let path = place(n);
-            if path.try_exists()? {
+            if sumiya_files::exists(&path).map_err(|e| writing_error(folder, e, ctl))? {
                 continue;
             }
             let written = match from {
-                Spot::Profile(dir) => write_cbz(
+                Spot::Profile(dir) => save_cbz(
                     &path,
                     (0..pages).map(|n| checked(read_page(&page_file(dir, n))?, n)),
-                    Some(&info),
-                    false,
+                    &info,
+                    None,
                     ctl,
                 ),
-                Spot::Folder(old) => write_cbz(
+                Spot::Folder(old) => save_cbz(
                     &path,
                     listed(old, pages)?
                         .into_iter()
@@ -462,24 +617,24 @@ fn write_outside(
                                 path.or_kind(ErrorKind::NotFound, "missing numbered page")?;
                             checked(read_page(&path)?, n as u32)
                         }),
-                    Some(&info),
-                    false,
+                    &info,
+                    None,
                     ctl,
                 ),
                 Spot::Archive(old) => {
                     let book =
                         archive(old, pages, ctl)?.or_kind(ErrorKind::Corrupt, "missing CBZ")?;
-                    write_cbz(
+                    save_cbz(
                         &path,
                         (0..pages).map(|n| checked(book_page(&book, n, ctl)?, n)),
-                        Some(&info),
-                        false,
+                        &info,
+                        None,
                         ctl,
                     )
                 }
             };
             match written {
-                Ok(book) => return Ok((book.path, book.bytes)),
+                Ok(book) => return Ok(book),
                 // Someone took the name while we were writing.
                 Err(e) if e.kind() == ErrorKind::Conflict => {}
                 Err(e) => return Err(e),
@@ -532,7 +687,7 @@ fn remove_outside(spot: &Spot, root: Option<&Path>, pages: u32) -> Result<()> {
     let path = match spot {
         Spot::Profile(dir) => return remove_pages(dir),
         Spot::Archive(path) => {
-            gone(fs::remove_file(path))?;
+            gone(sumiya_files::finish(|| sumiya_files::remove_file(path)))?;
             path
         }
         Spot::Folder(dir) => {
@@ -558,6 +713,10 @@ fn remove_outside(spot: &Spot, root: Option<&Path>, pages: u32) -> Result<()> {
 }
 
 fn tidy_parents(path: &Path, root: Option<&Path>) {
+    // SAF deletion of a directory also deletes anything put there after we listed it.
+    if sumiya_files::documents(path).is_some() {
+        return;
+    }
     let root = root.and_then(|r| r.canonicalize().ok());
     let mut above = path.parent();
     while let (Some(dir), Some(root)) = (above, &root) {
@@ -600,16 +759,28 @@ pub(crate) fn publish(
         bytes += page_file(&dir, n).metadata()?.len();
     }
     let folder = (i.settings)().downloads.folder.clone();
+    let _grant = folder.as_deref().and_then(sumiya_files::hold);
     let outside = match &folder {
-        Some(folder) => Some(write_outside(
-            i,
-            chapter,
-            &Spot::Profile(dir.clone()),
-            pages,
-            folder,
-            false,
-            ctl,
-        )?),
+        Some(folder) => Some(
+            Ctl::in_job(ctl.cancel.clone(), || {
+                write_outside(
+                    i,
+                    chapter,
+                    &Spot::Profile(dir.clone()),
+                    pages,
+                    folder,
+                    false,
+                    ctl,
+                )
+            })
+            .inspect_err(|e| {
+                // The chosen folder may have changed during the upload. Back off
+                // only the provider that failed, never the new destination.
+                if e.message_key() == "error-download-place" && !ctl.cancel.is_cancelled() {
+                    *crate::lock(&i.blocked) = Some((folder.clone(), std::time::Instant::now()));
+                }
+            })?,
+        ),
         None => None,
     };
     let (location, bytes) = match &outside {
@@ -622,17 +793,35 @@ pub(crate) fn publish(
             (None, bytes)
         }
     };
-    let kept = i.db.write(|tx| {
-        ctl.check()?;
-        let done = settle(tx, claim, owner, Outcome::Done, (pages, bytes), Timestamp::now())?;
+    let commit = |tx: &Transaction<'_>| {
+        if outside.is_none() {
+            ctl.check()?;
+        }
+        let done = settle(
+            tx,
+            claim,
+            owner,
+            Outcome::Done,
+            (pages, bytes),
+            Timestamp::now(),
+        )?;
         ensure!(done.is_some(), Cancelled, "the download was taken away");
         let changed = tx.execute(
             "UPDATE chapter SET offline=1,bytes=?2,location=?3 WHERE id=?1 AND pages=?4 AND NOT offline",
             params![chapter.0, bytes as i64, location, pages],
         )?;
-        ensure!(changed == 1, Conflict, "chapter {chapter} changed while saving");
+        ensure!(
+            changed == 1,
+            Conflict,
+            "chapter {chapter} changed while saving"
+        );
         forget_cache(tx, chapter)
-    });
+    };
+    let kept = if outside.is_some() {
+        i.db.write_durable(commit)
+    } else {
+        i.db.write(commit)
+    };
     if let Err(e) = kept {
         if let Some((path, _)) = &outside
             && let Err(cleanup) =
@@ -693,13 +882,33 @@ fn examine(i: &Inner, chapter: ChapterId, ctl: &Ctl) -> Result<(ChapterHealth, P
         "a local chapter was not downloaded"
     );
     ensure!(row.offline, NotFound, "chapter {chapter} is not saved");
+    recover_chapter(i, chapter, &row.spot)?;
     let mut health = ChapterHealth {
         pages: row.pages.unwrap_or(0),
         ..ChapterHealth::default()
     };
     ensure!(health.pages <= MAX_PAGES, Corrupt, "too many saved pages");
+    let document = row
+        .spot
+        .location()
+        .filter(|path| sumiya_files::documents(path).is_some());
     each_page(&row.spot, health.pages, ctl, |n, raw| {
         match raw {
+            Err(e) if e.is_cancelled() => return Err(e),
+            Err(e)
+                if let Some(path) = document
+                    && matches!(
+                        e.kind(),
+                        ErrorKind::Storage | ErrorKind::Permission | ErrorKind::Timeout
+                    ) =>
+            {
+                if let Some(root) = sumiya_files::tree(path)
+                    && !sumiya_files::is_dir(root)
+                {
+                    return Err(unreachable_place(root, &e));
+                }
+                return Err(e);
+            }
             Err(e) if e.kind() == ErrorKind::NotFound => health.missing.push(n),
             Err(_) => health.damaged.push(n),
             Ok(raw) => {
@@ -825,7 +1034,11 @@ fn mend(
     // A replacement CBZ can be streamed straight from the healthy pages and
     // the staged ones. No second working copy of the chapter is needed.
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        if let Some(root) = sumiya_files::tree(path) {
+            sumiya_files::create_folders(root, parent).map_err(|e| writing_error(root, e, ctl))?;
+        } else {
+            fs::create_dir_all(parent)?;
+        }
     }
     let old = archive(path, pages, ctl)?;
     ensure!(
@@ -842,7 +1055,10 @@ fn mend(
         Ok(raw)
     });
     let info = old.as_ref().and_then(Book::info).unwrap_or(&info);
-    Ok(write_cbz(path, copies, Some(info), true, ctl)?.bytes)
+    if sumiya_files::documents(path).is_none() {
+        return Ok(write_cbz(path, copies, Some(info), true, ctl)?.bytes);
+    }
+    Ok(save_cbz(path, copies, info, Some((i, chapter)), ctl)?.1)
 }
 
 /// Space taken by saved chapters.
@@ -873,16 +1089,23 @@ pub struct SourceSpace {
 
 /// Free bytes on the disk new pages go to: always the profile, and the reader's folder
 /// too when there is one.
-pub(crate) fn free_space(i: &Inner) -> Option<u64> {
-    let mut places = vec![i.paths.root().to_owned()];
-    places.extend((i.settings)().downloads.folder.clone());
-    places
-        .iter()
-        .filter_map(|p| {
-            let existing = p.ancestors().find(|a| a.is_dir())?;
-            fs4::available_space(existing).ok()
-        })
-        .min()
+pub(crate) fn free_space(i: &Inner) -> Result<Option<u64>> {
+    let profile = fs4::available_space(i.paths.root()).ok();
+    let settings = (i.settings)();
+    let Some(folder) = &settings.downloads.folder else {
+        return Ok(profile);
+    };
+    let other = if let Some(provider) = sumiya_files::documents(folder) {
+        provider
+            .writable(folder)
+            .map_err(|e| unreachable_place(folder, &e.into()))?
+    } else {
+        folder
+            .ancestors()
+            .find(|path| path.is_dir())
+            .and_then(|path| fs4::available_space(path).ok())
+    };
+    Ok(profile.into_iter().chain(other).min())
 }
 
 /// Progress of work on many chapters: chapters done and chapters in all.
@@ -899,6 +1122,9 @@ pub struct MoveReport {
 /// Only the six-character names our staging writers generate. Never descend
 /// through a link or remove a reader's other files in a working directory.
 fn stale_copies(folder: &Path, known: Option<&std::collections::HashSet<PathBuf>>) {
+    if sumiya_files::documents(folder).is_some() {
+        return;
+    }
     let profile = known.is_none();
     if folder.is_symlink() || folder.parent().is_some_and(Path::is_symlink) {
         return;
@@ -1048,7 +1274,10 @@ impl Downloads {
         self.disk(&settled(), move |i| {
             fetched?;
             inner.check()?;
-            let bytes = mend(i, chapter, &row.spot, pages, &wanted, stage.path(), &inner)?;
+            let _grant = row.spot.location().and_then(sumiya_files::hold);
+            let bytes = Ctl::in_job(inner.cancel.clone(), || {
+                mend(i, chapter, &row.spot, pages, &wanted, stage.path(), &inner)
+            })?;
             if let Some(path) = row.spot.location() {
                 i.shelf.close(path);
             }
@@ -1074,9 +1303,33 @@ impl Downloads {
         self.0
             .exec
             .disk(&settled(), move || {
-                me.remove_chapters(chapters, None).map(|r| r.0)
+                me.remove_chapters(chapters, None, None).map(|r| r.0)
             })
             .await
+    }
+
+    /// Count just the copies still to move, without waiting for any external drive.
+    pub async fn remaining_move(&self) -> Result<(u32, u64)> {
+        self.disk(&Ctl::new(Priority::Visible), |i| {
+            let settings = (i.settings)();
+            let folder = settings.downloads.folder.as_deref();
+            let prefix = folder
+                .filter(|p| sumiya_files::documents(p).is_some())
+                .and_then(Path::parent)
+                .map(|tree| format!("{}/", tree.display()));
+            i.db.read(|db| {
+                Ok(db.query_row(
+                    "SELECT count(*), coalesce(sum(c.bytes),0)
+                     FROM chapter c JOIN manga m ON m.id=c.manga WHERE c.offline AND m.source!=0
+                     AND CASE WHEN ?1 THEN c.location IS NOT NULL
+                              WHEN ?2 IS NOT NULL THEN c.location IS NULL OR instr(c.location,?2)!=1
+                              ELSE 1 END",
+                    params![folder.is_none(), prefix],
+                    |row| Ok((row.get(0)?, row.get::<_, i64>(1)?.max(0) as u64)),
+                )?)
+            })
+        })
+        .await
     }
 
     /// Bring saved chapters to the place the settings name now: inside the profile, or
@@ -1101,12 +1354,38 @@ impl Downloads {
             let inner = ctl.clone();
             let root = previous.clone();
             match self
-                .disk(ctl, move |i| move_one(i, chapter, root.as_deref(), &inner))
+                .disk(&settled(), move |i| {
+                    let result = Ctl::in_job(inner.cancel.clone(), || {
+                        move_one(i, chapter, root.as_deref(), &inner)
+                    });
+                    if let Err(e) = &result {
+                        inner.check()?;
+                        if e.message_key() == "error-download-place" {
+                            let settings = (i.settings)();
+                            let away = settings.downloads.folder.as_deref().is_some_and(|path| {
+                                sumiya_files::documents(path)
+                                    .is_some_and(|provider| provider.writable(path).is_err())
+                            });
+                            if !away {
+                                return Err(e.clone().key("error-download-source"));
+                            }
+                        }
+                    }
+                    result
+                })
                 .await
             {
                 Ok(true) => report.moved += 1,
                 Ok(false) => report.skipped += 1,
-                Err(e) if e.is_cancelled() => return Err(e),
+                Err(e)
+                    if e.is_cancelled()
+                        || matches!(
+                            e.message_key(),
+                            "error-download-place" | "error-download-space"
+                        ) =>
+                {
+                    return Err(e);
+                }
                 Err(e) => report.failed.push((chapter, e)),
             }
             if let Some(step) = &step {
@@ -1156,7 +1435,7 @@ impl Downloads {
                     free: None,
                 })
             })?;
-            usage.free = free_space(i);
+            usage.free = free_space(i).ok().flatten();
             Ok(usage)
         })
         .await
@@ -1235,6 +1514,25 @@ impl Downloads {
     pub(crate) async fn tidy_external(&self) -> Result<()> {
         self.disk(&Ctl::new(Priority::Background), |i| {
             remove::recover(i, true)?;
+            if let Err(e) = sumiya_files::clear_transfers() {
+                tracing::warn!("clearing interrupted document transfers: {e}");
+            }
+            let repairs = i.db.read(|db| {
+                Ok(db.prepare(
+                    "SELECT c.id, c.location FROM setting s JOIN chapter c
+                     ON s.key='downloads/repair/'||c.id
+                     WHERE s.key GLOB 'downloads/repair/*' AND c.location=json_extract(s.value,'$')"
+                )?.query_map([], |r| Ok((ChapterId(r.get(0)?), r.get::<_, String>(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?)
+            })?;
+            for (chapter, path) in repairs {
+                if crate::lock(&i.traffic).contains_key(&chapter) {
+                    continue;
+                }
+                if let Err(e) = recover_repair(i, chapter, Path::new(&path)) {
+                    tracing::warn!(chapter = chapter.0, "restoring an interrupted repair: {e}");
+                }
+            }
             let folders = i.db.read(|db| {
                 let mut folders = std::collections::HashSet::new();
                 let mut stmt = db.prepare(
@@ -1277,7 +1575,8 @@ impl Downloads {
                         .query_map([before], |r| Ok(ChapterId(r.get(0)?)))?
                         .collect::<rusqlite::Result<_>>()?)
                 })?;
-                me.remove_chapters(chapters, Some(before)).map(|r| r.1)
+                me.remove_chapters(chapters, Some(before), None)
+                    .map(|r| r.1)
             })
             .await
     }
@@ -1319,6 +1618,13 @@ fn move_one(i: &Inner, chapter: ChapterId, previous: Option<&Path>, ctl: &Ctl) -
         Corrupt,
         "a chapter of {pages} pages"
     );
+    let _old_grant = row.spot.location().and_then(sumiya_files::hold);
+    let _new_grant = settings
+        .downloads
+        .folder
+        .as_deref()
+        .and_then(sumiya_files::hold);
+    recover_chapter(i, chapter, &row.spot)?;
     let dir = i.paths.chapter(chapter);
     let (location, bytes, copy) = match &settings.downloads.folder {
         None => {
@@ -1339,24 +1645,39 @@ fn move_one(i: &Inner, chapter: ChapterId, previous: Option<&Path>, ctl: &Ctl) -
                 let raw = raw?;
                 check::complete(&raw, n)?;
                 bytes += raw.len() as u64;
-                fs::write(page_file(stage.path(), n), &raw)?;
+                let mut file = fs::File::create(page_file(stage.path(), n))?;
+                file.write_all(&raw)?;
+                file.sync_all()?;
                 Ok(())
             })?;
             ctl.check()?;
             for n in 0..pages {
                 fs::rename(page_file(stage.path(), n), page_file(&dir, n))?;
             }
+            #[cfg(unix)]
+            {
+                fs::File::open(&dir)?.sync_all()?;
+                fs::File::open(i.paths.chapters())?.sync_all()?;
+            }
             (None, bytes, Spot::Profile(dir))
         }
         Some(folder) => {
+            let document = sumiya_files::documents(folder).is_some();
             let inside = |path: &Path| {
+                if document {
+                    // The picker can return a new display name for the same grant.
+                    return folder.parent().is_some_and(|tree| path.starts_with(tree));
+                }
+                if sumiya_files::documents(path).is_some() {
+                    return false;
+                }
                 path.canonicalize()
                     .ok()
                     .zip(folder.canonicalize().ok())
                     .is_some_and(|(p, f)| p.starts_with(f))
             };
             match &row.spot {
-                Spot::Archive(path) if settings.downloads.as_cbz && inside(path) => {
+                Spot::Archive(path) if (settings.downloads.as_cbz || document) && inside(path) => {
                     return Ok(false);
                 }
                 Spot::Folder(path) if !settings.downloads.as_cbz && inside(path) => {
@@ -1370,12 +1691,14 @@ fn move_one(i: &Inner, chapter: ChapterId, previous: Option<&Path>, ctl: &Ctl) -
         }
     };
     let old = row.spot;
-    let changed = i.db.write(|tx| {
+    let changed = sumiya_files::finish(|| {
+        i.db.write_durable(|tx| {
         Ok(tx.execute(
             "UPDATE chapter SET location=?2,bytes=?3 WHERE id=?1 AND offline AND location IS ?4 AND pages=?5
              AND NOT EXISTS(SELECT 1 FROM setting WHERE key='downloads/removing/'||?1)",
             params![chapter.0, location, bytes as i64, old.location().and_then(Path::to_str), pages],
         )?)
+    })
     });
     match changed {
         Ok(1) => {

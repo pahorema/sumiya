@@ -1,6 +1,7 @@
 //! How each source is doing with the search: who answered, who is slow, who failed.
 use super::{SLOW, SearchScreen, Side, screen};
 use crate::{
+    Ui,
     kit::*,
     screens::online::web::{language, ways_out},
 };
@@ -15,6 +16,16 @@ impl SearchScreen {
                 .since
                 .get(&s.source)
                 .is_some_and(|t| t.elapsed() >= SLOW)
+    }
+    pub(super) fn toggle_status(ui: &mut Ui, _: &mut Tx) {
+        screen(ui, |s, _| {
+            s.side = if s.side == Some(Side::Status) {
+                None
+            } else {
+                Some(Side::Status)
+            };
+            s.open = None;
+        });
     }
     /// One line about all of them, over the results.
     pub(super) fn progress_line(&self) -> Option<El> {
@@ -58,6 +69,32 @@ impl SearchScreen {
             );
         }
         let open = self.side == Some(Side::Status);
+        let toggle = Self::toggle_status;
+        if frame().phone() {
+            return Some(
+                row()
+                    .key("search-progress")
+                    .w_full()
+                    .gap(6.)
+                    .center_y()
+                    .child(
+                        label(words, body(12.5, 500.), c.ink2)
+                            .grow(1.)
+                            .shrink()
+                            .wrap()
+                            .live_region(rune::LiveRegion::Polite),
+                    )
+                    .children(self.searching.then(|| {
+                        tool("search-stop", &icons::CLOSE, t("stop"), |ui, _| {
+                            screen(ui, |s, _| s.stop())
+                        })
+                    }))
+                    .child(
+                        tool("search-sources", &icons::SOURCES, t("nav-sources"), toggle)
+                            .expanded(open),
+                    ),
+            );
+        }
         let mut line = row()
             .key("search-progress")
             .w_full()
@@ -89,16 +126,7 @@ impl SearchScreen {
                 button("search-sources", t("nav-sources"))
                     .quiet()
                     .glyph(&icons::SOURCES)
-                    .on(|ui, _| {
-                        screen(ui, |s, _| {
-                            s.side = if s.side == Some(Side::Status) {
-                                None
-                            } else {
-                                Some(Side::Status)
-                            };
-                            s.open = None;
-                        });
-                    })
+                    .on(toggle)
                     .expanded(open),
             ),
         )
@@ -231,8 +259,15 @@ impl SearchScreen {
             let ways = ways
                 .into_iter()
                 .enumerate()
-                .map(|(i, b)| b.key(format!("status-{id}-way-{i}")));
-            block = block.child(row().pl(26.).gaps(6., 6.).flex_wrap().children(ways));
+                .map(|(i, b)| b.key(format!("status-{id}-way-{i}")).max_w_full());
+            block = block.child(
+                row()
+                    .w_full()
+                    .pl(26.)
+                    .gaps(6., 6.)
+                    .flex_wrap()
+                    .children(ways),
+            );
         }
         block
     }

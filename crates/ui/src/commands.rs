@@ -13,6 +13,37 @@ pub struct Command {
     pub when: fn(&Ui) -> bool,
     pub run: fn(&mut Ui, &mut Tx),
 }
+impl Command {
+    /// A shortcut may be useful on another page, but not on another kind of device.
+    pub fn supported(&self) -> bool {
+        !crate::theme::is_mobile()
+            || !matches!(
+                self.id,
+                "new-tab"
+                    | "close-tab"
+                    | "next-tab"
+                    | "previous-tab"
+                    | "new-window"
+                    | "fullscreen"
+                    | "sidebar"
+                    | "quit"
+                    | "reader-immersive"
+                    | "reader-window"
+                    | "reader-folder"
+                    | "reader-present"
+            )
+    }
+    pub fn chords<'a>(&self, ui: &'a Ui) -> impl Iterator<Item = &'a str> + use<'a> {
+        let own = ui.settings().shortcuts.0.get(self.id);
+        own.into_iter().flatten().map(String::as_str).chain(
+            own.is_none()
+                .then_some(self.keys)
+                .into_iter()
+                .flatten()
+                .copied(),
+        )
+    }
+}
 const ALWAYS: fn(&Ui) -> bool = |_| true;
 /// Where there are windows to move, to fill the screen with and to close.
 const WINDOWS: fn(&Ui) -> bool = |_| crate::system::HAS_WINDOWS;
@@ -23,7 +54,7 @@ pub static GENERAL: &[Command] = &[
         id: "palette",
         keys: &["Ctrl+K", "Ctrl+P"],
         glyph: &icons::SEARCH,
-        when: TABS,
+        when: ALWAYS,
         run: crate::palette::open,
     },
     Command {
@@ -52,7 +83,7 @@ pub static GENERAL: &[Command] = &[
         keys: &["Ctrl+4", "Ctrl+H"],
         glyph: &icons::HISTORY,
         when: ALWAYS,
-        run: |ui, _| ui.start(Route::History),
+        run: |ui, _| ui.go(Route::History),
     },
     Command {
         id: "discover",
@@ -73,14 +104,14 @@ pub static GENERAL: &[Command] = &[
         keys: &["Ctrl+6"],
         glyph: &icons::SOURCES,
         when: ALWAYS,
-        run: |ui, _| ui.start(Route::Sources),
+        run: |ui, _| ui.go(Route::Sources),
     },
     Command {
         id: "collections",
         keys: &[],
         glyph: &icons::SHELVES,
         when: ALWAYS,
-        run: |ui, _| ui.start(Route::Collections),
+        run: |ui, _| ui.go(Route::Collections),
     },
     Command {
         id: "marks",
@@ -94,21 +125,21 @@ pub static GENERAL: &[Command] = &[
         keys: &[],
         glyph: &icons::EXTENSIONS,
         when: ALWAYS,
-        run: |ui, _| ui.start(Route::Extensions),
+        run: |ui, _| ui.go(Route::Extensions),
     },
     Command {
         id: "downloads",
         keys: &["Ctrl+J"],
         glyph: &icons::DOWNLOAD,
         when: ALWAYS,
-        run: |ui, _| ui.start(Route::Downloads),
+        run: |ui, _| ui.go(Route::Downloads),
     },
     Command {
         id: "statistics",
         keys: &[],
         glyph: &icons::STATISTICS,
         when: ALWAYS,
-        run: |ui, _| ui.start(Route::Statistics),
+        run: |ui, _| ui.go(Route::Statistics),
     },
     Command {
         id: "settings",
@@ -212,7 +243,7 @@ pub static GENERAL: &[Command] = &[
         id: "keyboard-help",
         keys: &["F1", "Shift+?"],
         glyph: &icons::KEYBOARD,
-        when: WINDOWS,
+        when: ALWAYS,
         run: |ui, _| ui.go(Route::Settings(Some("shortcuts"))),
     },
     Command {
@@ -313,8 +344,7 @@ pub fn dispatch(ui: &mut Ui, e: &KeyEvent, tx: &mut Tx) -> bool {
     let hit = crate::reader::COMMANDS
         .iter()
         .chain(GENERAL)
-        .filter(|c| keys(ui, c.id).contains(&chord))
-        .find(|c| (c.when)(ui));
+        .find(|c| c.chords(ui).any(|k| k == chord) && c.supported() && (c.when)(ui));
     match hit {
         Some(command) => {
             (command.run)(ui, tx);

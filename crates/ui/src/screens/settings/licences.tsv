@@ -132,6 +132,10 @@ half	2.7.1	MIT OR Apache-2.0	https://github.com/VoidStarKat/half-rs
 hashbrown	0.17.2	MIT OR Apache-2.0	https://github.com/rust-lang/hashbrown
 hashlink	0.12.3	MIT OR Apache-2.0	https://github.com/djc/hashlink
 heck	0.5.0	MIT OR Apache-2.0	https://github.com/withoutboats/heck
+heifer	1.11.0	MIT OR Apache-2.0	https://github.com/HarpeLm/Heifer
+heifer-av1-dec	1.10.0	MIT OR Apache-2.0	https://github.com/HarpeLm/Heifer
+heifer-core	1.1.0	MIT OR Apache-2.0	https://github.com/HarpeLm/Heifer
+heifer-isobmff	1.11.0	MIT OR Apache-2.0	https://github.com/HarpeLm/Heifer
 hmac	0.13.0	MIT OR Apache-2.0	https://github.com/RustCrypto/MACs
 http	1.6.0	MIT OR Apache-2.0	https://github.com/hyperium/http
 http-body	1.1.0	MIT	https://github.com/hyperium/http-body
@@ -288,6 +292,7 @@ rune-media-surface	0.0.1	MIT	https://github.com/anomalyco/rune
 rune-motion	0.1.0	MIT	https://github.com/anomalyco/rune
 rune-paint	0.0.1	MIT	https://github.com/anomalyco/rune
 rune-present	0.0.1	MIT	https://github.com/anomalyco/rune
+rune-rand	0.1.0	MIT	https://github.com/anomalyco/rune
 rune-render-core	0.0.1	MIT	https://github.com/anomalyco/rune
 rune-render-fx	0.0.1	MIT	https://github.com/anomalyco/rune
 rune-runtime	0.0.1	MIT	https://github.com/anomalyco/rune

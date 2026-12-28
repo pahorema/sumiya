@@ -67,6 +67,98 @@ fn names(folder: &Path) -> Vec<String> {
     out
 }
 
+#[path = "../../files/tests/common/mod.rs"]
+mod documents;
+
+#[test]
+fn sync_and_backup_with_a_document_provider_without_sizes_or_dates() {
+    use crate::Backups;
+    use sumiya_core::Paths;
+    let drive = documents::provide();
+    let exec = exec();
+    let (_shared, target, inside) = place();
+    let phone = Computer::new(&exec, documents::ROOT);
+    let pc = Computer::new(&exec, &target);
+    let root = Path::new(documents::ROOT);
+    let shared = root.join("sumiya-sync");
+    let backups = Backups::new(
+        exec.clone(),
+        phone.db.clone(),
+        Paths::single(phone.dir.path()),
+        source(&phone.settings),
+        Some("phone".into()),
+    );
+    {
+        let mut settings = phone.settings.lock().unwrap();
+        settings.backup.folder = Some(root.to_owned());
+        settings.backup.keep = 1;
+    }
+    exec.block_on(async {
+        sql(&phone.db, "UPDATE manga SET favorite=1,added=5 WHERE id=1; UPDATE chapter SET progress=3 WHERE id=1;");
+        phone.sync.run(&ctl()).await.unwrap();
+        std::fs::create_dir(&inside).unwrap();
+        for (path, data) in &drive.lock().unwrap().items {
+            if path.parent() == Some(&shared) {
+                std::fs::write(inside.join(path.file_name().unwrap()), data.as_ref().unwrap()).unwrap();
+            }
+        }
+        pc.sync.run(&ctl()).await.unwrap();
+        assert_eq!(number(&pc.db, "SELECT progress FROM chapter WHERE id=1"), 3);
+        sql(&pc.db, "UPDATE chapter SET progress=8 WHERE id=1;");
+        pc.sync.run(&ctl()).await.unwrap();
+        for name in names(&inside) {
+            drive.lock().unwrap().items.insert(shared.join(&name), Some(std::fs::read(inside.join(name)).unwrap()));
+        }
+        phone.sync.run(&ctl()).await.unwrap();
+        assert_eq!(number(&phone.db, "SELECT progress FROM chapter WHERE id=1"), 8);
+        sql(&phone.db, "UPDATE chapter SET progress=12 WHERE id=1;");
+        drive.lock().unwrap().truncate = true;
+        assert!(phone.sync.run(&ctl()).await.is_err());
+        drive.lock().unwrap().truncate = false;
+        assert!(phone.sync.run(&ctl()).await.unwrap().sent > 0);
+        let first = backups.run_if_due(&ctl()).await.unwrap().unwrap();
+        let actual = drive.lock().unwrap().items[&first].as_ref().unwrap().len();
+        assert_eq!(backups.inspect(first.clone(), &ctl()).await.unwrap().bytes, actual as u64);
+        crate::verify_backup(&first, &ctl()).unwrap();
+        let due = || sql(&phone.db, "DELETE FROM setting WHERE key='backup/auto'");
+        due();
+        drive.lock().unwrap().truncate = true;
+        assert!(backups.run_if_due(&ctl()).await.is_err());
+        drive.lock().unwrap().truncate = false;
+        assert_eq!(backups.automatic(&ctl()).await.unwrap(), [first]);
+        due();
+        let latest = backups.run_if_due(&ctl()).await.unwrap().unwrap();
+        assert_eq!(backups.automatic(&ctl()).await.unwrap(), [latest]);
+        due();
+        let other = root.join("sumiya-auto-2000-01-01-000000.sumiya");
+        drive.lock().unwrap().sibling_on_upload = Some(other.clone());
+        let this = backups.run_if_due(&ctl()).await.unwrap().unwrap();
+        assert_eq!(backups.automatic(&ctl()).await.unwrap(), [this.clone(), other.clone()]);
+        due();
+        drive.lock().unwrap().listing_error = true;
+        let new = backups.run_if_due(&ctl()).await.unwrap().unwrap();
+        drive.lock().unwrap().listing_error = false;
+        crate::verify_backup(&new, &ctl()).unwrap();
+        assert_eq!(backups.automatic(&ctl()).await.unwrap(), [new, this, other.clone()]);
+        let another = Backups::new(exec.clone(), pc.db.clone(), Paths::single(pc.dir.path()), source(&pc.settings), Some("pc".into()));
+        {
+            let mut s = pc.settings.lock().unwrap();
+            s.backup.folder = Some(root.to_owned());
+            s.backup.keep = 1;
+        }
+        let foreign = another.run_if_due(&ctl()).await.unwrap().unwrap();
+        due();
+        let latest = backups.run_if_due(&ctl()).await.unwrap().unwrap();
+        assert_eq!(backups.automatic(&ctl()).await.unwrap(), [latest.clone(), foreign.clone(), other.clone()]);
+        assert_eq!(another.automatic(&ctl()).await.unwrap(), [foreign.clone(), latest, other]);
+        crate::verify_backup(&foreign, &ctl()).unwrap();
+        drive.lock().unwrap().absent = true;
+        assert_eq!(phone.sync.run(&ctl()).await.unwrap_err().message_key(), "error-sync-folder");
+        assert_eq!(backups.automatic(&ctl()).await.unwrap_err().message_key(), "error-backup-folder");
+    });
+    exec.shutdown(Duration::from_secs(5));
+}
+
 #[test]
 fn through_a_folder() {
     let exec = exec();

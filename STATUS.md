@@ -1,6 +1,16 @@
-# Status of Sumiya 0.4.0
+# Status of Sumiya 0.5.0
 
-## 0.4.0
+## 0.5.0
+
+- **Linux ARM64:** Arch Linux, Apple M5 Pro. The whole test suite, and the journeys through the interface on the computer and on the phone.
+- **Android:** an emulator with Android 17, 120 Hz, drawn by the card of a computer. Scrolling and turning pages film by film, profiles switched with the process ended at each step, controllers made up by software,
+  sync, backups and downloads in a folder of the device, enhancement, recognition and translation with the models installed. Sixty starts without a black screen.
+- **Not tried:** a real phone, and so deep sleep, the speed of the models there, a real cloud drive or memory card, TalkBack and the keyboard on the screen. Android 10 and 11. An export that Android itself ends while it
+  replaces a file can lose both: choose a new name.
+- **Windows x64:** the code passes `cargo check` with the compiler for C left out, on the new version of Rune. Nothing was run there.
+- **Known limit:** with a controller, the directional pad does not move through every menu of the reader.
+
+## Earlier checks: 0.4.0
 
 - **Linux ARM64:** Arch Linux, Apple M5 Pro. The whole test suite, the journeys through the interface, on the computer and on the phone, and real Java workers in
   their container.

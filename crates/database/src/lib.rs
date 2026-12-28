@@ -36,6 +36,7 @@ const VFS: &str = if cfg!(windows) {
 struct Readers {
     idle: Vec<Connection>,
     open: usize,
+    generation: u64,
 }
 struct Inner {
     path: PathBuf,
@@ -133,6 +134,7 @@ impl Database {
             readers: Mutex::new(Readers {
                 idle: Vec::new(),
                 open: 0,
+                generation: 0,
             }),
             returned: Condvar::new(),
         })))
@@ -154,22 +156,70 @@ impl Database {
 
     /// Change something. Everything the closure does is kept, or nothing if it fails.
     pub fn write<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        self.transaction(false, f)
+    }
+
+    /// The caller is about to discard the only other copy of a file. Flush this
+    /// commit to the WAL before returning, without slowing down ordinary edits.
+    pub fn write_durable<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        self.transaction(true, f)
+    }
+
+    fn transaction<T>(
+        &self,
+        durable: bool,
+        f: impl FnOnce(&Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        struct Writer<'a> {
+            db: MutexGuard<'a, Connection>,
+            restore: bool,
+        }
+        impl Drop for Writer<'_> {
+            fn drop(&mut self) {
+                if self.restore
+                    && let Err(e) = self.db.pragma_update(None, "synchronous", "NORMAL")
+                {
+                    tracing::warn!("restoring database write mode: {e}");
+                }
+            }
+        }
         let wait = Metric::DbWait.timer();
-        let mut writer = lock(&self.0.writer);
+        let mut writer = Writer {
+            db: lock(&self.0.writer),
+            restore: durable,
+        };
         drop(wait);
         let _timer = Metric::DbWrite.timer();
-        let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if durable {
+            writer.db.pragma_update(None, "synchronous", "FULL")?;
+        }
+        let tx = writer
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let value = f(&tx)?;
         tx.commit()?;
         Ok(value)
     }
 
+    /// Release cached statements, pages and file mappings without disturbing a read
+    /// in progress. Close its connection too once the snapshot has been returned.
+    pub fn release_readers(&self) {
+        let mut readers = lock(&self.0.readers);
+        readers.generation += 1;
+        let idle = std::mem::take(&mut readers.idle);
+        readers.open -= idle.len();
+        drop(readers);
+        drop(idle);
+    }
+
     fn lease(&self) -> Result<Lease<'_>> {
         let mut readers = lock(&self.0.readers);
         loop {
+            let generation = readers.generation;
             if let Some(connection) = readers.idle.pop() {
                 return Ok(Lease {
                     pool: self,
+                    generation,
                     connection: Some(connection),
                 });
             }
@@ -183,6 +233,7 @@ impl Database {
                 return match opened {
                     Ok(connection) => Ok(Lease {
                         pool: self,
+                        generation,
                         connection: Some(connection),
                     }),
                     Err(e) => {
@@ -211,6 +262,7 @@ impl Database {
 
 struct Lease<'a> {
     pool: &'a Database,
+    generation: u64,
     connection: Option<Connection>,
 }
 impl Lease<'_> {
@@ -225,7 +277,7 @@ impl Drop for Lease<'_> {
         if let Some(connection) = self.connection.take() {
             let mut readers = lock(&self.pool.0.readers);
             // A connection stuck inside a transaction would serve stale answers.
-            if connection.is_autocommit() {
+            if readers.generation == self.generation && connection.is_autocommit() {
                 readers.idle.push(connection);
             } else {
                 readers.open -= 1;
@@ -243,6 +295,37 @@ mod tests {
 
     fn open(dir: &tempfile::TempDir) -> Database {
         Database::open(&dir.path().join("reader.sqlite")).unwrap()
+    }
+
+    #[test]
+    fn moving_a_file_flushes_its_row_and_restores_the_writer_even_on_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(&dir);
+        let mode = |tx: &Transaction<'_>| -> Result<i64> {
+            Ok(tx.query_row("PRAGMA synchronous", [], |row| row.get(0))?)
+        };
+        let ordinary = db.write(mode).unwrap();
+        db.write_durable(|tx| {
+            assert_eq!(mode(tx)?, 2);
+            tx.execute("INSERT INTO category(name) VALUES('kept')", [])?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(db.write(mode).unwrap(), ordinary);
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = db.write_durable::<()>(|tx| {
+                tx.execute("DELETE FROM category", [])?;
+                panic!("interrupted");
+            });
+        }));
+        assert!(failed.is_err());
+        assert_eq!(db.write(mode).unwrap(), ordinary);
+        assert!(
+            db.read(|c| Ok(c
+                .prepare("SELECT 1 FROM category WHERE name='kept'")?
+                .exists([])?))
+                .unwrap()
+        );
     }
 
     #[test]
@@ -271,6 +354,39 @@ mod tests {
         assert_eq!(db.read(count).unwrap(), 1);
         let refused = db.read(|c| Ok(c.execute("DELETE FROM category", [])?));
         assert!(refused.is_err());
+    }
+
+    #[test]
+    fn memory_pressure_releases_idle_readers_but_not_a_live_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(&dir);
+        // A registered function lives exactly as long as its connection.
+        let track = |c: &Connection| -> Result<_> {
+            let value = Arc::new(1);
+            let lifetime = Arc::downgrade(&value);
+            c.create_scalar_function("held", 0, FunctionFlags::SQLITE_UTF8, move |_| Ok(*value))?;
+            Ok(lifetime)
+        };
+        for _ in 0..=READERS {
+            let busy = db
+                .read(|c| {
+                    let busy = track(c)?;
+                    let idle = db.read(track)?;
+                    db.release_readers();
+                    assert!(idle.upgrade().is_none());
+                    assert_eq!(c.query_row("SELECT held()", [], |r| r.get::<_, i64>(0))?, 1);
+                    Ok(busy)
+                })
+                .unwrap();
+            assert!(busy.upgrade().is_none());
+            // Detect leaked slots before the next read waits for a 30-second timeout.
+            assert_eq!(lock(&db.0.readers).open, 0);
+        }
+        assert_eq!(
+            db.read(|c| Ok(c.query_row("SELECT count(*) FROM tag", [], |r| r.get::<_, i64>(0))?))
+                .unwrap(),
+            0
+        );
     }
 
     #[test]

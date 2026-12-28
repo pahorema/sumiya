@@ -25,7 +25,6 @@ use ort::{
     session::{Session, builder::SessionBuilder},
 };
 use std::{
-    collections::HashSet,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
@@ -51,7 +50,7 @@ pub struct OrtRuntime {
     /// Folder of the cuDNN libraries, which the CUDA provider needs.
     pub cudnn_dir: Option<PathBuf>,
     pub directml: Option<DirectMl>,
-    /// Folder of the WebGPU provider, for every card with Vulkan.
+    /// Folder of the WebGPU plugin. On Android it is built into `ort_dll`.
     pub webgpu_dir: Option<PathBuf>,
 }
 /// The build of ONNX Runtime with DirectML inside. It can host the NVIDIA providers as
@@ -63,7 +62,10 @@ pub struct DirectMl {
     pub directml_dll: PathBuf,
 }
 impl OrtRuntime {
-    fn has(&self, provider: Provider) -> bool {
+    fn has(&self, provider: Provider, android: bool) -> bool {
+        if android {
+            return provider == Provider::Webgpu && self.ort_dll.is_some();
+        }
         match provider {
             Provider::Auto => false,
             Provider::Rtx => self.rtx_dir.is_some(),
@@ -72,11 +74,39 @@ impl OrtRuntime {
             Provider::Webgpu => self.webgpu_dir.is_some(),
         }
     }
+    fn library(&self, android: bool) -> Result<&PathBuf> {
+        let path = self
+            .directml
+            .as_ref()
+            .map(|d| &d.ort_dll)
+            .or(self.ort_dll.as_ref())
+            .ok_or_else(|| {
+                Error::new(ErrorKind::Component, "ONNX Runtime is not installed")
+                    .key("error-gpu-component")
+                    .arg("provider", "ONNX Runtime")
+            })?;
+        if android {
+            let file = path.symlink_metadata()?;
+            if !file.is_file() || !file.permissions().readonly() || file.len() == 0 {
+                return Err(
+                    Error::new(ErrorKind::Integrity, "refusing an unsafe Android library")
+                        .key("error-gpu-writable"),
+                );
+            }
+        }
+        Ok(path)
+    }
+
     /// The layout `xtask setup` makes, for tests and examples.
     #[doc(hidden)]
     pub fn in_folder(root: &Path) -> Self {
         let there = |name: &str| Some(root.join(name)).filter(|path| path.exists());
-        if cfg!(windows) {
+        if cfg!(target_os = "android") {
+            Self {
+                ort_dll: there("webgpu/libonnxruntime.so"),
+                ..Self::default()
+            }
+        } else if cfg!(windows) {
             Self {
                 ort_dll: there("onnxruntime-win-x64-1.31.1/lib/onnxruntime.dll"),
                 rtx_dir: there("TensorRT-RTX-EP-ABI-v0.5.1-cu13"),
@@ -127,12 +157,15 @@ impl OrtRuntime {
 /// In the order they are tried when nothing has been measured. On the card used for
 /// docs/BENCHMARKS.md DirectML opens and runs these networks faster than CUDA.
 /// WebGPU is what every card on Linux has, and DirectML is not there.
+#[cfg(not(target_os = "android"))]
 pub(crate) const PROVIDERS: [Provider; 4] = [
     Provider::Rtx,
     Provider::Directml,
     Provider::Webgpu,
     Provider::Cuda,
 ];
+#[cfg(target_os = "android")]
+pub(crate) const PROVIDERS: [Provider; 1] = [Provider::Webgpu];
 
 /// The oldest driver and the oldest cards TensorRT-RTX 0.5 accepts.
 const RTX_DRIVER: (u32, u32) = if cfg!(windows) { (580, 88) } else { (580, 65) };
@@ -143,7 +176,7 @@ struct Process {
     environment: Environment,
     dll: PathBuf,
     /// Registered providers cannot be unloaded. A failed installation can be repaired.
-    added: HashSet<Provider>,
+    added: std::collections::HashSet<Provider>,
 }
 static PROCESS: Mutex<Option<Process>> = Mutex::new(None);
 
@@ -151,7 +184,18 @@ fn process() -> MutexGuard<'static, Option<Process>> {
     PROCESS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 pub(crate) fn gpu_error<R>(e: ort::Error<R>) -> Error {
-    Error::new(ErrorKind::Gpu, e.message().to_owned())
+    failure(e.message())
+}
+
+fn failure(detail: &str) -> Error {
+    let detail = detail.to_owned();
+    if detail.contains("fallback to CPU EP has been explicitly disabled") {
+        Error::new(ErrorKind::Unsupported, detail).key("error-gpu-partial")
+    } else if detail.contains("Failed to get a WebGPU adapter") {
+        Error::new(ErrorKind::Component, detail).key("error-gpu-none")
+    } else {
+        Error::new(ErrorKind::Gpu, detail)
+    }
 }
 
 /// Everything a session depends on.
@@ -164,6 +208,7 @@ pub(crate) struct SessionSpec {
     pub dimensions: Vec<(String, i64)>,
     /// The complete shape of every input, when all of them are known.
     pub shapes: Option<Vec<(String, Vec<i64>)>>,
+    pub min_free: u64,
 }
 
 pub(crate) struct Loader {
@@ -187,7 +232,7 @@ impl Loader {
         let folder = paths.engines();
         Self {
             runtime: Mutex::new(runtime.absolute()),
-            halves: AtomicBool::new(gpu.halves),
+            halves: AtomicBool::new(gpu.halves()),
             gpu,
             compiled: DiskCache::new(db, "engine", folder.join("graphs"), "onnx", COMPILED_LIMIT),
             kernels: folder.join("kernels"),
@@ -208,7 +253,7 @@ impl Loader {
     /// Whether a provider can work here, and if not, why.
     pub fn check(&self, provider: Provider) -> Result<()> {
         let runtime = self.runtime();
-        if !runtime.has(provider) {
+        if !runtime.has(provider, cfg!(target_os = "android")) {
             return Err(
                 Error::new(ErrorKind::Component, format!("{provider} is not installed"))
                     .key("error-gpu-component")
@@ -276,17 +321,7 @@ impl Loader {
     fn environment(&self) -> Result<Environment> {
         let runtime = self.runtime();
         let mut process = process();
-        let wanted = match (&runtime.directml, &runtime.ort_dll) {
-            (Some(d), _) => &d.ort_dll,
-            (None, Some(dll)) => dll,
-            (None, None) => {
-                return Err(
-                    Error::new(ErrorKind::Component, "ONNX Runtime is not installed")
-                        .key("error-gpu-component")
-                        .arg("provider", "ONNX Runtime"),
-                );
-            }
-        };
+        let wanted = runtime.library(cfg!(target_os = "android"))?;
         if let Some(loaded) = &*process {
             if &loaded.dll != wanted {
                 tracing::debug!(loaded = %loaded.dll.display(), wanted = %wanted.display(), "ONNX Runtime stays as loaded until a restart");
@@ -324,7 +359,7 @@ impl Loader {
         *process = Some(Process {
             environment: environment.clone(),
             dll: wanted.clone(),
-            added: HashSet::new(),
+            added: Default::default(),
         });
         Ok(environment)
     }
@@ -382,7 +417,9 @@ impl Loader {
     pub fn open(&self, spec: &SessionSpec) -> Result<Session> {
         self.check(spec.provider)?;
         let environment = self.environment()?;
-        self.add(&environment, spec.provider)?;
+        if !cfg!(target_os = "android") {
+            self.add(&environment, spec.provider)?;
+        }
         let options = self.options(&environment, spec)?;
         let small = spec.file.metadata()?.len() <= COMPILED_MODEL_LIMIT;
         if spec.provider == Provider::Webgpu
@@ -491,6 +528,20 @@ impl Loader {
                     )
                     .build()
                     .error_on_failure()])
+                .map_err(gpu_error);
+        }
+        #[cfg(target_os = "android")]
+        if spec.provider == Provider::Webgpu {
+            use ep::ArbitrarilyConfigurableExecutionProvider;
+            // Android's built-in provider asks Dawn for the card instead of looking on PCI.
+            let webgpu = ep::WebGPU::default()
+                .with_dawn_backend_type(ep::webgpu::DawnBackendType::Vulkan)
+                .with_arbitrary_config("powerPreference", "high-performance")
+                .with_arbitrary_config("enableMatmulFp32Accumulation", "1")
+                .with_arbitrary_config("enableInt64", "1")
+                .with_arbitrary_config("sessionBufferPoolGenerations", "1");
+            return builder
+                .with_execution_providers([webgpu.build().error_on_failure()])
                 .map_err(gpu_error);
         }
         let wanted = match spec.provider {
@@ -634,4 +685,65 @@ fn stamp(file: &Path) -> String {
             format!("{}-{time}", m.len())
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_partial_graph_is_not_a_transient_driver_error() {
+        let detail = "This session contains graph nodes that are assigned to the default CPU EP, but fallback to CPU EP has been explicitly disabled by the user.";
+        let error = failure(detail);
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+        assert_eq!(error.message_key(), "error-gpu-partial");
+        assert_eq!(error.detail(), detail);
+        assert_eq!(
+            failure("Failed to get a WebGPU adapter: no matching devices").message_key(),
+            "error-gpu-none"
+        );
+        assert!(crate::sessions::device_lost(&failure(
+            "WebGPU device lost (1)"
+        )));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_restored_library_must_be_read_only_and_not_a_link() {
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join("libonnxruntime.so");
+        std::fs::write(&file, b"library").unwrap();
+        let mut runtime = OrtRuntime {
+            ort_dll: Some(file.clone()),
+            ..Default::default()
+        };
+        assert_eq!(
+            runtime.library(true).unwrap_err().message_key(),
+            "error-gpu-writable"
+        );
+        let mut permissions = file.metadata().unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&file, permissions).unwrap();
+        assert_eq!(runtime.library(true).unwrap(), &file);
+        let link = home.path().join("link.so");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        runtime.ort_dll = Some(link);
+        assert_eq!(
+            runtime.library(true).unwrap_err().kind(),
+            ErrorKind::Integrity
+        );
+    }
+
+    #[test]
+    fn only_android_uses_webgpu_with_the_runtime_alone() {
+        let mut runtime = OrtRuntime::default();
+        assert!(!runtime.has(Provider::Webgpu, true));
+        runtime.ort_dll = Some("libonnxruntime.so".into());
+        assert!(runtime.has(Provider::Webgpu, true));
+        assert!(!runtime.has(Provider::Webgpu, false));
+        runtime.webgpu_dir = Some("webgpu".into());
+        runtime.rtx_dir = Some("rtx".into());
+        assert!(runtime.has(Provider::Webgpu, false));
+        assert!(!runtime.has(Provider::Rtx, true));
+    }
 }

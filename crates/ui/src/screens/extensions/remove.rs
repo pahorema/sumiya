@@ -155,22 +155,33 @@ impl Dialog for Uninstall {
                         set(true),
                     )),
             );
-        dialog(
+        removal(
             "uninstall",
             t_args("dialog-remove-extension", &[("name", &self.name)]),
-            500.,
             content,
-            vec![
-                button("dismiss", t("cancel"))
-                    .quiet()
-                    .on(|ui, _| {
-                        ui.dismiss();
-                    })
-                    .autofocus(),
-                button("confirm", t("uninstall")).danger().on(Self::run),
-            ],
+            button("confirm", t("uninstall")).danger().on(Self::run),
         )
     }
+}
+
+fn removal(key: &'static str, title: String, content: El, confirm: El) -> El {
+    let cancel = button("dismiss", t("cancel"))
+        .quiet()
+        .on(|ui, _| {
+            ui.dismiss();
+        })
+        .autofocus();
+    if frame().mobile {
+        let actions = row()
+            .w_full()
+            .gaps(8., 8.)
+            .flex_wrap()
+            .justify_end()
+            .child(cancel)
+            .child(confirm);
+        return crate::overlay::form(key, title.into(), content.child(actions), None);
+    }
+    dialog(key, title, 500., content, vec![cancel, confirm])
 }
 
 struct Forget {
@@ -243,45 +254,36 @@ impl Dialog for Forget {
                 )
                 .child(words(t("repository-remove-stay")))
         };
-        dialog(
+        removal(
             "repository-remove-dialog",
             t_args("dialog-remove-repository", &[("name", &self.repo.name)]),
-            500.,
             content,
-            vec![
-                button("dismiss", t("cancel"))
-                    .quiet()
-                    .on(|ui, _| {
-                        ui.dismiss();
-                    })
-                    .autofocus(),
-                button(
-                    "confirm",
-                    t(if self.own.is_empty() {
-                        "remove"
-                    } else {
-                        "repository-remove-both"
-                    }),
-                )
-                .danger()
-                .on(|ui, _| {
-                    let Some(d) = ui.overlays().dialog::<Self>() else {
-                        return;
-                    };
-                    let (id, name) = (d.repo.id, d.repo.name.clone());
-                    ui.overlays().close_dialog();
-                    let app = ui.app.clone();
-                    ui.act(
-                        async move { app.remove_repository(id).await },
-                        move |ui, (), _| {
-                            ui.overlays().toast(
-                                NoticeLevel::Success,
-                                t_args("repository-removed", &[("name", &name)]),
-                            );
-                        },
-                    );
+            button(
+                "confirm",
+                t(if self.own.is_empty() {
+                    "remove"
+                } else {
+                    "repository-remove-both"
                 }),
-            ],
+            )
+            .danger()
+            .on(|ui, _| {
+                let Some(d) = ui.overlays().dialog::<Self>() else {
+                    return;
+                };
+                let (id, name) = (d.repo.id, d.repo.name.clone());
+                ui.overlays().close_dialog();
+                let app = ui.app.clone();
+                ui.act(
+                    async move { app.remove_repository(id).await },
+                    move |ui, (), _| {
+                        ui.overlays().toast(
+                            NoticeLevel::Success,
+                            t_args("repository-removed", &[("name", &name)]),
+                        );
+                    },
+                );
+            }),
         )
     }
 }

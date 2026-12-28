@@ -29,6 +29,9 @@ windows = { workspace = true, features = ["Win32_Graphics_Dxgi"] }
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 sumiya-platform.workspace = true
 
+[target.'cfg(target_os = "android")'.dependencies]
+ort = { workspace = true, features = ["webgpu"] }
+
 [dev-dependencies]
 image.workspace = true
 proptest.workspace = true

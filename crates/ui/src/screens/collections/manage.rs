@@ -249,7 +249,8 @@ impl CollectionsScreen {
                     .label(t("tag-color"))
                     .help(t("tag-color"))
                     .focusable(true)
-                    .size(touch(26., 44.), touch(26., 44.))
+                    .size(touch(26., 48.), touch(26., 48.))
+                    .press(c.press)
                     .center()
                     .radius(3.)
                     .hover(c.hover)
@@ -584,10 +585,12 @@ fn tag_menu(tag: &Tag) -> Vec<Item> {
 fn colors(tag: &Tag) -> El {
     let c = p();
     let (id, name) = (tag.id, tag.name.clone());
-    popover("tag-colors")
-        .padding(10.)
-        .child(row().w(5. * 32.).gaps(4., 4.).flex_wrap().children(
-            act::TAG_COLORS.into_iter().map(|color| {
+    popover("tag-colors").padding(10.).child(
+        row()
+            .w(5. * touch(32., 52.))
+            .gaps(4., 4.)
+            .flex_wrap()
+            .children(act::TAG_COLORS.into_iter().map(|color| {
                 let on = tag.color == Some(color);
                 let name = name.clone();
                 row()
@@ -596,7 +599,8 @@ fn colors(tag: &Tag) -> El {
                     .label(format!("{} #{color:06x}", t("tag-color")))
                     .checked(on)
                     .focusable(true)
-                    .size(28., 28.)
+                    .size(touch(28., 48.), touch(28., 48.))
+                    .press(c.press)
                     .center()
                     .radius(4.)
                     .border(2., if on { c.ink } else { Color::TRANSPARENT })
@@ -613,8 +617,8 @@ fn colors(tag: &Tag) -> El {
                             |_, (), _| {},
                         );
                     })
-            }),
-        ))
+            })),
+    )
 }
 
 #[test]

@@ -450,7 +450,11 @@ impl UpdatesScreen {
                 el().size(32., 32.)
             });
             let active = self.selection.is_active();
-            if active || !frame().mobile {
+            if active && frame().mobile {
+                face = face
+                    .checked(chosen)
+                    .child(tick_mark(chosen.then_some(true)).absolute(4., 4.).inert());
+            } else if !frame().mobile {
                 let ticked = ids.clone();
                 face = face.child(
                     tick(format!("{key}-tick"), t("select"), chosen, move |ui, _| {
@@ -856,7 +860,7 @@ impl UpdatesScreen {
         if self.next.is_some() {
             inside = inside.child(feed::more(true));
         }
-        scroller_at(SCROLL, &self.place, inside)
+        page_scroll(SCROLL, &self.place, inside, feed::day_height())
     }
     fn show_unseen(&mut self, ui: &mut Ui, only: bool) {
         self.unseen = only;
@@ -1011,7 +1015,8 @@ impl Screen for UpdatesScreen {
                         glyph: Some(&icons::SEARCH),
                         hint: t("updates-search"),
                         edit: &self.search,
-                    },
+                    }
+                    .search(),
                     |ui: &mut Ui| ui.edit::<Self>(|s| &mut s.search),
                     |ui, _| {
                         screen(ui, |s, ui| {
@@ -1044,14 +1049,20 @@ impl Screen for UpdatesScreen {
             }
             sheet = sheet.bar(bar);
         }
-        let mut page = col().w_full().grow(1.).shrink().min_h(0.).children(
-            (!frame().mobile
-                || self.progress.is_some()
-                || self.overview.running
-                || self.overview.last.is_some()
-                || self.overview.next.is_some())
-            .then(|| row().w_full().px(g).pb(6.).child(self.status())),
-        );
+        let mut page = col()
+            .key("updates-page")
+            .w_full()
+            .grow(1.)
+            .shrink()
+            .min_h(0.)
+            .children(
+                (!frame().mobile
+                    || self.progress.is_some()
+                    || self.overview.running
+                    || self.overview.last.is_some()
+                    || self.overview.next.is_some())
+                .then(|| under_heading(row().w_full().px(g).pb(6.).child(self.status()))),
+            );
         page = page.child(if calendar {
             self.calendar.view(ui, room() - 2. * g, g)
         } else {
@@ -1087,6 +1098,9 @@ impl Screen for UpdatesScreen {
             return true;
         }
         false
+    }
+    fn takes_back(&self) -> bool {
+        self.selection.is_active()
     }
     fn key(&mut self, ui: &mut Ui, e: &KeyEvent, tx: &mut Tx) -> bool {
         if self.view == View::Calendar {

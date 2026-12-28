@@ -21,8 +21,19 @@ fn usual(language: Language) -> &'static [&'static str] {
     }
 }
 
+#[cfg(target_os = "android")]
+fn usual(language: Language) -> &'static [&'static str] {
+    match language {
+        Language::English | Language::Italian => &["Roboto", "Noto Sans"],
+        Language::Japanese => &["Noto Sans CJK JP", "Noto Sans JP"],
+        Language::Chinese => &["Noto Sans CJK SC", "Noto Sans SC"],
+        Language::Traditional => &["Noto Sans CJK TC", "Noto Sans TC"],
+        Language::Korean => &["Noto Sans CJK KR", "Noto Sans KR"],
+    }
+}
+
 /// The same for the fonts that distributions of Linux come with or offer.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "android")))]
 fn usual(language: Language) -> &'static [&'static str] {
     match language {
         Language::English | Language::Italian => &[
@@ -154,6 +165,11 @@ impl Fonts {
         }
         let all = shelf.all.get_or_insert_with(|| {
             let mut all = fontdb::Database::new();
+            #[cfg(target_os = "android")]
+            for folder in ["/system/fonts", "/product/fonts", "/system_ext/fonts"] {
+                all.load_fonts_dir(folder);
+            }
+            #[cfg(not(target_os = "android"))]
             all.load_system_fonts();
             all
         });

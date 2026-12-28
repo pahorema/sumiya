@@ -1,19 +1,21 @@
 //! Covers on screen. Views say which ones they draw; the missing ones are loaded a few
 //! at a time, nearest first, and the ones not seen for a while are let go.
-use crate::kit::frame;
-use rune::{Image, ImageCache, Pixels};
+use crate::{Ui, kit::frame, state::PageKey};
+use rune::{El, Image, ImageCache, IntersectionSpec, Pixels};
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
+    rc::Rc,
     sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
-use sumiya_core::{Ctl, MangaId, Priority};
+use sumiya_core::{CancellationToken, Ctl, MangaId, Priority};
 use sumiya_services::App;
 
 /// Widths covers are decoded at, in pixels. A few sizes, so that resizing the window by
 /// a little does not decode everything again.
-const WIDTHS: [u32; 5] = [96, 192, 336, 512, 800];
+const WIDTHS: &[u32] = &[96, 192, 336, 512, 800];
+const MOBILE_WIDTHS: &[u32] = &[96, 128, 192, 256, 336, 416, 512, 800];
 const PARALLEL: usize = 8;
 /// Memory for covers that are not on screen.
 const BUDGET: u64 = 96 << 20;
@@ -28,6 +30,7 @@ struct Loaded {
 }
 struct Arrival {
     key: Key,
+    cancel: CancellationToken,
     revision: i64,
     image: Option<Image>,
 }
@@ -39,9 +42,40 @@ pub struct Covers {
     pending: HashMap<Key, Ctl>,
     /// Asked for since the last frame, in drawing order.
     wanted: RefCell<Vec<(Key, i64)>>,
+    strips: HashSet<(PageKey, Rc<str>)>,
     arrivals: (mpsc::Sender<Arrival>, mpsc::Receiver<Arrival>),
     wake: Arc<dyn Fn() + Send + Sync>,
     clock: u64,
+}
+
+impl Ui {
+    /// A horizontal strip mounts all its tiles. Keep their geometry, but only ask
+    /// for the artwork where both the strip and the page let it show through.
+    pub(crate) fn strip_cover(
+        &self,
+        key: impl Into<Rc<str>>,
+        build: impl FnOnce(bool) -> El,
+    ) -> El {
+        if !frame().mobile {
+            return build(true);
+        }
+        let tile = (self.page().key, key.into());
+        let shown = self.covers.strips.contains(&tile);
+        let gone = tile.clone();
+        build(shown)
+            .on_intersection(IntersectionSpec::new(), move |ui: &mut Ui, entry, tx| {
+                if entry.is_intersecting {
+                    ui.covers.strips.insert(tile.clone());
+                } else {
+                    ui.covers.strips.remove(&tile);
+                    tx.live_only();
+                }
+            })
+            .on_unmount(move |ui: &mut Ui, tx| {
+                ui.covers.strips.remove(&gone);
+                tx.live_only();
+            })
+    }
 }
 
 impl Covers {
@@ -52,6 +86,7 @@ impl Covers {
             loaded: HashMap::new(),
             pending: HashMap::new(),
             wanted: RefCell::default(),
+            strips: HashSet::new(),
             arrivals: mpsc::channel(),
             wake,
             clock: 0,
@@ -67,11 +102,14 @@ impl Covers {
     /// The cover of a title for a place `width` points wide, or a smaller one while the
     /// right one is on its way.
     pub fn get(&self, id: MangaId, revision: i64, width: f32) -> Option<&Pixels> {
-        let pixels = (width * frame().scale).ceil() as u32;
-        let size = WIDTHS
-            .into_iter()
+        let f = frame();
+        let pixels = (width * f.scale).ceil() as u32;
+        let widths = if f.mobile { MOBILE_WIDTHS } else { WIDTHS };
+        let size = widths
+            .iter()
+            .copied()
             .find(|w| *w >= pixels)
-            .unwrap_or(WIDTHS[4]);
+            .unwrap_or(widths[widths.len() - 1]);
         let mut wanted = self.wanted.borrow_mut();
         wanted.push(((id, size), revision));
         drop(wanted);
@@ -82,10 +120,10 @@ impl Covers {
         {
             return hit.image.as_ref().map(Image::pixels);
         }
-        WIDTHS
-            .into_iter()
+        widths
+            .iter()
             .rev()
-            .filter_map(|w| self.loaded.get(&(id, w)))
+            .filter_map(|&w| self.loaded.get(&(id, w)))
             .find_map(|l| l.image.as_ref())
             .map(Image::pixels)
     }
@@ -112,6 +150,10 @@ impl Covers {
     pub fn poll(&mut self, shared: bool) -> bool {
         let mut changed = false;
         while let Ok(arrival) = self.arrivals.1.try_recv() {
+            // A cancellation can race the send. Do not retire a newer request for the same tile.
+            if arrival.cancel.is_cancelled() {
+                continue;
+            }
             self.pending.remove(&arrival.key);
             // A failed fetch frees a slot for a visible cover too.
             changed = true;
@@ -128,24 +170,23 @@ impl Covers {
                 },
             );
         }
-        let wanted = std::mem::take(self.wanted.get_mut());
-        if wanted.is_empty() {
+        if self.wanted.get_mut().is_empty() {
             return changed;
         }
+        let mut wanted = std::mem::take(self.wanted.get_mut());
         self.clock += 1;
         // Another window need not redraw in this frame. Let its bounded batch
         // finish rather than repeatedly cancelling the other window's requests.
         if !shared && !self.pending.is_empty() {
-            let visible: HashSet<Key> = wanted.iter().map(|w| w.0).collect();
             self.pending.retain(|key, ctl| {
-                let keep = visible.contains(key);
+                let keep = wanted.iter().any(|(tile, _)| tile == key);
                 if !keep {
                     ctl.cancel.cancel();
                 }
                 keep
             });
         }
-        for (key, revision) in wanted {
+        for (key, revision) in wanted.drain(..) {
             if let Some(l) = self.loaded.get_mut(&key)
                 && l.revision == revision
                 && l.retry.is_none_or(|retry| Instant::now() < retry)
@@ -158,6 +199,7 @@ impl Covers {
             }
             self.load(key, revision);
         }
+        *self.wanted.get_mut() = wanted;
         self.forget();
         changed
     }
@@ -182,6 +224,7 @@ impl Covers {
             };
             let _ = send.send(Arrival {
                 key,
+                cancel: ctl.cancel,
                 revision,
                 image,
             });
@@ -210,6 +253,73 @@ impl Covers {
             }
         }
     }
+}
+
+#[test]
+fn a_cover_that_finished_during_a_clear_cannot_replace_the_new_request() {
+    crate::test_window(crate::Route::Settings(None), |window| {
+        let covers = &mut window.state.covers;
+        let key = (MangaId(1), 96);
+        let old = Ctl::new(Priority::Thumbnail);
+        covers.pending.insert(key, old.clone());
+        covers
+            .arrivals
+            .0
+            .send(Arrival {
+                key,
+                cancel: old.cancel,
+                revision: 1,
+                image: None,
+            })
+            .unwrap();
+        covers.clear();
+        covers.pending.insert(key, Ctl::new(Priority::Thumbnail));
+        covers.get(key.0, 2, 96.);
+        assert!(!covers.poll(false));
+        assert!(covers.pending.contains_key(&key));
+        assert!(!covers.loaded.contains_key(&key));
+    });
+}
+
+#[test]
+fn a_phone_strip_asks_only_for_covers_inside_its_scroll_area() {
+    use crate::Route;
+    use rune::{Env, Runtime, col, el};
+
+    crate::test_window(Route::Settings(None), |root| {
+        let mut window = Runtime::new(
+            Ui::new(root.state.app.clone(), Route::Settings(None), true),
+            |ui: &Ui, _| {
+                crate::theme::on_phone([0.; 4], || {
+                    let tile = |name: &'static str, id| {
+                        ui.strip_cover(name, |shown| {
+                            if shown {
+                                ui.covers.get(MangaId(id), 1, 96.);
+                            }
+                            el().key(name).size(96., 120.)
+                        })
+                    };
+                    col()
+                        .key("strip")
+                        .size(96., 120.)
+                        .scroll(Default::default())
+                        .child(col().w(96.).child(tile("first", 1)).child(tile("last", 2)))
+                })
+            },
+            (96., 120.),
+            Env::new(true, 1.),
+        );
+        window.frame(0.);
+        window.frame(0.);
+        let wanted = window.state.covers.wanted.get_mut();
+        assert!(wanted.iter().any(|((id, _), _)| *id == MangaId(1)));
+        assert!(!wanted.iter().any(|((id, _), _)| *id == MangaId(2)));
+        window.update(|_, tx| tx.scroll_into_view("last"));
+        window.frame(1.);
+        window.frame(1.);
+        let wanted = window.state.covers.wanted.get_mut();
+        assert!(wanted.iter().any(|((id, _), _)| *id == MangaId(2)));
+    });
 }
 
 #[test]

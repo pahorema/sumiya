@@ -408,7 +408,7 @@ impl Reader {
     }
     /// Show the words of the pages, or their translation, or the pages as they are.
     pub(super) fn show_text(&mut self, ui: &Ui, mode: super::text::Mode) {
-        let next = if self.text.mode() == mode {
+        let next = if self.text.mode() == mode && !self.text.retry_interrupted() {
             super::text::Mode::Off
         } else {
             mode
@@ -465,6 +465,15 @@ impl Reader {
                     }
                     ui.with_page::<Self, _>(id, |r, ui| match found {
                         Ok(words) => r.text.put(ui, page, words),
+                        Err(e) if e.is_cancelled() => {
+                            // The page still belongs to this layer; only the work stopped.
+                            r.text.forget(|p| p != page);
+                            r.stale = true;
+                        }
+                        Err(e) if e.kind() == sumiya_core::ErrorKind::Busy => {
+                            r.text.interrupted(page);
+                            ui.report(&e);
+                        }
                         Err(e) => {
                             r.text.set(super::text::Mode::Off);
                             ui.report(&e);
@@ -519,29 +528,63 @@ impl Reader {
             command("reader-save"),
             command("reader-cover"),
         ];
-        if frame().mobile {
-            ui.overlays().context_menu(x, y, items);
-            return;
+        if !frame().mobile {
+            items.extend([
+                command("reader-folder").when(crate::system::SHOWS_FOLDERS),
+                Item::rule(),
+                command("reader-lens"),
+                command("reader-compare-pages"),
+            ]);
         }
-        items.extend([
-            command("reader-folder").when(crate::system::SHOWS_FOLDERS),
-            Item::rule(),
-            command("reader-lens"),
-            command("reader-compare-pages"),
-        ]);
+        if frame().mobile
+            && let Some(why) = ui.app.enhancement_pause()
+        {
+            let entry = if let Some(action) = why.allow() {
+                Item::new("reader-allow-battery", t(action), |ui, _| {
+                    ui.change(|s| s.upscaling.on_battery = true);
+                })
+                .glyph(&icons::BATTERY)
+            } else {
+                Item::new("reader-graphics-status", t(why.message()), |ui, _| {
+                    ui.go(Route::Settings(Some("upscaling")));
+                })
+                .glyph(&icons::INFO)
+            };
+            items.push(entry);
+        }
         if self.engine.enhances() {
-            items.push(command("reader-upscale"));
+            let mut item = command("reader-upscale");
+            if frame().mobile {
+                let state = self
+                    .engine
+                    .view(page)
+                    .map(|v| v.enhanced)
+                    .unwrap_or_default();
+                item.title = t(match state {
+                    Enhanced::Ready(_) if self.original => "upscaling-enhanced",
+                    Enhanced::Ready(_) => "upscaling-original",
+                    Enhanced::Failed(_) => "retry",
+                    Enhanced::Working(_) => "reader-enhancing",
+                    Enhanced::None => "upscaling-enhance",
+                });
+                item.enabled = !matches!(state, Enhanced::Working(_));
+            }
+            items.push(item);
             items.push(command("reader-compare"));
         }
         if self.has_text() {
             items.push(command("reader-text"));
-            items.push(command("reader-translate"));
+            if ui.app.text().can_translate() {
+                items.push(command("reader-translate"));
+            }
         }
-        items.extend([
-            Item::rule(),
-            command("reader-pages"),
-            command("reader-window").when(crate::system::HAS_WINDOWS),
-        ]);
+        if !frame().mobile {
+            items.extend([
+                Item::rule(),
+                command("reader-pages"),
+                command("reader-window").when(crate::system::HAS_WINDOWS),
+            ]);
+        }
         if self.engine.view(page).is_some_and(|v| v.failed.is_some()) {
             items.insert(0, Item::rule());
             items.insert(0, command("reader-retry"));
@@ -577,29 +620,25 @@ impl Reader {
         items.extend([
             command("reader-go"),
             command("reader-advance").checked(self.advance.is_some()),
+            command("reader-lens").checked(self.lens.on),
+            command("reader-guided").checked(self.prefs.guided),
+            command("reader-present").when(crate::system::HAS_WINDOWS),
+            Item::rule(),
         ]);
-        if !frame().mobile {
-            items.extend([
-                command("reader-lens").checked(self.lens.on),
-                command("reader-guided").checked(self.prefs.guided),
-                command("reader-present").when(crate::system::HAS_WINDOWS),
-                Item::rule(),
-            ]);
-            if self.engine.enhances() {
-                items.extend([command("reader-compare"), command("reader-compare-side")]);
-            }
-            items.push(command("reader-compare-pages"));
-            for (id, name) in self.editions.iter().take(6) {
-                let id = *id;
-                items.push(
-                    Item::new(
-                        format!("edition-{id}"),
-                        t_args("reader-compare-edition", &[("name", name)]),
-                        move |ui, _| act(ui, |r, ui| r.compare_edition(ui, id)),
-                    )
-                    .glyph(&icons::COMPARE),
-                );
-            }
+        if self.engine.enhances() {
+            items.extend([command("reader-compare"), command("reader-compare-side")]);
+        }
+        items.push(command("reader-compare-pages"));
+        for (id, name) in self.editions.iter().take(6) {
+            let id = *id;
+            items.push(
+                Item::new(
+                    format!("edition-{id}"),
+                    t_args("reader-compare-edition", &[("name", name)]),
+                    move |ui, _| act(ui, |r, ui| r.compare_edition(ui, id)),
+                )
+                .glyph(&icons::COMPARE),
+            );
         }
         items.push(Item::rule());
         if self.can_download() {

@@ -31,8 +31,8 @@ impl Following {
         {
             let service = self.batch.lock().await.service;
             if let foreground::Service::Waiting(until) = service {
-                // Tokio's clock stops during suspend. Recheck elapsed realtime at the
-                // scheduler's cadence, without waking a sleeping phone for the deadline.
+                // Tokio's clock stops during suspend. Recheck elapsed time without
+                // waking a sleeping phone for the deadline.
                 loop {
                     let left = until.saturating_sub(sumiya_platform::activity::elapsed());
                     if left.is_zero() {
@@ -40,7 +40,7 @@ impl Following {
                     }
                     tokio::select! {
                         () = self.bell.notified() => return false,
-                        () = tokio::time::sleep(left.min(Duration::from_secs(5))) => {}
+                        () = tokio::time::sleep(left.min(Duration::from_secs(60))) => {}
                     }
                 }
             }
@@ -242,7 +242,9 @@ impl App {
             let events = self
                 .exec()
                 .bus()
-                .subscribe(Some(Arc::new(move || ring.notify_one())));
+                .subscribe_to(Some(Arc::new(move || ring.notify_one())), |event| {
+                    matches!(event, Event::Queue | Event::Download(_) | Event::Settings)
+                });
             Following {
                 bell,
                 events,
@@ -433,6 +435,19 @@ mod tests {
             bytes_per_second: 0,
             seconds_left: None,
         })
+    }
+
+    #[test]
+    fn retrying_before_the_notice_does_not_lose_the_failed_attempt() {
+        let bus = sumiya_exec::Bus::default();
+        let events = bus.subscribe(None);
+        bus.emit(Event::Queue);
+        bus.emit(chapter(1, DownloadState::Failed));
+        bus.emit(Event::Queue);
+        bus.emit(chapter(1, DownloadState::Active));
+        let mut batch = Batch::default();
+        batch.hear(events.drain());
+        assert_eq!(batch.failed, 1);
     }
 
     #[test]

@@ -29,6 +29,7 @@ enum Wish {
     Arrow(usize, bool),
     /// A command by name.
     Command(&'static str),
+    Bars,
     Close,
 }
 fn wish(button: PadButton) -> Wish {
@@ -41,6 +42,7 @@ fn wish(button: PadButton) -> Wish {
         PadButton::Down => Wish::Arrow(1, true),
         PadButton::B => Wish::Close,
         PadButton::X => Wish::Command("reader-bookmark"),
+        PadButton::Y if crate::theme::is_mobile() => Wish::Bars,
         PadButton::Y => Wish::Command("reader-immersive"),
         PadButton::Start => Wish::Command("reader-options"),
         PadButton::Back => Wish::Command("reader-pages"),
@@ -54,6 +56,7 @@ impl Pad {
     pub fn start(&mut self, ui: &Ui) {
         let wanted = ui.settings().reader.controller && !ui.headless;
         if !wanted {
+            self.set_active(false);
             self.pads = None;
             self.events = None;
             return;
@@ -69,8 +72,8 @@ impl Pad {
             }
         }) {
             Ok(pads) => {
-                pads.set_active(true);
-                self.active = true;
+                self.active = ui.window().focused;
+                pads.set_active(self.active);
                 self.pads = Some(pads);
                 self.events = Some(events);
             }
@@ -98,6 +101,9 @@ impl Reader {
     pub(super) fn pad_tick(&mut self, ui: &mut Ui, tx: &mut Tx, dt: f64) -> bool {
         let mut dirty = false;
         let blocked = ui.window().overlays.busy();
+        // Android can navigate a menu with the same keys that turn the pages.
+        #[cfg(target_os = "android")]
+        self.pad.set_active(self.focused && !blocked);
         if blocked {
             self.pad.sticks = Sticks::default();
         }
@@ -118,6 +124,7 @@ impl Reader {
                     match wish {
                         Wish::Turn(forward) => self.turn_page(ui, tx, forward),
                         Wish::Arrow(axis, forward) => self.arrow(ui, tx, axis, forward),
+                        Wish::Bars => self.toggle_bars(),
                         // Commands look for the reader in the state, where it is not
                         // while its own code runs.
                         Wish::Command(id) => ui.desk().put(move |ui, tx| {

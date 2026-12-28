@@ -52,7 +52,10 @@ pub(crate) fn io_half(session: &Session) -> [bool; 2] {
 }
 
 /// Sessions kept however much memory is free.
-const MAX_RESIDENT: usize = 10;
+fn resident_limit(mobile: bool) -> usize {
+    // Detection, balloons, letters and the panel finder must coexist on a phone.
+    if mobile { 4 } else { 10 }
+}
 /// Guess for a network that was never open: weights, buffers and the provider itself.
 const UNKNOWN_VRAM: u64 = 900 << 20;
 /// Longest time a session of TensorRT-RTX waits for pages on DirectML to end.
@@ -77,6 +80,7 @@ struct Shared {
     /// Memory each session needed when it was opened last.
     sizes: Mutex<HashMap<SessionSpec, u64>>,
     clock: AtomicU64,
+    hot: std::sync::atomic::AtomicBool,
 }
 impl Drop for Shared {
     fn drop(&mut self) {
@@ -118,18 +122,33 @@ impl Engine {
             loader: Loader::new(db.clone(), paths, runtime, Gpu::discover()?),
             profiles: Arc::new(Profiles::new(db)),
             turns: Arc::new(Pool::new("gpu", 1)?),
-            opening: Arc::new(Pool::new("gpu-open", 2)?),
+            opening: Arc::new(Pool::new(
+                "gpu-open",
+                if cfg!(target_os = "android") { 1 } else { 2 },
+            )?),
             residents: Mutex::default(),
             neighbours: RwLock::new(()),
             trials: Mutex::default(),
             flights: exec.flights(),
             sizes: Mutex::default(),
             clock: AtomicU64::new(0),
+            hot: Default::default(),
             exec,
         })))
     }
     pub fn exec(&self) -> &Exec {
         &self.0.exec
+    }
+
+    pub fn set_hot(&self, hot: bool) -> bool {
+        self.0.hot.swap(hot, Relaxed) != hot
+    }
+    pub fn hot(&self) -> bool {
+        self.0.hot.load(Relaxed)
+    }
+    /// Check only for work that needs the driver. Disk hits stay usable while hot.
+    pub fn check_temperature(&self) -> Result<()> {
+        self.0.check_temperature()
     }
     pub(crate) fn loader(&self) -> &Loader {
         &self.0.loader
@@ -279,10 +298,20 @@ impl Engine {
         ctl: &Ctl,
     ) -> Result<Arc<Resident>> {
         match self.session(spec, ctl).await {
+            Err(e) if e.message_key() == "error-gpu-partial" => {
+                // A missing operator rules out this provider for every tile size.
+                self.remember_failure(spec.provider, model, 0, &e);
+                Err(e)
+            }
             Err(e) if e.kind() == ErrorKind::Gpu && !is_memory(&e) && !device_lost(&e) => {
                 ctl.check()?;
                 self.session(spec, ctl).await.inspect_err(|error| {
-                    self.remember_failure(spec.provider, model, tile, error);
+                    let size = if error.message_key() == "error-gpu-partial" {
+                        0
+                    } else {
+                        tile
+                    };
+                    self.remember_failure(spec.provider, model, size, error);
                 })
             }
             result => result,
@@ -309,6 +338,7 @@ impl Engine {
             .turns
             .run(ctl, move || {
                 let mut session = resident.lock();
+                shared.check_temperature()?;
                 let _inside = shared.loader.gate.enter()?;
                 work(&mut session)
             })
@@ -342,8 +372,34 @@ impl Engine {
         let shared = self.0.clone();
         self.0
             .opening
-            .run(ctl, move || while shared.evict() {})
+            .run(ctl, move || {
+                while shared.evict() {}
+                if cfg!(target_os = "android") {
+                    shared.loader.gpu.used();
+                }
+            })
             .await
+    }
+
+    /// Discard even borrowed sessions. A running tile keeps its own reference
+    /// until the driver returns. Do not wait for it on the activity thread.
+    #[cfg(target_os = "android")]
+    pub(crate) fn interrupt(&self) {
+        let shared = self.0.clone();
+        self.0.exec.spawn(async move {
+            let ctl = Ctl::new(sumiya_core::Priority::Visible);
+            let worker = shared.clone();
+            if let Err(e) = shared
+                .opening
+                .run(&ctl, move || {
+                    let removed = std::mem::take(&mut *lock(&worker.residents));
+                    Gauge::SessionsOpen.add(-(removed.len() as i64));
+                })
+                .await
+            {
+                tracing::warn!("releasing graphics memory: {e:#}");
+            }
+        });
     }
 
     /// Before the process ends: nothing new starts on the card, and what is starting or
@@ -377,6 +433,13 @@ impl Engine {
 }
 
 impl Shared {
+    fn check_temperature(&self) -> Result<()> {
+        if self.hot.load(Relaxed) {
+            return Err(Error::new(ErrorKind::Busy, "thermal throttling").key("error-gpu-hot"));
+        }
+        Ok(())
+    }
+
     fn tick(&self) -> u64 {
         self.clock.fetch_add(1, Relaxed)
     }
@@ -384,10 +447,10 @@ impl Shared {
     fn reserve(&self) -> u64 {
         (self.loader.gpu.info().vram_total / 12).clamp(256 << 20, 1 << 30)
     }
-    fn make_room(&self, needed: u64) {
+    fn make_room(&self, needed: u64, mobile: bool) {
         loop {
-            let crowded = lock(&self.residents).len() >= MAX_RESIDENT;
-            if !crowded && self.loader.gpu.free() >= needed + self.reserve() {
+            let crowded = lock(&self.residents).len() >= resident_limit(mobile);
+            if !crowded && self.loader.gpu.free() >= needed.saturating_add(self.reserve()) {
                 return;
             }
             if !self.evict() {
@@ -456,6 +519,16 @@ impl Shared {
         }
     }
     fn open(&self, spec: SessionSpec, ctl: &Ctl, keep: bool) -> Result<Arc<Resident>> {
+        self.open_with(spec, ctl, keep, |spec| self.loader.open(spec))
+    }
+
+    fn open_with(
+        &self,
+        spec: SessionSpec,
+        ctl: &Ctl,
+        keep: bool,
+        open: impl Fn(&SessionSpec) -> Result<Session>,
+    ) -> Result<Arc<Resident>> {
         // Someone else may have finished the same work while this waited.
         if let Some(found) = lock(&self.residents).get(&spec) {
             return Ok(found.clone());
@@ -482,7 +555,8 @@ impl Shared {
             let before = self.loader.gpu.used();
             let timer = Metric::SessionOpen.timer();
             let start = Instant::now();
-            let mut session = self.loader.open(&spec)?;
+            let mut session = open(&spec)?;
+            self.check_temperature()?;
             // The first run compiles kernels and reserves memory. Better here than
             // while a page waits for its first tile.
             warm(&mut session, &spec)?;
@@ -494,9 +568,18 @@ impl Shared {
         // into the driver too, but prevent another attempt after an allocation fails.
         ctl.check()?;
         let mut outcome = {
+            self.check_temperature()?;
             let _inside = self.loader.gate.enter()?;
             let expected = lock(&self.sizes).get(&spec).copied();
-            self.make_room(expected.unwrap_or(UNKNOWN_VRAM));
+            let mobile = cfg!(target_os = "android");
+            let minimum = opening_floor(spec.min_free, mobile);
+            self.make_room(expected.unwrap_or(UNKNOWN_VRAM).max(minimum), mobile);
+            if minimum > 0 && self.loader.gpu.free() < minimum {
+                return Err(
+                    Error::new(ErrorKind::Busy, "not enough memory to open the network")
+                        .key("error-gpu-memory"),
+                );
+            }
             attempt()
         };
         while outcome.as_ref().is_err_and(is_memory) {
@@ -555,6 +638,15 @@ impl Shared {
         Gauge::SessionsOpen.add(1);
         ctl.check()?;
         Ok(resident)
+    }
+}
+
+/// On a phone an opening competes with the window and Android itself.
+fn opening_floor(network: u64, mobile: bool) -> u64 {
+    if mobile {
+        network.max(384 << 20)
+    } else {
+        network
     }
 }
 
@@ -676,17 +768,46 @@ mod tests {
             .spec(crate::gpu_tests::provider(), 256);
         bench.exec.block_on(async {
             engine.prepare(&ctl).await.unwrap();
-            let first = engine.trial(spec.clone(), &ctl).await.unwrap();
             let abandoned = Ctl::new(sumiya_core::Priority::Prefetch);
-            abandoned.cancel.cancel();
-            assert!(
-                engine
-                    .0
-                    .keep(first.clone(), &abandoned)
-                    .is_err_and(|e| e.is_cancelled())
-            );
+            let result = engine.0.open_with(spec.clone(), &abandoned, true, |spec| {
+                let session = engine.loader().open(spec)?;
+                abandoned.cancel.cancel();
+                Ok(session)
+            });
+            assert!(result.is_err_and(|e| e.is_cancelled()));
+            let kept = lock(&engine.0.residents)
+                .get(&spec)
+                .cloned()
+                .expect("finished opening");
             let next = engine.session(&spec, &ctl).await.unwrap();
-            assert!(Arc::ptr_eq(&first, &next));
+            assert!(Arc::ptr_eq(&kept, &next));
+        });
+    }
+
+    #[test]
+    #[ignore = "needs a GPU, the runtime and the official networks"]
+    fn phone_reuses_the_three_reading_stages_between_pages() {
+        let bench = crate::gpu_tests::setup();
+        let engine = bench.upscaler.engine();
+        let ctl = Ctl::new(sumiya_core::Priority::Visible);
+        let net = bench.network(crate::gpu_tests::model("detail_SPAN"));
+        let specs = [160, 192, 256].map(|size| net.spec(crate::gpu_tests::provider(), size));
+        bench.exec.block_on(async {
+            let mut first = Vec::new();
+            for spec in &specs {
+                engine.0.make_room(0, true);
+                let session = engine.session(spec, &ctl).await.unwrap();
+                first.push(Arc::downgrade(&session));
+            }
+            engine.0.make_room(0, true);
+            for (spec, original) in specs.iter().zip(&first) {
+                let on_next_page = engine.session(spec, &ctl).await.unwrap();
+                assert!(
+                    original
+                        .upgrade()
+                        .is_some_and(|s| Arc::ptr_eq(&s, &on_next_page))
+                );
+            }
         });
     }
 

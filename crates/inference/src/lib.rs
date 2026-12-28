@@ -45,6 +45,8 @@ pub struct GpuInfo {
     pub vram_total: u64,
     /// What this process may still take, considering every other program.
     pub vram_free: u64,
+    /// The card can read and calculate with half-precision weights.
+    pub halves: bool,
     pub driver: String,
     /// Libraries made for CUDA can work with it: a card of NVIDIA with NVIDIA's driver.
     pub cuda: bool,

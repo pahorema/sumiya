@@ -1,5 +1,6 @@
 //! The activity, seen from the application: it comes and goes, it can ask the person for
 //! files, and it owns the bars of the system around the window.
+pub use super::pad::{ControllerMap, DEFAULT_MAP, controller_map, set_controller_map};
 use super::{
     documents,
     sys::java::{self, Arg},
@@ -15,6 +16,11 @@ use std::{
     time::Duration,
 };
 use sumiya_core::{Context, ErrorKind, Result};
+
+/// Whether Android asks us to avoid heavy work until the device cools down.
+pub fn hot() -> bool {
+    java::number("hot", &[]).is_ok_and(|v| v != 0)
+}
 
 /// News from the system. They come on its own thread: whoever listens only takes note.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,7 +73,11 @@ pub(super) fn signalled(what: i32, link: Option<String>) {
         2 => Signal::Shown,
         3 => Signal::DownloadsStopped,
         4 => match link {
-            Some(link) => Signal::DownloadAction(link),
+            Some(link) if crate::Launch::belongs_here(&link) => Signal::DownloadAction(link),
+            Some(_) => {
+                tracing::info!("download action for another profile");
+                return;
+            }
             None => return,
         },
         5 => Signal::Hidden,
@@ -89,6 +99,57 @@ pub fn on_button(act: fn(&str) -> bool) {
 
 pub(super) fn button(link: &str) -> bool {
     BUTTON.get().is_some_and(|act| act(link))
+}
+
+static CLOSE: std::sync::OnceLock<fn() -> bool> = std::sync::OnceLock::new();
+
+pub fn on_switch(close: fn() -> bool) {
+    let _ = CLOSE.set(close);
+}
+pub(super) fn close_for_switch() -> bool {
+    CLOSE.get().is_some_and(|close| close())
+}
+
+pub fn switch_profile(id: &str, opening: &str, refused: &str) -> Result<()> {
+    if java::number(
+        "switchProfile",
+        &[Arg::Text(id), Arg::Text(opening), Arg::Text(refused)],
+    )? != 0
+    {
+        return Err(
+            sumiya_core::Error::new(ErrorKind::Busy, "an export is in progress")
+                .key("error-profile-export"),
+        );
+    }
+    Ok(())
+}
+pub fn switching() -> io::Result<bool> {
+    java::number("switching", &[]).map(|v| v != 0)
+}
+pub fn next_profile() -> Result<Option<String>> {
+    Ok(java::texts("nextProfile", &[])?
+        .first()
+        .and_then(|s| s.strip_prefix(':'))
+        .map(str::to_owned))
+}
+pub(crate) fn use_profile(id: &str) -> Result<()> {
+    java::number("useProfile", &[Arg::Text(id)])?;
+    Ok(())
+}
+pub fn disable_shortcuts(id: &str, message: &str) -> Result<()> {
+    java::number("disableShortcuts", &[Arg::Text(id), Arg::Text(message)])?;
+    Ok(())
+}
+pub fn profile_mismatch(text: &str) {
+    if let Err(e) = java::number("profileMismatch", &[Arg::Text(text)]) {
+        tracing::warn!("notification for another profile: {e}");
+    }
+}
+
+pub fn has_avif() -> bool {
+    static HAS: LazyLock<bool> =
+        LazyLock::new(|| java::number("hasAvif", &[]).is_ok_and(|v| v != 0));
+    *HAS
 }
 
 /// Ask the activity to come back on its own thread once preparation is complete.
@@ -136,6 +197,8 @@ pub fn end_downloads() -> Result<()> {
 pub enum Pick<'a> {
     /// A folder with everything in it. The permission stays until it is given back.
     Folder,
+    /// A folder where Sumiya can also write.
+    WritableFolder,
     /// One file, of any of these kinds. None of them means every file: programs that keep
     /// documents rarely know what a comic is.
     File(&'a [&'a str]),
@@ -171,6 +234,7 @@ fn selected(chosen: Option<Vec<String>>) -> Vec<PathBuf> {
 pub fn pick(what: Pick<'_>, done: impl FnOnce(Vec<PathBuf>) + Send + 'static) -> Result<()> {
     let (folder, kinds) = match what {
         Pick::Folder => (true, String::new()),
+        Pick::WritableFolder => (true, "write".to_owned()),
         Pick::File(kinds) => (false, kinds.join("\0")),
     };
     ask(

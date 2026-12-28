@@ -79,6 +79,8 @@ pub(super) fn block(goals: &[GoalProgress], width: f32) -> El {
                 .role("button")
                 .label(format!("{title}, {state}"))
                 .help(t("goal-edit"))
+                .min_h(touch(0., 48.))
+                .press(c.press)
                 .focusable(true)
                 .cursor(Cursor::Pointer)
                 .w_full()
@@ -91,7 +93,7 @@ pub(super) fn block(goals: &[GoalProgress], width: f32) -> El {
                         .gap(9.)
                         .center_y()
                         .children(done.then(|| icon(&icons::CHECK, 16.).color(c.accent_ink)))
-                        .child(label(title, body(13.5, 580.), c.ink).truncate().shrink())
+                        .child(label(title, body(13.5, 580.), c.ink).wrap().shrink())
                         .child(el().grow(1.))
                         .child(
                             label(
@@ -206,17 +208,20 @@ impl Dialog for Edit {
         let mut content = col()
             .w_full()
             .gap(14.)
-            .child(row().w_full().child(field(
-                Field {
-                    key: "goal-target",
-                    glyph: None,
-                    hint: t("goal-amount"),
-                    edit: &self.target,
-                },
-                |ui: &mut Ui| ui.overlays().dialog_mut::<Self>().map(|d| &mut d.target),
-                |_, _| {},
-                |ui, _| submit(ui),
-            )))
+            .child(
+                row().w_full().child(field(
+                    Field {
+                        key: "goal-target",
+                        glyph: None,
+                        hint: t("goal-amount"),
+                        edit: &self.target,
+                    }
+                    .keyboard(rune::InputMode::Numeric, rune::EnterKeyHint::Done),
+                    |ui: &mut Ui| ui.overlays().dialog_mut::<Self>().map(|d| &mut d.target),
+                    |_, _| {},
+                    |ui, _| submit(ui),
+                )),
+            )
             .child(segmented(
                 "goal-unit",
                 &units,
@@ -255,25 +260,22 @@ impl Dialog for Edit {
                     }),
             );
         }
+        let title = t(if self.old.is_some() {
+            "goal-edit"
+        } else {
+            "goal-add"
+        });
+        let save = button("goal-save", t("save"))
+            .primary()
+            .disabled(self.goal().is_none())
+            .on(|ui, _| submit(ui));
+        if frame().mobile {
+            return crate::overlay::form("goal", title, content.children(actions), Some(save));
+        }
         actions.push(button("dismiss", t("cancel")).quiet().on(|ui, _| {
             ui.dismiss();
         }));
-        actions.push(
-            button("goal-save", t("save"))
-                .primary()
-                .disabled(self.goal().is_none())
-                .on(|ui, _| submit(ui)),
-        );
-        dialog(
-            "goal",
-            t(if self.old.is_some() {
-                "goal-edit"
-            } else {
-                "goal-add"
-            }),
-            420.,
-            content,
-            actions,
-        )
+        actions.push(save);
+        dialog("goal", title, 420., content, actions)
     }
 }

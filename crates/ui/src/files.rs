@@ -111,6 +111,56 @@ pub fn drop(ui: &mut Ui, files: &[PathBuf]) {
     }
 }
 
+/// A persistent destination must support publishing complete files before its name
+/// is saved. The picker itself only promises a tree, not the operations on it.
+pub fn writable(
+    ui: &mut Ui,
+    tx: &mut Tx,
+    title: &str,
+    then: impl FnOnce(&mut Ui, PathBuf, Option<sumiya_files::Grant>) + Send + 'static,
+) {
+    system::ask_writable_folder(ui, tx, options(title), move |ui, path, _| {
+        if sumiya_files::documents(&path).is_none() {
+            return then(ui, path, None);
+        }
+        let app = ui.app.clone();
+        ui.act(
+            async move {
+                let check = path.clone();
+                let result = app
+                    .exec()
+                    .disk(
+                        &sumiya_core::Ctl::new(sumiya_core::Priority::Visible)
+                            .cancel_with(app.exec().stopping().child_token()),
+                        move || {
+                            let guard = sumiya_files::hold(&check);
+                            sumiya_files::retain_folder(&check).map_err(|e| {
+                                sumiya_core::Error::from(e).key("error-folder-write")
+                            })?;
+                            Ok(guard)
+                        },
+                    )
+                    .await;
+                if let Err(e) = result {
+                    app.release_folder(path);
+                    return Err(e);
+                }
+                Ok((path, result?))
+            },
+            move |ui, (path, guard), _| then(ui, path, guard),
+        );
+    });
+}
+
+/// A private profile has no useful path to show in a system document picker.
+pub fn destination(folder: Option<&std::path::Path>, default: PathBuf) -> String {
+    match folder {
+        Some(path) => sumiya_files::shown(path).display().to_string(),
+        None if !system::SHOWS_FOLDERS => t("folder-in-app").into_owned(),
+        None => default.display().to_string(),
+    }
+}
+
 /// Ask for a folder and make it part of the library.
 pub fn follow(ui: &mut Ui, tx: &mut Tx) {
     ui.overlays().close();

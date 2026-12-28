@@ -35,7 +35,7 @@ mod version;
 pub use bulk::{Change, Undo};
 pub use chapters::OpenChapter;
 pub use conditions::Conditions;
-pub use enhance::Enlarged;
+pub use enhance::{EnhancementPause, Enlarged};
 pub use local::FolderScan;
 pub use pictures::Backdrop;
 pub use report::LogLine;
@@ -46,8 +46,8 @@ pub use sumiya_components::{PartState, PartStatus};
 pub use sumiya_database::Health;
 pub use sumiya_library::Opened;
 pub use sumiya_sync::{
-    AutomaticBackup, BackupContents, BackupOptions, Choice, LogEntry, MihonContents, Profile, Rule,
-    SyncStatus,
+    AutomaticBackup, BackupContents, BackupOptions, Choice, LogEntry, MihonContents, Profile,
+    Profiles, Rule, SyncStatus,
 };
 pub use tasks::{Task, TaskKind};
 pub use trackers::Unsent;
@@ -64,10 +64,9 @@ use sumiya_core::{Ctl, Event, MangaSummary, Paths, Priority, Result, Settings, S
 use sumiya_database::Database;
 use sumiya_downloads::Downloads;
 use sumiya_exec::{Exec, ExecConfig};
-use sumiya_inference::Engine;
 use sumiya_library::Library;
 use sumiya_reader::Shelf;
-use sumiya_sync::{Backups, Profiles, SyncService};
+use sumiya_sync::{Backups, SyncService};
 use sumiya_tracking::{Presence, Tracking};
 
 #[derive(Clone)]
@@ -134,7 +133,10 @@ struct Inner {
     readers: Mutex<account::Readers>,
     gateway: Arc<dyn SourceGateway>,
     online: online::Online,
-    gpu: Option<enhance::Gpu>,
+    /// Empty until discovery; `None` inside means there is no usable card.
+    gpu: std::sync::OnceLock<Option<enhance::Gpu>>,
+    #[cfg(any(target_os = "android", test))]
+    discovery: enhance::Discovery,
     text: Arc<text::TextState>,
     backups: Backups,
     sync: SyncService,
@@ -223,7 +225,17 @@ fn on_disk() -> Result<PathBuf> {
 }
 
 fn machine_memory() -> MachineMemory {
-    sumiya_platform::memory().unwrap_or_default()
+    if cfg!(target_os = "android") {
+        // The card shares RAM. Asking for adapters now would race the first surface.
+        let (ram_total, ram_free) = sumiya_platform::system_memory().unwrap_or_default();
+        MachineMemory {
+            ram_total,
+            ram_free,
+            ..Default::default()
+        }
+    } else {
+        sumiya_platform::memory().unwrap_or_default()
+    }
 }
 
 fn read(settings: &SharedSettings) -> Arc<Settings> {
@@ -238,24 +250,27 @@ impl App {
     /// Everything, with the work that goes on in the background.
     pub fn open(paths: Paths) -> Result<Self> {
         let app = Self::open_quietly(paths)?;
-        app.watch_status();
-        app.watch_conditions();
-        app.watch_folders();
-        app.follow_reading();
-        app.follow_changes();
-        app.follow_sync();
-        #[cfg(target_os = "android")]
-        app.follow_activity();
-        app.follow_downloads();
-        app.tracking().start();
-        app.downloads().start();
-        app.start_upkeep();
-        app.start_online();
-        app.start_enhancement();
-        app.text().start();
-        app.backups().start();
-        app.sync().start();
+        app.start();
         Ok(app)
+    }
+    /// Start background services once the profile has been accepted.
+    pub fn start(&self) {
+        self.watch_status();
+        self.watch_conditions();
+        self.watch_folders();
+        self.follow_reading();
+        self.follow_changes();
+        self.follow_sync();
+        #[cfg(target_os = "android")]
+        self.follow_activity();
+        self.follow_downloads();
+        self.tracking().start();
+        self.start_enhancement();
+        self.downloads().start();
+        self.start_upkeep();
+        self.start_online();
+        self.text().start();
+        self.sync().start();
     }
     /// Only what is asked for happens. For the command line.
     pub fn open_quietly(paths: Paths) -> Result<Self> {
@@ -293,11 +308,6 @@ impl App {
         .recognize(|key| {
             key.len() == 64 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         });
-        // Without a card everything else works all the same.
-        let engine = Engine::new(exec.clone(), db.clone(), &paths, enhance::runtime(None));
-        let engine = engine
-            .inspect_err(|e| tracing::warn!("no graphics card for networks: {e:#}"))
-            .ok();
         let locate = {
             let components = online.components().clone();
             Arc::new(move |id: &str| components.location(id))
@@ -306,16 +316,24 @@ impl App {
             exec.clone(),
             db.clone(),
             &paths,
-            engine.clone(),
+            None,
             current.clone(),
             locate,
         );
-        Ok(Self(Arc::new(Inner {
+        let app = Self(Arc::new(Inner {
             library,
-            gpu: engine.map(|e| enhance::Gpu::new(e, results.clone(), vec![paths.models()])),
+            gpu: std::sync::OnceLock::new(),
+            #[cfg(any(target_os = "android", test))]
+            discovery: enhance::Discovery::default(),
             results,
             text: Arc::new(text::TextState::new(ai)),
-            backups: Backups::new(exec.clone(), db.clone(), paths.clone(), current.clone()),
+            backups: Backups::new(
+                exec.clone(),
+                db.clone(),
+                paths.clone(),
+                current.clone(),
+                sumiya_platform::installation(),
+            ),
             sync: SyncService::new(
                 exec.clone(),
                 db.clone(),
@@ -363,7 +381,11 @@ impl App {
             preferences: Mutex::default(),
             settings,
             memory: Mutex::new(memory),
-        })))
+        }));
+        if !cfg!(target_os = "android") {
+            app.discover_gpu();
+        }
+        Ok(app)
     }
 
     pub fn exec(&self) -> &Exec {
@@ -593,10 +615,11 @@ impl App {
         let settings = self.settings();
         let mut memory = self.0.memory.lock().unwrap_or_else(PoisonError::into_inner);
         let before = Budgets::new(&settings.cache, *memory);
+        let recovered = cfg!(target_os = "android") && free > memory.ram_free;
         (memory.ram_total, memory.ram_free) = (total, free);
         let after = Budgets::new(&settings.cache, *memory);
         drop(memory);
-        if after.ram != before.ram {
+        if recovered || after.ram != before.ram {
             self.exec().emit(Event::Memory);
         }
     }
@@ -604,23 +627,22 @@ impl App {
     /// the regular look at the machine gives the rest back when things are better.
     #[cfg(target_os = "android")]
     pub fn spare_memory(&self) {
+        self.spare_graphics_memory();
         let app = self.clone();
         self.exec().spawn(async move {
             let ctl = Ctl::new(Priority::Visible);
-            let seen = app.exec().disk(&ctl, sumiya_platform::system_memory).await;
+            let db = app.database().clone();
+            let seen = app
+                .exec()
+                .disk(&ctl, move || {
+                    db.release_readers();
+                    sumiya_platform::system_memory()
+                })
+                .await;
             if let Ok((total, free)) = seen {
                 app.update_ram(total, free / 2);
             }
         });
-    }
-    pub(crate) async fn extension_updates(&self) -> Result<u32> {
-        let extensions = self.extensions().clone();
-        self.0
-            .exec
-            .disk(&Ctl::new(Priority::Background), move || {
-                extensions.updates()
-            })
-            .await
     }
     /// Titles for the palette: what was read last, or what matches the text.
     pub async fn quick_titles(&self, text: String, limit: usize) -> Result<Vec<MangaSummary>> {
@@ -649,7 +671,7 @@ impl App {
     /// After [`shutdown`](Self::shutdown): the graphics card is let go of. Compiling a
     /// network takes half a minute at worst, and the result is worth keeping.
     pub fn leave_card(&self) -> bool {
-        let card = self.0.gpu.as_ref();
-        card.is_none_or(|g| g.engine.close(Duration::from_secs(40)))
+        self.gpu()
+            .is_none_or(|g| g.engine.close(Duration::from_secs(40)))
     }
 }

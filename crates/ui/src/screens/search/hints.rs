@@ -64,8 +64,11 @@ impl Hints {
                     .await
             },
             move |ui, found, _| {
-                ui.with_page::<SearchScreen, _>(page, |s, _| {
-                    if let Ok(found) = found {
+                ui.with_page::<SearchScreen, _>(page, |s, ui| {
+                    if let Ok(mut found) = found {
+                        if !show_history(ui) {
+                            found.retain(|hint| !hint.past);
+                        }
                         s.hints.accept(&request, found);
                     }
                 });
@@ -83,12 +86,22 @@ impl Hints {
         self.history = ctx.scope.child_token();
         let request = self.history.clone();
         let (app, page) = (ui.app.clone(), ctx.page);
+        let recent = show_history(ui);
         let titles = is_mobile() && !ui.settings().privacy.incognito;
+        if !recent && !titles {
+            self.recent.clear();
+            self.titles.clear();
+            return;
+        }
         ui.work(
             &self.history,
             async move {
                 app.query(move |library| {
-                    let recent = library.recent_searches(12)?;
+                    let recent = if recent {
+                        library.recent_searches(12)?
+                    } else {
+                        Vec::new()
+                    };
                     let titles = if titles {
                         library
                             .continue_reading(6)?
@@ -133,7 +146,8 @@ impl Hints {
                 .label(h.text.clone())
                 .checked(on)
                 .w_full()
-                .h((34. * frame().text).round())
+                .h((34. * frame().text).round().max(touch(0., 48.)))
+                .press(c.press)
                 .px(9.)
                 .gap(11.)
                 .center_y()
@@ -162,13 +176,20 @@ impl Hints {
                     screen(ui, |s, ui| s.search_for(ui, &text));
                 })
         });
+        let mut panel = col()
+            .key("search-hints")
+            .role("listbox")
+            .label(t("search-suggestions"));
+        if frame().mobile {
+            panel = panel
+                .w((room() - 32.).min(640.))
+                .max_h((frame().h * 0.45).max(48.))
+                .scroll(Default::default());
+        } else {
+            panel = panel.min_w(320.).max_w(640.);
+        }
         float(
-            col()
-                .key("search-hints")
-                .role("listbox")
-                .label(t("search-suggestions"))
-                .min_w(320.)
-                .max_w(640.)
+            panel
                 .padding(4.)
                 .radius(5.)
                 .fill(c.surface)
@@ -186,6 +207,10 @@ impl Hints {
         }
     }
 }
+fn show_history(ui: &Ui) -> bool {
+    !is_mobile() || (!ui.settings().privacy.incognito && ui.settings().privacy.search_history)
+}
+
 impl SearchScreen {
     pub(super) fn search_for(&mut self, ui: &mut Ui, text: &str) {
         self.field = TextEdit::new(text);
@@ -227,7 +252,7 @@ impl SearchScreen {
                 );
             }
             page = page.child(list);
-        } else if !frame().mobile || self.hints.recent.is_empty() {
+        } else if !frame().mobile || !show_history(ui) || self.hints.recent.is_empty() {
             page = page.child(
                 label(
                     intro,
@@ -238,10 +263,7 @@ impl SearchScreen {
                 .wrap(),
             );
         }
-        if !self.hints.recent.is_empty()
-            && (!frame().mobile
-                || (!ui.settings().privacy.incognito && ui.settings().privacy.search_history))
-        {
+        if !self.hints.recent.is_empty() && show_history(ui) {
             let clear = button("recent-clear", t("search-recent-clear"))
                 .quiet()
                 .on(|ui, _| forget(ui, None));
@@ -251,7 +273,7 @@ impl SearchScreen {
                 let key = format!("recent-{i}");
                 list = list.child(
                     line(key.clone())
-                        .min_h((42. * frame().text).round())
+                        .min_h((42. * frame().text).round().max(touch(0., 48.)))
                         .role("button")
                         .label(text.clone())
                         .focusable(true)

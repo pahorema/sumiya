@@ -168,7 +168,7 @@ fn run(bytes: &[u8], options: &DecodeOptions, side: Option<u32>) -> Result<Pictu
         }
         ImageFormat::Jxl => jxl(bytes, options),
         ImageFormat::Avif | ImageFormat::Heic => {
-            system::decode(bytes, head.format, side, options.max_pixels)
+            system::decode(bytes, &head, side, options.max_pixels)
         }
     };
     let picture = match picture {

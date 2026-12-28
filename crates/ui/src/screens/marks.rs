@@ -364,7 +364,11 @@ impl MarksScreen {
                         .truncate(),
                     ),
             );
-        if active || frame().hover {
+        if active && frame().mobile {
+            tile = tile
+                .checked(on)
+                .child(tick_mark(on.then_some(true)).absolute(w - 23., 7.).inert());
+        } else if active || frame().hover {
             tile = tile.child(
                 tick(format!("{key}-tick"), t("select"), on, move |ui, _| {
                     screen(ui, |s, _| s.selection.toggle(id))
@@ -565,7 +569,9 @@ impl MarksScreen {
         let line = (w * 1.5).round() + 7. + (36. * frame().text).round() + dense(24., 18., 12.);
         let head = (52. * frame().text).round();
         let (build, heights) = (plan.clone(), plan.clone());
-        let list = col()
+        let pins = Pins::new(true);
+        let list = pins
+            .group(col())
             .key("marks")
             .w_full()
             .growth(GrowthSpec::default())
@@ -586,12 +592,11 @@ impl MarksScreen {
                                 .get(section.from)
                                 .and_then(|i| marks.get(*i as usize))
                                 .map(|m| m.manga);
-                            row()
+                            let heading = row()
                                 .key(format!("marks-title-{n}"))
                                 .role("link")
                                 .label(section.title.clone())
                                 .focusable(true)
-                                .sticky_top(0.)
                                 .w_full()
                                 .h(head)
                                 .gap(10.)
@@ -614,15 +619,16 @@ impl MarksScreen {
                                     if let Some(manga) = manga {
                                         ui.go(Route::Manga(manga));
                                     }
-                                })
+                                });
+                            pins.pin(heading, 0.)
                         }
-                        Some(Line::Cells(from, to)) => {
+                        Some(Line::Cells(from, to)) => pins.row(
                             row().w_full().h(line).gap(gap).items_start().children(
                                 (*from..*to)
                                     .filter_map(|cell| marks.get(build.cells[cell] as usize))
                                     .map(|m| s.tile(m, w)),
-                            )
-                        }
+                            ),
+                        ),
                         None => el(),
                     }
                 },
@@ -646,7 +652,7 @@ impl MarksScreen {
                 });
                 false
             });
-        scroller_at(
+        page_scroll(
             "marks-scroll",
             &self.place,
             col()
@@ -654,6 +660,7 @@ impl MarksScreen {
                 .px(g)
                 .pb(if self.selection.is_active() { 96. } else { 40. })
                 .child(list),
+            head,
         )
     }
 }
@@ -709,7 +716,7 @@ impl Note {
             changed: false,
             edit: TextEdit::new(&m.note),
         });
-        tx.focus_when_shown("mark-note", true);
+        tx.focus_when_shown_and_reveal("mark-note", true);
     }
 }
 impl Dialog for Note {
@@ -717,47 +724,52 @@ impl Dialog for Note {
         ui.discard_changes(self.changed)
     }
     fn view(&self, _: &Ui, _: &mut Cx<Ui>) -> El {
+        let content = area(
+            Field {
+                key: "mark-note",
+                glyph: None,
+                hint: t("marks-note-hint"),
+                edit: &self.edit,
+            },
+            110.,
+            |ui: &mut Ui| ui.overlays().dialog_mut::<Self>().map(|d| &mut d.edit),
+            |ui, _| {
+                if let Some(note) = ui.overlays().dialog_mut::<Self>() {
+                    note.changed = true;
+                }
+            },
+        );
+        let save = button("confirm", t("save")).primary().on(|ui, _| {
+            let Some((id, text)) = ui
+                .overlays()
+                .dialog_mut::<Self>()
+                .map(|d| (d.id, d.edit.text.clone()))
+            else {
+                return;
+            };
+            ui.overlays().close_dialog();
+            let app = ui.app.clone();
+            ui.act(
+                async move {
+                    app.query(move |library| library.set_mark_note(id, &text))
+                        .await
+                },
+                |_, (), _| {},
+            );
+        });
+        if frame().mobile {
+            return crate::overlay::form("mark-note-dialog", t("marks-note"), content, Some(save));
+        }
         dialog(
             "mark-note-dialog",
             t("marks-note"),
             440.,
-            area(
-                Field {
-                    key: "mark-note",
-                    glyph: None,
-                    hint: t("marks-note-hint"),
-                    edit: &self.edit,
-                },
-                110.,
-                |ui: &mut Ui| ui.overlays().dialog_mut::<Self>().map(|d| &mut d.edit),
-                |ui, _| {
-                    if let Some(note) = ui.overlays().dialog_mut::<Self>() {
-                        note.changed = true;
-                    }
-                },
-            ),
+            content,
             vec![
                 button("dismiss", t("cancel")).quiet().on(|ui, _| {
                     ui.dismiss();
                 }),
-                button("confirm", t("save")).primary().on(|ui, _| {
-                    let Some((id, text)) = ui
-                        .overlays()
-                        .dialog_mut::<Self>()
-                        .map(|d| (d.id, d.edit.text.clone()))
-                    else {
-                        return;
-                    };
-                    ui.overlays().close_dialog();
-                    let app = ui.app.clone();
-                    ui.act(
-                        async move {
-                            app.query(move |library| library.set_mark_note(id, &text))
-                                .await
-                        },
-                        |_, (), _| {},
-                    );
-                }),
+                save,
             ],
         )
     }
@@ -846,7 +858,8 @@ impl Screen for MarksScreen {
                             glyph: Some(&icons::SEARCH),
                             hint: t("marks-search"),
                             edit: &self.search,
-                        },
+                        }
+                        .search(),
                         |ui: &mut Ui| ui.edit::<Self>(|s| &mut s.search),
                         |ui, _| {
                             screen(ui, |s, _| {
@@ -882,6 +895,9 @@ impl Screen for MarksScreen {
         if matches!(event, Event::Chapters(..) | Event::Library) {
             self.stale = true;
         }
+    }
+    fn takes_back(&self) -> bool {
+        self.selection.is_active()
     }
     fn key(&mut self, ui: &mut Ui, e: &KeyEvent, tx: &mut Tx) -> bool {
         if matches!(e.key, Key::Command('f')) && !e.mods.shift {

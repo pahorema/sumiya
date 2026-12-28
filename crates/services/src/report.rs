@@ -98,6 +98,7 @@ impl App {
             .await
     }
     pub async fn machine(&self) -> Result<Machine> {
+        self.wait_for_graphics().await?;
         self.exec()
             .disk(&Ctl::new(Priority::Visible), sumiya_platform::machine)
             .await

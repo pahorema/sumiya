@@ -470,7 +470,8 @@ impl Screen for HistoryScreen {
                         glyph: Some(&icons::SEARCH),
                         hint: t("history-search"),
                         edit: &self.search,
-                    },
+                    }
+                    .search(),
                     |ui: &mut Ui| ui.edit::<Self>(|s| &mut s.search),
                     |ui, _| {
                         screen(ui, |s, ui| {
@@ -498,9 +499,14 @@ impl Screen for HistoryScreen {
                         })
                 });
         }
-        let mut page = col().w_full().grow(1.).shrink().min_h(0.);
+        let mut page = col()
+            .key("history-page")
+            .w_full()
+            .grow(1.)
+            .shrink()
+            .min_h(0.);
         if ui.settings().privacy.incognito {
-            page = page.child(
+            page = page.child(under_heading(
                 row().w_full().px(g).pb(14.).child(note(
                     "history-paused",
                     &icons::INCOGNITO,
@@ -510,7 +516,7 @@ impl Screen for HistoryScreen {
                             .on(|ui, _| ui.change(|s| s.privacy.incognito = false)),
                     ),
                 )),
-            );
+            ));
         }
         page = page.child(if let Some(e) = &self.failed {
             trouble(e, g, |ui, _| screen(ui, |s, ui| s.load(ui)))
@@ -567,7 +573,7 @@ impl Screen for HistoryScreen {
             if self.next.is_some() {
                 inside = inside.child(feed::more(true));
             }
-            scroller_at(SCROLL, &self.place, inside)
+            page_scroll(SCROLL, &self.place, inside, feed::day_height())
         });
         sheet.body = page;
         sheet.build()

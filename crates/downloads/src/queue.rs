@@ -563,19 +563,22 @@ pub(crate) fn arrange(tx: &Transaction<'_>, wanted: &[ChapterId]) -> Result<()> 
 }
 
 /// Counts for the progress bar, without reading names, messages or entire jobs.
-pub(crate) fn groups(db: &Connection) -> Result<Vec<crate::progress::Group>> {
+pub(crate) fn groups(db: &Connection) -> Result<(Vec<crate::progress::Group>, Option<Timestamp>)> {
     let mut statement = db.prepare_cached(
         "SELECT c.manga,q.state,CASE WHEN q.state='active' THEN q.chapter END AS active_id,
             count(*),count(c.pages),coalesce(sum(c.pages),0),coalesce(sum(min(q.completed,c.pages)),0),
-            sum(q.bytes),sum(q.completed),sum(CASE WHEN q.completed>0 THEN q.bytes ELSE 0 END)
-         FROM download q JOIN chapter c ON c.id=q.chapter
+            sum(q.bytes),sum(q.completed),sum(CASE WHEN q.completed>0 THEN q.bytes ELSE 0 END),min(q.ready),
+            CASE WHEN q.state='active' AND q.owner GLOB (?1||'-*') THEN q.lease END
+         FROM download q CROSS JOIN chapter c ON c.id=q.chapter
          GROUP BY c.manga,q.state,active_id
          ORDER BY q.state='done',CASE WHEN q.state='done' THEN -coalesce(max(q.finished),0) END,
             max(q.priority) DESC,min(q.chapter)",
     )?;
-    let mut rows = statement.query([])?;
+    let mut rows = statement.query([std::process::id()])?;
     let mut groups = Vec::new();
+    let mut lease = None;
     while let Some(r) = rows.next()? {
+        lease = lease.max(r.get::<_, Option<i64>>(11)?);
         groups.push(crate::progress::Group {
             manga: MangaId(r.get(0)?),
             state: r.get::<_, String>(1)?.parse()?,
@@ -587,21 +590,25 @@ pub(crate) fn groups(db: &Connection) -> Result<Vec<crate::progress::Group>> {
             bytes: r.get::<_, i64>(7)? as u64,
             completed: r.get::<_, i64>(8)? as u64,
             measured_bytes: r.get::<_, i64>(9)? as u64,
+            ready: Timestamp(r.get::<_, i64>(10)?.max(0)),
         });
     }
-    Ok(groups)
+    Ok((groups, lease.map(Timestamp)))
 }
 
 /// Every job, running and waiting ones first, in the order they will be done.
-pub(crate) fn list(db: &Connection) -> Result<Vec<Download>> {
+pub(crate) fn list(db: &Connection) -> Result<(Vec<Download>, Option<Timestamp>)> {
+    let mut lease = None;
     let rows = db
         .prepare_cached(
             "SELECT q.chapter,c.manga,m.source,m.title,c.title,q.state,q.priority,q.attempts,q.ready,q.completed,
-                c.pages,q.bytes,q.upscale,q.message,c.progress
+                c.pages,q.bytes,q.upscale,q.message,c.progress,
+                CASE WHEN q.state='active' AND q.owner GLOB (?1||'-*') THEN q.lease END
              FROM download q JOIN chapter c ON c.id=q.chapter JOIN manga m ON m.id=c.manga
              ORDER BY q.state='done',CASE WHEN q.state='done' THEN -coalesce(q.finished,0) END,q.priority DESC,q.chapter",
         )?
-        .query_map([], |r| {
+        .query_map([std::process::id()], |r| {
+            lease = lease.max(r.get::<_, Option<i64>>(15)?);
             let ready: i64 = r.get(8)?;
             Ok((
                 r.get::<_, String>(5)?,
@@ -625,12 +632,14 @@ pub(crate) fn list(db: &Connection) -> Result<Vec<Download>> {
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    rows.into_iter()
+    let downloads = rows
+        .into_iter()
         .map(|(state, mut row)| {
             row.state = state.parse()?;
             Ok(row)
         })
-        .collect()
+        .collect::<Result<_>>()?;
+    Ok((downloads, lease.map(Timestamp)))
 }
 
 #[cfg(test)]
@@ -828,7 +837,7 @@ mod tests {
             .write(|tx| settle(tx, &old, "old", Outcome::Done, (9, 800), now))
             .unwrap();
         assert_eq!(late, None);
-        let row = db.read(list).unwrap().remove(0);
+        let row = db.read(list).unwrap().0.remove(0);
         assert_eq!(
             (row.state, row.completed, row.bytes),
             (DownloadState::Active, 2, 35)
@@ -870,7 +879,7 @@ mod tests {
             db.write(|tx| settle(tx, &free, "w", Outcome::Done, (1, 10), Timestamp(102)))
                 .unwrap();
             assert!(take(219).is_none());
-            let other = db.read(list).unwrap().remove(1);
+            let other = db.read(list).unwrap().0.remove(1);
             assert_eq!((other.chapter, other.attempts), (ChapterId(3), 0));
             if kind == ErrorKind::RateLimited {
                 assert_eq!(other.ready, Some(Timestamp(220)));
@@ -896,10 +905,10 @@ mod tests {
             })
             .unwrap();
         }
-        let rows = db.read(list).unwrap();
+        let (rows, _) = db.read(list).unwrap();
         assert_eq!(rows[1].error.as_deref(), Some("error-challenge"));
         assert_eq!(db.write(|tx| checked(tx, SourceId(41))).unwrap(), 2);
-        let rows = db.read(list).unwrap();
+        let (rows, _) = db.read(list).unwrap();
         assert_eq!(rows[0].state, DownloadState::Queued);
         assert_eq!(rows[1].state, DownloadState::Queued);
         assert!(rows[1].error.is_none());
@@ -939,7 +948,7 @@ mod tests {
                 ChapterId(5)
             );
             assert!(claim(tx, "w", 2, 1, now, &[])?.is_none());
-            assert_eq!(list(tx)?[0].ready, Some(Timestamp(now.0 + 3600)));
+            assert_eq!(list(tx)?.0[0].ready, Some(Timestamp(now.0 + 3600)));
             Ok(())
         })
         .unwrap();
@@ -980,7 +989,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(act(&db, Target::All, Control::ResumePaused), [5]);
-        let rows = db.read(list).unwrap();
+        let (rows, _) = db.read(list).unwrap();
         assert_eq!(rows[0].state, DownloadState::Failed);
         assert_eq!(rows[1].ready, Some(Timestamp(500)));
         assert_eq!(rows[2].state, DownloadState::Queued);
@@ -1034,7 +1043,7 @@ mod tests {
             if state == DownloadState::Failed {
                 break;
             }
-            let row = db.read(list).unwrap().remove(0);
+            let row = db.read(list).unwrap().0.remove(0);
             assert_eq!((row.completed, row.bytes), (2, 120));
             assert!(
                 db.write(|tx| claim(tx, "w", 1, 1, now, &[]))
@@ -1045,7 +1054,7 @@ mod tests {
             now = row.ready.unwrap();
         }
         assert_eq!(waits, [5, 30, 300, 1800]);
-        let row = db.read(list).unwrap().remove(0);
+        let row = db.read(list).unwrap().0.remove(0);
         assert_eq!(row.error.as_deref(), Some("error-network\nno answer"));
         assert_eq!(act(&db, Target::All, Control::Resume), [1]);
         // What will not change by waiting fails at once.
@@ -1061,7 +1070,7 @@ mod tests {
             .write(|tx| settle(tx, &job, "w", Outcome::Failed(&gone), (2, 120), now))
             .unwrap();
         assert_eq!(state, Some(DownloadState::Failed));
-        let row = db.read(list).unwrap().remove(0);
+        let row = db.read(list).unwrap().0.remove(0);
         assert_eq!(row.error.as_deref(), Some("error-not-found\ngone"));
         // An interruption is not a failure.
         act(&db, Target::All, Control::Resume);
@@ -1080,7 +1089,7 @@ mod tests {
             )
         })
         .unwrap();
-        let row = db.read(list).unwrap().remove(0);
+        let row = db.read(list).unwrap().0.remove(0);
         assert_eq!((row.state, row.attempts), (DownloadState::Queued, 0));
     }
 

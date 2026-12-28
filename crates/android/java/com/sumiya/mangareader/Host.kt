@@ -110,6 +110,135 @@ object Host {
     @JvmStatic
     private external fun act(link: ByteArray): Boolean
 
+    @JvmStatic
+    external fun controllerConnected(id: Int, on: Boolean)
+    @JvmStatic
+    external fun controllersReleased()
+    @JvmStatic
+    external fun controllerKey(id: Int, code: Int, down: Boolean): Boolean
+    @JvmStatic
+    external fun controllerMoved(
+        id: Int,
+        x: Float, xf: Float, y: Float, yf: Float,
+        rx: Float, rxf: Float, ry: Float, ryf: Float,
+        l: Float, lf: Float, r: Float, rf: Float,
+        hx: Float, hxf: Float, hy: Float, hyf: Float,
+    ): Boolean
+
+    @JvmStatic
+    fun controllerBattery(id: Long): Long {
+        if (Build.VERSION.SDK_INT < 31) return -1
+        val battery = android.view.InputDevice.getDevice(id.toInt())?.batteryState ?: return -1
+        val charge = battery.capacity
+        return if (battery.isPresent && charge in 0f..1f) (100 * charge).toLong() else -1
+    }
+
+    private val watchingHeat = java.util.concurrent.atomic.AtomicBoolean()
+    @Volatile
+    private var heat = PowerManager.THERMAL_STATUS_NONE
+
+    @JvmStatic
+    fun hot(): Long {
+        if (watchingHeat.compareAndSet(false, true)) {
+            val power = context.getSystemService(PowerManager::class.java)
+            heat = power.currentThermalStatus
+            power.addThermalStatusListener {
+                heat = it
+                signal(POWER)
+            }
+        }
+        return if (heat >= PowerManager.THERMAL_STATUS_SEVERE) 1 else 0
+    }
+
+    @JvmStatic
+    fun profileMismatch(text: String): Long {
+        main.post { android.widget.Toast.makeText(context, text, android.widget.Toast.LENGTH_LONG).show() }
+        return 0
+    }
+
+    @JvmStatic
+    fun hasAvif(): Long =
+        if (Build.VERSION.SDK_INT >= 31 || ImageDecoder.isMimeTypeSupported("image/avif")) 1 else 0
+
+    // ── The handover to a fresh process ────────────────────────────────────────────
+    private val closing get() = start.handover != null
+    val handover get() = start.handover?.opening
+
+    @JvmStatic
+    fun switching(): Long = if (closing) 1 else 0
+
+    fun refuseDuringSwitch(): Boolean {
+        val message = start.handover?.refused ?: return false
+        profileMismatch(message)
+        return true
+    }
+
+    fun export(copy: () -> Unit) {
+        if (!start.export(work, copy)) refuseDuringSwitch()
+    }
+    @Volatile
+    var profile = ""
+        private set
+    @Volatile
+    var requestedProfile: String? = null
+
+    @JvmStatic
+    fun nextProfile(): ByteArray {
+        val wanted = requestedProfile ?: return ByteArray(0)
+        requestedProfile = null
+        // The empty id is the first profile, not the absence of a request.
+        return ":$wanted".toByteArray()
+    }
+
+    @JvmStatic
+    fun useProfile(id: String): Long {
+        profile = id
+        return 0
+    }
+
+    @JvmStatic
+    private external fun closeForSwitch(): Boolean
+
+    @JvmStatic
+    fun switchProfile(id: String, opening: String, refused: String): Long {
+        val activity = window.get()?.takeUnless { it.isFinishing || it.isDestroyed }
+            ?: throw UnsupportedOperationException("no window")
+        check(!closing && resumed)
+        val door = android.os.Messenger(Handler(main.looper) { message ->
+            when (message.what) {
+                SwitchActivity.CLOSE -> {
+                    val reply = message.replyTo
+                    services.execute {
+                        val ok = closeForSwitch()
+                        try {
+                            // If it dies before acknowledging shutdown, the next start
+                            // must never reuse the services that have just closed.
+                            reply.binder.linkToDeath({
+                                android.os.Process.killProcess(android.os.Process.myPid())
+                            }, 0)
+                            reply.send(android.os.Message.obtain(null, SwitchActivity.CLOSED, if (ok) 1 else 0, 0))
+                        } catch (_: android.os.RemoteException) {
+                            // The other window was taken away. No profile has been changed.
+                            android.os.Process.killProcess(android.os.Process.myPid())
+                        }
+                    }
+                }
+                SwitchActivity.END -> android.os.Process.killProcess(android.os.Process.myPid())
+            }
+            true
+        })
+        val launched = start.switch(WindowStart.Handover(opening, refused)) {
+            activity.startActivity(
+                Intent(activity, SwitchActivity::class.java)
+                    .putExtra(SwitchActivity.DOOR, door)
+                    .putExtra(SwitchActivity.TARGET, id)
+                    .putExtra(SwitchActivity.OPENING, opening)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK),
+            )
+        }
+        return if (launched) 0 else 1
+    }
+
     // ── Towards Rust ─────────────────────────────────────────────────────────────────
     fun open(application: Context) {
         context = application
@@ -168,6 +297,7 @@ object Host {
     }
 
     fun shown() {
+        if (closing) return
         visible = true
         touch()
         Link.sample()
@@ -186,7 +316,7 @@ object Host {
 
     fun resumed(on: Boolean) {
         resumed = on
-        if (on) askToInstall()
+        if (on && !closing) askToInstall()
     }
 
     fun askToInstall() {
@@ -260,6 +390,9 @@ object Host {
     }
 
     // ── Documents ────────────────────────────────────────────────────────────────────
+    fun documentsClosing() = closing
+    fun documentCancelled() = closing || cancelled()
+
     @JvmStatic
     fun pick(request: Long, folder: Boolean, kinds: ByteArray): Long {
         needWindow()
@@ -299,8 +432,45 @@ object Host {
         SafDocuments.open(context, address, number, size, modified)
 
     @JvmStatic
-    fun release(address: String): Long {
-        SafDocuments.release(context, address)
+    fun retainRead(address: String): Long {
+        if (!SafDocuments.keep(context, Uri.parse(address))) throw SecurityException("folder permission expired")
+        return 0
+    }
+
+    @JvmStatic
+    fun retainWrite(address: String): Long {
+        SafDocuments.retainWrite(context, address)
+        return 0
+    }
+
+    @JvmStatic
+    fun writable(address: String): Long = SafDocuments.writable(context, address)
+
+    @JvmStatic
+    fun makeDocument(address: String, parent: String, name: String, from: String): Long {
+        SafDocuments.create(context, address, parent, name, from)
+        return 0
+    }
+
+    @JvmStatic
+    fun pendingRename(address: String, name: String): Long =
+        if (DocumentIO.pending(address, name)) 1 else 0
+
+    @JvmStatic
+    fun renameDocument(address: String, number: String, old: String, name: String): Long {
+        SafDocuments.rename(context, address, number, old, name)
+        return 0
+    }
+
+    @JvmStatic
+    fun removeDocument(address: String, number: String, name: String): Long {
+        SafDocuments.remove(context, address, number, name)
+        return 0
+    }
+
+    @JvmStatic
+    fun release(address: String, keepRead: Boolean): Long {
+        SafDocuments.release(context, address, keepRead)
         return 0
     }
 
@@ -615,25 +785,46 @@ object Host {
 
     // ── The launcher and the settings of the system ──────────────────────────────────
     private fun to(link: String) =
-        Intent(Intent.ACTION_VIEW, Uri.parse(link), context, MainActivity::class.java)
+        Intent(Intent.ACTION_VIEW, NoticeAction.address(link), context, MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 
     /** What holding the icon offers: names and links by turns. */
     @JvmStatic
     fun shortcuts(said: ByteArray): Long {
         val launcher = context.getSystemService(ShortcutManager::class.java) ?: return 0
+        if (said.isEmpty()) {
+            launcher.removeAllDynamicShortcuts()
+            return 0
+        }
         val icon = Icon.createWithResource(context, R.mipmap.ic_launcher)
-        launcher.dynamicShortcuts = unpack(said).chunked(2)
+        val items = unpack(said).chunked(2)
             .filter { it.size == 2 && it[0].isNotBlank() }
             .take(launcher.maxShortcutCountPerActivity)
             .mapIndexed { i, (name, link) ->
-                ShortcutInfo.Builder(context, link)
+                val intent = to(link)
+                // Keep the IDs of main-library shortcuts pinned before profiles.
+                val id = if (profile.isEmpty()) link else checkNotNull(intent.dataString)
+                ShortcutInfo.Builder(context, id)
                     .setShortLabel(name)
                     .setIcon(icon)
-                    .setIntent(to(link))
+                    .setIntent(intent)
                     .setRank(i)
                     .build()
             }
+        if (items.isEmpty()) launcher.removeAllDynamicShortcuts()
+        else if (!launcher.setDynamicShortcuts(items)) {
+            android.util.Log.w("Sumiya", "shortcut update rate limited")
+        }
+        return 0
+    }
+
+    @JvmStatic
+    fun disableShortcuts(id: String, message: String): Long {
+        val launcher = context.getSystemService(ShortcutManager::class.java) ?: return 0
+        val stale = launcher.pinnedShortcuts.mapNotNull { item ->
+            item.id.takeIf { Uri.parse(it).getQueryParameter("profile") == id }
+        }
+        if (stale.isNotEmpty()) launcher.disableShortcuts(stale, message)
         return 0
     }
 
@@ -773,6 +964,7 @@ object Host {
     fun button(link: String, tag: String, done: () -> Unit) {
         services.execute {
             try {
+                if (refuseDuringSwitch()) return@execute
                 if (prepare()) {
                     main.post { if (!visible) signal(HIDDEN) }
                     if (act(link.toByteArray())) {
@@ -780,7 +972,10 @@ object Host {
                         return@execute
                     }
                 }
-                if (Uri.parse(link).host == "save") refusedDownload(tag)
+                val uri = Uri.parse(link)
+                if (uri.host == "save" && uri.getQueryParameter("profile").orEmpty() == profile) {
+                    refusedDownload(tag)
+                }
             } finally {
                 done()
             }

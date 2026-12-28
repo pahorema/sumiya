@@ -24,6 +24,7 @@ pub struct Data {
     pending: bool,
     saved: Option<String>,
     target: TextEdit,
+    chosen: Option<FolderDraft>,
     user: TextEdit,
     password: TextEdit,
     words: TextEdit,
@@ -41,6 +42,7 @@ impl Default for Data {
             pending: false,
             saved: None,
             target: empty(),
+            chosen: None,
             user: empty(),
             password: empty(),
             words: empty(),
@@ -48,6 +50,18 @@ impl Default for Data {
         }
     }
 }
+/// Picking another folder or leaving without saving must not keep an extra grant.
+struct FolderDraft {
+    app: sumiya_services::App,
+    path: PathBuf,
+    _grant: sumiya_files::Grant,
+}
+impl Drop for FolderDraft {
+    fn drop(&mut self) {
+        self.app.release_folder(std::mem::take(&mut self.path));
+    }
+}
+
 /// An address, rather than a folder.
 fn is_address(target: &str) -> bool {
     target.trim().split_once("://").is_some_and(|(scheme, _)| {
@@ -74,13 +88,31 @@ impl Data {
             let ctl = sumiya_core::Ctl::new(sumiya_core::Priority::Visible);
             Ok((
                 app.backups().automatic_state().await?,
-                app.backups().automatic(&ctl).await?,
+                app.backups().automatic(&ctl).await,
             ))
         };
         ui.work(&ctx.scope, work, move |ui, result: Result<_>, _| {
             ui.with_page::<SettingsScreen, _>(page, |s, ui| match result {
                 Ok((automatic, copies)) if ui.app.backups().folder() == folder => {
-                    (s.data.automatic, s.data.copies) = (automatic, copies);
+                    s.data.automatic = automatic;
+                    match copies {
+                        Ok(copies) => {
+                            s.data.copies = copies;
+                            if s.data
+                                .automatic
+                                .error
+                                .as_deref()
+                                .and_then(|e| e.lines().next())
+                                == Some("error-backup-folder")
+                            {
+                                s.data.automatic.error = Some("backup-last-failed".into());
+                            }
+                        }
+                        Err(e) => {
+                            s.data.copies.clear();
+                            s.data.automatic.error = Some(e.message_key().to_owned());
+                        }
+                    }
                 }
                 Ok(_) => {}
                 Err(e) => ui.report(&e),
@@ -121,6 +153,7 @@ impl Data {
     pub fn follow_target(&mut self, saved: &Option<String>) {
         if self.saved != *saved {
             self.saved.clone_from(saved);
+            self.chosen = None;
             self.target = TextEdit::new(saved.as_deref().unwrap_or_default());
             self.clear_credentials();
             self.sync = None;
@@ -316,6 +349,10 @@ pub fn backups(s: &SettingsScreen, ui: &Ui) -> El {
     let last = match (&d.automatic.last, &d.automatic.error) {
         (_, Some(e)) => t(e.lines().next().unwrap_or("error-internal")).into_owned(),
         (Some(at), None) => t_args("backup-last", &[("date", &relative(*at))]),
+        (None, None) if !d.copies.is_empty() => t_args(
+            "backup-available",
+            &[("count", &d.copies.len().to_string())],
+        ),
         (None, None) => t("backup-none").into_owned(),
     };
     let bad = d.automatic.error.is_some();
@@ -400,7 +437,7 @@ pub fn backup_folder(ui: &Ui) -> El {
     line(
         "backup.folder",
         t("set-backup-folder"),
-        folder.display().to_string().into(),
+        crate::files::destination(ui.settings().backup.folder.as_deref(), folder).into(),
         &[],
         own.then(|| -> crate::kit::chart::Press {
             Box::new(|ui, _| {
@@ -411,8 +448,7 @@ pub fn backup_folder(ui: &Ui) -> El {
         button("backup-folder", t("choose-folder"))
             .glyph(&icons::FOLDER)
             .on(|ui, tx| {
-                let options = crate::files::options("set-backup-folder");
-                crate::system::ask_folder(ui, tx, options, |ui, path, _| {
+                crate::files::writable(ui, tx, "set-backup-folder", |ui, path, _| {
                     ui.change(|s| s.backup.folder = Some(path));
                     reload(ui);
                 });
@@ -513,51 +549,55 @@ pub fn mihon(ui: &Ui) -> El {
         t("backup-mihon-hint"),
         &[],
         None,
-        row()
-            .gaps(6., 8.)
-            .flex_wrap()
-            .justify_end()
-            .child(
-                button("mihon-export", t("backup-mihon-export"))
-                    .quiet()
-                    .busy(busy)
-                    .disabled(busy)
-                    .on(|ui, tx| {
-                        let mut options = crate::files::options("backup-mihon-export");
-                        options.file_name = Some("sumiya.tachibk".into());
-                        crate::system::ask_save(ui, tx, options, |ui, path, _| {
-                            let app = ui.app.clone();
-                            let place = path.clone();
-                            ui.act(
-                                async move { app.export_mihon(path).await },
-                                |ui, made, _| {
-                                    let count = made.titles.to_string();
-                                    let text = t_args("backup-exported", &[("count", &count)]);
-                                    crate::system::saved(ui, place, |ui, _| done(ui, text));
-                                },
-                            );
-                        });
-                    }),
-            )
-            .child(
-                button("mihon-import", t("backup-mihon-import"))
-                    .busy(busy)
-                    .disabled(busy)
-                    .on(|ui, tx| {
-                        let options = crate::files::options("backup-mihon-import")
-                            .filter("Mihon", &["tachibk", "gz", "proto"]);
-                        crate::system::ask_copy(ui, tx, options, |ui, path, _| {
-                            let app = ui.app.clone();
-                            let file = path.clone();
-                            ui.act(
-                                async move { app.look_at_mihon(file).await },
-                                move |ui, contents, _| {
-                                    ui.overlays().show(Mihon { path, contents });
-                                },
-                            );
-                        });
-                    }),
-            ),
+        (if frame().phone() {
+            row().w_full()
+        } else {
+            row()
+        })
+        .gaps(6., 8.)
+        .flex_wrap()
+        .justify_end()
+        .child(
+            button("mihon-export", t("backup-mihon-export"))
+                .quiet()
+                .busy(busy)
+                .disabled(busy)
+                .on(|ui, tx| {
+                    let mut options = crate::files::options("backup-mihon-export");
+                    options.file_name = Some("sumiya.tachibk".into());
+                    crate::system::ask_save(ui, tx, options, |ui, path, _| {
+                        let app = ui.app.clone();
+                        let place = path.clone();
+                        ui.act(
+                            async move { app.export_mihon(path).await },
+                            |ui, made, _| {
+                                let count = made.titles.to_string();
+                                let text = t_args("backup-exported", &[("count", &count)]);
+                                crate::system::saved(ui, place, |ui, _| done(ui, text));
+                            },
+                        );
+                    });
+                }),
+        )
+        .child(
+            button("mihon-import", t("backup-mihon-import"))
+                .busy(busy)
+                .disabled(busy)
+                .on(|ui, tx| {
+                    let options = crate::files::options("backup-mihon-import")
+                        .filter("Mihon", &["tachibk", "gz", "proto"]);
+                    crate::system::ask_copy(ui, tx, options, |ui, path, _| {
+                        let app = ui.app.clone();
+                        let file = path.clone();
+                        ui.act(
+                            async move { app.look_at_mihon(file).await },
+                            move |ui, contents, _| {
+                                ui.overlays().show(Mihon { path, contents });
+                            },
+                        );
+                    });
+                }),
+        ),
     )
 }
 
@@ -578,7 +618,32 @@ fn entry(
         hint,
         edit,
     };
-    let submit = |ui: &mut Ui, _: &mut Tx| sync(ui, SyncAction::Save);
+    let next = match key {
+        "sync-target" => Some("sync-user"),
+        "sync-user" => Some("sync-password"),
+        "sync-password" => Some("sync-words"),
+        _ => None,
+    };
+    let mode = if key == "sync-target" {
+        rune::InputMode::Url
+    } else {
+        rune::InputMode::Text
+    };
+    let action = if next.is_some() {
+        rune::EnterKeyHint::Next
+    } else {
+        rune::EnterKeyHint::Done
+    };
+    let f = f.keyboard(mode, action);
+    let submit = move |ui: &mut Ui, tx: &mut Tx| {
+        if frame().mobile
+            && let Some(next) = next
+        {
+            tx.focus_when_shown_and_reveal(next, false);
+        } else {
+            sync(ui, SyncAction::Save);
+        }
+    };
     let made = if secret {
         secret_field(f, move |ui| typed(ui, pick), |_, _| {}, submit)
     } else {
@@ -593,7 +658,12 @@ fn entry(
             submit,
         )
     };
-    row().w(300.).child(made)
+    if frame().mobile {
+        row().grow(1.).shrink().min_w(120.)
+    } else {
+        row().w(300.)
+    }
+    .child(made)
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SyncAction {
@@ -636,6 +706,7 @@ fn sync(ui: &mut Ui, action: SyncAction) {
         String::new()
     };
     let login = save.then(|| d.take_login()).flatten();
+    let draft = d.chosen.take();
     let words = (save && !d.words.text.is_empty()).then(|| std::mem::take(&mut d.words.text));
     if save {
         d.words = TextEdit::new("");
@@ -667,6 +738,12 @@ fn sync(ui: &mut Ui, action: SyncAction) {
         let result: Result<_> = work.await;
         desk.put(move |ui, _| {
             ui.with_page::<SettingsScreen, _>(page, |s, ui| {
+                if s.data.chosen.is_none()
+                    && result.is_err()
+                    && app.settings().backup.sync_target == s.data.saved
+                {
+                    s.data.chosen = draft;
+                }
                 s.data.pending = false;
                 s.data.follow_target(&ui.app.settings().backup.sync_target);
             });
@@ -691,13 +768,59 @@ pub fn meeting(s: &SettingsScreen, ui: &Ui) -> El {
     let state = match (saved, d.error(), &d.sync) {
         _ if busy => t("sync-running").into_owned(),
         (None, _, _) => t("sync-off").into_owned(),
-        (Some(target), Some(key), _) => t_args(key, &[("path", target)]),
+        (Some(target), Some(key), _) => {
+            let shown = if is_address(target) {
+                target.to_owned()
+            } else {
+                sumiya_files::shown(target.as_ref()).display().to_string()
+            };
+            t_args(key, &[("path", &shown)])
+        }
         (_, _, Some(SyncStatus { last: Some(at), .. })) => {
             t_args("sync-last", &[("date", &relative(*at))])
         }
         _ => t("sync-never").into_owned(),
     };
     let bad = on && !busy && d.error().is_some();
+    let place = std::path::Path::new(&d.target.text);
+    let target = if sumiya_files::documents(place).is_some() {
+        row()
+            .grow(1.)
+            .shrink()
+            .min_w(0.)
+            .center_y()
+            .gap(6.)
+            .child(
+                label(
+                    sumiya_files::shown(place).display().to_string(),
+                    body(14., 520.),
+                    c.ink,
+                )
+                .grow(1.)
+                .min_w(0.)
+                .shrink()
+                .wrap_anywhere(),
+            )
+            .child(
+                button("clear-sync-folder", t("clear"))
+                    .quiet()
+                    .disabled(busy)
+                    .on(|ui, _| {
+                        screen(ui, |s, _| {
+                            s.data.target = TextEdit::new("");
+                            s.data.chosen = None;
+                        });
+                    }),
+            )
+    } else {
+        entry(
+            "sync-target",
+            "https://".into(),
+            &d.target,
+            |d| &mut d.target,
+            false,
+        )
+    };
     let mut block = col()
         .w_full()
         .child(
@@ -729,28 +852,43 @@ pub fn meeting(s: &SettingsScreen, ui: &Ui) -> El {
             t("set-backup-sync-target-hint"),
             &[],
             None,
-            row()
-                .gap(8.)
-                .center_y()
-                .child(entry(
-                    "sync-target",
-                    "https://".into(),
-                    &d.target,
-                    |d| &mut d.target,
-                    false,
-                ))
-                // Files are written there: a folder of documents will not do.
-                .children(crate::system::SHOWS_FOLDERS.then(|| {
-                    tool("sync-folder", &icons::FOLDER, t("sync-folder"), |ui, tx| {
-                        let options = crate::files::options("sync-folder");
-                        crate::system::ask_folder(ui, tx, options, |ui, path, _| {
-                            screen(ui, |s, _| {
-                                s.data.clear_login();
-                                s.data.target = TextEdit::new(path.display().to_string());
-                            });
+            (if frame().phone() {
+                row().w_full()
+            } else {
+                row()
+            })
+            .gap(8.)
+            .center_y()
+            .shrink()
+            .min_w(0.)
+            .child(target)
+            .child(tool(
+                "sync-folder",
+                &icons::FOLDER,
+                t("sync-folder"),
+                |ui, tx| {
+                    crate::files::writable(ui, tx, "sync-folder", |ui, path, grant| {
+                        let app = ui.app.clone();
+                        let Some(s) = ui.screen_mut::<SettingsScreen>() else {
+                            return app.release_folder(path);
+                        };
+                        if s.data
+                            .chosen
+                            .as_ref()
+                            .is_some_and(|draft| draft.path == path)
+                        {
+                            return;
+                        }
+                        s.data.clear_login();
+                        s.data.target = TextEdit::new(path.display().to_string());
+                        s.data.chosen = grant.map(|grant| FolderDraft {
+                            app,
+                            path,
+                            _grant: grant,
                         });
-                    })
-                })),
+                    });
+                },
+            )),
         ));
     if address {
         block = block
@@ -1090,37 +1228,46 @@ pub fn profiles(s: &SettingsScreen) -> El {
         let name = called(x);
         let (open, edit, gone) = (x.id.clone(), x.clone(), x.clone());
         let key = format!("profile-{}", if x.id.is_empty() { "first" } else { &x.id });
-        let mut line = row()
+        let title = label(name.clone(), body(14., 580.), c.ink)
+            .grow(1.)
+            .shrink()
+            .min_w(0.);
+        let portrait = frame().phone();
+        let header = row()
+            .gap(12.)
+            .center_y()
+            .child(icon(&icons::USER, 20.).color(if here { c.accent_ink } else { c.ink3 }))
+            .child(if portrait {
+                title.wrap()
+            } else {
+                title.truncate()
+            });
+        let (heading, mut line) = if portrait {
+            (Some(header.w_full().pt(14.)), row().gap(8.).center_y())
+        } else {
+            (None, header)
+        };
+        line = line
             .key(key.clone())
             .w_full()
             .min_h((56. * frame().text).round())
-            .gap(12.)
-            .center_y()
-            .border_sides([0., 0., 1., 0.], c.line)
-            .child(icon(&icons::USER, 20.).color(if here { c.accent_ink } else { c.ink3 }))
-            .child(
-                label(name.clone(), body(14., 580.), c.ink)
-                    .grow(1.)
-                    .shrink()
-                    .min_w(0.)
-                    .truncate(),
-            );
+            .border_sides([0., 0., 1., 0.], c.line);
         line = if here {
             line.child(tag(t("profile-current")))
         } else {
             line.child(
                 button(format!("{key}-open"), t("profile-switch")).on(move |ui, _| {
                     let id = open.clone();
+                    let title = if frame().mobile {
+                        t_args("profile-switch-title", &[("name", &name)]).into()
+                    } else {
+                        t("profile-switch")
+                    };
                     ui.confirm(Question::new(
-                        t("profile-switch"),
+                        title,
                         t("profile-switch-body"),
-                        t("app-update-restart"),
-                        move |ui, _| {
-                            let app = ui.app.clone();
-                            ui.act(async move { app.choose_profile(id).await }, |_, (), tx| {
-                                tx.relaunch()
-                            });
-                        },
+                        t("profile-restart"),
+                        move |ui, _| crate::system::switch_profile(ui, id),
                     ));
                 }),
             )
@@ -1169,7 +1316,7 @@ pub fn profiles(s: &SettingsScreen) -> El {
                 },
             ));
         }
-        block = block.child(line);
+        block = block.children(heading).child(line);
     }
     block.child(
         row().w_full().py(14.).child(
@@ -1189,6 +1336,43 @@ pub fn profiles(s: &SettingsScreen) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn an_unavailable_backup_folder_does_not_report_no_backups() {
+        use crate::{Route, screens::testing::until};
+
+        crate::test_window(Route::Settings(None), |window| {
+            let folder = tempfile::tempdir().unwrap();
+            let path = folder.path().join("copies");
+            std::fs::write(&path, b"not a folder").unwrap();
+            window
+                .state
+                .change(|s| s.backup.folder = Some(path.clone()));
+            window.state.go(Route::Settings(Some("backup")));
+            until(window, "backup folder error", |w| {
+                w.state
+                    .screen::<SettingsScreen>()
+                    .is_some_and(|s| s.data.automatic.error.is_some())
+            });
+            std::fs::remove_file(&path).unwrap();
+            std::fs::create_dir(&path).unwrap();
+            let name = "sumiya-auto-2026-01-03-000000.sumiya";
+            std::fs::write(path.join(name), b"copy").unwrap();
+            reload(&mut window.state);
+            let restore = format!("copy-{name}-restore");
+            until(window, "backup listed", |w| w.find(&restore).is_some());
+            assert!(
+                window
+                    .state
+                    .screen::<SettingsScreen>()
+                    .unwrap()
+                    .data
+                    .automatic
+                    .error
+                    .is_none()
+            );
+        });
+    }
+
     #[test]
     fn forgetting_a_damaged_device_waits_for_the_readers_confirmation() {
         use crate::{Route, screens::testing::until};

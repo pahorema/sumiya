@@ -25,8 +25,132 @@ pub const MODES: [(&str, &Icon, &str); 4] = [
     ("strip", &icons::PAGE_STRIP, "mode-strip"),
 ];
 
+/// One wall-clock wake covers both facts. No work on intervening frames.
+#[derive(Default)]
+pub(super) struct Facts {
+    minute: String,
+    battery: Option<(u8, bool)>,
+    clock_due: Option<i64>,
+    power_due: Option<i64>,
+    #[cfg(target_os = "android")]
+    plug: Option<Plug>,
+}
+
+#[cfg(target_os = "android")]
+struct Plug {
+    cancel: sumiya_core::CancellationToken,
+    changed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(target_os = "android")]
+impl Drop for Plug {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+impl Facts {
+    pub(super) fn refresh(&mut self) {
+        self.clock_due = None;
+        self.power_due = None;
+        #[cfg(target_os = "android")]
+        {
+            self.plug = None;
+        }
+    }
+
+    fn next(&self) -> Option<i64> {
+        match (self.clock_due, self.power_due) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    fn update(
+        &mut self,
+        tx: &mut Tx,
+        clock: bool,
+        battery: bool,
+        mobile: bool,
+        power: impl FnOnce() -> sumiya_platform::Power,
+    ) -> bool {
+        let now = tx.unix_ms();
+        let before = self.next();
+        let mut dirty = false;
+        if !clock {
+            self.clock_due = None;
+        } else if self.clock_due.is_none_or(|due| now >= due) {
+            let time = Timestamp(now.div_euclid(1000));
+            let minute = sumiya_i18n::time(time);
+            dirty |= self.minute != minute;
+            self.minute = minute;
+            self.clock_due = Some(now.saturating_add(60_000 - now.rem_euclid(60_000)));
+        }
+        if !battery {
+            self.power_due = None;
+        } else if self.power_due.is_none_or(|due| now >= due) {
+            let power = power();
+            let level = power
+                .battery
+                .map(|b| (b, power.charging || !power.on_battery));
+            dirty |= if mobile {
+                self.battery.map(|b| b.0) != level.map(|b| b.0)
+            } else {
+                self.battery != level
+            };
+            self.battery = level;
+            self.power_due = Some(if mobile {
+                self.clock_due.unwrap_or_else(|| now.saturating_add(60_000))
+            } else {
+                now.saturating_add(30_000)
+            });
+        }
+        let next = self.next();
+        if next != before {
+            if let Some(deadline) = next {
+                tx.wake_at_unix_key(CLOCK, deadline);
+            } else {
+                cancel_clock(tx);
+            }
+        }
+        dirty
+    }
+}
+
+pub(crate) fn cancel_clock(tx: &mut Tx) {
+    tx.cancel_wake(CLOCK);
+}
+
+pub(crate) fn clock_changed(ui: &mut Ui, _: rune::ClockChangeKind, tx: &mut Tx) {
+    tx.live_only();
+    ui.enter(tx.window_key());
+    if tx.window_visible() && ui.screen::<Reader>().is_some_and(|r| r.wants_clock(ui)) {
+        if ui.settings().reader.show_clock {
+            ui.app.refresh_time_zone();
+        }
+        act(ui, |r, _| r.reset_clock());
+        tx.request_poll();
+    }
+}
+
 // ── What happens by itself ───────────────────────────────────────────────────────────
 impl Reader {
+    pub(crate) fn reset_clock(&mut self) {
+        self.chrome.facts.refresh();
+    }
+    pub(crate) fn wants_clock(&self, ui: &Ui) -> bool {
+        let reader = &ui.settings().reader;
+        if !(reader.show_clock || reader.show_battery)
+            || self.chrome.present
+            || self.book().is_none()
+        {
+            return false;
+        }
+        let bars = self.bars(ui);
+        let mobile = frame().mobile;
+        !bars.bottom || bars.top && !mobile
+    }
+
     /// Clicks that were waiting, bars that hide, the clock, automatic advance. True when
     /// something on screen changed.
     pub(super) fn timers(&mut self, ui: &mut Ui, tx: &mut Tx, dt: f64, passed: f64) -> bool {
@@ -56,36 +180,45 @@ impl Reader {
         }
         let reader = &ui.settings().reader;
         let (clock, battery) = (reader.show_clock, reader.show_battery);
-        if clock && now >= self.chrome.clock_due {
-            let time = Timestamp::now();
-            let minute = sumiya_i18n::time(time);
-            self.chrome.clock_due = now + (60 - time.0.rem_euclid(60)) as f64;
-            dirty |= minute != self.chrome.minute;
-            self.chrome.minute = minute;
+        if !self.wants_clock(ui) {
+            if self.chrome.facts.next().is_some() {
+                self.reset_clock();
+            }
+            return dirty;
         }
-        if battery && now >= self.chrome.power_asked {
-            self.chrome.power_asked = now + 30.;
-            let power = ui.app.conditions().power;
-            let level = power
-                .battery
-                .map(|b| (b, power.charging || !power.on_battery));
-            dirty |= level != self.chrome.battery;
-            self.chrome.battery = level;
-        }
-        if clock || battery {
-            let next = match (clock, battery) {
-                (true, true) => self.chrome.clock_due.min(self.chrome.power_asked),
-                (true, _) => self.chrome.clock_due,
-                _ => self.chrome.power_asked,
-            };
-            tx.wake_after_key(CLOCK, Duration::from_secs_f64(next - now));
+        let mobile = frame().mobile;
+        #[cfg(target_os = "android")]
+        if battery {
+            let facts = &mut self.chrome.facts;
+            let plug = facts.plug.get_or_insert_with(|| {
+                let cancel = self.ctx.scope.child_token();
+                let changed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let signal = changed.clone();
+                let desk = self.desk.clone();
+                self.app.watch_reader_power(cancel.clone(), move || {
+                    signal.store(true, std::sync::atomic::Ordering::Release);
+                    desk.wake();
+                });
+                Plug { cancel, changed }
+            });
+            if plug
+                .changed
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+            {
+                facts.power_due = None;
+            }
         }
         dirty
+            | self
+                .chrome
+                .facts
+                .update(tx, clock, battery, mobile, || ui.app.conditions().power)
     }
     /// Over a page read without bars, a pointer that rests is in the way.
     fn hide_pointer(&mut self, ui: &Ui, tx: &mut Tx) {
         let away = !self.bars(ui).fixed;
         let resting = away
+            && frame().hover
             && self.hand.pointer.is_some()
             && !self.lens.on
             && self.chrome.panel.is_none()
@@ -192,6 +325,7 @@ impl Reader {
         };
         // Nobody reads through a menu or behind another window.
         let held = advance.paused
+            || self.hand.touching()
             || !self.focused && !ui.headless
             || self.chrome.panel.is_some()
             || ui.window().overlays.busy();
@@ -260,20 +394,22 @@ impl Reader {
         tx.set_full_screen(on);
     }
     pub(super) fn toggle_original(&mut self) {
-        self.compare = None;
-        self.lens.made.clear();
         let Some((first, last)) = self.pages_on_screen() else {
             return;
         };
-        let pages: Vec<PageId> = (first..=last)
-            .map(|i| PageId::new(self.chapter, i))
-            .collect();
-        let better = |p: &PageId| {
-            self.engine
-                .view(*p)
-                .is_some_and(|v| !matches!(v.enhanced, Enhanced::None))
+        let chapter = self.chapter;
+        let pages = (first..=last).map(|i| PageId::new(chapter, i));
+        self.compare = None;
+        self.lens.made.clear();
+        let better = |page| match self.engine.view(page).map(|v| v.enhanced) {
+            None | Some(Enhanced::None) => false,
+            Some(Enhanced::Failed(_)) if frame().mobile => {
+                self.engine.retry(page);
+                false
+            }
+            _ => true,
         };
-        if pages.iter().any(better) {
+        if pages.clone().any(better) {
             self.original ^= true;
         } else {
             // Nothing was made for these pages by itself: the reader wants it now.
@@ -500,10 +636,10 @@ impl Reader {
                 self.book().map_or(0, super::Book::pages)
             ));
         }
-        if reader.show_clock && !self.chrome.minute.is_empty() {
-            parts.push(self.chrome.minute.clone());
+        if reader.show_clock && !self.chrome.facts.minute.is_empty() {
+            parts.push(self.chrome.facts.minute.clone());
         }
-        if let Some((level, _)) = self.chrome.battery.filter(|_| reader.show_battery) {
+        if let Some((level, _)) = self.chrome.facts.battery.filter(|_| reader.show_battery) {
             parts.push(sumiya_i18n::percent(f64::from(level) / 100.));
         }
         if parts.is_empty() {
@@ -688,7 +824,7 @@ impl Reader {
         // On a phone the names need the room, and the system shows both above.
         if reader.show_battery
             && !f.mobile
-            && let Some((level, plugged)) = self.chrome.battery
+            && let Some((level, plugged)) = self.chrome.facts.battery
         {
             let ink = if level <= 15 && !plugged {
                 c.danger
@@ -703,11 +839,11 @@ impl Reader {
                 ink,
             ));
         }
-        if reader.show_clock && !f.mobile && !self.chrome.minute.is_empty() {
+        if reader.show_clock && !f.mobile && !self.chrome.facts.minute.is_empty() {
             bar = bar.child(fact(
                 "fact-clock",
                 None,
-                self.chrome.minute.clone(),
+                self.chrome.facts.minute.clone(),
                 t("set-reader-show-clock"),
                 c.ink2,
             ));
@@ -1325,7 +1461,8 @@ impl Reader {
                     glyph: None,
                     hint: t_args("reader-go-hint", &[("pages", &pages.to_string())]).into(),
                     edit,
-                },
+                }
+                .keyboard(rune::InputMode::Numeric, rune::EnterKeyHint::Done),
                 |ui: &mut Ui| ui.edit_opt::<Reader>(|r| r.go_field.as_mut()),
                 |_, _| {},
                 |ui, tx| act(ui, |r, ui| r.go_to_typed(ui, tx)),
@@ -1530,6 +1667,72 @@ pub fn fits(ui: &Ui, current: Fit, width: f32) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn phone_indicators_share_minute_wakes_and_draw_only_new_words() {
+        use rune::{Env, Runtime};
+        use std::{cell::Cell, time::UNIX_EPOCH};
+
+        #[derive(Default)]
+        struct Meter {
+            facts: Facts,
+            clock: bool,
+            battery: bool,
+            charge: u8,
+            reads: Cell<u32>,
+            draws: Cell<u32>,
+        }
+        let _turn = crate::speak("en");
+        let mut window = Runtime::new(
+            Meter::default(),
+            |m, _| {
+                m.draws.set(m.draws.get() + 1);
+                rune::el()
+            },
+            (400., 800.),
+            Env::default(),
+        );
+        window.set_wall_time(UNIX_EPOCH + Duration::from_secs(1_768_435_200));
+        window.poll = Some(|m, _, tx| {
+            m.facts.update(tx, m.clock, m.battery, true, || {
+                m.reads.set(m.reads.get() + 1);
+                sumiya_platform::Power {
+                    battery: Some(m.charge),
+                    ..Default::default()
+                }
+            })
+        });
+        window.state.clock = true;
+        window.state.battery = true;
+        window.state.charge = 66;
+        window.frame(0.);
+        let baseline = window.state.draws.get();
+        for minute in 1..=5 {
+            assert_eq!(window.next_wake(), Some(Duration::from_secs(60)));
+            window.frame(30.);
+            assert_eq!(window.state.draws.get(), baseline + minute - 1);
+            assert_eq!(window.next_wake(), Some(Duration::from_secs(30)));
+            window.frame(30.);
+            assert_eq!(window.state.draws.get(), baseline + minute);
+            assert_eq!(window.state.reads.get(), 1 + minute);
+        }
+        window.state.clock = false;
+        window.frame(0.);
+        let baseline = window.state.draws.get();
+        for charge in [66, 66, 65, 65, 64] {
+            window.state.charge = charge;
+            assert_eq!(window.next_wake(), Some(Duration::from_secs(60)));
+            window.frame(60.);
+            assert_eq!(window.state.draws.get(), baseline + u32::from(66 - charge));
+        }
+        window.state.battery = false;
+        window.frame(0.);
+        assert!(window.next_wake().is_none());
+        let before = (window.state.reads.get(), window.state.draws.get());
+        window.frame(300.);
+        assert!(window.next_wake().is_none());
+        assert_eq!((window.state.reads.get(), window.state.draws.get()), before);
+    }
+
     #[test]
     fn small_copies_fit_their_box() {
         assert_eq!(small((800, 1200), 200., 200.), (133., 200.));

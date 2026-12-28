@@ -6,6 +6,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.InterruptedIOException
 import java.io.OutputStream
+import java.nio.file.FileAlreadyExistsException
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
@@ -77,13 +78,24 @@ internal object DocumentIO {
         seconds: Long,
         cancel: () -> Unit,
         cancelled: () -> Boolean,
+        finished: (() -> Unit)? = null,
         work: (Silence) -> T,
     ): T {
-        if (cancelled()) throw InterruptedIOException("document request cancelled")
+        if (cancelled()) {
+            finished?.invoke()
+            throw InterruptedIOException("document request cancelled")
+        }
         val silence = Silence(seconds)
         val answer = try {
-            providers.submit(authority) { work(silence) }
+            providers.submit(authority) {
+                try {
+                    work(silence)
+                } finally {
+                    finished?.invoke()
+                }
+            }
         } catch (_: RejectedExecutionException) {
+            finished?.invoke()
             throw TimeoutException("document provider is busy")
         }
         while (!cancelled()) {
@@ -107,6 +119,46 @@ internal object DocumentIO {
         if (cancelled()) throw InterruptedIOException("document request cancelled")
         throw TimeoutException("document provider stopped answering")
     }
+
+    /** A rename can outlive its caller. Do not start a rollback until it has answered. */
+    class Unconfirmed(cause: Exception) : TimeoutException("document change unconfirmed") {
+        init { initCause(cause) }
+    }
+    private val changing = ConcurrentHashMap.newKeySet<Pair<String, String>>()
+
+    fun pending(address: String, old: String) = (address to old) in changing
+
+    fun publish(
+        authority: String,
+        address: String,
+        old: String,
+        seconds: Long,
+        cancel: () -> Unit,
+        stopping: () -> Boolean = { false },
+        work: () -> Unit,
+    ) {
+        val key = address to old
+        if (!changing.add(key)) throw Unconfirmed(TimeoutException("rename still pending"))
+        try {
+            // A reader cannot interrupt publication. A process handing over to
+            // another profile leaves the receipt for the next start instead.
+            ask(authority, seconds, cancel, stopping, { changing.remove(key) }) { work() }
+        } catch (e: InterruptedIOException) {
+            throw Unconfirmed(e)
+        } catch (e: TimeoutException) {
+            throw Unconfirmed(e)
+        }
+    }
+
+    /** Another download may already be filling the directory we asked for. */
+    fun discardCreated(
+        directory: Boolean,
+        requested: String,
+        failure: Exception,
+        actual: () -> String?,
+        empty: () -> Boolean,
+    ): Boolean = !directory || failure is FileAlreadyExistsException &&
+        actual() == "$requested (1)" && empty()
 
     /** Rows from a pending query are only a preview, not evidence that a book is gone. */
     inline fun <T> complete(error: String?, loading: Boolean, wait: () -> Unit, read: () -> T): T? {

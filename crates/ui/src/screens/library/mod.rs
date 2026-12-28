@@ -775,27 +775,31 @@ impl LibraryScreen {
         let (count, cols) = (plan.lines.len(), shape.cols);
         let head = (HEAD * frame().text).round();
         let heights = plan.clone();
+        let pins = Pins::new(headed);
+        let list = pins.group(col());
         let build = {
             let (plan, columns) = (plan.clone(), columns.clone());
             move |ui: &Ui, i: usize| match plan.lines.get(i) {
-                Some(Line::Head(section)) => section_head(&plan, *section, head),
+                Some(Line::Head(section)) => pins.pin(section_head(&plan, *section, head), 0.),
                 Some(Line::Cells(from, to)) => {
                     let Some(s) = ui.screen::<Self>() else {
                         return el();
                     };
                     let cells =
                         (*from..*to).map(|cell| s.cell(ui, &plan, cell, shape, view, &columns));
-                    row()
-                        .w_full()
-                        .h(shape.line)
-                        .gap(shape.gap)
-                        .items_start()
-                        .children(cells)
+                    pins.row(
+                        row()
+                            .w_full()
+                            .h(shape.line)
+                            .gap(shape.gap)
+                            .items_start()
+                            .children(cells),
+                    )
                 }
                 None => el(),
             }
         };
-        let mut list = col()
+        let mut list = list
             .key("shelf")
             .role("list")
             .w_full()
@@ -897,7 +901,7 @@ impl LibraryScreen {
                 )
                 .child(content);
         }
-        let scroll = scroller_at(SCROLL, &self.place, content)
+        let scroll = page_scroll(SCROLL, &self.place, content, if headed { head } else { 0. })
             .on_key(|ui: &mut Ui, e, tx| {
                 ui.with::<Self, _>(|s, ui| s.keys(ui, e, tx))
                     .unwrap_or(false)
@@ -923,7 +927,7 @@ impl LibraryScreen {
                 .grow(1.)
                 .shrink()
                 .min_h(0.)
-                .child(self.columns_head(ui, &columns, g))
+                .child(under_heading(self.columns_head(ui, &columns, g)))
                 .child(scroll);
         }
         scroll
@@ -971,8 +975,18 @@ impl LibraryScreen {
             LibraryView::List => (12., (shape.line - 20.) / 2.),
             LibraryView::Detailed => (7., 7.),
         };
-        let rest = if active || !frame().hover { 1. } else { 0. };
-        if active || frame().hover {
+        if active && frame().mobile {
+            // The whole tile toggles selection, including its corner.
+            let mark = tick_mark(chosen.filter(|on| *on))
+                .size(20., 20.)
+                .absolute(box_at.0, box_at.1)
+                .inert();
+            face = face.child(if chosen == Some(true) {
+                mark
+            } else {
+                mark.fill(c.bg.alpha(0.82))
+            });
+        } else if active || frame().hover {
             face = face.child(
                 tick(
                     format!("{key}-tick"),
@@ -993,7 +1007,7 @@ impl LibraryScreen {
                 } else {
                     c.bg.alpha(0.82)
                 })
-                .group_opacity(rest, 1.)
+                .group_opacity(if active { 1. } else { 0. }, 1.)
                 .group_focus_within(key.clone()),
             );
         }
@@ -1236,7 +1250,6 @@ fn section_head(plan: &Plan, i: usize, height: f32) -> El {
         .label(format!("{}, {}", section.title, section.count))
         .expanded(!section.folded)
         .focusable(true)
-        .sticky_top(0.)
         .w_full()
         .h(height)
         .gap(9.)
@@ -1432,7 +1445,7 @@ impl Screen for LibraryScreen {
         let mut main = col().key("shelf-main").w(wide).h_full().min_h(0.);
         let chips = filters::chips(&self.filters);
         if !chips.is_empty() {
-            main = main.child(self.active(chips, g));
+            main = main.child(under_heading(self.active(chips, g)));
         }
         main = main.child(self.body(ui, width, g));
         if self.selection.is_active() && !carrying {
@@ -1640,6 +1653,63 @@ impl LibraryScreen {
 mod tests {
     use super::*;
     use crate::screens::testing::{book, until};
+
+    #[test]
+    fn a_phone_collection_tile_has_one_selection_target_and_actions_without_a_drag() {
+        crate::test_window(Route::Settings(None), |root| {
+            let app = root.state.app.clone();
+            let title = book(&app, "Spring");
+            let id = app.library().create_collection("Books", "", None).unwrap();
+            app.library().add_to_collection(id, &[title]).unwrap();
+            let mut window = rune::Runtime::new(
+                Ui::new(app, Route::Collection(id), true),
+                |ui: &Ui, cx| {
+                    crate::theme::set(ui, cx, false);
+                    on_phone([0.; 4], || {
+                        let s = ui.screen::<LibraryScreen>().unwrap();
+                        let shape = s.shape(ui, 380.);
+                        let plan = s.plan(false, shape.cols);
+                        col()
+                            .w_full()
+                            .h_full()
+                            .child(s.cell(ui, &plan, 0, shape, LibraryView::Grid, &[]))
+                            .child(s.bulk(ui, 412.))
+                            .children(overlay::layers(ui, cx))
+                    })
+                },
+                (412., 915.),
+                rune::Env::new(true, 1.),
+            );
+            window.poll = Some(crate::poll);
+            window
+                .state
+                .screen_mut::<LibraryScreen>()
+                .unwrap()
+                .selection
+                .mode = true;
+            let key = format!("title-{title}");
+            until(&mut window, "collection tile", |w| w.find(&key).is_some());
+            assert!(window.find_all_by_role("checkbox", &t("select")).is_empty());
+            let tile = window
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(&key))
+                .unwrap()
+                .rect;
+            let (x, y) = (tile[0] + tile[2] - 17., tile[1] + 17.);
+            window.pointer_down(x, y);
+            window.pointer_up(x, y);
+            window.frame(0.);
+            assert_eq!(
+                window.state.screen::<LibraryScreen>().unwrap().chosen(),
+                [title]
+            );
+            window.click("bulk-more");
+            until(&mut window, "collection actions", |w| {
+                w.find("title-uncollect").is_some()
+            });
+        });
+    }
 
     #[test]
     fn two_drops_before_the_collection_reloads_keep_both_moves() {

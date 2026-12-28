@@ -247,8 +247,22 @@ impl Camera {
             tau: GLIDE * (0.4 + 1.6 * smoothness),
         };
     }
+    /// The speed still left when a finger catches the sheet.
+    pub fn coasting(&self) -> Option<Xy> {
+        match self.motion {
+            Motion::Fling { speed, .. } => Some(speed),
+            _ => None,
+        }
+    }
     /// Let go while moving at `speed` pixels per second.
     pub fn fling(&mut self, speed: Xy, inertia: f64) {
+        let speed: Xy = std::array::from_fn(|i| {
+            if self.room(i, speed[i] > 0.) > 0. {
+                speed[i]
+            } else {
+                0.
+            }
+        });
         let fast = speed[0].hypot(speed[1]) > 60.;
         self.motion = if fast && inertia > 0. {
             Motion::Fling {

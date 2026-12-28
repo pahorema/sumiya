@@ -213,15 +213,20 @@ impl App {
                     stop.cancelled().await;
                     break;
                 };
-                let transition = {
+                let (transition, power_changed) = {
                     let mut machine = app.condition_state();
                     let before = machine.connection;
+                    let power_changed = machine.power.is_some() && matches!(item, News::Power(_));
                     if !machine.record(item) {
                         continue;
                     }
-                    before.zip(machine.connection)
+                    (before.zip(machine.connection), power_changed)
                 };
                 app.conditions_changed();
+                if cfg!(target_os = "android") && power_changed {
+                    // Reevaluate automatic enhancement and its explanation on screen.
+                    app.exec().emit(Event::Settings);
+                }
                 if let Some((before, now)) = transition
                     && before.online != now.online
                     && !crate::read(&app.0.settings).network.offline

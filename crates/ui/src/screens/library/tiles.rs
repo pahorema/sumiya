@@ -248,6 +248,13 @@ pub fn spoken(m: &MangaSummary) -> String {
 /// A row of a home page, drawn from titles: covers with a line of news under each.
 pub fn story(ui: &Ui, key: String, m: &MangaSummary, w: f32, line: String) -> El {
     let c = p();
+    let cover = ui.strip_cover(key.as_str(), |visible| {
+        if visible {
+            face(ui, m, w, None)
+        } else {
+            el().size(w, cover_height(w))
+        }
+    });
     col()
         .key(key)
         .role("button")
@@ -258,7 +265,7 @@ pub fn story(ui: &Ui, key: String, m: &MangaSummary, w: f32, line: String) -> El
         .gap(8.)
         .hover_group()
         .press_scale(0.985)
-        .child(face(ui, m, w, None))
+        .child(cover)
         .child(
             col()
                 .w_full()

@@ -3,7 +3,10 @@ use std::io::ErrorKind;
 pub(super) fn kind(name: &str, msg: &str) -> ErrorKind {
     match name.rsplit('.').next().unwrap_or_default() {
         "FileNotFoundException" => ErrorKind::NotFound,
-        "TimeoutException" | "SocketTimeoutException" => ErrorKind::TimedOut,
+        "FileAlreadyExistsException" => ErrorKind::AlreadyExists,
+        "TimeoutException" | "SocketTimeoutException" | "DocumentIO$Unconfirmed" => {
+            ErrorKind::TimedOut
+        }
         // Interrupted means retry. A cancelled request must end instead.
         "InterruptedIOException" | "OperationCanceledException" => ErrorKind::ConnectionAborted,
         "OutOfMemoryError" => ErrorKind::OutOfMemory,

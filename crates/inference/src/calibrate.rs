@@ -108,7 +108,24 @@ impl Upscaler {
         engine.prepare(ctl).await?;
         let providers = engine.available()?;
         let device = engine.profiles().device()?;
-        let jobs = jobs(&providers);
+        let jobs = if cfg!(target_os = "android") {
+            let mut phone = Vec::new();
+            for (model, _) in representatives() {
+                if phone.iter().any(|(m, _, _, _)| m == &model) {
+                    continue;
+                }
+                let sizes = crate::plan::phone_sizes(model, engine.loader().gpu.halves());
+                phone.extend(
+                    sizes
+                        .iter()
+                        .rev()
+                        .map(|side| (model, Provider::Webgpu, *side, 28)),
+                );
+            }
+            phone
+        } else {
+            jobs(&providers)
+        };
         let start = Instant::now();
         let total = jobs.len() as u32;
         let mut missing: Option<Error> = None;

@@ -181,12 +181,13 @@ fn gauge(title: Cow<'static, str>, value: String, detail: String, past: &[f64], 
         .w(width)
         .gap(2.)
         .py(12.)
-        .child(label(title, body(12.5, 480.), c.ink3).truncate())
+        .child(label(title, body(12.5, 480.), c.ink3).w_full().wrap())
         .child(
             row()
                 .w_full()
                 .gap(10.)
                 .items_end()
+                .flex_wrap()
                 .child(label(value, figures(25., 640.), c.ink).nowrap())
                 .child(el().grow(1.))
                 .child(chart::spark(past, ((width * 0.42).min(96.), 26.))),
@@ -239,7 +240,12 @@ pub fn live(s: &SettingsScreen, ui: &Ui, width: f32) -> El {
     let budget = ui.app.budgets();
     let nothing = || t("diagnostics-not-yet").into_owned();
     // ── The four numbers that say how things are ──
-    let (_, each) = columns(width, 200., 24.);
+    let (_, each) = columns(width, 200. * touch(1., frame().text), 24.);
+    let each = if frame().mobile && each < 184. * frame().text {
+        width
+    } else {
+        each
+    };
     let kept = sized(&now.measured, "cache.ram.bytes").max(0) as u64;
     let textures = sized(&now.measured, "render.texture_bytes").max(0) as u64;
     let mut top = row()
@@ -526,7 +532,7 @@ fn timings(measured: &Snapshot, width: f32) -> El {
                 label(title, body(13., 480.), c.ink2)
                     .grow(1.)
                     .shrink()
-                    .truncate(),
+                    .wrap(),
             );
         for &i in shown {
             line = line.child(cell(
@@ -744,7 +750,7 @@ pub fn logs(s: &SettingsScreen, width: f32) -> El {
     if total == 0 {
         return block.child(label(t("log-nothing"), body(13., 480.), c.ink3).py(12.));
     }
-    let narrow = width < 560.;
+    let narrow = width < 560. * touch(1., frame().text);
     let mut list = col()
         .key("logs")
         .role("log")
@@ -779,9 +785,11 @@ pub fn logs(s: &SettingsScreen, width: f32) -> El {
                 .w_full()
                 .wrap_anywhere(),
             )
-            .children(
-                (!l.part.is_empty()).then(|| label(l.part.clone(), mono(11.), c.ink3).truncate()),
-            );
+            .children((!l.part.is_empty()).then(|| {
+                label(l.part.clone(), mono(11.), c.ink3)
+                    .w_full()
+                    .wrap_anywhere()
+            }));
         let line = if narrow {
             col().gap(4.).child(head).child(text)
         } else {

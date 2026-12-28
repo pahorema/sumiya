@@ -437,7 +437,8 @@ impl Components {
                     inner.check()?;
                     result.files += 1;
                     let path = crate::unpack::safe(&file.path)?;
-                    if !matches!(regular(&folder, &path), Ok(Some(m)) if m.len() == file.size) {
+                    let library = cfg!(target_os = "android") && path.extension().is_some_and(|ext| ext == "so");
+                    if !matches!(regular(&folder, &path), Ok(Some(m)) if m.len() == file.size && (!library || m.permissions().readonly())) {
                         result.damaged.push(file.path.clone());
                         continue;
                     }
@@ -596,7 +597,13 @@ impl Components {
             ]
         };
         let parts = OrtParts {
-            ort_dll: dll("onnxruntime", ort),
+            // The Android build is the entire WebGPU part, not a plugin.
+            ort_dll: dll("onnxruntime", ort).or_else(|| {
+                let library = dll("webgpu", "libonnxruntime.so")?;
+                let file = library.symlink_metadata().ok()?;
+                (file.is_file() && file.len() > 0 && file.permissions().readonly())
+                    .then_some(library)
+            }),
             rtx_dir: folder("tensorrt-rtx", rtx),
             cuda_dir: folder("cuda", cuda),
             cudnn_dir: folder("cudnn", cudnn),
@@ -934,7 +941,7 @@ mod tests {
             &paths,
             vec![bundled.clone()],
             Trust::default(),
-            Catalogue::built_in().unwrap(),
+            Catalogue::parse_for(include_str!("../catalogue.json"), "win-x64").unwrap(),
             Fetcher::new().unwrap(),
         )
         .unwrap();

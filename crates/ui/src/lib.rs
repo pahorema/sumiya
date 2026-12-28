@@ -133,6 +133,7 @@ pub fn run(app: App, start: Start) {
         .prewarm_shaders(sumiya_renderer::prewarm())
         .turn_scope_with_key(|ui: &mut Ui, key| ui.enter(key), |_, _| {})
         .on_focus(focus)
+        .on_clock_change(reader::clock_changed)
         // A second start hands over its command line and leaves.
         .on_open_args(|ui: &mut Ui, start, tx| {
             ui.requested(Request::parse(start.args(), start.cwd()), tx);
@@ -158,8 +159,10 @@ pub fn run(app: App, start: Start) {
             if let Some(pressed) = window.state.turned.take() {
                 sumiya_diagnostics::Metric::PageTurn.record(pressed.elapsed());
             }
-            if window.state.drawn() && std::env::var("MANGA_MEASURE_UI").is_ok_and(|v| v == "start")
-            {
+            let loaded = window.state.drawn();
+            #[cfg(target_os = "android")]
+            window.state.app.first_picture();
+            if loaded && std::env::var("MANGA_MEASURE_UI").is_ok_and(|v| v == "start") {
                 println!("start,{}", sumiya_platform::uptime().as_millis());
                 closing.quit();
             }

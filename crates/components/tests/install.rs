@@ -12,8 +12,8 @@ use std::{
 };
 use sumiya_components::{
     Applied, Archive, Catalogue, Components, Download, Fetcher, Hardware, Installation, Licence,
-    Needs, PLATFORM, PackageSource, Part, PartState, SecretKey, Take, Trust, confirm, pack_folder,
-    pack_update, rollback, swap_pending, write_packages,
+    Needs, PLATFORM, PackageSource, Part, PartState, SecretKey, Take, Trust, UpdateArchive,
+    UpdateManifest, UpdateSystem, confirm, pack_folder, rollback, swap_pending, write_packages,
 };
 use sumiya_core::{ComponentPhase, ContentHash, Ctl, ErrorKind, Event, Paths, Priority};
 use sumiya_exec::{Exec, ExecConfig};
@@ -695,6 +695,64 @@ fn kept(here: &Installation, key: &sumiya_components::PublicKey) -> sumiya_core:
     warning.expect("the reader must hear why the update was not applied")
 }
 
+/// Leave a version in `out` as a release has it: the archive for everybody, the signed list.
+fn release(
+    folder: &Path,
+    version: &str,
+    earlier: Option<&UpdateManifest>,
+    out: &Path,
+    key: &SecretKey,
+) -> UpdateManifest {
+    let program = |name: &str| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(folder.join(name))
+                .unwrap()
+                .permissions()
+                .mode();
+            mode & 0o111 != 0
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = name;
+            false
+        }
+    };
+    let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+        Vec::new(),
+        flate2::Compression::fast(),
+    ));
+    for (name, data) in tree(folder)
+        .into_iter()
+        .chain([("portable.flag".to_owned(), Vec::new())])
+    {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        tar.append_data(&mut header, format!("Sumiya/{name}"), &data[..])
+            .unwrap();
+    }
+    let raw = tar.into_inner().unwrap().finish().unwrap();
+    let archive = UpdateArchive::new(
+        &format!("Sumiya-{version}.tar.gz"),
+        raw.len() as u64,
+        ContentHash::of(&raw),
+    );
+    fs::create_dir_all(out).unwrap();
+    fs::write(out.join(&archive.name), raw).unwrap();
+    UpdateManifest::publish(
+        PLATFORM,
+        UpdateSystem::of(folder, archive, program).unwrap(),
+        version.parse().unwrap(),
+        None,
+        earlier,
+        out,
+        key,
+    )
+    .unwrap()
+}
+
 #[test]
 fn updates_swap_confirm_and_roll_back() {
     let place = Place::new();
@@ -726,28 +784,12 @@ fn updates_swap_confirm_and_roll_back() {
         fs::set_permissions(new.join("docs/a.txt"), program).unwrap();
     }
     let version = |v: &str| v.parse().unwrap();
-    let first = pack_update(
-        PLATFORM,
-        &base.join("old"),
-        version("0.3.0"),
-        None,
-        None,
-        &base.join("o"),
-        &key,
-    );
-    let manifest = pack_update(
-        PLATFORM,
-        &new,
-        version("0.4.0"),
-        None,
-        Some(&first.unwrap()),
-        &out,
-        &key,
-    )
-    .unwrap();
-    assert_eq!(manifest.remove, ["gone.dll"]);
-    place.server.put_folder("", &out);
-    let feed = place.server.base.clone();
+    let first = release(&base.join("old"), "0.3.0", None, &base.join("o"), &key);
+    let manifest = release(&new, "0.4.0", Some(&first), &out, &key);
+    let system = &manifest.systems[PLATFORM];
+    assert_eq!(system.remove, ["gone.dll"]);
+    place.server.put_folder("/list", &out);
+    let feed = format!("{}/list", place.server.base);
     let public = key.public();
     let fetcher = Fetcher::with_loopback().unwrap();
     let here = Installation {
@@ -777,7 +819,7 @@ fn updates_swap_confirm_and_roll_back() {
 
     let update = check(&here, &feed, Some(&public)).unwrap().unwrap();
     assert_eq!(update.changed.len(), 3);
-    assert_eq!(update.size, (b"new program".len() + b"twice".len()) as u64);
+    assert_eq!(update.size, system.archive.size);
     let download = || {
         place
             .exec
@@ -787,6 +829,10 @@ fn updates_swap_confirm_and_roll_back() {
     download();
     let untouched = tree(&app);
     assert_eq!(untouched.len(), 3);
+    // Only what changed is taken out, equal files once, and the archive does not stay.
+    let waiting = |folder: &str| fs::read_dir(app.join(".update").join(folder));
+    assert_eq!(waiting("files").unwrap().count(), 2);
+    assert!(waiting("archive").is_err());
 
     // A file that cannot move, as when another program has it open: everything returns
     // to what it was.
@@ -946,16 +992,7 @@ fn an_interrupted_swap_is_undone() {
             ("z.exe", b"3"),
         ],
     );
-    pack_update(
-        PLATFORM,
-        &new,
-        "1.1.0".parse().unwrap(),
-        None,
-        None,
-        &out,
-        &key,
-    )
-    .unwrap();
+    release(&new, "1.1.0", None, &out, &key);
     place.server.put_folder("", &out);
     let here = Installation {
         folder: app.clone(),
@@ -1057,16 +1094,7 @@ fn an_additions_only_update_can_be_undone() {
     fill(&app, &[("reader", b"same")]);
     fill(&new, &[("reader", b"same"), ("docs/empty", b"")]);
     let key = SecretKey::generate().unwrap();
-    pack_update(
-        PLATFORM,
-        &new,
-        "1.1.0".parse().unwrap(),
-        None,
-        None,
-        &out,
-        &key,
-    )
-    .unwrap();
+    release(&new, "1.1.0", None, &out, &key);
     place.server.put_folder("", &out);
     let here = Installation {
         folder: app.clone(),
@@ -1109,6 +1137,57 @@ fn an_additions_only_update_can_be_undone() {
     assert_eq!(tree(&app), tree(&new));
     rollback(&app, |_| Ok(())).unwrap();
     assert_eq!(tree(&app), original);
+}
+
+/// Where the system installs programs, what is published is the only file.
+#[test]
+fn a_package_is_downloaded_as_it_is() {
+    let place = Place::new();
+    let base = place.folder.path();
+    let (app, new, out) = (base.join("app"), base.join("new"), base.join("out"));
+    fs::create_dir(&app).unwrap();
+    let raw = b"a whole package".repeat(1000);
+    fill(&new, &[("Sumiya.apk", &raw)]);
+    fill(&out, &[("Sumiya-1.1.0.apk", &raw)]);
+    let key = SecretKey::generate().unwrap();
+    let archive = UpdateArchive::new("Sumiya-1.1.0.apk", raw.len() as u64, ContentHash::of(&raw));
+    UpdateManifest::publish(
+        PLATFORM,
+        UpdateSystem::of(&new, archive, |_| false).unwrap(),
+        "1.1.0".parse().unwrap(),
+        None,
+        None,
+        &out,
+        &key,
+    )
+    .unwrap();
+    place.server.put_folder("", &out);
+    let here = Installation {
+        folder: app,
+        version: "1.0.0".parse().unwrap(),
+    };
+    let fetcher = Fetcher::with_loopback().unwrap();
+    let public = key.public();
+    // The connection falls on the way: what has arrived is not asked for again.
+    let update = place
+        .exec
+        .block_on(here.check(
+            &place.server.base,
+            Some(&public),
+            &place.exec,
+            &fetcher,
+            &ctl(),
+        ))
+        .unwrap()
+        .unwrap();
+    *place.server.cut.lock().unwrap() = (4000, 1);
+    place
+        .exec
+        .block_on(here.download(&update, &place.exec, &fetcher, &ctl(), |_, _| {}))
+        .unwrap();
+    assert_eq!(*place.server.ranges.lock().unwrap(), ["bytes=4000-"]);
+    let package = here.package(Some(&public)).unwrap();
+    assert_eq!(fs::read(package).unwrap(), raw);
 }
 /// The parts of this project, found where a development build looks for them.
 #[test]
@@ -1181,6 +1260,17 @@ fn real_parts_install() {
         assert!(checked.files > 0 && checked.damaged.is_empty());
     }
     let ort = components.ort().unwrap();
-    assert!(ort.directml.is_some() || ort.webgpu_dir.is_some());
+    if cfg!(target_os = "android") {
+        assert!(
+            ort.ort_dll
+                .unwrap()
+                .metadata()
+                .unwrap()
+                .permissions()
+                .readonly()
+        );
+    } else {
+        assert!(ort.directml.is_some() || ort.webgpu_dir.is_some());
+    }
     assert_eq!(components.models().len(), 2);
 }

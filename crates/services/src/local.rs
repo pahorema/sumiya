@@ -236,8 +236,14 @@ impl App {
 
     /// Add a folder to the library and look inside it.
     pub async fn follow_folder(&self, path: PathBuf) -> Result<FolderScan> {
+        #[cfg(target_os = "android")]
+        let app = self.clone();
         let id = self
             .query(move |library| {
+                let _grant = sumiya_files::hold(&path);
+                if let Some(provider) = sumiya_files::documents(&path) {
+                    provider.retain_read(&path)?;
+                }
                 #[cfg(target_os = "android")]
                 let before = library.roots()?;
                 let result = library.add_root(&path);
@@ -246,12 +252,11 @@ impl App {
                     Ok(_) => {
                         for root in removed(before, &library.roots()?) {
                             if sumiya_files::contains_tree(&path, &root) {
-                                release(&root);
+                                app.release_folder(root);
                             }
                         }
                     }
-                    Err(e) if e.message_key() == "error-root-nested" => release(&path),
-                    Err(_) => {}
+                    Err(_) => app.release_folder(path),
                 }
                 result
             })
@@ -273,6 +278,8 @@ impl App {
     }
     /// Stop following a folder. With `forget` its titles leave the library too.
     pub async fn unfollow_folder(&self, id: RootId, forget: bool) -> Result<()> {
+        #[cfg(target_os = "android")]
+        let app = self.clone();
         self.query(move |library| {
             #[cfg(target_os = "android")]
             let gone = library.roots()?.into_iter().find(|r| r.id == id);
@@ -280,7 +287,7 @@ impl App {
             // Android remembers only so many permissions. Titles that stay need theirs.
             #[cfg(target_os = "android")]
             if let Some(root) = gone.filter(|_| forget) {
-                release(&root.path);
+                app.release_folder(root.path);
             }
             Ok(())
         })
@@ -571,14 +578,113 @@ fn removed(
         .filter(|path| !after.iter().any(|root| root.path == *path))
 }
 
-#[cfg(target_os = "android")]
-fn release(path: &Path) {
-    if let Err(e) = sumiya_platform::activity::release(path) {
-        tracing::warn!("giving a folder back: {e:#}");
+/// A tree permission belongs to the installation, not to the profile that asked for it.
+/// Compare the digest component: the display name of a grant can change independently.
+#[derive(Default)]
+struct Trees {
+    read: HashSet<PathBuf>,
+    write: HashSet<PathBuf>,
+}
+
+impl Trees {
+    /// One scan per profile, not one per permission.
+    fn include(&mut self, db: &sumiya_database::Connection) -> Result<()> {
+        let mut stmt = db.prepare(
+            "WITH paths(name, writable) AS (
+                SELECT path, 0 FROM library_root
+                UNION ALL SELECT path, 0 FROM local_file
+                UNION ALL SELECT location, 1 FROM chapter WHERE location IS NOT NULL
+                UNION ALL SELECT json_extract(value,'$.backup.folder'), 1 FROM setting WHERE key='settings'
+                UNION ALL SELECT json_extract(value,'$.backup.sync_target'), 1 FROM setting WHERE key='settings'
+                UNION ALL SELECT json_extract(value,'$.downloads.folder'), 1 FROM setting WHERE key='settings'
+                UNION ALL SELECT json_extract(value,'$.location'), 1 FROM setting WHERE key GLOB 'downloads/removing/*'
+             ) SELECT DISTINCT substr(name, 1, length(?1) + instr(substr(name, length(?1)+1), '/') - 1), writable
+               FROM paths WHERE name GLOB ?1 || '*/*'",
+        )?;
+        let mut rows = stmt.query([format!("{}/", sumiya_files::DOCUMENTS)])?;
+        while let Some(row) = rows.next()? {
+            let set = if row.get::<_, bool>(1)? {
+                &mut self.write
+            } else {
+                &mut self.read
+            };
+            set.insert(PathBuf::from(row.get::<_, String>(0)?));
+        }
+        Ok(())
+    }
+}
+
+impl App {
+    /// Reconsider a permission once a draft, a followed folder or a setting goes away.
+    pub fn release_folder(&self, path: PathBuf) {
+        if sumiya_files::documents(&path).is_none() {
+            return;
+        }
+        let app = self.clone();
+        self.exec().vital(async move {
+            if let Err(e) = app.release_unused(Some(path)).await {
+                tracing::warn!("giving a folder back: {e:#}");
+            }
+        });
+    }
+
+    pub(crate) async fn release_unused(&self, one: Option<PathBuf>) -> Result<()> {
+        use sumiya_database::{Connection, rusqlite::OpenFlags};
+        let Some(provider) = sumiya_files::documents(Path::new(sumiya_files::DOCUMENTS)) else {
+            return Ok(());
+        };
+        let app = self.clone();
+        self.exec()
+            .disk(&Ctl::new(Priority::Background), move || {
+                let sweep = sumiya_files::Sweep::begin();
+                let trees = match one {
+                    Some(path) => vec![path],
+                    None => provider.trees()?,
+                };
+                if trees.is_empty() {
+                    return Ok(());
+                }
+                // Don't give away access until changes to the chosen places are durable.
+                {
+                    let mut saved = app
+                        .0
+                        .saving
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    app.save_settings(&mut saved)?;
+                }
+                let mut used = Trees::default();
+                app.database().read(|db| used.include(db))?;
+                for profile in app.0.profiles.list()? {
+                    let file = app.0.profiles.paths(&profile)?.database();
+                    if file != app.paths().database() && file.try_exists()? {
+                        let db =
+                            Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                        used.include(&db)?;
+                    }
+                }
+                for path in trees {
+                    if let Some(tree) = path.parent()
+                        && !used.write.contains(tree)
+                    {
+                        let app = app.clone();
+                        let retry = path.clone();
+                        sweep.release(&path, used.read.contains(tree), move || {
+                            app.release_folder(retry)
+                        })?;
+                    }
+                }
+                Ok(())
+            })
+            .await
     }
 }
 
 pub(crate) type Turn = tokio::sync::Mutex<()>;
+
+#[cfg(test)]
+#[path = "../../files/tests/common/mod.rs"]
+mod test_documents;
 
 #[cfg(test)]
 mod tests {
@@ -586,6 +692,47 @@ mod tests {
     use crate::App;
     use std::{fs, io::Write, path::PathBuf};
     use sumiya_core::{Ctl, Paths, Priority, Timestamp};
+
+    #[test]
+    fn retired_folders_keep_access_for_backups_and_saved_chapters() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = sumiya_database::Database::open(&dir.path().join("reader.sqlite")).unwrap();
+        let tree = std::path::Path::new("/documents/123");
+        let used = || {
+            let mut used = super::Trees::default();
+            db.read(|db| used.include(db)).unwrap();
+            (used.read.contains(tree), used.write.contains(tree))
+        };
+        let mut settings = db.settings().unwrap();
+        settings.backup.folder = Some("/documents/123/Books".into());
+        db.save_settings(&settings).unwrap();
+        assert_eq!(used(), (false, true));
+        settings.backup.folder = None;
+        settings.backup.sync_target = Some("/documents/123/Old name".into());
+        db.save_settings(&settings).unwrap();
+        assert_eq!(used(), (false, true));
+        settings.backup.sync_target = Some("/documents/1234/Other".into());
+        db.save_settings(&settings).unwrap();
+        assert_eq!(used(), (false, false));
+        db.write(|db| {
+            Ok(db.execute(
+                "INSERT INTO library_root(path) VALUES('/documents/123/Library')",
+                [],
+            )?)
+        })
+        .unwrap();
+        assert_eq!(used(), (true, false));
+        db.write(|db| {
+            db.execute_batch(
+                "INSERT INTO manga(package,source,url,title) VALUES('a',1,'a','book');
+                INSERT INTO chapter(manga,url,title,position,offline,location)
+                VALUES(last_insert_rowid(),'c','c',0,1,'/documents/123/Books/book.cbz');",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(used(), (true, true));
+    }
 
     #[test]
     fn exchanges_of_names_do_not_get_split_between_batches() {
@@ -1062,6 +1209,62 @@ mod tests {
             assert_eq!((scan.missing, scan.added), (0, 0));
             assert_eq!(lib.manga(manga).unwrap().cover_revision, revision);
         }
+    }
+
+    #[test]
+    fn equal_document_names_keep_the_known_books_progress_when_forgetting_missing_files() {
+        let drive = super::test_documents::provide();
+        let mut books = Books::new();
+        let root = PathBuf::from(super::test_documents::ROOT);
+        let one = root.join("one.cbz");
+        let two = root.join("two.cbz");
+        for (path, color) in [(&one, 8), (&two, 20)] {
+            let tmp = books._dir.path().join(path.file_name().unwrap());
+            cbz(&tmp, color);
+            drive
+                .lock()
+                .unwrap()
+                .items
+                .insert(path.clone(), Some(fs::read(tmp).unwrap()));
+        }
+        let chosen = root.clone();
+        let checked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done = checked.clone();
+        drive.lock().unwrap().on_retain = Some(Box::new(move || {
+            sumiya_files::Sweep::begin()
+                .release(&chosen, false, move || {
+                    done.store(true, std::sync::atomic::Ordering::SeqCst)
+                })
+                .unwrap();
+        }));
+        books
+            .app
+            .exec()
+            .block_on(books.app.follow_folder(root.clone()))
+            .unwrap();
+        assert_eq!(drive.lock().unwrap().releases, 0);
+        assert!(checked.load(std::sync::atomic::Ordering::SeqCst));
+        books.id = books
+            .app
+            .library()
+            .roots()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.path == root)
+            .unwrap()
+            .id;
+        books.root = root;
+        let old = books.read("one.cbz");
+        drive.lock().unwrap().duplicate = Some(one.clone());
+        books.app.close_books();
+        let report = books.scan();
+        let forgotten = books.app.library().forget_missing().unwrap();
+        assert_eq!((forgotten, report.missing), (0, 0));
+        assert!(report.failed.iter().any(|(path, _)| path == &one));
+        drive.lock().unwrap().duplicate = None;
+        books.scan();
+        let current = books.at("one.cbz");
+        assert_eq!((current.id, current.progress), (old.id, old.progress));
     }
 
     #[test]

@@ -26,6 +26,7 @@ program. The full archive already contains those marked ●.
 | Package verification ● | [Android apksig](https://android.googlesource.com/platform/tools/apksig/) | Apache 2.0 |
 | DirectML ● | [ONNX Runtime](https://github.com/microsoft/onnxruntime) and [DirectML 1.15.4](https://www.nuget.org/packages/Microsoft.AI.DirectML/1.15.4) | MIT, Microsoft terms |
 | ONNX Runtime and WebGPU, on Linux ● | [ONNX Runtime 1.31.1](https://github.com/microsoft/onnxruntime) and its [WebGPU EP 0.6.0](https://pypi.org/project/onnxruntime-ep-webgpu/), with [Dawn](https://dawn.googlesource.com/dawn) inside | MIT, BSD-3-Clause |
+| ONNX Runtime and WebGPU, on Android | [ONNX Runtime 1.32.0 for Android](https://repo.maven.apache.org/maven2/com/microsoft/onnxruntime/onnxruntime-android/1.32.0/), with [Dawn](https://dawn.googlesource.com/dawn) inside | MIT, BSD-3-Clause |
 | TensorRT for RTX ● | [TensorRT-RTX EP 0.5.1](https://github.com/NVIDIA/TensorRT-RTX-EP-ABI) | Apache 2.0, NVIDIA terms |
 | CUDA and cuDNN | [ONNX Runtime CUDA EP](https://github.com/microsoft/onnxruntime/releases/tag/plugin-ep-cuda/v0.4.0), cuBLAS, NVRTC, cuDNN | MIT, CUDA EULA, cuDNN SLA |
 | Page models | [MangaJaNai and IllustrationJaNai](https://github.com/the-database/MangaJaNai/releases) by the-database | [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/), non-commercial use only |

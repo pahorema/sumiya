@@ -173,7 +173,12 @@ adb logcat -s Rune Sumiya                                 # panics and prints of
 adb shell am start -a android.intent.action.VIEW -d sumiya://library com.sumiya.mangareader
 ```
 
-What does not depend on the system is tested on a computer. The Rust half of the package has no tests of its own.
+What does not depend on the system is tested on a computer. The Rust half of the package has no tests of its own. Those of the Kotlin half need `kotlinc` and Java, no device:
+
+```sh
+kotlinc crates/android/java/com/sumiya/mangareader/{DocumentIO,RequestQueue,WindowStart}.kt crates/android/tests/Native.kt \
+  -include-runtime -d target/native-tests.jar && java -jar target/native-tests.jar
+```
 
 ## Finding out what went wrong
 
@@ -220,6 +225,6 @@ The subject of a commit is a sentence about what is now true for readers or deve
 
 1. `version` in the root `Cargo.toml`, then a build so that `Cargo.lock` follows.
 2. `versionName` and `versionCode` in `crates/android/AndroidManifest.xml`; the package does not build if they differ.
-3. `crates/app/assets/sumiya.manifest`, the title of [STATUS](../STATUS.md), the file names in [BUILD](BUILD.md), the example in `.github/ISSUE_TEMPLATE/bug.yml`.
+3. `crates/app/assets/sumiya.manifest`, the title of [STATUS](../STATUS.md), the example in `.github/ISSUE_TEMPLATE/bug.yml`.
 4. *Unreleased* in [CHANGELOG](../CHANGELOG.md) becomes the number.
 5. [Publishing](BUILD.md#publishing-a-version).

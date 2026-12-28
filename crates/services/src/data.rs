@@ -65,7 +65,7 @@ impl App {
                 let path = std::path::Path::new(&name);
                 let modified = match sumiya_files::meta(path) {
                     Ok(meta) => Some(meta.modified),
-                    // A missing grant also looks like NotFound on Android.
+                    // A provider can be away. Only a local disk can confirm a loss.
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound
                         && sumiya_files::documents(path).is_none() => None,
                     Err(_) => continue,
@@ -127,17 +127,54 @@ impl App {
         let app = self.clone();
         let bell = Arc::new(tokio::sync::Notify::new());
         let ring = bell.clone();
-        let events = self
-            .exec()
-            .bus()
-            .subscribe(Some(Arc::new(move || ring.notify_one())));
+        let events =
+            self.exec()
+                .bus()
+                .subscribe_to(Some(Arc::new(move || ring.notify_one())), |event| {
+                    matches!(event, Event::Sync { running: false })
+                        || cfg!(target_os = "android") && matches!(event, Event::Settings)
+                });
         self.exec().service("settings", move |stop| async move {
+            #[cfg(target_os = "android")]
+            let mut previous = app.settings();
+            #[cfg(target_os = "android")]
+            if let Err(e) = app.release_unused(None).await {
+                tracing::warn!("checking saved folder permissions: {e:#}");
+            }
             loop {
                 tokio::select! {
                     () = stop.cancelled() => return,
                     () = bell.notified() => {}
+                    () = app.downloads().retired_folder(), if cfg!(target_os = "android") => {
+                        if let Err(e) = app.release_unused(None).await {
+                            tracing::warn!("checking old download folders: {e:#}");
+                        }
+                        continue;
+                    }
                 }
-                if events.drain().contains(&Event::Sync { running: false })
+                let received = events.drain();
+                #[cfg(target_os = "android")]
+                if received.contains(&Event::Settings) {
+                    let now = app.settings();
+                    for (before, after) in [
+                        (previous.backup.folder.as_ref(), now.backup.folder.as_ref()),
+                        (
+                            previous.downloads.folder.as_ref(),
+                            now.downloads.folder.as_ref(),
+                        ),
+                    ] {
+                        if let Some(folder) = before.filter(|_| before != after) {
+                            app.release_folder(folder.clone());
+                        }
+                    }
+                    if previous.backup.sync_target != now.backup.sync_target
+                        && let Some(place) = &previous.backup.sync_target
+                    {
+                        app.release_folder(PathBuf::from(place));
+                    }
+                    previous = now;
+                }
+                if received.contains(&Event::Sync { running: false })
                     && let Err(e) = app.reload_settings().await
                 {
                     tracing::warn!("reading settings after sync: {e:#}");
@@ -147,7 +184,8 @@ impl App {
     }
     /// Synchronise now, whatever the clock says.
     pub async fn sync_now(&self) -> Result<SyncReport> {
-        let report = self.sync().run(&Ctl::new(Priority::Visible)).await;
+        let ctl = Ctl::new(Priority::Visible).cancel_with(self.exec().stopping().child_token());
+        let report = self.sync().run(&ctl).await;
         self.after_import(report).await
     }
 
@@ -187,7 +225,23 @@ impl App {
         self.with_profiles(move |p| p.ask_delete(&id)).await
     }
     pub async fn delete_profile(&self, token: DeletionToken) -> Result<()> {
-        self.with_profiles(move |p| p.delete(&token)).await
+        self.with_profiles(move |p| {
+            p.delete(&token)?;
+            #[cfg(target_os = "android")]
+            if let Err(e) = sumiya_platform::activity::disable_shortcuts(
+                &token.profile.id,
+                &sumiya_i18n::t("profile-deleted"),
+            ) {
+                tracing::warn!("disabling shortcuts: {e:#}");
+            }
+            Ok(())
+        })
+        .await?;
+        #[cfg(target_os = "android")]
+        if let Err(e) = self.release_unused(None).await {
+            tracing::warn!("checking deleted profile's folders: {e:#}");
+        }
+        Ok(())
     }
 }
 

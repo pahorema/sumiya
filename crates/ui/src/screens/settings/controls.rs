@@ -153,6 +153,7 @@ pub fn schedule(
 ) -> El {
     let on = now.is_some();
     let mut line = row().gaps(6., 10.).center_y().flex_wrap().justify_end();
+    let clock = touch(92., 46. + 44. * frame().text);
     if let Some((from, to)) = now {
         let names: Vec<Cow<'static, str>> = (0..48).map(|n| Cow::Owned(hour(n * 30))).collect();
         let place = |m: u16| Some(usize::from(m / 30).min(47));
@@ -163,7 +164,7 @@ pub fn schedule(
                 t("schedule-from"),
                 names.clone(),
                 place(from),
-                92.,
+                clock,
                 move |ui, i| {
                     ui.change(|s| set(s, Some((i as u16 * 30, to))));
                 },
@@ -175,7 +176,7 @@ pub fn schedule(
                 t("schedule-to"),
                 names,
                 place(to),
-                92.,
+                clock,
                 move |ui, i| {
                     ui.change(|s| set(s, Some((from, i as u16 * 30))));
                 },

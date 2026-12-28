@@ -297,15 +297,41 @@ impl Dialog for Remove {
 /// Remove the files of saved chapters. This cannot be taken back: ask before.
 pub fn delete_files(ui: &mut Ui, chapters: Vec<ChapterId>) {
     let app = ui.app.clone();
-    let n = chapters.len();
     ui.act(
-        async move { app.downloads().delete(&chapters).await },
-        move |ui, freed, _| {
-            let text = t_args(
-                "notice-deleted-chapters",
-                &[("count", &count(n)), ("size", &bytes(freed))],
-            );
-            ui.overlays().toast(NoticeLevel::Success, text);
+        async move { app.downloads().delete_available(chapters).await },
+        |ui, (freed, deleted, away), _| {
+            if deleted > 0 {
+                let text = t_args(
+                    "notice-deleted-chapters",
+                    &[("count", &deleted.to_string()), ("size", &bytes(freed))],
+                );
+                ui.overlays().toast(NoticeLevel::Success, text);
+            }
+            if !away.is_empty() {
+                ui.confirm(
+                    crate::overlay::Question::new(
+                        t_args("dialog-forget-downloads", &[("count", &count(away.len()))]),
+                        t("dialog-forget-downloads-body"),
+                        t("dialog-forget-downloads-yes"),
+                        move |ui, _| {
+                            let app = ui.app.clone();
+                            ui.act(
+                                async move { app.downloads().forget_unavailable(away).await },
+                                |ui, forgotten, _| {
+                                    ui.overlays().toast(
+                                        NoticeLevel::Info,
+                                        t_args(
+                                            "notice-forgot-downloads",
+                                            &[("count", &forgotten.to_string())],
+                                        ),
+                                    )
+                                },
+                            );
+                        },
+                    )
+                    .danger(),
+                );
+            }
         },
     );
 }

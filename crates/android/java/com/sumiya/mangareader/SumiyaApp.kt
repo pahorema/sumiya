@@ -9,6 +9,7 @@ class SumiyaApp : Application() {
         super.onCreate()
         // An extension has nothing to do with the library, see ExtensionService.
         if (Process.isIsolated()) return
+        if (Application.getProcessName() == "$packageName:switch") return
         System.loadLibrary("sumiya_android")
         Host.open(this)
     }

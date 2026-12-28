@@ -59,7 +59,6 @@ impl Memory {
 pub struct Gpu {
     adapter: card::Adapter,
     fixed: GpuInfo,
-    pub halves: bool,
     memory: Mutex<Option<(Instant, Memory)>>,
     compute: OnceLock<Option<(u32, u32)>>,
 }
@@ -78,12 +77,12 @@ impl Gpu {
                 vendor: desc.vendor,
                 vram_total: desc.memory,
                 vram_free: 0,
+                halves: desc.halves,
                 driver: desc.driver,
                 cuda: desc.cuda,
                 compute: None,
             },
             adapter,
-            halves: desc.halves,
             memory: Mutex::new(None),
             compute: OnceLock::new(),
         })
@@ -108,6 +107,9 @@ impl Gpu {
     /// out of the card. Takes other programs into account.
     pub fn free(&self) -> u64 {
         self.memory().free()
+    }
+    pub fn halves(&self) -> bool {
+        self.fixed.halves
     }
     /// Bytes this process uses on the card right now.
     pub fn used(&self) -> u64 {

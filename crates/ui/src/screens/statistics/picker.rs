@@ -60,7 +60,11 @@ impl Picker {
 impl Dialog for Picker {
     fn view(&self, _: &Ui, _: &mut Cx<Ui>) -> El {
         let c = p();
-        let side = (40. * frame().text).round().min(48.);
+        let side = if frame().mobile {
+            ((frame().w - 16.) / 7.).floor().min(48.)
+        } else {
+            (40. * frame().text).round().min(48.)
+        };
         let monday = self.month.plus(-(self.month.weekday() as i32));
         let month = self.month.civil().1;
         let head = row()
@@ -72,7 +76,8 @@ impl Dialog for Picker {
                     display(17., 600.),
                     c.ink,
                 )
-                .nowrap(),
+                .shrink()
+                .wrap(),
             )
             .child(el().grow(1.))
             .child(tool(
@@ -118,7 +123,8 @@ impl Dialog for Picker {
                     .checked(between)
                     .focusable(!later)
                     .disabled(later)
-                    .size(side, side - 4.)
+                    .size(side, touch(side - 4., 48.))
+                    .press(c.press)
                     .center()
                     .fill(if end {
                         c.accent
@@ -184,27 +190,32 @@ impl Dialog for Picker {
                     body(13., 540.),
                     c.ink2,
                 )
-                .nowrap()
+                .shrink()
+                .wrap()
                 .live_region(rune::LiveRegion::Polite),
             );
+        let apply = button("period-show", t("apply")).primary().on(|ui, _| {
+            let Some((from, to)) = ui.overlays().dialog_mut::<Self>().map(|d| (d.from, d.to))
+            else {
+                return;
+            };
+            ui.overlays().close_dialog();
+            screen(ui, |s, ui| s.set(ui, Period::custom(from, to)));
+        });
+        let title = t("statistics-custom-title");
+        if frame().mobile {
+            return crate::overlay::form("period", title, content, Some(apply));
+        }
         dialog(
             "period",
-            t("statistics-custom-title"),
+            title,
             side * 7. + 60.,
             content,
             vec![
                 button("dismiss", t("cancel")).quiet().on(|ui, _| {
                     ui.dismiss();
                 }),
-                button("period-show", t("apply")).primary().on(|ui, _| {
-                    let Some((from, to)) =
-                        ui.overlays().dialog_mut::<Self>().map(|d| (d.from, d.to))
-                    else {
-                        return;
-                    };
-                    ui.overlays().close_dialog();
-                    screen(ui, |s, ui| s.set(ui, Period::custom(from, to)));
-                }),
+                apply,
             ],
         )
     }

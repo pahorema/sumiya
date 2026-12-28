@@ -46,7 +46,7 @@ pub fn step(plan: &Plan, at: Leaf, forward: bool, sides: Sides) -> Step {
         },
         (Leaf::Unit(unit), false) => match (plan.previous(unit), sides.previous) {
             (Some(previous), _) => Step::Leaf(Leaf::Unit(previous)),
-            (None, Some(previous)) => Step::Chapter(previous),
+            (None, Some(previous)) if sides.continuous => Step::Chapter(previous),
             _ => Step::Stop,
         },
         (Leaf::End, true) => sides.next.map_or(Step::Stop, Step::Chapter),
@@ -141,6 +141,7 @@ mod tests {
             step(&plan, Leaf::Unit(2), true, stop),
             Step::Leaf(Leaf::End)
         );
+        assert_eq!(step(&plan, Leaf::Unit(0), false, stop), Step::Stop);
         assert_eq!(step(&plan, Leaf::End, true, stop), Step::Chapter(B));
         assert_eq!(step(&plan, Leaf::End, false, stop), unit(2));
         // The last chapter ends with a card also when chapters run on.

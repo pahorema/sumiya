@@ -22,6 +22,6 @@ pub use parts::{
 };
 pub use signed::{PublicKey, SecretKey};
 pub use update::{
-    Applied, Available, Installation, UpdateFile, UpdateManifest, confirm, pack_update, rollback,
-    swap_pending,
+    Applied, Available, Installation, UpdateArchive, UpdateFile, UpdateManifest, UpdateSystem,
+    confirm, rollback, swap_pending,
 };

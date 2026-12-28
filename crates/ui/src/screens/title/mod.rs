@@ -481,9 +481,10 @@ impl Screen for TitleScreen {
         let split = has_aside();
         let choosing = (split || !self.details) && self.selection.is_active();
         let above = self.above.clone();
-        let head = self
-            .head(ui, width, g)
-            .on_layout(move |_: &mut Ui, at| above.set(at[3]));
+        let head = self.head(ui, width, g).on_layout_any(move |at, tx| {
+            above.set(at[3]);
+            tx.live_only();
+        });
         let mut content = col().w_full().child(head);
         let side = if width >= 1400. { 340. } else { 300. };
         let list = || self.list(ui, if split { width - side - 44. } else { width }, !split);
@@ -517,10 +518,15 @@ impl Screen for TitleScreen {
         } else {
             below.child(list().grow(1.).shrink().min_w(0.))
         });
-        let mut page =
-            el().w_full().h_full().child(col().w_full().h_full().child(
-                scroller_at(SCROLL, &self.place, content).scroll_margin(list::scroll_margin()),
-            ));
+        let mut page = el()
+            .w_full()
+            .h_full()
+            .child(col().w_full().h_full().child(page_scroll(
+                SCROLL,
+                &self.place,
+                content,
+                list::scroll_margin(),
+            )));
         if self.refreshing {
             page = page.child(working(room(), 0.));
         }
@@ -543,11 +549,7 @@ impl Screen for TitleScreen {
                 }))
                 .child(el().grow(1.))
                 .children(self.seed.as_ref().map(|m| self.secondary(m, width)));
-            return col()
-                .w_full()
-                .h_full()
-                .children((!frame().header_hidden).then_some(bar))
-                .child(page.shrink().min_h(0.));
+            return headed(bar, None, page.shrink().min_h(0.), false);
         }
         page
     }
@@ -647,6 +649,12 @@ impl Screen for TitleScreen {
         self.notes_focused = false;
         self.save_notes(ui);
     }
+    /// A window that is covered or minimised has no ticks to save them later.
+    fn focus(&mut self, ui: &mut Ui, on: bool) {
+        if !on {
+            self.save_notes(ui);
+        }
+    }
     fn put_away(&mut self, ui: &mut Ui) {
         self.save_notes(ui);
     }
@@ -673,6 +681,178 @@ mod tests {
     use super::*;
     use crate::screens::testing::{book, until};
     use chapters::Show;
+
+    #[test]
+    fn a_note_is_saved_when_the_window_loses_the_focus() {
+        crate::test_window(Route::Settings(None), |window| {
+            let app = window.state.app.clone();
+            let id = book(&app, "Spring");
+            let mut ui = Ui::new(app.clone(), Route::Manga(id), true);
+            screen(&mut ui, |s, _| {
+                s.notes = TextEdit::new("Read it again");
+                s.noted = Some(Instant::now());
+            });
+            ui.with_current(|screen, ui| screen.focus(ui, false));
+            // Without another tick: a hidden window has none.
+            let start = Instant::now();
+            while app
+                .exec()
+                .block_on(app.title_page(id))
+                .unwrap()
+                .details
+                .manga
+                .notes
+                != "Read it again"
+            {
+                assert!(start.elapsed() < Duration::from_secs(10));
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+    }
+
+    #[test]
+    fn new_chapter_data_does_not_stop_a_fling_or_hide_search_behind_back() {
+        use rune::{
+            Runtime,
+            TouchPhase::{Ended, Moved, Started},
+        };
+        crate::test_window(Route::Settings(None), |window| {
+            let app = window.state.app.clone();
+            let id = book(&app, "Spring");
+            app.database()
+                .write(|tx| {
+                    tx.execute(
+                        "WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i+1 FROM n WHERE i<90)
+                     INSERT INTO chapter(id,manga,url,position,number,volume)
+                     SELECT i,?,'/'||i,-i,i,CASE WHEN i>45 THEN 2 ELSE 1 END FROM n",
+                        [id.0],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            let mut page = app.exec().block_on(app.title_page(id)).unwrap();
+            let oldest = page.details.chapters.pop().unwrap();
+            let mut ui = Ui::new(app.clone(), Route::Manga(id), true);
+            screen(&mut ui, |s, ui| s.arrived(ui, page.clone()));
+            let mut w = Runtime::new(
+                ui,
+                |ui, cx| {
+                    phone_frame(ui, cx);
+                    ui.screen_view(cx)
+                },
+                (412., 820.),
+                rune::Env::new(true, 1.),
+            );
+            w.frame(0.);
+            w.frame(1. / 60.);
+            let rect = |w: &Runtime<Ui>, key: &str| {
+                w.elements()
+                    .into_iter()
+                    .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+                    .unwrap()
+                    .rect
+            };
+            let viewport = rect(&w, SCROLL);
+            for (phase, y, t) in [
+                (Started, 690., 0.),
+                (Moved, 580., 0.04),
+                (Moved, 445., 0.08),
+                (Ended, 445., 0.09),
+            ] {
+                w.touch(1, phase, 80., y, t);
+                w.frame(1. / 60.);
+            }
+            page.details.chapters.push(oldest);
+            w.update(move |ui, _| screen(ui, |s, ui| s.arrived(ui, page)));
+            let mut last = rect(&w, "head")[1];
+            for _ in 0..18 {
+                w.frame(1. / 60.);
+                let y = rect(&w, "head")[1];
+                assert!(y < last, "coast stopped: {last} -> {y}");
+                assert_eq!(rect(&w, SCROLL), viewport);
+                last = y;
+            }
+            assert_eq!(rect(&w, "chapter-tools")[1], viewport[1]);
+            for (phase, y, t) in [
+                (Started, 310., 0.42),
+                (Moved, 342., 0.5),
+                (Moved, 407., 0.62),
+                (Ended, 407., 1.),
+            ] {
+                w.touch(2, phase, 80., y, t);
+                w.frame(1. / 60.);
+                let header = rect(&w, "header");
+                let tools = rect(&w, "chapter-tools");
+                assert_eq!(tools[1], header[1] + header[3]);
+                assert_eq!(rect(&w, "row-0")[1], tools[1] + tools[3]);
+                if y == 342. {
+                    assert!(header[1] < 0. && tools[1] > 0.);
+                }
+            }
+            let [_, y, _, height] = rect(&w, "header");
+            assert_eq!(y, viewport[1]);
+            assert_eq!(rect(&w, "chapter-tools")[1], y + height);
+            assert!(w.find("chapter-search").is_some());
+            w.update(|_, tx| list::focus(tx, ChapterId(90)));
+            for _ in 0..4 {
+                w.frame(1. / 60.);
+            }
+            let volume = rect(&w, "row-0");
+            assert!(
+                w.elements()
+                    .iter()
+                    .any(|e| e.focused && e.key.as_deref() == Some("chapter-90"))
+            );
+            assert!(rect(&w, "chapter-90")[1] >= volume[1] + volume[3] - 0.1);
+            let (x, y) = w.find("volume-read-0").unwrap();
+            w.touch(3, Started, x, y, 1.2);
+            w.touch(3, Ended, x, y, 1.25);
+            w.frame(1. / 60.);
+            until(&mut w, "tapped volume", |_| {
+                app.library().chapter(ChapterId(90)).unwrap().finished
+            });
+            assert!(!app.library().chapter(ChapterId(45)).unwrap().finished);
+        });
+    }
+
+    #[test]
+    fn a_large_library_button_leaves_room_for_the_last_title_action() {
+        crate::test_window(Route::Library, |w| {
+            let id = book(&w.state.app, "Spring");
+            let mut title = w.state.app.library().summary(id).unwrap().unwrap();
+            title.favorite = false;
+            title.source = sumiya_core::SourceId(1);
+            let mut phone = rune::Runtime::new(
+                Ui::new(w.state.app.clone(), Route::Manga(id), true),
+                |ui, cx| {
+                    crate::theme::set(ui, cx, false);
+                    on_phone([0.; 4], || ui.screen_view(cx))
+                },
+                (320., 660.),
+                rune::Env::new(true, 1.),
+            );
+            phone.state.screen_mut::<TitleScreen>().unwrap().seed = Some(title);
+            phone.set_system_text_scale(1.6);
+            phone.frame(0.);
+            let mut end = 0.;
+            let elements = phone.elements();
+            for key in [
+                "go-back",
+                "title-keep",
+                "title-download",
+                "title-refresh",
+                "title-more",
+            ] {
+                let [x, _, width, _] = elements
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .unwrap()
+                    .rect;
+                assert!(x >= end && x + width <= 320., "{key} at {x} + {width}");
+                end = x + width;
+            }
+        });
+    }
 
     #[test]
     fn the_first_frame_uses_the_visible_cover_even_with_a_background_tab() {

@@ -181,7 +181,7 @@ fn line(
         .center_y()
         .child(lit(title, body(13.5, 560.), c.ink, needles).shrink().wrap());
     if let Some(back) = back {
-        head = if frame().phone() {
+        head = if frame().mobile {
             head.child(tool(
                 format!("back-{id}"),
                 &icons::RESTORE,
@@ -235,7 +235,7 @@ fn line(
                 needles,
             )
             .w_full()
-            .wrap(),
+            .wrap_anywhere(),
         );
     }
     row()
@@ -264,7 +264,7 @@ fn heading(title: Cow<'static, str>, tail: Option<El>) -> El {
             label(title, display(16.5, 620.), c.ink)
                 .role("heading")
                 .level(3)
-                .truncate()
+                .wrap()
                 .shrink(),
         )
         .child(el().grow(1.))
@@ -306,7 +306,7 @@ impl SettingsScreen {
         if on("cache") {
             self.system.load_caches(ui, ctx);
         }
-        if on("windows") {
+        if !is_mobile() && on("windows") {
             self.system.load_shell(ui, ctx);
         }
         if on("notifications") {
@@ -329,7 +329,8 @@ impl SettingsScreen {
                 _ => {}
             }
         }
-        self.pattern = Some(TextEdit::new(&ui.settings().downloads.name_pattern));
+        self.pattern =
+            on("downloads").then(|| TextEdit::new(&ui.settings().downloads.name_pattern));
     }
     fn go(&mut self, ui: &mut Ui, section: &'static str) {
         if frame().mobile {
@@ -471,7 +472,9 @@ impl SettingsScreen {
                         .child(
                             label(head, display(17., 620.), c.ink)
                                 .role("heading")
-                                .level(2),
+                                .level(2)
+                                .shrink()
+                                .wrap(),
                         )
                         .child(chevron())
                         .on_press(move |ui: &mut Ui| screen(ui, |s, ui| s.go(ui, section))),
@@ -585,7 +588,7 @@ fn reset(ui: &mut Ui, section: Option<&'static str>) {
     let mut before = Settings::default();
     let mut changed = Vec::new();
     ui.change(|s| {
-        for &name in SETTINGS.iter().filter(|n| section.is_none_or(|s| s == **n)) {
+        for name in sections().filter(|n| section.is_none_or(|s| s == *n)) {
             for part in table::parts(name) {
                 if part.changed(s, &usual) {
                     part.reset(&mut before, s);
@@ -665,7 +668,8 @@ impl Screen for SettingsScreen {
                 glyph: Some(&icons::SEARCH),
                 hint: t("settings-search"),
                 edit: &self.search,
-            },
+            }
+            .search(),
             |ui: &mut Ui| ui.edit::<Self>(|s| &mut s.search),
             move |ui, _| {
                 screen(ui, |s, ui| {
@@ -791,7 +795,12 @@ impl Screen for SettingsScreen {
         false
     }
     fn shown(&mut self, ui: &mut Ui) {
+        // An incomplete name has not reached settings yet.
+        let draft = self.pattern.take().filter(|p| !own::usable(&p.text));
         self.enter(ui);
+        if draft.is_some() {
+            self.pattern = draft;
+        }
     }
     fn focus(&mut self, ui: &mut Ui, on: bool) {
         // Notifications are allowed and forbidden in the system's own settings.
@@ -802,12 +811,24 @@ impl Screen for SettingsScreen {
     fn hidden(&mut self, _: &mut Ui) {
         self.keys.stop();
     }
+    fn takes_back(&self) -> bool {
+        self.keys.editing() || !self.search.text.is_empty()
+    }
     fn key(&mut self, ui: &mut Ui, e: &KeyEvent, tx: &mut Tx) -> bool {
         if self.keys.record(ui, e) {
             return true;
         }
         match &e.key {
-            Key::Command('f') if !e.mods.shift => tx.focus_when_shown("settings-search", true),
+            Key::Command('f') if !e.mods.shift && frame().mobile && self.section == "shortcuts" => {
+                tx.focus_when_shown_and_reveal("shortcuts-filter", true);
+            }
+            Key::Command('f') if !e.mods.shift => {
+                if frame().mobile && !matches!(ui.route(), crate::Route::Settings(None)) {
+                    ui.go(crate::Route::Settings(None));
+                }
+                tx.focus_when_shown("settings-search", true);
+            }
+            Key::Escape if self.keys.editing() => self.keys.stop(),
             Key::Escape if !self.search.text.is_empty() => {
                 self.search = TextEdit::new("");
                 self.place.forget();

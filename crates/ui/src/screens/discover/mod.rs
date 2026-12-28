@@ -63,6 +63,12 @@ impl Drop for Section {
         self.cancel();
     }
 }
+impl What {
+    fn needs_sources(self, catalogue: bool) -> bool {
+        matches!(self, Self::Popular | Self::Latest | Self::Author)
+            || self == Self::Genre && !catalogue
+    }
+}
 impl Section {
     fn cancel(&self) {
         if let Content::Loading(_, scope) = &self.content {
@@ -399,13 +405,7 @@ impl DiscoverScreen {
         };
         let what = section.what;
         let from_catalogue = self.catalogue(ui);
-        let needs_sources = matches!(what, What::Popular | What::Latest | What::Author)
-            || what == What::Genre && !from_catalogue;
-        if what == What::Invitation {
-            return;
-        }
-        if needs_sources && barrier(ui).is_some() {
-            self.blocked = true;
+        if what == What::Invitation || (what.needs_sources(from_catalogue) && self.blocked) {
             return;
         }
         let (app, page, asked) = (ui.app.clone(), self.ctx.page, self.request(what));
@@ -659,6 +659,10 @@ impl DiscoverScreen {
                 )
         };
         let block = match &s.content {
+            // The banner already explains why this row cannot be requested.
+            Content::Idle if self.blocked && what.needs_sources(self.from_catalogue) => {
+                return el();
+            }
             Content::Idle | Content::Loading(..) => {
                 faces::ghost_strip(key.clone(), title.clone(), self.head(what), w, width, g)
             }
@@ -688,7 +692,7 @@ impl DiscoverScreen {
                             .w_full()
                             .gap(8.)
                             .children(note)
-                            .child(label(words, body(12., 460.), c.ink3).w_full().truncate()),
+                            .child(label(words, body(12., 460.), c.ink3).w_full().wrap()),
                     );
                 }
                 let tiles = row
@@ -981,6 +985,7 @@ fn invitation(g: f32) -> El {
             .wrap(),
         );
     let actions = row()
+        .max_w_full()
         .gaps(8., 8.)
         .flex_wrap()
         .child(
@@ -1103,7 +1108,7 @@ impl Screen for DiscoverScreen {
         }
         let ctx = self.ctx.clone();
         self.art.fetch::<Self>(ui, &ctx);
-        if self.blocked && barrier(ui).is_none() {
+        if self.footing.is_some() && self.blocked != barrier(ui).is_some() {
             self.compose(ui);
             return true;
         }

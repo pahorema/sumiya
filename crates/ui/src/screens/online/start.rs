@@ -49,7 +49,7 @@ pub fn begin(ui: &Ui, footing: Footing) -> El {
             action: button("start-extension", t("start-extension-go"))
                 .primary()
                 .glyph(&icons::EXTENSIONS)
-                .on(|ui, _| ui.start(Route::Extensions)),
+                .on(|ui, _| ui.go(Route::Extensions)),
         },
     ];
     let steps: Vec<Step> = component.into_iter().chain(others).collect();

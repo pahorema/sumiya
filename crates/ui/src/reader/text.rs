@@ -35,6 +35,7 @@ pub struct Layer {
     pages: HashMap<PageId, Shown>,
     /// Being read right now.
     busy: HashMap<PageId, CancellationToken>,
+    interrupted: std::collections::HashSet<PageId>,
     recipe: Option<(AiSettings, String, bool, bool)>,
 }
 impl Layer {
@@ -61,7 +62,10 @@ impl Layer {
         }
     }
     pub fn begin(&mut self, page: PageId, scope: &CancellationToken) -> Option<CancellationToken> {
-        if self.pages.contains_key(&page) || self.busy.contains_key(&page) {
+        if self.pages.contains_key(&page)
+            || self.busy.contains_key(&page)
+            || self.interrupted.contains(&page)
+        {
             return None;
         }
         let cancel = scope.child_token();
@@ -83,6 +87,7 @@ impl Layer {
     }
     pub fn forget(&mut self, keep: impl Fn(PageId) -> bool) {
         self.pages.retain(|p, _| keep(*p));
+        self.interrupted.retain(|p| keep(*p));
         self.busy.retain(|p, token| {
             let wanted = keep(*p);
             if !wanted {
@@ -91,6 +96,16 @@ impl Layer {
             wanted
         });
     }
+    pub fn interrupted(&mut self, page: PageId) {
+        self.busy.remove(&page);
+        self.interrupted.insert(page);
+    }
+    pub fn retry_interrupted(&mut self) -> bool {
+        let any = !self.interrupted.is_empty();
+        self.interrupted.clear();
+        any
+    }
+
     /// Read a page again, because its text was corrected.
     fn drop_page(&mut self, page: PageId) {
         self.pages.remove(&page);
@@ -512,6 +527,25 @@ mod tests {
         layer.set(Mode::Off);
         assert!(last.is_cancelled() && !scope.is_cancelled() && !layer.is_busy());
     }
+    #[test]
+    fn an_interrupted_neighbour_does_not_remove_the_current_translation() {
+        let first = PageId::new(ChapterId(4), 1);
+        let next = PageId::new(ChapterId(4), 2);
+        let scope = CancellationToken::new();
+        let mut layer = Layer::default();
+        layer.set(Mode::Translation);
+        let current = layer.begin(first, &scope).unwrap();
+        layer.begin(next, &scope).unwrap();
+        layer.interrupted(next);
+        assert_eq!(layer.mode(), Mode::Translation);
+        assert!(!current.is_cancelled());
+        assert!(layer.begin(first, &scope).is_none());
+        assert!(layer.begin(next, &scope).is_none());
+        assert!(layer.retry_interrupted());
+        assert!(layer.begin(next, &scope).is_some());
+        assert!(!current.is_cancelled());
+    }
+
     #[test]
     fn words_fit_their_balloon() {
         let short = fitting("No!", 80., 60.);

@@ -82,7 +82,12 @@ impl App {
         self.0.tracker_events.get_or_init(|| {
             self.exec()
                 .bus()
-                .subscribe(Some(Arc::new(move || ring.notify_one())))
+                .subscribe_to(Some(Arc::new(move || ring.notify_one())), |event| {
+                    matches!(
+                        event,
+                        Event::Manga(_) | Event::Chapters(..) | Event::Settings
+                    )
+                })
         });
         let app = self.clone();
         self.exec().service("trackers", move |stop| async move {

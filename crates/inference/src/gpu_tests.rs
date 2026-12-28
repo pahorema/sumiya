@@ -423,6 +423,33 @@ fn paint(updates: &[TileUpdate], width: u32, height: u32) -> Vec<u8> {
 
 #[test]
 #[ignore = "needs a GPU, the runtime and the official networks"]
+fn a_hot_device_serves_saved_pages_but_does_not_start_new_work() {
+    let bench = setup();
+    let up = &bench.upscaler;
+    let ctl = Ctl::new(Priority::Visible);
+    let known = request(drawing(128, 128, false), 2, Profile::Speed);
+    let other = request(drawing(129, 128, false), 2, Profile::Speed);
+    bench.exec.block_on(async {
+        let first = up.upscale(&known, &ctl, Updates::None).await.unwrap();
+        up.settle().await;
+        up.engine().release(&ctl).await.unwrap();
+        up.engine().set_hot(true);
+        let saved = up.upscale(&known, &ctl, Updates::None).await.unwrap();
+        assert_eq!(first.picture().unwrap(), saved.picture().unwrap());
+        let error = up.upscale(&other, &ctl, Updates::None).await.unwrap_err();
+        assert_eq!(
+            (error.kind(), error.message_key()),
+            (ErrorKind::Busy, "error-gpu-hot")
+        );
+        assert!(up.engine().stats().sessions.is_empty());
+        up.engine().set_hot(false);
+        let fresh = up.upscale(&other, &ctl, Updates::None).await.unwrap();
+        assert_eq!(fresh.size(), (258, 256));
+    });
+}
+
+#[test]
+#[ignore = "needs a GPU, the runtime and the official networks"]
 fn pages_from_request_to_disk() {
     let bench = setup();
     let ctl = Ctl::new(Priority::Visible);
@@ -724,6 +751,70 @@ fn a_chosen_network_cannot_exceed_the_callers_pixel_budget() {
     });
 }
 
+#[cfg(not(windows))]
+#[test]
+#[ignore = "needs WebGPU and the runtime"]
+fn one_operator_needing_the_cpu_refuses_the_whole_network() {
+    use crate::onnx::tests::{bytes, port_of};
+    let bench = setup();
+    let relu = [bytes(1, b"x"), bytes(2, b"a"), bytes(4, b"Relu")].concat();
+    let det = [bytes(1, b"a"), bytes(2, b"y"), bytes(4, b"Det")].concat();
+    let graph = [
+        bytes(1, &relu),
+        bytes(1, &det),
+        bytes(2, b"determinant"),
+        bytes(11, &port_of("x", 1, &[Ok(2), Ok(2)])),
+        bytes(12, &port_of("y", 1, &[])),
+    ]
+    .concat();
+    let file = bench._folder.path().join("det.onnx");
+    std::fs::write(
+        &file,
+        [vec![8, 8], bytes(7, &graph), bytes(8, &[16, 18])].concat(),
+    )
+    .unwrap();
+    let options = NetworkOptions {
+        provider: Provider::Webgpu,
+        dimensions: Vec::new(),
+        min_free: u64::MAX,
+    };
+    let engine = bench.upscaler.engine();
+    let result = bench.exec.block_on(Network::open(
+        engine,
+        &file,
+        &options,
+        &Ctl::new(Priority::Visible),
+    ));
+    assert_eq!(result.err().unwrap().message_key(), "error-gpu-memory");
+    let spec = crate::engine::SessionSpec {
+        file,
+        sha: ContentHash::of(&graph),
+        provider: options.provider,
+        dimensions: Vec::new(),
+        shapes: None,
+        min_free: 0,
+    };
+    let ctl = Ctl::new(Priority::Visible);
+    let result = bench
+        .exec
+        .block_on(engine.checked_session(&spec, "det.onnx", 192, &ctl));
+    let err = result.err().expect("Det must not be handed to the CPU");
+    assert_eq!(err.message_key(), "error-gpu-partial", "{err:#}");
+    assert!(engine.stats().sessions.is_empty());
+    assert!(
+        engine
+            .profiles()
+            .failure(Provider::Webgpu, "det.onnx")
+            .is_some()
+    );
+    assert!(
+        !engine
+            .candidates(Provider::Auto, "det.onnx")
+            .unwrap_or_default()
+            .contains(&Provider::Webgpu)
+    );
+}
+
 /// A one-channel network whose output channel count is not in the file.
 /// Its bias covers the whole tile, so it only runs at the size tried on import.
 fn gray_network(external: bool) -> Vec<u8> {
@@ -837,6 +928,7 @@ fn other_networks_and_added_ones() {
         let options = NetworkOptions {
             dimensions: vec![("height".into(), 192), ("width".into(), 192)],
             provider: provider(),
+            min_free: 0,
         };
         let network = Network::open(up.engine(), &file, &options, &ctl)
             .await

@@ -231,8 +231,10 @@ impl Reader {
                     .key("coming")
                     .absolute(0., 0.)
                     .size(w, h)
-                    .live_offset(self.turn.as_ref().map_or(&self.pushed, |turn| &turn.coming))
                     .child(self.sheet(&stage, "sheet", &under, room, ground));
+                if let Some(turn) = &self.turn {
+                    coming = coming.clip_rounded(0.).live_offset(&turn.coming);
+                }
                 if let Some((at, version)) = over {
                     coming = coming.child(
                         el().key("revealed")
@@ -315,6 +317,7 @@ impl Reader {
             .inert()
             .a11y_hidden()
             .transition(Transition::none())
+            .clip_rounded(0.)
             .live_offset(&turn.leaving);
         if turn.kind == PageTransition::Fade {
             old = old.live_opacity(&turn.fading);
@@ -324,7 +327,10 @@ impl Reader {
         } else {
             Version::Better
         };
-        for (placed, view) in &turn.pages {
+        let Some(pages) = &turn.pages else {
+            return Some(old.center().child(self.end_card(ground, w)));
+        };
+        for (placed, view) in pages {
             let s = turn.scale;
             let moved = Placed {
                 x: turn.corner[0] + placed.x * s,
@@ -418,6 +424,9 @@ impl Reader {
             );
         }
         if self.leaf == Leaf::End && !stage.is_strip() {
+            if let Some(turn) = &self.turn {
+                layer = layer.live_offset(&turn.coming);
+            }
             return layer.center().child(self.end_card(ground, w));
         }
         let origin = stage.origin();
@@ -465,6 +474,9 @@ impl Reader {
         any |= !words.is_empty();
         sheet = sheet.children(words);
         if any {
+            if let Some(turn) = &self.turn {
+                layer = layer.clip_rounded(0.).live_offset(&turn.coming);
+            }
             layer = layer.child(sheet);
         }
         layer

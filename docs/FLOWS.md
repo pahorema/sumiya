@@ -46,9 +46,9 @@ whoever talks to extensions and sites enforces. Cancelling takes queued work out
 ### From a change to every screen
 
 1. Whoever writes emits an `Event` (`core/src/event.rs`) after the commit, with `Exec::emit`.
-2. The bus (`exec/src/bus.rs`) puts it in the mailbox of every subscriber. Progress replaces the progress before it. After 1,024 unread events the oldest make way for one
-   `Event::Library`, which therefore always means *read everything again*.
-3. `Ui::poll` hands events to `Ui::dispatch`: settings, notices and covers first, then `Screen::event` of **every** page, also hidden ones.
+2. The bus (`exec/src/bus.rs`) puts it in the mailbox of every subscriber that asked for its kind. Progress replaces the progress before it, and an unread `Library` or `Queue` stands for the ones after it. After 1,024 unread events the
+   oldest make way for one `Event::Library`, which therefore always means *read everything again*.
+3. `Ui::poll` hands events to `Ui::dispatch`: settings, notices and covers first, then `Screen::event` of **every** page, also hidden ones. The progress of a download goes only to pages that show it, those in the history included.
 4. A screen only takes note there (`stale = true`). `Screen::tick`, which runs for the page on show, reads the data again. A hidden page does so when it is shown.
 
 | Event | Emitted by | Heard by, besides the screens |
@@ -88,7 +88,7 @@ whoever talks to extensions and sites enforces. Cancelling takes queued work out
 `Ui::go` makes a page for a `Route` and puts the present one in the history of its tab. Going back swaps pages without making them again and calls `Screen::shown`;
 a new page does not get that call. `Ui::replace` leaves no history. `screens::open` turns a route into a screen.
 
-Android has one stack. `destinations` puts the same places below or beside the page and uses `Ui::start`. Links in More and the sections under `Route::Settings(None)` use `Ui::go`. Search opens `Route::Search`, not the command palette. `Sheet` supplies one heading; `Sheet::back` takes a detail view back to its list. `scroller_at` hides the main heading on a long downward scroll and brings it back on the way up. `Screen::takes_back` lets even a root page leave a local mode before Android leaves the application.
+Android has one stack. `destinations` puts the same places below or beside the page and uses `Ui::start`. Links in More and the sections under `Route::Settings(None)` use `Ui::go`. Search opens `Route::Search`, not the command palette. `Sheet` supplies one heading; `Sheet::back` takes a detail view back to its list. The heading over a `scroller_at` stays in the tree and slides over a viewport that never changes size: it follows the finger, settles when the movement ends, and is always there at the top. Forms with their own Back keep theirs in sight. A link to one of the places at the bottom uses `Ui::start` as well. `Screen::takes_back` lets even a root page leave a local mode before Android leaves the application.
 
 A key goes through `key` in `ui/src/lib.rs`: Escape closes what is on top, then the screen is asked, then `commands::dispatch` compares it with the shortcuts of
 the reader. While a dialog, a menu or the palette is open nothing goes further.
@@ -104,8 +104,8 @@ the reader. While a dialog, a menu or the palette is open nothing goes further.
 3. `services::locate` finds the profile: `MANGA_DATA`, then `portable.flag` beside the program, then the folder of the account.
 4. One instance for each profile. If there is one already, it receives the arguments and this process ends.
 5. `swap_pending` puts a downloaded update in place, before anything is loaded, and starts the program again.
-6. Log, then `App::open`: database with its migrations, settings, language, budgets, `Exec`, library, extensions, graphics card, text, downloads, sync; then the background
-   services.
+6. Log, then `App::open`: `open_quietly` for database with its migrations, settings, language, budgets, `Exec`, library, extensions, graphics card, text, downloads, sync; then `App::start` for the
+   background services.
 7. `sumiya_ui::run` opens the window. Once it is up `confirm_version` accepts the new version, and links or files given at the start are opened.
 
 ### A second start, a link, a notification
@@ -137,14 +137,15 @@ error. It may run beside the window on the same profile.
 
 1. `SumiyaApp` loads the library and calls `Host.open`. Rust keeps the virtual machine and registers who answers for documents (`platform/src/android`).
 2. `MainActivity` starts Rune, which calls `start` in `android/src/lib.rs` for every window. The services open once, on a worker. Rune takes the window when they are ready.
-   A button on a notice of new chapters can open the same services without a window.
+   A button on a notice of new chapters can open the same services without a window. The graphics card is looked for after the first picture, or at the first need of it: asking Vulkan while Android opens it
+   for the window can leave the window without a surface.
 3. **Out of sight:** `Ui::put_away` saves reading progress as vital work. Automatic work waits. With `DownloadService` in the foreground the queue keeps its workers, page requests and processor, even if the task is swiped away. Without it `Hold::Away` gives the chapters back to the queue without using up an attempt. If Android ends the process, `saved_state` keeps a link that brings the page back.
 4. **Back on show:** a signal wakes the scan of the followed folders, since nobody tells of changes to documents.
 5. **Little memory:** covers go, books close unless one is being read, the page budget is worked out again.
 6. **Asking the system** for a file, a folder, a place to save or an installation: `activity::pick` and its neighbours keep the closure under a number, `Host` starts the
    screen of the system, the answer comes back on another thread and reaches the interface through the `Desk`.
 
-Rust calls `Host` by name through JNI, only in `platform/src/android/sys`. `Host` calls back `attach`, `prepare`, `enter`, `act`, `signal` and `answer`.
+Rust calls `Host` by name through JNI, only in `platform/src/android/sys`. `Host` calls back `attach`, `prepare`, `enter`, `act`, `signal` and `answer`, and hands on the keys and sticks of controllers.
 
 ## Reading
 
@@ -310,7 +311,7 @@ A page read online takes the same road through `Downloads::page` and stays in a 
 1. `App::make_backup` writes a ZIP of JSON lines from one read transaction to a temporary file, reads it all again, then gives it its name.
 2. `App::restore` checks the whole file, copies the database, then writes everything in one transaction. Settings are read again.
 3. Mihon backups (`sync/src/mihon.rs`) are imported all or nothing, and exported without replacing a file.
-4. Automatic backups run in their own service and keep the newest ones.
+4. Automatic backups are a job of the upkeep. Their names carry a mark of the installation and the profile: in a folder of the reader only those with our mark are deleted, and only after the new one has been read again.
 
 ### Synchronising
 
@@ -327,6 +328,14 @@ How it is decided is in [ADR 004](adr/004-sync.md). Which settings travel is `PO
 ### Profiles
 
 A profile is a folder. Creating, renaming and deleting go through `Profiles` (`sync/src/profiles.rs`); switching starts the application again.
+
+On Android `SwitchActivity` waits in a process of its own while the services close and the old process ends. The new one opens the other profile quietly, writes down the choice only when it has opened, then starts the background services. If
+anything fails the old profile opens again. Notices, shortcuts and links that act carry their profile and are refused in another.
+
+### Writing where the reader chose
+
+`sumiya-files` writes a part beside the target, reads it again, then gives it its name. Documents have no replacement in one step: the old file steps aside first, and a private receipt says how to finish or go back after an interruption. From
+that moment the work can no longer be cancelled. What does not answer is "not known", never "gone".
 
 ### Tracking services
 
@@ -347,14 +356,14 @@ A profile is a folder. Creating, renaming and deleting go through `Profiles` (`s
 ### Updating the application
 
 1. The daily job `newer`, if allowed, or the button → `App::check_update` (`services/src/version.rs`): signed list, higher version, files that differ.
-2. `App::download_update` stores only those. At the next start `swap_pending` (`components/src/update.rs`) puts them in place and removes the files the list says are gone.
+2. `App::download_update` downloads the archive of the release and keeps only those. At the next start `swap_pending` (`components/src/update.rs`) puts them in place and removes the files the list says are gone.
 3. A version that never gets as far as its window is taken back only if the previous version can still open the profiles. Going back never restores a pre-upgrade copy over the reader's library.
 4. On Android the only file is the package, and the system installs it after asking.
 
 ## Conditions, upkeep, notifications
 
 - **Conditions** (`services/src/conditions.rs`): power and network are watched; every change decides whether downloads hold. Coming back online wakes the tracking queue.
-- **Upkeep** (`services/src/upkeep.rs`): the table `JOBS` has new chapters, caches, new version, history and database. Each remembers its last run in the settings of the database.
+- **Upkeep** (`services/src/upkeep.rs`): the table `JOBS` has new chapters, caches, new version, history, database and automatic backups. Each remembers its last run in the settings of the database. On Android they wait while the window is away.
 - **Preparing ahead:** when the computer is quiet, `services/src/enhance.rs` enhances saved chapters and `services/src/text.rs` reads their text, if the settings say so.
 - **Notifications:** `App::notify` → `Toaster` of the system. Actions use signed `sumiya:` links. Download and Mark as read need no window on Android. For the downloads `services/src/notifications.rs` listens to the queue: one
   notification with the progress, at most every two seconds, then how many chapters are ready and how many failed. On Android the first running chapter starts `DownloadService` while the window is visible; a press on Download can also start it directly.

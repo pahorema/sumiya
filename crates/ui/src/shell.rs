@@ -77,7 +77,7 @@ fn news(ui: &Ui, key: &str) -> u32 {
 }
 
 fn item_height() -> f32 {
-    (touch(36., 46.) * frame().text).round()
+    (touch(36., 46.) * frame().text).round().max(touch(0., 48.))
 }
 
 fn place(
@@ -112,11 +112,14 @@ fn place(
     if active {
         // One stroke for the whole sidebar: it glides from place to place.
         item = item.child(
-            el().absolute(if slim { -10. } else { -12. }, (item_height() - 20.) / 2.)
-                .size(3., 20.)
-                .fill(c.accent)
-                .matched("nav-marker")
-                .a11y_hidden(),
+            el().absolute(
+                if slim { -touch(10., 6.) } else { -12. },
+                (item_height() - 20.) / 2.,
+            )
+            .size(3., 20.)
+            .fill(c.accent)
+            .matched("nav-marker")
+            .a11y_hidden(),
         );
     }
     if slim {
@@ -167,7 +170,7 @@ fn sidebar(ui: &Ui, mica: bool) -> El {
     let slim = compact_sidebar();
     let width = frame().sidebar;
     // The viewport reaches the edge of the window, where the marker is drawn.
-    let inset = if slim { 10. } else { 12. };
+    let inset = if slim { touch(10., 6.) } else { 12. };
     let mut nav = col().key("nav").w_full().gap(2.);
     for (i, shown) in groups(ui).enumerate() {
         if i > 0 {
@@ -293,7 +296,7 @@ pub(crate) fn primary(route: &Route) -> bool {
 
 /// Only Home carries the brand. Other places supply their own title and actions.
 pub(crate) fn home(ui: &Ui, content: El) -> El {
-    if !frame().mobile || frame().header_hidden {
+    if !frame().mobile {
         return content;
     }
     let c = p();
@@ -334,15 +337,14 @@ pub(crate) fn home(ui: &Ui, content: El) -> El {
             band = band.child(mark);
         }
     }
-    col()
-        .w_full()
-        .h_full()
-        .child(
-            band.child(tool("home-search", &icons::SEARCH, t("search"), |ui, _| {
-                ui.go(Route::Search(String::new()))
-            })),
-        )
-        .child(content.grow(1.).shrink().min_h(0.))
+    headed(
+        band.child(tool("home-search", &icons::SEARCH, t("search"), |ui, _| {
+            ui.go(Route::Search(String::new()))
+        })),
+        None,
+        content.grow(1.).shrink().min_h(0.),
+        false,
+    )
 }
 fn spot(
     key: &str,
@@ -474,21 +476,36 @@ impl overlay::Dialog for More {
     fn view(&self, ui: &Ui, _: &mut Cx<Ui>) -> El {
         let c = p();
         let settings = ui.settings();
-        let mut list = col().w_full().px(12.).child(
+        let shortcut = |key: &'static str, text, glyph| {
             row()
-                .key("more-search")
+                .key(key)
                 .role("button")
-                .label(t("search"))
+                .label(t(text))
+                .focusable(true)
                 .w_full()
                 .h(item_height())
                 .px(10.)
                 .gap(11.)
                 .center_y()
                 .press(c.press)
-                .child(icon(&icons::SEARCH, 18.).color(c.accent_ink))
-                .child(label(t("search"), body(14., 600.), c.ink))
-                .on_press(|ui: &mut Ui| ui.go(Route::Search(String::new()))),
-        );
+                .child(icon(glyph, 18.).color(c.accent_ink))
+                .child(label(t(text), body(14., 600.), c.ink).shrink().truncate())
+        };
+        let mut list = col()
+            .w_full()
+            .px(12.)
+            .child(
+                shortcut("more-search", "search", &icons::SEARCH)
+                    .on_press(|ui: &mut Ui| ui.go(Route::Search(String::new()))),
+            )
+            .child(
+                shortcut("more-palette", "command-palette", &icons::KEYBOARD).on_press(
+                    |ui: &mut Ui, tx: &mut Tx| {
+                        ui.overlays().close_dialog();
+                        crate::palette::open(ui, tx);
+                    },
+                ),
+            );
         for (key, title, glyph, route) in groups(ui).flatten().filter(|x| !is_close(x.0)) {
             list = list.child(place(
                 ui,

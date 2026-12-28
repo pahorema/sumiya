@@ -94,13 +94,24 @@ pub fn days(from: Day, to: Day) -> String {
 }
 
 pub fn title_height() -> f32 {
-    (dense(78., 68., 54.) * frame().text).round()
+    (dense(78., 68., 54.) * frame().text)
+        .round()
+        .max(touch(0., 68.))
 }
 pub fn entry_height() -> f32 {
-    (dense(44., 38., 32.) * frame().text).round()
+    (dense(44., 38., 32.) * frame().text)
+        .round()
+        .max(touch(0., 48.))
 }
-fn day_height() -> f32 {
-    (dense(52., 46., 38.) * frame().text).round()
+pub fn day_height() -> f32 {
+    let height = (dense(52., 46., 38.) * frame().text)
+        .round()
+        .max(touch(0., 56.));
+    if frame().phone() {
+        height.max((35. * frame().text).ceil() + 12.)
+    } else {
+        height
+    }
 }
 
 /// The heading over a day. It stays in view while its titles pass under it.
@@ -111,7 +122,20 @@ pub fn day_line(
     action: Option<El>,
 ) -> El {
     let c = p();
-    row()
+    let name = day_name(day, today);
+    let mut style = display(17., 620.);
+    let phone = frame().phone();
+    if phone {
+        // Keep the day and count on two lines, even for the longest weekdays.
+        let width = room() - gutter(MAX) * 2. - if action.is_some() { 60. } else { 0. };
+        let natural = rune::text::measure(&name, &[], style, None).0;
+        if natural > width {
+            style = display((17. * (width - 1.) / natural).floor(), 620.);
+        }
+    }
+    let heading = label(name, style, c.ink).role("heading").level(2).nowrap();
+    let count = label(tail, body(12.5, 450.), c.ink3);
+    let line = row()
         .w_full()
         .h(day_height())
         .pb(8.)
@@ -119,22 +143,21 @@ pub fn day_line(
         .items_end()
         .fill(c.bg)
         .border_sides([0., 0., 1., 0.], c.line_strong)
-        .hover_group()
-        .child(
-            label(day_name(day, today), display(17., 620.), c.ink)
-                .role("heading")
-                .level(2)
-                .nowrap(),
-        )
-        .child(label(tail, body(12.5, 450.), c.ink3).truncate().shrink())
-        .child(el().grow(1.))
-        .children(action.map(|a| {
-            row()
-                .h(20.)
-                .center_y()
-                .group_opacity(if frame().hover { 0. } else { 1. }, 1.)
-                .child(a)
-        }))
+        .hover_group();
+    let line = if phone {
+        line.child(col().grow(1.).shrink().gap(2.).child(heading).child(count))
+    } else {
+        line.child(heading)
+            .child(count.truncate().shrink())
+            .child(el().grow(1.))
+    };
+    line.children(action.map(|a| {
+        row()
+            .h(touch(20., 48.))
+            .center_y()
+            .group_opacity(if frame().hover { 0. } else { 1. }, 1.)
+            .child(a)
+    }))
 }
 
 /// What a line about a title shows.
@@ -153,8 +176,8 @@ pub struct TitleLine<'a> {
 /// Cover, title and what happened. The caller adds the rest at the end of the line.
 pub fn title_line(ui: &Ui, line: TitleLine<'_>) -> El {
     let c = p();
-    let tall = title_height() - 12.;
-    let wide = (tall * 0.7).round();
+    let tall = (title_height() - 12.).min(touch(f32::INFINITY, 72.));
+    let wide = (tall * 0.7).round().max(touch(0., 48.));
     let id = line.id;
     let mut face = row()
         .key(line.key)
@@ -175,6 +198,7 @@ pub fn title_line(ui: &Ui, line: TitleLine<'_>) -> El {
             Color::TRANSPARENT
         })
         .hover(c.hover)
+        .press(c.press)
         .hover_group();
     if line.fresh {
         face = face.child(
@@ -193,7 +217,8 @@ pub fn title_line(ui: &Ui, line: TitleLine<'_>) -> El {
     face.child(
         el().key("cover")
             .role("link")
-            .label(t("title-open"))
+            .label(format!("{}: {}", t("title-open"), line.title))
+            .press_scale(0.96)
             .help(t("title-open"))
             .size(wide, tall)
             .radius(3.)
@@ -250,6 +275,7 @@ pub fn entry_line(
             Color::TRANSPARENT
         })
         .hover(c.hover)
+        .press(c.press)
         .hover_group();
     if fresh {
         face = face.child(
@@ -321,7 +347,8 @@ pub fn list(
         .collect();
     let (keys, rows, heights) = (lines.clone(), lines.clone(), lines.clone());
     let sizes = (day_height(), title_height(), entry_height());
-    col()
+    let pins = Pins::new(!heads.is_empty());
+    pins.group(col())
         .key("feed")
         .role("list")
         .w_full()
@@ -336,7 +363,16 @@ pub fn list(
                         .map_or_else(|| format!("line-{i}"), |l| key(ui, l, i)),
                 )
             },
-            move |ui: &Ui, i| rows.get(i).map_or_else(el, |l| build(ui, l, i)),
+            move |ui: &Ui, i| {
+                rows.get(i).map_or_else(el, |l| {
+                    let row = build(ui, l, i);
+                    if matches!(l, Line::Day(..)) {
+                        pins.pin(row, 0.)
+                    } else {
+                        pins.row(row)
+                    }
+                })
+            },
         )
         .virtual_rows_version(version)
         .virtual_row_heights(move |_: &Ui, i| match heights.get(i) {
@@ -418,6 +454,124 @@ pub fn more(loading: bool) -> El {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn a_pinned_day_follows_the_heading_keeps_its_menu_and_leaves_the_focused_row_visible() {
+        use rune::{
+            Runtime,
+            TouchPhase::{Ended, Moved, Started},
+        };
+        crate::test_window(Route::Settings(None), |w| {
+            let ui = Ui::new(w.state.app.clone(), Route::Settings(None), true);
+            let mut w = Runtime::new(
+                ui,
+                |ui, cx| {
+                    phone_frame(ui, cx);
+                    let entries: Vec<_> = (0..20)
+                        .map(|n| (Day(if n < 8 { 2 } else { 1 }), MangaId(n + 1)))
+                        .collect();
+                    let lines = Rc::new(arrange(&entries, &HashSet::new()));
+                    let list = list(
+                        &lines,
+                        1,
+                        |_, _, i| format!("line-{i}"),
+                        |_, line, i| match line {
+                            Line::Day(day, _) => day_line(
+                                *day,
+                                Day(2),
+                                "",
+                                Some(tool(
+                                    format!("menu-{i}"),
+                                    &icons::MORE,
+                                    t("more"),
+                                    |ui, _| ui.window_mut().dropping = true,
+                                )),
+                            ),
+                            _ => el().w_full().h(title_height()).focusable(true),
+                        },
+                        |_, _| false,
+                    );
+                    Sheet::new(
+                        t("nav-history"),
+                        page_scroll("days", &Place::default(), list, day_height()),
+                    )
+                    .bar([el().size(180., 48.)])
+                    .build()
+                },
+                (915., 412.),
+                rune::Env::new(true, 1.),
+            );
+            w.set_system_text_scale(1.6);
+            w.frame(0.);
+            w.frame(1. / 60.);
+            let rect = |w: &Runtime<Ui>, key: &str| {
+                w.elements()
+                    .into_iter()
+                    .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("missing {key}"))
+                    .rect
+            };
+            let height = rect(&w, "header")[3];
+            let line = rect(&w, "line-1")[3];
+            let viewport = rect(&w, "days");
+            w.update(move |_, tx| tx.scroll_to_instant("days", 0., 4. * line));
+            w.frame(1. / 60.);
+            let start = rect(&w, "line-4")[1];
+            for (phase, y, t) in [
+                (Started, 300., 0.),
+                (Moved, 196., 0.1),
+                (Moved, 238., 0.2),
+                (Moved, 300., 0.3),
+                (Ended, 300., 0.6),
+            ] {
+                w.touch(1, phase, 190., y, t);
+                w.frame(1. / 60.);
+                let toolbar = rect(&w, "toolbar");
+                let heading = rect(&w, "header")[1];
+                assert_eq!(rect(&w, "days"), viewport);
+                assert_eq!(rect(&w, "line-0")[1], toolbar[1] + toolbar[3]);
+                assert!((rect(&w, "line-4")[1] - (start + y - 300.)).abs() < 0.1);
+                if y == 196. {
+                    assert_eq!(heading, -height);
+                }
+                if y == 238. {
+                    assert!(heading > -height && heading < 0.);
+                }
+                if y == 300. {
+                    assert_eq!(heading, 0.);
+                }
+            }
+            w.update(|_, tx| {
+                tx.scroll_into_view("line-4");
+                tx.focus_when_shown("line-4", true);
+            });
+            for _ in 0..4 {
+                w.frame(1. / 60.);
+            }
+            let day = rect(&w, "line-0");
+            assert!(
+                w.elements()
+                    .iter()
+                    .any(|e| e.focused && e.key.as_deref() == Some("line-4"))
+            );
+            assert!(rect(&w, "line-4")[1] >= day[1] + day[3] - 0.1);
+            let (x, y) = w.find("menu-0").unwrap();
+            w.touch(2, Started, x, y, 1.);
+            w.touch(2, Ended, x, y, 1.05);
+            w.frame(1. / 60.);
+            assert!(w.state.window().dropping);
+            // The next day pushes its predecessor up, without a gap or overlap.
+            w.update(move |_, tx| {
+                tx.blur();
+                tx.scroll_to_instant("days", 0., 8. * line + day[3] * 0.5);
+            });
+            w.frame(1. / 60.);
+            let first = rect(&w, "line-0");
+            let second = rect(&w, "line-9");
+            assert!(first[1] < day[1] && second[1] > day[1]);
+            assert!((first[1] + first[3] - second[1]).abs() < 0.1);
+        });
+    }
 
     #[test]
     fn titles_stand_once_a_day() {

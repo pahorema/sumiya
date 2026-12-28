@@ -1,6 +1,7 @@
 /target/
 /runtime/
 /.cache/
+/.omp/
 *.log
 *.part
 hs_err_pid*

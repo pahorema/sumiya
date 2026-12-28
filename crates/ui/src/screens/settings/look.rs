@@ -170,7 +170,8 @@ pub fn themes(own: Own, ui: &Ui, width: f32) -> El {
                                 body(13., if on { 620. } else { 500. }),
                                 if on { c.ink } else { c.ink2 },
                             )
-                            .truncate(),
+                            .shrink()
+                            .wrap(),
                         ),
                 )
                 .on_press(move |ui: &mut Ui| ui.change(|s| s.appearance.theme = choice)),
@@ -278,7 +279,7 @@ fn well(slot: Slot, rgb: u32) -> El {
         .role("button")
         .label(format!("{} #{rgb:06X}", super::controls::title(slot.id())))
         .focusable(true)
-        .h(32.)
+        .h(touch(32., 48.))
         .pl(4.)
         .pr(11.)
         .gap(9.)
@@ -299,13 +300,16 @@ fn well(slot: Slot, rgb: u32) -> El {
 pub fn accents(own: Own, ui: &Ui) -> El {
     let c = p();
     let a = &ui.settings().appearance;
-    let side = 30.;
+    let side = touch(30., 40.);
     let mut line = row()
         .key("accents")
         .role("radiogroup")
         .label(t("set-appearance-accent"))
-        .gap(10.)
+        .gap(touch(10., 6.))
         .center_y();
+    if frame().phone() {
+        line = line.w_full().flex_wrap();
+    }
     for &choice in AccentChoice::CHOICES {
         let on = a.accent == choice;
         let look = Appearance {
@@ -482,6 +486,7 @@ fn track(
     let c = p();
     let (drag, step, exact) = (set.clone(), set.clone(), set);
     let thumb = 8.;
+    let height = touch(24., 48.);
     col()
         .gap(5.)
         .child(label(t(name), body(12.5, 520.), c.ink2))
@@ -491,27 +496,30 @@ fn track(
                 .label(t(name))
                 .range_value(f64::from(value * 100.), 0., 100.)
                 .focusable(true)
-                .size(width, 24.)
+                .size(width, height)
                 .cursor(Cursor::Pointer)
                 .child(
-                    el().absolute(0., 4.)
+                    el().absolute(0., (height - 16.) / 2.)
                         .size(width, 16.)
                         .radius(3.)
                         .linear_gradient(std::f32::consts::FRAC_PI_2, colours)
                         .border(1., c.ink.alpha(0.16)),
                 )
                 .child(
-                    el().absolute((width - thumb) * value, 0.)
+                    el().absolute((width - thumb) * value, (height - 24.) / 2.)
                         .size(thumb, 24.)
                         .radius(2.)
                         .fill(c.ink)
                         .border(2., c.surface),
                 )
+                .touch_drag_axis(true)
                 .on_drag(move |ui: &mut Ui, d, tx| {
-                    tx.instant();
-                    if !d.cancelled {
-                        drag(ui, (d.x / d.w.max(1.)).clamp(0., 1.));
+                    if d.cancelled() || (d.touch() && d.phase == rune::Phase::Down) {
+                        tx.live_only();
+                        return;
                     }
+                    tx.instant();
+                    drag(ui, (d.x / d.w.max(1.)).clamp(0., 1.));
                 })
                 .on_step(move |ui: &mut Ui, by, _| {
                     step(ui, (value + by as f32 * 0.01).clamp(0., 1.))
@@ -536,7 +544,8 @@ impl Dialog for Picker {
                     .role("button")
                     .label(format!("#{preset:06X}"))
                     .focusable(true)
-                    .size(24., 24.)
+                    .size(touch(24., 48.), touch(24., 48.))
+                    .press_scale(0.94)
                     .radius(3.)
                     .fill(Color::srgb(preset))
                     .border(if preset == rgb { 2. } else { 0. }, c.ink)
@@ -611,24 +620,21 @@ impl Dialog for Picker {
                 move |ui, v| Self::set(ui, [h, s, v], false),
             ))
             .child(chips);
-        dialog(
-            "colour",
-            super::controls::title(self.slot.id()),
-            400.,
-            content,
-            vec![
-                button("colour-undo", t("cancel")).quiet().on(|ui, _| {
-                    let before = ui.overlays().dialog_mut::<Self>().map(|d| d.before.clone());
-                    ui.overlays().close_dialog();
-                    if let Some(before) = before {
-                        ui.change(|s| s.appearance = before);
-                    }
-                }),
-                button("dismiss", t("done")).primary().on(|ui, _| {
-                    ui.dismiss();
-                }),
-            ],
-        )
+        let undo = button("colour-undo", t("cancel")).quiet().on(|ui, _| {
+            let before = ui.overlays().dialog_mut::<Self>().map(|d| d.before.clone());
+            ui.overlays().close_dialog();
+            if let Some(before) = before {
+                ui.change(|s| s.appearance = before);
+            }
+        });
+        let done = button("dismiss", t("done")).primary().on(|ui, _| {
+            ui.dismiss();
+        });
+        let title = super::controls::title(self.slot.id());
+        if frame().mobile {
+            return crate::overlay::form("colour", title, content.child(undo), Some(done));
+        }
+        dialog("colour", title, 400., content, vec![undo, done])
     }
 }
 
@@ -679,7 +685,8 @@ pub fn home(ui: &Ui) -> El {
                 .help(t(tip))
                 .focusable(on)
                 .disabled(!on)
-                .size(touch(30., 44.), touch(30., 44.))
+                .size(touch(30., 48.), touch(30., 48.))
+                .press(c.press)
                 .center()
                 .radius(4.)
                 .hover(c.hover)
@@ -693,8 +700,8 @@ pub fn home(ui: &Ui) -> El {
                 .role("listitem")
                 .label(name.clone())
                 .w_full()
-                .h((50. * frame().text).round())
-                .gap(12.)
+                .min_h((50. * frame().text).round().max(touch(0., 52.)))
+                .gap(touch(12., 6.))
                 .center_y()
                 .border_sides([0., 0., 1., 0.], c.line)
                 .hover(c.hover)
@@ -711,7 +718,7 @@ pub fn home(ui: &Ui) -> El {
                     )
                     .grow(1.)
                     .shrink()
-                    .truncate(),
+                    .wrap(),
                 )
                 .child(
                     end(format!("{key}-up"), &icons::UP, "move-up", i > 0)

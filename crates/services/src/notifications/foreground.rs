@@ -1,5 +1,6 @@
 //! Only a visible window or a press on a notification can start the download service.
 use super::*;
+use sumiya_core::Timestamp;
 use sumiya_downloads::Hold;
 
 const GRACE: Duration = Duration::from_secs(10 * 60);
@@ -25,10 +26,12 @@ enum Command {
 }
 
 impl Command {
-    /// A retry due in a few seconds still needs the scheduler running. Without
-    /// further reports the same two-minute lock expires by itself.
-    fn keep_awake(self) -> bool {
-        matches!(self, Self::Start | Self::Update | Self::Wait(None))
+    /// A short retry needs the timer to advance even while the screen is off.
+    fn keep_awake(self, ready: Option<Timestamp>, now: Timestamp) -> bool {
+        matches!(
+            self,
+            Self::Start | Self::Update | Self::Wait(Some(Hold::Folder))
+        ) || (self == Self::Wait(None) && ready.is_some_and(|at| at > now && at.since(now) <= 120))
     }
 }
 
@@ -53,7 +56,12 @@ impl Service {
         now: Duration,
     ) -> (Self, Command) {
         let empty = queue.all.active == 0 && queue.all.queued == 0;
-        let working = running && queue.all.active > 0 && queue.hold.is_none();
+        // With short chapters even the first snapshot can fall between workers.
+        let clock = Timestamp::now();
+        let claimed = queue.own_lease.is_some_and(|until| until >= clock);
+        let working = queue.hold.is_none()
+            && ((running || claimed) && queue.all.active > 0
+                || queue.next_ready.is_some_and(|at| at <= clock));
         if !self.active() {
             if empty {
                 return (Self::Idle, Command::None);
@@ -93,6 +101,7 @@ fn notice(command: Command, queue: &QueueProgress, done: u32, details: bool) -> 
         Command::Wait(Some(Hold::Battery)) => t("downloads-battery"),
         Command::Wait(Some(Hold::Metered)) => t("downloads-metered"),
         Command::Wait(Some(Hold::Offline)) => t("downloads-offline"),
+        Command::Wait(Some(Hold::Folder)) => t("notify-download-folder"),
         Command::Wait(_) => t("notify-download-retry"),
         _ => t("notify-downloading"),
     };
@@ -171,16 +180,17 @@ impl App {
     ) -> bool {
         use sumiya_platform::{ToastStatus, activity};
         let away = self.is_away();
-        let (next, command) =
-            batch
-                .service
-                .decide(queue, self.downloads().running(), away, activity::elapsed());
+        let running = !queue.chapters.is_empty();
+        let (next, command) = batch
+            .service
+            .decide(queue, running, away, activity::elapsed());
         if command == Command::Start && !self.set_download_service(true) {
             return true;
         }
         batch.service = next;
         match command {
-            Command::None => return false,
+            // A plain progress bar would postpone promotion by two seconds.
+            Command::None => return next == Service::Idle && queue.all.active > 0,
             Command::Stop | Command::Away => {
                 self.end_service(ctl).await;
                 if command == Command::Away && self.is_away() {
@@ -200,6 +210,7 @@ impl App {
             batch.failed = 0;
         }
         let mut notice = notice(command, queue, batch.done, details);
+        let awake = command.keep_awake(queue.next_ready, Timestamp::now());
         let shown = self
             .exec()
             .disk(ctl, move || {
@@ -209,7 +220,7 @@ impl App {
                     notice.status.clear();
                     notice.toast.buttons.clear();
                 }
-                activity::downloads(&notice, command == Command::Start, command.keep_awake())
+                activity::downloads(&notice, command == Command::Start, awake)
             })
             .await;
         if let Err(e) = shown {
@@ -252,8 +263,65 @@ mod tests {
         q.all.active = 0;
         q.all.queued = 2;
         assert_eq!(Service::Idle.decide(&q, false, false, now).1, Command::None);
+        q.next_ready = Some(Timestamp(0));
+        assert_eq!(Service::Idle.decide(&q, false, true, now).1, Command::None);
         q.hold = Some(Hold::Offline);
+        assert_eq!(Service::Idle.decide(&q, true, false, now).1, Command::None);
         assert_eq!(Service::Idle.decide(&q, false, false, now).1, Command::None);
+    }
+
+    #[test]
+    fn only_a_current_unblocked_claim_bridges_a_worker_finishing_during_the_read() {
+        let mut q = queue();
+        let awake = |q: &QueueProgress| {
+            let (_, command) = Service::Working.decide(q, false, true, Duration::ZERO);
+            command.keep_awake(q.next_ready, Timestamp::now())
+        };
+        q.own_lease = Some(Timestamp(i64::MAX));
+        assert!(awake(&q));
+        q.hold = Some(Hold::Offline);
+        assert!(!awake(&q));
+        q.hold = None;
+        q.own_lease = Some(Timestamp(1));
+        assert!(!awake(&q));
+    }
+
+    #[test]
+    fn short_chapters_keep_one_service_even_when_every_snapshot_falls_between_jobs() {
+        let mut q = QueueProgress {
+            next_ready: Some(Timestamp(0)),
+            ..Default::default()
+        };
+        let mut state = Service::Idle;
+        for left in (1..=1390).rev() {
+            q.all.queued = left;
+            let (next, command) = state.decide(&q, false, left < 1390, Duration::ZERO);
+            assert_eq!(
+                command,
+                if left == 1390 {
+                    Command::Start
+                } else {
+                    Command::Update
+                }
+            );
+            state = next;
+        }
+        assert_eq!(
+            state
+                .decide(&QueueProgress::default(), false, true, Duration::ZERO)
+                .1,
+            Command::Stop
+        );
+    }
+
+    #[test]
+    fn only_a_short_retry_needs_the_clock_to_keep_running() {
+        let now = Timestamp(1_000);
+        let wait = Command::Wait(None);
+        assert!(wait.keep_awake(Some(Timestamp(1_020)), now));
+        assert!(!wait.keep_awake(Some(Timestamp(4_600)), now));
+        assert!(!wait.keep_awake(Some(Timestamp(999)), now));
+        assert!(!Command::Wait(Some(Hold::Metered)).keep_awake(Some(Timestamp(1_020)), now));
     }
 
     #[test]
@@ -295,7 +363,7 @@ mod tests {
                 state.decide(&q, false, true, now + Duration::from_secs(i as u64));
             assert_eq!(next, Service::Waiting(now + GRACE));
             assert_eq!(command, Command::Wait(hold));
-            assert_eq!(command.keep_awake(), hold.is_none());
+            assert!(!command.keep_awake(None, Timestamp(0)));
             let waiting = notice(command, &q, 2, true);
             assert_eq!(waiting.fraction, None);
             assert_eq!(waiting.toast.buttons[0].1, Launch::PauseDownloads);
@@ -314,10 +382,37 @@ mod tests {
             state.decide(&queue(), true, true, now + GRACE * 2),
             (Service::Idle, Command::Away)
         );
-        assert!(Command::Start.keep_awake() && Command::Update.keep_awake());
-        assert!(!Command::Stop.keep_awake() && !Command::Away.keep_awake());
+        assert!(
+            Command::Start.keep_awake(None, Timestamp(0))
+                && Command::Update.keep_awake(None, Timestamp(0))
+        );
+        assert!(
+            !Command::Stop.keep_awake(None, Timestamp(0))
+                && !Command::Away.keep_awake(None, Timestamp(0))
+        );
         assert_eq!(
             state.decide(&queue(), true, true, now + GRACE / 2),
+            (Service::Working, Command::Update)
+        );
+    }
+
+    #[test]
+    fn a_missing_folder_can_return_while_hidden_or_leave_a_pause_notice() {
+        let now = Duration::from_secs(60);
+        let mut q = queue();
+        q.hold = Some(Hold::Folder);
+        let (waiting, command) = Service::Working.decide(&q, false, true, now);
+        assert!(command.keep_awake(None, Timestamp(0)));
+        assert_eq!(waiting, Service::Waiting(now + GRACE));
+        let folder = notice(command, &q, 0, true);
+        let retry = notice(Command::Wait(None), &q, 0, true);
+        assert_ne!(folder.toast.title, retry.toast.title);
+        assert_eq!(
+            waiting.decide(&q, false, true, now + GRACE),
+            (Service::Idle, Command::Away)
+        );
+        assert_eq!(
+            waiting.decide(&queue(), true, true, now + Duration::from_secs(30)),
             (Service::Working, Command::Update)
         );
     }

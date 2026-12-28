@@ -36,8 +36,12 @@ windows = { workspace = true, features = ["Graphics_Imaging", "Storage_Streams"]
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 sumiya-platform.workspace = true
 
+[target.'cfg(target_os = "android")'.dependencies]
+heifer.workspace = true
+
 [dev-dependencies]
 criterion.workspace = true
+heifer.workspace = true
 proptest.workspace = true
 rars = { version = "=0.13.5", default-features = false, features = ["encryption", "write"] }
 sevenz-rust2 = { version = "=0.29.0", default-features = false, features = ["aes256", "compress"] }

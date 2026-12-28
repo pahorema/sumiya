@@ -87,22 +87,13 @@ pub const SETTINGS: &[&str] = &[
     "diagnostics",
     "about",
 ];
-/// The parts about windows, keys and programs to install.
-const FOR_DESKTOPS: [&str; 6] = [
-    "upscaling",
-    "ai",
-    "windows",
-    "profiles",
-    "shortcuts",
-    "components",
-];
 /// The parts that mean something here.
 pub fn sections() -> impl DoubleEndedIterator<Item = &'static str> + Clone {
     let mobile = crate::theme::is_mobile();
     SETTINGS
         .iter()
         .copied()
-        .filter(move |s| !mobile || !FOR_DESKTOPS.contains(s))
+        .filter(move |s| !mobile || *s != "windows")
 }
 /// What has to follow a change of the settings outside of them.
 pub fn settings_applied(ui: &Ui, before: &sumiya_core::Settings) {

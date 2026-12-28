@@ -13,7 +13,10 @@ use crate::{
 };
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicU8, Ordering},
+    },
 };
 use sumiya_core::{
     ChapterId, ContentHash, Ctl, Error, ErrorKind, PageId, Paths, Picture, Result, Settings,
@@ -70,7 +73,16 @@ impl Part {
 /// What can be installed, in the form `sumiya_components` wants. Hand it to
 /// `Catalogue::extend`.
 pub fn components() -> Result<Vec<sumiya_components::Part>> {
-    Ok(serde_json::from_str(include_str!("../components.json"))?)
+    let mut parts: Vec<sumiya_components::Part> =
+        serde_json::from_str(include_str!("../components.json"))?;
+    if cfg!(target_os = "android") {
+        for part in &mut parts {
+            if matches!(part.id.as_str(), "translation" | "translation-manga") {
+                part.depends.push(vec![Part::Text.id().into()]);
+            }
+        }
+    }
+    Ok(parts)
 }
 
 /// Finds an installed part, as `Components::location` does.
@@ -113,10 +125,12 @@ impl<T, K: Clone + Eq> Slot<T, K> {
 
 struct Shared {
     exec: Exec,
-    /// Nothing on a computer without a usable card: only the dictionary works there.
-    engine: Option<Engine>,
+    /// The dictionary is usable even before the graphics card is known.
+    engine: std::sync::OnceLock<Engine>,
     settings: Current,
     locate: Locate,
+    /// What menus can offer, refreshed by the disk worker when parts change.
+    available: AtomicU8,
     store: Store,
     work: PathBuf,
     fonts: Fonts,
@@ -169,6 +183,20 @@ fn missing(part: Part) -> Error {
     .key(key)
 }
 
+fn available(engine: Option<&Engine>, locate: &Locate) -> u8 {
+    let ready = engine.filter(|engine| engine.available().is_ok());
+    let mut mask = 0;
+    for part in Part::ALL {
+        // Text and corrections are readable even after losing the card.
+        if (ready.is_some() || !matches!(part, Part::Panels | Part::Cleaning))
+            && locate(part.id()).is_some()
+        {
+            mask |= 1 << part as u8;
+        }
+    }
+    mask
+}
+
 impl Ai {
     pub fn new(
         exec: Exec,
@@ -179,6 +207,7 @@ impl Ai {
         locate: Locate,
     ) -> Self {
         Self(Arc::new(Shared {
+            available: AtomicU8::new(available(engine.as_ref(), &locate)),
             store: Store::new(db, &paths.cache()),
             work: paths.engines().join("text"),
             fonts: Fonts::default(),
@@ -191,13 +220,17 @@ impl Ai {
             looking: exec.flights(),
             translating: exec.flights(),
             exec,
-            engine,
+            engine: engine.map_or_else(Default::default, std::sync::OnceLock::from),
             settings,
             locate,
         }))
     }
+    /// The card was discovered after the profile was opened.
+    pub fn attach(&self, engine: Engine) {
+        self.0.engine.get_or_init(|| engine);
+    }
     fn engine(&self) -> Result<&Engine> {
-        self.0.engine.as_ref().ok_or_else(|| {
+        self.0.engine.get().ok_or_else(|| {
             Error::new(ErrorKind::Gpu, "no graphics card for networks").key("error-gpu-none")
         })
     }
@@ -205,11 +238,13 @@ impl Ai {
         Some((self.0.locate)(part.id())?.join(part.folder()))
     }
     pub fn has(&self, part: Part) -> bool {
-        self.place(part).is_some()
+        self.0.available.load(Ordering::Relaxed) & (1 << part as u8) != 0
     }
-    /// Parts were installed or removed.
+    /// Parts were installed or removed. Blocks on disk.
     pub fn refresh(&self) {
         let s = &self.0;
+        s.available
+            .store(available(s.engine.get(), &s.locate), Ordering::Relaxed);
         s.reader.clear();
         s.panels.clear();
         s.filler.clear();
@@ -447,15 +482,18 @@ impl Ai {
         to: Language,
         ctl: &Ctl,
     ) -> Result<PageText> {
-        let translator = self.translator()?;
+        if !self.has(Part::Translation) && !self.has(Part::MangaTranslation) {
+            return Err(missing(Part::Translation));
+        }
         let mut text = self.read(page, source, title, rtl, ctl).await?;
         let Some(from) = text.language.filter(|_| !text.regions.is_empty()) else {
             return Ok(text);
         };
-        translator.voice(from, to)?;
         if !text.regions.iter().any(|r| missing_translation(r, to)) {
             return Ok(text);
         }
+        let translator = self.translator()?;
+        translator.voice(from, to)?;
         let lines: Vec<String> = text.regions.iter().map(|r| r.text.clone()).collect();
         let jobs: Vec<bool> = text
             .regions
@@ -559,8 +597,17 @@ impl Ai {
             })
             .await?;
         let filler = self
-            .place(Part::Cleaning)
-            .map(|p| self.0.filler.get(p.join("cleaning.onnx"), Filler::new));
+            .0
+            .engine
+            .get()
+            .filter(|engine| !engine.hot() && self.has(Part::Cleaning))
+            .and_then(|engine| Some((engine, self.place(Part::Cleaning)?)))
+            .map(|(engine, p)| {
+                (
+                    engine,
+                    self.0.filler.get(p.join("cleaning.onnx"), Filler::new),
+                )
+            });
         let mut sheet = Sheet {
             patches: Vec::new(),
             letterings: Vec::new(),
@@ -572,17 +619,16 @@ impl Ai {
                 continue;
             }
             let drawn = match &filler {
-                Some(filler) if !ground.flat => match filler
-                    .fill(self.engine()?, &page, ground.clone(), ctl)
-                    .await
-                {
-                    Ok(patch) => Some(patch),
-                    Err(e) if e.is_cancelled() => return Err(e),
-                    Err(e) => {
-                        tracing::warn!("filling in a drawing: {e:#}");
-                        None
+                Some((engine, filler)) if !ground.flat => {
+                    match filler.fill(engine, &page, ground.clone(), ctl).await {
+                        Ok(patch) => Some(patch),
+                        Err(e) if e.is_cancelled() => return Err(e),
+                        Err(e) => {
+                            tracing::warn!("filling in a drawing: {e:#}");
+                            None
+                        }
                     }
-                },
+                }
                 _ => None,
             };
             sheet.patches.push(match drawn {
@@ -725,6 +771,31 @@ mod tests {
     use super::*;
     use crate::{clean::tests::region, geometry::Rect, read::TextLine};
     use std::collections::HashSet;
+
+    #[test]
+    fn saved_text_remains_accessible_without_a_graphics_card() {
+        let folder = tempfile::tempdir().unwrap();
+        let paths = Paths::single(folder.path());
+        let exec = Exec::new(Default::default()).unwrap();
+        let dictionary = folder.path().join(Part::Dictionary.folder());
+        std::fs::create_dir_all(folder.path().join(Part::Text.folder())).unwrap();
+        std::fs::create_dir_all(&dictionary).unwrap();
+        let ai = Ai::new(
+            exec.clone(),
+            Database::open(&paths.database()).unwrap(),
+            &paths,
+            None,
+            Arc::new(|| Arc::new(Settings::default())),
+            located(folder.path()),
+        );
+        assert!(ai.has(Part::Text));
+        assert!(ai.has(Part::Dictionary));
+        std::fs::remove_dir(dictionary).unwrap();
+        assert!(ai.has(Part::Dictionary));
+        ai.refresh();
+        assert!(!ai.has(Part::Dictionary));
+        exec.shutdown(std::time::Duration::from_secs(5));
+    }
 
     #[test]
     fn replacing_the_general_network_invalidates_the_translator() {

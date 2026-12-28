@@ -1,6 +1,6 @@
 //! Decides what runs and when, and sees every job through to its end.
 use crate::{
-    Downloads,
+    Downloads, Policy,
     fetch::{MAX_PAGES, settled},
     lock,
     progress::{Group, Hold, QueueProgress, summarise},
@@ -24,10 +24,62 @@ use tokio::task::JoinSet;
 const BATCH: u32 = 8;
 /// How often progress reaches the database.
 const SAVE_EVERY: Duration = Duration::from_secs(2);
-/// How often the queue is looked at without being told, for jobs added by another
-/// process and for retries whose time has come.
+/// Running jobs, free space and changes by another process have no reliable notification.
 const LOOK_EVERY: Duration = Duration::from_secs(5);
 const TIDY_EVERY: Duration = Duration::from_secs(3600);
+
+#[derive(Clone, Copy)]
+enum Next {
+    Empty,
+    Watch,
+    Held(Hold),
+    Retry(i64),
+}
+
+impl Next {
+    fn wait(
+        self,
+        now: time::OffsetDateTime,
+        hours: Option<(u16, u16)>,
+        tidy_in: Duration,
+        shared: bool,
+    ) -> Duration {
+        // Changes to the clock or time zone and waking from suspend can move a deadline.
+        let clock = Duration::from_secs(60);
+        let mut wait = if shared {
+            tidy_in.min(LOOK_EVERY)
+        } else {
+            tidy_in
+        };
+        let fraction = Duration::from_nanos(u64::from(now.nanosecond()));
+        match self {
+            Self::Empty
+            | Self::Held(Hold::Away | Hold::Battery | Hold::Offline | Hold::Metered) => {
+                return wait;
+            }
+            Self::Held(Hold::Schedule) => wait = wait.min(clock),
+            Self::Retry(at) => {
+                let left = at.saturating_sub(now.unix_timestamp()).max(0);
+                wait = wait
+                    .min(clock)
+                    .min(Duration::from_secs(left as u64).saturating_sub(fraction));
+            }
+            Self::Watch | Self::Held(_) => wait = wait.min(LOOK_EVERY),
+        }
+        if let Some((from, to)) = hours.filter(|(from, to)| from % 1440 != to % 1440) {
+            let minute = u16::from(now.hour()) * 60 + u16::from(now.minute());
+            let open = within((from, to), minute);
+            if matches!(self, Self::Held(Hold::Schedule)) && open {
+                return Duration::ZERO;
+            }
+            let edge = if open { to } else { from };
+            let minutes = (edge % 1440 + 1440 - minute) % 1440;
+            let seconds = u64::from(minutes) * 60 - u64::from(now.second());
+            wait = wait.min(Duration::from_secs(seconds).saturating_sub(fraction));
+        }
+        wait
+    }
+}
 
 /// Work done on complete page files before publication, such as enhancement on the GPU.
 #[async_trait::async_trait]
@@ -60,6 +112,19 @@ fn batch_size(rate: u64, average_page: u64) -> u32 {
         return BATCH;
     }
     (rate * 2 / average_page.max(1)).clamp(1, u64::from(BATCH)) as u32
+}
+
+impl Policy {
+    fn apply(self, progress: &mut QueueProgress, lease: Option<Timestamp>) {
+        match self {
+            Self::Checked(None) => progress.own_lease = lease,
+            Self::Checked(Some(reason)) => {
+                progress.hold = Some(reason);
+                progress.next_ready = None;
+            }
+            Self::Unchecked => progress.next_ready = None,
+        }
+    }
 }
 
 impl Downloads {
@@ -129,22 +194,41 @@ impl Downloads {
 
     async fn serve(&self, stop: CancellationToken) {
         let mut jobs: JoinSet<()> = JoinSet::new();
-        let mut tidied: Option<Instant> = None;
+        let mut tidy = Instant::now();
         loop {
-            if let Err(e) = self.fill(&mut jobs, &stop).await {
+            let next = self.fill(&mut jobs, &stop).await.unwrap_or_else(|e| {
                 tracing::warn!("download queue: {e:#}");
-            }
-            if tidied.is_none_or(|t| t.elapsed() > TIDY_EVERY) {
-                tidied = Some(Instant::now());
+                Next::Watch
+            });
+            if Instant::now() >= tidy {
+                tidy = Instant::now() + TIDY_EVERY;
                 if let Err(e) = self.housekeeping().await {
                     tracing::warn!("download housekeeping: {e:#}");
                 }
             }
+            let hours = if self.0.forced.load(Ordering::Relaxed) {
+                None
+            } else {
+                (self.0.settings)().downloads.schedule
+            };
+            let now = if hours.is_some() {
+                time::OffsetDateTime::now_local()
+                    .unwrap_or_else(|_| time::OffsetDateTime::now_utc())
+            } else {
+                time::OffsetDateTime::now_utc()
+            };
+            // Only on a computer can another process put work in this profile.
+            let wait = next.wait(
+                now,
+                hours,
+                tidy.saturating_duration_since(Instant::now()),
+                !cfg!(target_os = "android"),
+            );
             tokio::select! {
                 () = stop.cancelled() => break,
                 () = self.0.wake.notified() => {}
                 Some(_) = jobs.join_next(), if !jobs.is_empty() => {}
-                () = tokio::time::sleep(LOOK_EVERY) => {}
+                () = tokio::time::sleep(wait) => {}
             }
         }
         // Every job hands itself back to the queue before leaving.
@@ -159,36 +243,51 @@ impl Downloads {
     }
 
     /// Claim jobs until every allowed worker has one.
-    async fn fill(&self, jobs: &mut JoinSet<()>, stop: &CancellationToken) -> Result<()> {
+    async fn fill(&self, jobs: &mut JoinSet<()>, stop: &CancellationToken) -> Result<Next> {
         while jobs.try_join_next().is_some() {}
-        if jobs.is_empty()
-            && !self
-                .disk(&settled(), |i| {
-                    i.db.read(|db| {
-                        Ok(db.prepare_cached(
-                        "SELECT EXISTS(SELECT 1 FROM download WHERE state IN ('queued','active'))",
-                    )?.query_row([], |r| r.get::<_, bool>(0))?)
-                    })
+        if jobs.is_empty() {
+            // Usually one index lookup suffices. Only look for the earliest retry
+            // when no claim is ready and no lease might have expired.
+            let ready = self.disk(&settled(), |i| {
+                i.db.read(|db| {
+                    Ok(db.prepare_cached(
+                        "SELECT CASE WHEN EXISTS(SELECT 1 FROM download WHERE state='active')
+                          OR EXISTS(SELECT 1 FROM download WHERE state='queued' AND ready<=unixepoch())
+                          THEN 0 ELSE (SELECT min(ready) FROM download WHERE state='queued') END",
+                    )?.query_row([], |r| r.get::<_, Option<i64>>(0))?)
                 })
-                .await?
-        {
-            self.0.forced.store(false, Ordering::Relaxed);
-            if lock(&self.0.hold).take().is_some() {
-                self.0.exec.emit(Event::Queue);
+            }).await?;
+            let Some(ready) = ready else {
+                self.0.forced.store(false, Ordering::Relaxed);
+                if matches!(
+                    std::mem::take(&mut *lock(&self.0.hold)),
+                    Policy::Checked(Some(_))
+                ) {
+                    self.0.exec.emit(Event::Queue);
+                }
+                return Ok(Next::Empty);
+            };
+            if ready > 0 {
+                return Ok(self
+                    .look_for_hold()
+                    .await?
+                    .map_or(Next::Retry(ready), Next::Held));
             }
-            return Ok(());
         }
         loop {
             while jobs.try_join_next().is_some() {}
+            if stop.is_cancelled() {
+                return Ok(Next::Watch);
+            }
             // A change of hours, power or network applies to running jobs too.
-            if stop.is_cancelled()
-                || self.look_for_hold().await?.is_some()
-                || jobs.len() >= usize::from((self.0.settings)().downloads.workers)
-            {
-                return Ok(());
+            if let Some(reason) = self.look_for_hold().await? {
+                return Ok(Next::Held(reason));
+            }
+            if jobs.len() >= usize::from((self.0.settings)().downloads.workers) {
+                return Ok(Next::Watch);
             }
             let Some((claim, owner)) = self.take().await? else {
-                return Ok(());
+                return Ok(Next::Watch);
             };
             let me = self.clone();
             let token = stop.child_token();
@@ -253,23 +352,38 @@ impl Downloads {
         {
             Some(Hold::Schedule)
         } else {
-            self.disk(&settled(), |i| Ok(storage::free_space(i)))
-                .await?
-                .is_some_and(|free| free < RESERVE)
-                .then_some(Hold::Space)
+            self.disk(&settled(), |i| {
+                if let Some((path, at)) = &*lock(&i.blocked)
+                    && at.elapsed() < Duration::from_secs(30)
+                    && (i.settings)().downloads.folder.as_ref() == Some(path)
+                {
+                    return Ok(Some(Hold::Folder));
+                }
+                Ok(match storage::free_space(i) {
+                    Err(_) => Some(Hold::Folder),
+                    Ok(Some(free)) if free < RESERVE => Some(Hold::Space),
+                    _ => None,
+                })
+            })
+            .await?
         };
-        let before = std::mem::replace(&mut *lock(&self.0.hold), hold);
-        if before != hold {
+        let checked = Policy::Checked(hold);
+        let before = std::mem::replace(&mut *lock(&self.0.hold), checked);
+        if before != checked {
             self.0.exec.emit(Event::Queue);
-            if hold == Some(Hold::Space) {
+            if let Some(reason @ (Hold::Space | Hold::Folder)) = hold {
                 self.0.exec.emit(Event::Notice(Notice::new(
                     NoticeLevel::Warning,
-                    "notice-download-space",
+                    if reason == Hold::Folder {
+                        "error-download-place"
+                    } else {
+                        "notice-download-space"
+                    },
                 )));
             }
         }
-        if hold.is_some() && hold != Some(Hold::Space) {
-            // Running jobs stop too. They go back in line with their pages.
+        // A storage failure blocks new claims, not jobs writing elsewhere.
+        if !matches!(hold, None | Some(Hold::Space | Hold::Folder)) {
             self.stop_running();
         }
         Ok(hold)
@@ -320,6 +434,7 @@ impl Downloads {
     }
     /// Look at the queue and at the settings again now.
     pub fn nudge(&self) {
+        lock(&self.0.blocked).take();
         self.0.wake.notify_one();
     }
 
@@ -341,19 +456,21 @@ impl Downloads {
             Err(e) => {
                 let released = ctl.cancel.is_cancelled()
                     || e.is_cancelled()
-                    || e.message_key() == "error-download-space"
+                    || e.message_key() == "error-download-place"
                     || (e.kind() == ErrorKind::Offline && (self.0.settings)().network.offline);
-                if !released {
-                    tracing::warn!(chapter = chapter.0, "download: {e:#}");
-                }
                 let counts = progress
                     .as_ref()
                     .map_or((claim.completed, claim.bytes), |p| (p.completed, p.bytes));
                 let settled = self
                     .disk(&settled(), move |i| {
-                        let outcome = if released {
+                        // If the queue still has its reserve, only this archive
+                        // does not fit. Do not remake it ahead of smaller chapters.
+                        let low = e.message_key() == "error-download-space"
+                            && matches!(storage::free_space(i), Ok(Some(free)) if free < RESERVE);
+                        let outcome = if released || low {
                             Outcome::Released
                         } else {
+                            tracing::warn!(chapter = chapter.0, "download: {e:#}");
                             Outcome::Failed(&e)
                         };
                         i.db.write(|tx| {
@@ -469,7 +586,7 @@ impl Downloads {
                 "page {first} never arrived"
             );
             let free = self
-                .disk(ctl, |i| Ok(storage::free_space(i)))
+                .disk(ctl, storage::free_space)
                 .await?
                 .unwrap_or(u64::MAX);
             if free < RESERVE {
@@ -602,31 +719,30 @@ impl Downloads {
             pick,
             Pick::Chapters(_) | Pick::Title(_) | Pick::Range { .. } | Pick::Volume { .. }
         );
-        let count = self
-            .disk(&Ctl::new(Priority::Adjacent), move |i| {
-                let chapters = i.db.read(|db| queue::select(db, &pick))?;
-                i.db.write(|tx| queue::insert(tx, &chapters, place, upscale, restart))
-            })
-            .await?;
-        if count > 0 {
-            self.0.exec.emit(Event::Queue);
-            self.0.wake.notify_one();
-        }
-        Ok(count)
+        self.disk(&Ctl::new(Priority::Adjacent), move |i| {
+            let chapters = i.db.read(|db| queue::select(db, &pick))?;
+            let count =
+                i.db.write(|tx| queue::insert(tx, &chapters, place, upscale, restart))?;
+            // Once the write starts it outlives the caller, so must its wake-up.
+            if count > 0 {
+                i.exec.emit(Event::Queue);
+                i.wake.notify_one();
+            }
+            Ok(count)
+        })
+        .await
     }
 
     /// A check in the browser succeeded for this source.
     pub async fn site_checked(&self, source: sumiya_core::SourceId) -> Result<()> {
-        let released = self
-            .disk(&settled(), move |i| {
-                i.db.write(|tx| queue::checked(tx, source))
-            })
-            .await?;
-        if released > 0 {
-            self.0.exec.emit(Event::Queue);
-            self.nudge();
-        }
-        Ok(())
+        self.disk(&settled(), move |i| {
+            if i.db.write(|tx| queue::checked(tx, source))? > 0 {
+                i.exec.emit(Event::Queue);
+                i.wake.notify_one();
+            }
+            Ok(())
+        })
+        .await
     }
 
     /// Whether a worker is busy or could start by the given time.
@@ -643,9 +759,8 @@ impl Downloads {
     /// Pause, resume, move or cancel one job, a title, a source or everything.
     pub async fn control(&self, target: Target, action: Control) -> Result<usize> {
         let me = self.clone();
-        let touched = self
-            .disk(&Ctl::new(Priority::Adjacent), move |i| {
-                i.db.write(|tx| {
+        self.disk(&Ctl::new(Priority::Adjacent), move |i| {
+                let touched = i.db.write(|tx| {
                     let touched = queue::control(tx, &target, action)?;
                     if matches!(action, Control::Pause | Control::Cancel) {
                         // Don't cancel a replacement claimed after this transaction.
@@ -663,14 +778,14 @@ impl Downloads {
                         }
                     }
                     Ok(touched)
-                })
+                })?;
+                if !touched.is_empty() {
+                    i.exec.emit(Event::Queue);
+                }
+                i.wake.notify_one();
+                Ok(touched.len())
             })
-            .await?;
-        if !touched.is_empty() {
-            self.0.exec.emit(Event::Queue);
-        }
-        self.0.wake.notify_one();
-        Ok(touched.len())
+            .await
     }
 
     /// Give these jobs this order among themselves.
@@ -683,7 +798,7 @@ impl Downloads {
         Ok(())
     }
 
-    async fn rows(&self) -> Result<Vec<Download>> {
+    async fn rows(&self) -> Result<(Vec<Download>, Option<Timestamp>)> {
         self.disk(&Ctl::new(Priority::Adjacent), |i| i.db.read(queue::list))
             .await
     }
@@ -691,26 +806,26 @@ impl Downloads {
     /// Every job, in the order it will be done, finished ones last. `error` starts with
     /// a line holding the localisation key; technical detail follows.
     pub async fn list(&self) -> Result<Vec<Download>> {
-        let mut rows = self.rows().await?;
+        let (mut rows, _) = self.rows().await?;
         lock(&self.0.live).update(&mut rows);
         Ok(rows)
     }
 
     /// The list and totals from the same queue and progress snapshot.
     pub async fn snapshot(&self) -> Result<(Vec<Download>, QueueProgress)> {
-        let mut rows = self.rows().await?;
+        let (mut rows, lease) = self.rows().await?;
         let mut live = lock(&self.0.live);
         live.update(&mut rows);
         let mut all = summarise(rows.iter().map(Group::from), &mut live, Instant::now());
-        all.hold = *lock(&self.0.hold);
+        lock(&self.0.hold).apply(&mut all, lease);
         Ok((rows, all))
     }
     pub async fn progress(&self) -> Result<QueueProgress> {
-        let groups = self
+        let (groups, lease) = self
             .disk(&Ctl::new(Priority::Adjacent), |i| i.db.read(queue::groups))
             .await?;
         let mut all = summarise(groups, &mut lock(&self.0.live), Instant::now());
-        all.hold = *lock(&self.0.hold);
+        lock(&self.0.hold).apply(&mut all, lease);
         Ok(all)
     }
     pub fn set_processor(&self, processor: Option<std::sync::Arc<dyn PageProcessor>>) {
@@ -730,6 +845,128 @@ mod tests {
         assert!(!within(night, 360) && !within(night, 12 * 60));
         assert!(within((0, 0), 700));
     }
+    #[test]
+    fn only_a_shared_empty_queue_needs_to_keep_looking() {
+        let now = time::OffsetDateTime::UNIX_EPOCH;
+        let tidy = Duration::from_secs(540);
+        assert_eq!(Next::Empty.wait(now, None, tidy, false), tidy);
+        assert!(Next::Empty.wait(now, None, tidy, true) < tidy);
+        assert_eq!(Next::Held(Hold::Away).wait(now, None, tidy, false), tidy);
+        assert!(Next::Held(Hold::Space).wait(now, None, tidy, false) <= Duration::from_secs(5));
+        assert_eq!(
+            Next::Retry(40).wait(now, None, Duration::from_secs(2), false),
+            Duration::from_secs(2)
+        );
+        let late = now + Duration::from_secs(50);
+        assert_eq!(
+            Next::Retry(40).wait(late, None, tidy, false),
+            Duration::ZERO
+        );
+        // A clock moved backwards must not put a retry to sleep for hours.
+        assert!(Next::Retry(36000).wait(now, None, tidy, false) <= Duration::from_secs(60));
+    }
+
+    #[test]
+    fn a_night_schedule_wakes_at_both_edges() {
+        let midnight = time::OffsetDateTime::UNIX_EPOCH;
+        let night = Some((23 * 60, 2 * 60));
+        let wait = |next: Next, hour: u64| {
+            let when = midnight + Duration::from_secs(hour * 3600) - Duration::from_millis(450);
+            next.wait(when, night, TIDY_EVERY, false)
+        };
+        assert_eq!(
+            wait(Next::Held(Hold::Schedule), 23),
+            Duration::from_millis(450)
+        );
+        assert_eq!(wait(Next::Watch, 2), Duration::from_millis(450));
+        assert_eq!(wait(Next::Retry(7203), 2), Duration::from_millis(450));
+        assert_eq!(
+            Next::Held(Hold::Schedule).wait(midnight, night, TIDY_EVERY, false),
+            Duration::ZERO
+        );
+    }
+
+    async fn wait_until_saved(d: &Downloads) {
+        let ring = std::sync::Arc::new(tokio::sync::Notify::new());
+        let wake = ring.clone();
+        let events =
+            d.0.exec
+                .bus()
+                .subscribe(Some(std::sync::Arc::new(move || wake.notify_one())));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                events.drain();
+                if d.progress().await.unwrap().all.done == 1 {
+                    return;
+                }
+                ring.notified().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn a_retry_starts_when_due_without_another_event() {
+        let profile = crate::TestProfile::new(false);
+        let d = &profile.downloads;
+        d.0.exec.block_on(async {
+            d.now(vec![ChapterId(1)], false).await.unwrap();
+            d.0.wake.notified().await;
+            let at = Timestamp::now().0 + 1;
+            d.0.db
+                .write(|tx| Ok(tx.execute("UPDATE download SET ready=?", [at])?))
+                .unwrap();
+            let stop = CancellationToken::new();
+            tokio::join!(d.serve(stop.clone()), async {
+                wait_until_saved(d).await;
+                assert!(Timestamp::now().0 >= at);
+                stop.cancel();
+            });
+        });
+    }
+
+    #[test]
+    fn leaving_during_enqueue_still_wakes_a_sleeping_queue_after_commit() {
+        use sumiya_database::rusqlite::functions::FunctionFlags;
+        let profile = crate::TestProfile::new(false);
+        let d = &profile.downloads;
+        let (entered, mut waiting) = tokio::sync::mpsc::unbounded_channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        d.0.db.write(|tx| {
+            tx.create_scalar_function("writing", 0, FunctionFlags::SQLITE_UTF8, move |_| {
+                entered.send(()).unwrap();
+                gate.recv_timeout(Duration::from_secs(3)).unwrap();
+                Ok(0)
+            })?;
+            tx.execute_batch("CREATE TEMP TRIGGER writing BEFORE INSERT ON download BEGIN SELECT writing(); END;")?;
+            Ok(())
+        }).unwrap();
+        // Clearing an old hold tells us the scheduler has seen the empty queue.
+        *lock(&d.0.hold) = Policy::Checked(Some(Hold::Away));
+        let ring = std::sync::Arc::new(tokio::sync::Notify::new());
+        let wake = ring.clone();
+        let _events =
+            d.0.exec
+                .bus()
+                .subscribe(Some(std::sync::Arc::new(move || wake.notify_one())));
+        d.0.exec.block_on(async {
+            let stop = CancellationToken::new();
+            tokio::join!(d.serve(stop.clone()), async {
+                tokio::time::timeout(Duration::from_secs(2), ring.notified())
+                    .await
+                    .unwrap();
+                tokio::select! {
+                    _ = d.now(vec![ChapterId(1)], false) => panic!("write was still in progress"),
+                    result = waiting.recv() => result.unwrap(),
+                }
+                release.send(()).unwrap();
+                wait_until_saved(d).await;
+                stop.cancel();
+            });
+        });
+    }
+
     #[derive(Default)]
     struct Processor {
         started: tokio::sync::Notify,
@@ -921,7 +1158,7 @@ mod tests {
         let profile = crate::TestProfile::new(false);
         let d = &profile.downloads;
         d.hold(Some(Hold::Offline));
-        *lock(&d.0.hold) = Some(Hold::Offline);
+        *lock(&d.0.hold) = Policy::Checked(Some(Hold::Offline));
         d.force();
         d.0.exec.block_on(async {
             d.fill(&mut JoinSet::new(), &CancellationToken::new())
@@ -929,6 +1166,35 @@ mod tests {
                 .unwrap();
             assert!(!d.0.forced.load(Ordering::Relaxed));
             assert_eq!(d.progress().await.unwrap().hold, None);
+        });
+    }
+
+    #[test]
+    fn only_a_checked_unblocked_queue_can_offer_the_next_start() {
+        let profile = crate::TestProfile::new(false);
+        let d = &profile.downloads;
+        d.0.db.write(|tx| {
+            tx.execute_batch(
+                "INSERT INTO chapter(id,manga,url,position) VALUES(2,1,'c',1),(3,1,'d',2);
+                 INSERT INTO download(chapter,state,ready) VALUES(1,'queued',300),(2,'queued',100),(3,'paused',0);"
+            )?;
+            Ok(())
+        }).unwrap();
+        d.0.exec.block_on(async {
+            let next = || async {
+                let progress = d.progress().await.unwrap();
+                assert_eq!(progress, d.snapshot().await.unwrap().1);
+                progress.next_ready
+            };
+            assert_eq!(next().await, None);
+            d.hold(Some(Hold::Metered));
+            d.look_for_hold().await.unwrap();
+            assert_eq!(next().await, None);
+            d.hold(None);
+            d.look_for_hold().await.unwrap();
+            assert_eq!(next().await, Some(Timestamp(100)));
+            d.take().await.unwrap().unwrap();
+            assert_eq!(next().await, None);
         });
     }
 
@@ -952,6 +1218,7 @@ mod tests {
         let chapter = ChapterId(1);
         lock(&d.0.live).start(chapter, MangaId(1), 1, 100);
         d.0.exec.block_on(async {
+            d.look_for_hold().await.unwrap();
             let progress = d.progress().await.unwrap();
             assert_eq!(progress, d.snapshot().await.unwrap().1);
             assert_eq!(progress.all.bytes, 1015);
@@ -963,6 +1230,35 @@ mod tests {
                 ),
                 (17, 8, 1)
             );
+            let pid = std::process::id();
+            d.0.db
+                .write(|tx| {
+                    tx.execute(
+                        "UPDATE download SET state='active',owner=?1,lease=100 WHERE chapter=1",
+                        [format!("{pid}-1-1")],
+                    )?;
+                    tx.execute(
+                        "UPDATE download SET state='active',owner=?1,lease=9999 WHERE chapter=3",
+                        [format!("{pid}0-1-1")],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            let past = d.progress().await.unwrap();
+            assert_eq!(past, d.snapshot().await.unwrap().1);
+            assert_eq!(past.own_lease, Some(Timestamp(100)));
+            d.0.db
+                .write(|tx| {
+                    tx.execute(
+                        "UPDATE download SET state='active',owner=?1,lease=500 WHERE chapter=4",
+                        [format!("{pid}-2-1")],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            let later = d.progress().await.unwrap();
+            assert_eq!(later, d.snapshot().await.unwrap().1);
+            assert_eq!(later.own_lease, Some(Timestamp(500)));
         });
     }
 

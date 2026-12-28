@@ -216,16 +216,11 @@ impl Diagnosis {
                 row()
                     .key(format!("probe-{i}"))
                     .w_full()
-                    .h((34. * frame().text).round())
+                    .min_h((34. * frame().text).round())
                     .gap(11.)
                     .center_y()
                     .child(el().w(18.).child(glyph))
-                    .child(
-                        label(name, body(13., 520.), ink)
-                            .grow(1.)
-                            .shrink()
-                            .truncate(),
-                    )
+                    .child(label(name, body(13., 520.), ink).grow(1.).shrink().wrap())
                     .child(label(tail, figures(13.5, 560.), c.ink2)),
             );
         }
@@ -319,21 +314,26 @@ impl Dialog for Diagnosis {
                     .child(self.test()),
             );
         let running = self.running.is_some();
+        let run = button("confirm", t("diagnosis-run"))
+            .primary()
+            .glyph(&icons::PULSE)
+            .busy(running)
+            .disabled(running)
+            .on(|ui, _| Self::run(ui));
+        let title = self.source.name.clone();
+        if frame().mobile {
+            return crate::overlay::form("diagnosis", title.into(), content.child(run), None);
+        }
         dialog(
             "diagnosis",
-            self.source.name.clone(),
+            title,
             600.,
             dialog_scroll("diagnosis-list", content),
             vec![
                 button("dismiss", t("close")).quiet().on(|ui, _| {
                     ui.dismiss();
                 }),
-                button("confirm", t("diagnosis-run"))
-                    .primary()
-                    .glyph(&icons::PULSE)
-                    .busy(running)
-                    .disabled(running)
-                    .on(|ui, _| Self::run(ui)),
+                run,
             ],
         )
     }

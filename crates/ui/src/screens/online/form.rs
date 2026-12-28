@@ -252,7 +252,8 @@ impl Form {
             .expanded(!shut)
             .focusable(true)
             .w_full()
-            .h(36.)
+            .min_h(touch(36., 48.))
+            .press(c.press)
             .mt(6.)
             .gap(8.)
             .center_y()
@@ -262,7 +263,7 @@ impl Form {
                 label(title.to_owned(), display(15., 620.), c.ink)
                     .grow(1.)
                     .shrink()
-                    .truncate(),
+                    .wrap(),
             );
         if on > 0 {
             head = head.child(label(number(on as f64), figures(12.5, 600.), c.accent_ink));
@@ -303,7 +304,8 @@ impl Form {
                     .role("button")
                     .label(t_args("filter-more", &[("count", &hidden.to_string())]))
                     .focusable(true)
-                    .h(28.)
+                    .min_h(touch(28., 48.))
+                    .press(c.press)
                     .px(6.)
                     .center_y()
                     .self_start()
@@ -339,7 +341,8 @@ impl Form {
                 .checked(state == Some(true))
                 .focusable(true)
                 .w_full()
-                .h((28. * frame().text).round())
+                .min_h((28. * frame().text).round().max(touch(0., 48.)))
+                .press(c.press)
                 .px(6.)
                 .gap(9.)
                 .center_y()
@@ -355,8 +358,7 @@ impl Form {
                     )
                     .grow(1.)
                     .shrink()
-                    .truncate()
-                    .help_when_truncated(title.clone()),
+                    .wrap_anywhere(),
                 )
         };
         let under = |control: El| {
@@ -373,7 +375,7 @@ impl Form {
                         if changed { c.accent_ink } else { c.ink2 },
                     )
                     .w_full()
-                    .truncate(),
+                    .wrap_anywhere(),
                 )
                 .child(control)
         };
@@ -426,7 +428,7 @@ impl Form {
                 Some(edit) => under(
                     row()
                         .w_full()
-                        .child(self::text(&key, "", edit, false, own, at, submit)),
+                        .child(self::text(&key, &title, edit, false, own, at, submit)),
                 ),
                 None => el(),
             },
@@ -515,7 +517,7 @@ impl Form {
                 let hint = if hidden {
                     t("preference-saved")
                 } else {
-                    Cow::Borrowed("")
+                    Cow::Borrowed(title.as_str())
                 };
                 let own = field.key.clone();
                 let cleared =

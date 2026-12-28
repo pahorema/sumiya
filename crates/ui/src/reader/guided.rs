@@ -16,12 +16,52 @@ pub struct Guided {
     /// What was found on each page; nothing for pages best seen whole.
     found: HashMap<PageId, Vec<Area>>,
     looking: HashMap<PageId, CancellationToken>,
+    interrupted: HashSet<PageId>,
+    detector: bool,
     /// The panel in the window; nothing while the whole page is.
     at: Option<usize>,
     /// Waiting for the panels of the page on screen, to go to its first or its last one.
     due: Option<bool>,
 }
 impl Guided {
+    fn finish(&mut self, page: PageId, found: sumiya_core::Result<Vec<Area>>) {
+        self.looking.remove(&page);
+        if let Err(e) = &found {
+            if e.is_cancelled() {
+                return;
+            }
+            if e.kind() == sumiya_core::ErrorKind::Busy {
+                self.interrupted.insert(page);
+                return;
+            }
+        }
+        let found = found.unwrap_or_else(|e| {
+            tracing::warn!(?page, "looking for panels: {e:#}");
+            Vec::new()
+        });
+        self.found.insert(page, found);
+    }
+    pub fn retry_interrupted(&mut self) {
+        self.interrupted.clear();
+    }
+
+    fn reset(&mut self) {
+        for (_, token) in self.looking.drain() {
+            token.cancel();
+        }
+        self.found.clear();
+        self.interrupted.clear();
+    }
+
+    fn follow_detector(&mut self, available: bool) -> bool {
+        if self.detector == available {
+            return false;
+        }
+        self.detector = available;
+        self.reset();
+        true
+    }
+
     pub fn is_framed(&self) -> bool {
         self.at.is_some()
     }
@@ -137,6 +177,9 @@ impl Reader {
         if !self.is_guided() {
             return false;
         }
+        if self.guided.follow_detector(self.app.has_panel_finder()) {
+            self.guided_landed(true);
+        }
         self.look_for_panels(ui);
         let Some(forward) = self.guided.due else {
             return false;
@@ -163,6 +206,7 @@ impl Reader {
             }
             if self.guided.found.contains_key(&page)
                 || self.guided.looking.contains_key(&page)
+                || self.guided.interrupted.contains(&page)
                 || !self.is_ready(page)
             {
                 continue;
@@ -184,28 +228,27 @@ impl Reader {
                     if token.is_cancelled() {
                         return;
                     }
-                    ui.with_page::<Self, _>(id, |r, _| {
-                        r.guided.looking.remove(&page);
-                        let found = found.unwrap_or_else(|e| {
-                            tracing::warn!(?page, "looking for panels: {e:#}");
-                            Vec::new()
-                        });
-                        r.guided.found.insert(page, found);
+                    ui.with_page::<Self, _>(id, |r, ui| {
+                        if let Err(e) = &found
+                            && e.kind() == sumiya_core::ErrorKind::Busy
+                            && r.page_at_hand() == Some(page)
+                        {
+                            ui.report(e);
+                        }
+                        r.guided.finish(page, found);
                     });
                 },
             );
         }
-        if self.guided.found.len() > 400 {
+        if self.guided.found.len() + self.guided.interrupted.len() > 400 {
             let near: HashSet<PageId> = self.wanted.iter().map(|w| w.page).collect();
             self.guided.found.retain(|p, _| near.contains(p));
+            self.guided.interrupted.retain(|p| near.contains(p));
         }
     }
     /// The crop sets the coordinates, the reading direction sets the order.
     pub(super) fn guided_again(&mut self) {
-        for (_, token) in self.guided.looking.drain() {
-            token.cancel();
-        }
-        self.guided.found.clear();
+        self.guided.reset();
         self.guided_landed(true);
     }
 }
@@ -225,6 +268,34 @@ mod tests {
     use crate::reader::spread::Placed;
     use sumiya_core::ChapterId;
 
+    #[test]
+    fn interrupted_detection_is_not_a_page_without_panels() {
+        let mut guided = Guided::default();
+        let page = PageId::new(ChapterId(1), 0);
+        guided.looking.insert(page, CancellationToken::new());
+        guided.finish(page, Err(sumiya_core::Error::cancelled()));
+        assert!(!guided.looking.contains_key(&page));
+        assert!(!guided.found.contains_key(&page));
+        guided.finish(page, Ok(vec![Area::WHOLE]));
+        assert_eq!(guided.found[&page], [Area::WHOLE]);
+        let other = PageId::new(ChapterId(1), 1);
+        let in_flight = CancellationToken::new();
+        guided.looking.insert(other, in_flight.clone());
+        assert!(!guided.follow_detector(false));
+        assert!(guided.follow_detector(true));
+        assert!(in_flight.is_cancelled());
+        assert!(!guided.found.contains_key(&page));
+        guided.finish(
+            page,
+            Err(sumiya_core::Error::new(
+                sumiya_core::ErrorKind::Busy,
+                "heat",
+            )),
+        );
+        assert!(guided.interrupted.contains(&page) && !guided.found.contains_key(&page));
+        guided.retry_interrupted();
+        assert!(!guided.interrupted.contains(&page));
+    }
     #[test]
     fn walks_over_panels_and_leaves_at_both_ends() {
         let walk = |mut at: Option<usize>, forward| {

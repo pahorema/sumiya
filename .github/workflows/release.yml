@@ -1,0 +1,219 @@
+name: Release
+# A tag `v1.2.3` builds, signs and publishes that version. Started by hand it only builds.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency: release-${{ github.ref }}
+env:
+  CARGO_INCREMENTAL: 0
+  RUST_VERSION: 1.100.1
+  # The public half of the key of the updates. The private one is only in the job `publish`.
+  PUBLIC_KEY: G/rcQgHGPBt/lO1km0qcHkutlsvJzN/H0+MBHZ85tnU=
+jobs:
+  version:
+    name: The tag is the version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: github.ref_type == 'tag'
+        run: grep --quiet --line-regexp "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+
+  archive:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux-x64, runner: ubuntu-22.04 }
+          - { platform: linux-aarch64, runner: ubuntu-22.04-arm, bundle: Sumiya-0.3.2-linux-aarch64-full.tar.gz, digest: 5da73ca40a5d03a8c9e1e37f4b47e35a2cc60bb28ecc87f8f7e17d8074995290 }
+          - { platform: win-x64, runner: windows-latest, bundle: Sumiya-0.3.2-win-x64-full.zip, digest: 00f08391eac252cca862348e692cf5fe340690a51e62405827096cf0e3a41390 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev
+      - shell: bash
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+      # These optional runtimes are unchanged. Only import runtime/, never old application binaries.
+      - if: matrix.bundle
+        name: Restore pinned runtime
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE: ${{ matrix.bundle }}
+          DIGEST: ${{ matrix.digest }}
+        run: |
+          gh release download v0.3.2 --repo "$GITHUB_REPOSITORY" --pattern "$BUNDLE"
+          echo "$DIGEST  $BUNDLE" | sha256sum -c -
+      - if: matrix.bundle && runner.os == 'Windows'
+        name: Extract the Windows runtime
+        shell: pwsh
+        env:
+          BUNDLE: ${{ matrix.bundle }}
+        run: |
+          $dest = Join-Path $env:RUNNER_TEMP 'previous'
+          Expand-Archive -LiteralPath $env:BUNDLE -DestinationPath $dest
+          Move-Item -LiteralPath (Join-Path $dest 'Sumiya/runtime') -Destination 'runtime'
+      - if: matrix.bundle && runner.os == 'Linux'
+        name: Extract the Linux runtime
+        env:
+          BUNDLE: ${{ matrix.bundle }}
+        run: tar xzf "$BUNDLE" --strip-components=1 --wildcards 'Sumiya/runtime/*'
+      # The Java side is part of this version: what came with the bundle is an older one.
+      - if: matrix.bundle
+        name: Compile the bridge of extensions
+        run: cargo xtask setup
+      - name: Build and verify
+        shell: bash
+        env:
+          BUNDLE: ${{ matrix.bundle }}
+        run: |
+          cargo xtask dist --public-key "$PUBLIC_KEY" ${BUNDLE:+--full}
+          for archive in dist/Sumiya-*; do cargo xtask verify "$archive"; done
+      - name: Archive digests for signing
+        shell: bash
+        run: |
+          {
+            echo '### Archive SHA-256'
+            echo '```'
+            sha256sum dist/Sumiya-*
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.platform }}
+          path: dist/Sumiya-*
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
+  android:
+    needs: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install $RUST_VERSION --profile minimal --target aarch64-linux-android && rustup default $RUST_VERSION
+      # This NDK is in the beta channel.
+      - run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --channel=1 "platforms;android-36" "build-tools;37.0.0" "ndk;31.0.16996043"
+      - name: Point the C compiler at the NDK
+        run: |
+          bin="$ANDROID_HOME/ndk/31.0.16996043/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          {
+            echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/31.0.16996043"
+            echo "ANDROID_NDK_LATEST_HOME=$ANDROID_HOME/ndk/31.0.16996043"
+            echo "CC_aarch64_linux_android=$bin/aarch64-linux-android29-clang"
+            echo "CXX_aarch64_linux_android=$bin/aarch64-linux-android29-clang++"
+            echo "AR_aarch64_linux_android=$bin/llvm-ar"
+            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$bin/aarch64-linux-android29-clang"
+          } >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+      - name: Install the tool of Rune, at the revision of Cargo.toml
+        run: |
+          rev=$(sed -n 's/^rune = .*rev = "\([0-9a-f]\{40\}\)".*/\1/p' Cargo.toml)
+          cargo install --locked --git https://github.com/anomalyco/rune --rev "$rev" rune-cli
+      - run: cargo xtask setup
+      # Signed with a key made here and thrown away: `publish` puts ours in its place.
+      - run: cargo xtask android --public-key "$PUBLIC_KEY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-android-arm64
+          path: dist/*.apk
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
+  # The only job that sees the keys. It compiles nothing while they are there, and runs
+  # none of the programs it signs. The environment `release` gives them to tags `v*` only.
+  publish:
+    if: github.ref_type == 'tag'
+    needs: [archive, android]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install $RUST_VERSION --profile minimal && rustup default $RUST_VERSION
+      - run: cargo build --locked -p xtask
+      - run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;37.0.0"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: What the last release offered, and the notes of this one
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download --repo "$GITHUB_REPOSITORY" --dir previous --pattern update.json --pattern update.json.sig
+          git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
+          git tag --list --format='%(contents:body)' "$GITHUB_REF_NAME" > notes.txt
+          grep --quiet '[^[:space:]]' notes.txt
+          { cat notes.txt; echo; sed "s/VERSION/${GITHUB_REF_NAME#v}/g" .github/release.md; } > release.md
+      - name: Sign
+        env:
+          SUMIYA_SIGNING_KEY: ${{ secrets.SUMIYA_SIGNING_KEY }}
+          ANDROID_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+          RUNE_ANDROID_STORE_PASS: ${{ secrets.ANDROID_STORE_PASS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          store="$RUNNER_TEMP/package.p12"
+          trap 'rm -f "$store"' EXIT
+          base64 --decode <<< "$ANDROID_KEYSTORE" > "$store"
+          export RUNE_ANDROID_KEYSTORE="$store" RUNE_ANDROID_KEY_ALIAS=sumiya
+          # Up to 0.4.0 the list was of another kind.
+          previous=()
+          if [ "$(jq .format previous/update.json)" = 2 ]; then previous=(--previous previous/update.json); fi
+          sign() {
+            file="dist/Sumiya-${GITHUB_REF_NAME#v}-$2"
+            target/debug/xtask "$1" "$file" --sha256 "$(sha256sum "$file" | cut -d' ' -f1)" \
+              --notes notes.txt "${previous[@]}"
+          }
+          sign sign win-x64.zip
+          sign sign linux-x64.tar.gz
+          sign sign linux-aarch64.tar.gz
+          # The last one also writes SHA256SUMS.txt, because it changes the package.
+          sign sign-android android-arm64.apk
+      # Android refuses an update with another certificate: better to stop here.
+      - name: Check what was signed
+        run: |
+          "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --print-certs dist/*.apk |
+            grep --ignore-case cbd58f7cd79492aae57a7214088cdcbc627c963cf2c51233bc368f7a1d472fad
+          "$ANDROID_HOME/build-tools/37.0.0/zipalign" -c -P 16 4 dist/*.apk
+          cd dist
+          sha256sum -c SHA256SUMS.txt
+          test "$(wc -l < SHA256SUMS.txt)" = 6
+          jq --raw-output '.systems[].archive | "\(.sha256)  \(.name)"' update.json > listed.txt
+          test "$(grep --count --line-regexp --fixed-strings --file listed.txt SHA256SUMS.txt)" = 4
+      # Everything is there before anybody sees it: copies already installed read update.json of
+      # the latest release, and download one of the archives beside it.
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh release create "$GITHUB_REF_NAME" --verify-tag --draft \
+            --title "Sumiya ${GITHUB_REF_NAME#v}" --notes-file release.md \
+            dist/Sumiya-* dist/SHA256SUMS.txt dist/update.json dist/update.json.sig
+          gh release edit "$GITHUB_REF_NAME" --draft=false --latest

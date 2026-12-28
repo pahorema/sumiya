@@ -144,6 +144,11 @@ impl Decoder {
         let options = NetworkOptions {
             dimensions: Vec::new(),
             provider,
+            min_free: if cfg!(target_os = "android") {
+                super::SHARED
+            } else {
+                0
+            },
         };
         let network = Network::open(engine, &file, &options, ctl).await?;
         Ok(Self(Arc::new(Shared {

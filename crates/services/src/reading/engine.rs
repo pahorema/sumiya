@@ -195,6 +195,9 @@ impl<T: Clone> Layers<T> {
                 .filter(move |b| !have.is_some_and(|f| f.bands.iter().any(|h| h.from == b.0)))
         })
     }
+    fn complete(&self, want: &Want) -> bool {
+        !self.needs_full(want) && self.missing(want).next().is_none()
+    }
     fn needs_full(&self, want: &Want) -> bool {
         // Too large to be made exactly: the whole picture stands in.
         self.full.is_none() && (want.full || (want.target.is_some() && want.exact().is_none()))
@@ -242,6 +245,8 @@ struct Job {
     ctl: Ctl,
     /// The step under way, when it can be left without losing the bytes or the decoding.
     step: CancellationToken,
+    /// Plain bands have landed; further work can yield to newly visible rows.
+    enhancing: bool,
 }
 struct Slot<T> {
     view: View<T>,
@@ -427,10 +432,11 @@ impl<T: Clone + Send + Sync + 'static> Engine<T> {
                         Counter::PrefetchUsed.add(1);
                     }
                 }
-                let changed = Want {
-                    priority: slot.want.priority,
-                    ..want
-                } != slot.want;
+                // A moving window can ask for more of the same pixels. Finish the
+                // current bands, then pick up what is missing without redoing them.
+                let changed = slot.want.trim != want.trim
+                    || slot.want.factor != want.factor
+                    || slot.want.target != want.target;
                 if slot.want.trim != want.trim {
                     if !slot.view.plain.is_empty() {
                         slot.previous = Some(std::mem::take(&mut slot.view.plain));
@@ -450,11 +456,15 @@ impl<T: Clone + Send + Sync + 'static> Engine<T> {
                     slot.view.enhanced = Enhanced::None;
                 }
                 slot.want = want;
-                slot.forget();
+                // A short trip away and back can otherwise drop a band from under
+                // the worker making its neighbours. It trims the set on completion.
+                if changed || slot.job.is_none() {
+                    slot.forget();
+                }
                 match &slot.job {
                     Some(job) => {
                         job.ctl.urgency.raise(want.priority);
-                        if changed {
+                        if changed || job.enhancing && !slot.view.plain.complete(&want) {
                             job.step.cancel();
                         }
                     }
@@ -464,6 +474,7 @@ impl<T: Clone + Send + Sync + 'static> Engine<T> {
                         slot.job = Some(Job {
                             ctl: ctl.clone(),
                             step: CancellationToken::new(),
+                            enhancing: false,
                         });
                         slot.serial = serial;
                         start.push((want.page, ctl, serial));
@@ -566,6 +577,26 @@ impl<T: Clone + Send + Sync + 'static> Engine<T> {
         }
     }
 
+    /// Only a temporary resource shortage can be cured by a system event.
+    pub fn resume_enhancements(&self, memory: bool) {
+        let key = if memory {
+            "error-gpu-memory"
+        } else {
+            "error-gpu-hot"
+        };
+        let mut pages = Vec::new();
+        for (&page, slot) in &self.state().slots {
+            if matches!(&slot.view.enhanced, Enhanced::Failed(e)
+                if e.kind() == ErrorKind::Busy && e.message_key() == key)
+            {
+                pages.push(page);
+            }
+        }
+        for page in pages {
+            self.retry(page);
+        }
+    }
+
     /// Try a failed page again.
     pub fn retry(&self, page: PageId) {
         let (ctl, serial) = {
@@ -573,17 +604,23 @@ impl<T: Clone + Send + Sync + 'static> Engine<T> {
             let Some(slot) = state.slots.get_mut(&page) else {
                 return;
             };
-            slot.view.failed = None;
-            if matches!(slot.view.enhanced, Enhanced::Failed(_)) {
+            let failed = slot.view.failed.take().is_some();
+            let failed_better = matches!(slot.view.enhanced, Enhanced::Failed(_));
+            if failed_better {
                 slot.view.enhanced = Enhanced::None;
             }
-            if slot.job.is_some() {
+            if let Some(job) = &slot.job {
+                // Publication wakes the window before make retires this step.
+                if failed || failed_better {
+                    job.step.cancel();
+                }
                 return;
             }
             let ctl = Ctl::new(slot.want.priority);
             slot.job = Some(Job {
                 ctl: ctl.clone(),
                 step: CancellationToken::new(),
+                enhancing: false,
             });
             (ctl, slot.serial)
         };
@@ -689,6 +726,7 @@ impl<T: Clone + Send + Sync + 'static> Engine<T> {
                 };
                 let Some(job) = &mut slot.job else { return };
                 job.step = ctl.cancel.child_token();
+                job.enhancing = false;
                 (slot.want, job.step.clone())
             };
             let result = self
@@ -704,6 +742,14 @@ impl<T: Clone + Send + Sync + 'static> Engine<T> {
                 && slot.job.as_ref().is_some_and(|job| job.step.is_cancelled())
             {
                 continue;
+            }
+            if result.is_ok() {
+                // A whole image can stand in for a new fit until the last band arrives.
+                slot.forget();
+                if (want.rows != slot.want.rows || want.full != slot.want.full) && !slot.complete()
+                {
+                    continue;
+                }
             }
             slot.job = None;
             match result {
@@ -764,6 +810,21 @@ impl<T: Clone + Send + Sync + 'static> Engine<T> {
         let (Some(factor), Some(enhance)) = (want.factor, self.enhancer()) else {
             return Ok(());
         };
+        {
+            // The wish may already have moved during the last plain resample.
+            // Check and hand off under the same lock as want().
+            let mut state = self.state();
+            let Some(slot) = state.slots.get_mut(&page).filter(|s| s.serial == serial) else {
+                return Err(Error::cancelled());
+            };
+            step.check()?;
+            if !slot.view.plain.complete(&slot.want) {
+                return Ok(());
+            }
+            if let Some(job) = &mut slot.job {
+                job.enhancing = true;
+            }
+        }
         let key = (page, want.trim, factor);
         let better = match self.0.pictures.get(&key) {
             Some(picture) => picture,
@@ -782,10 +843,12 @@ impl<T: Clone + Send + Sync + 'static> Engine<T> {
                 let rows = want.target.zip(want.rows).map(|((_, h), (from, to))| {
                     (from as f32 / h.max(1) as f32, to as f32 / h.max(1) as f32)
                 });
-                match enhance
-                    .enhance(page, &plain, factor, rows, &progress, step)
-                    .await
-                {
+                let result = tokio::select! {
+                    biased;
+                    () = step.cancel.cancelled() => return Err(Error::cancelled()),
+                    result = enhance.enhance(page, &plain, factor, rows, &progress, step) => result,
+                };
+                match result {
                     Ok(picture) => {
                         // Serialize cache publication with recipe invalidation. An old
                         // network may return success after its token was cancelled.
@@ -907,7 +970,7 @@ impl<T: Clone + Send + Sync + 'static> Engine<T> {
         serial: u64,
         better: bool,
     ) -> Result<()> {
-        let (missing, full, size) = {
+        let (missing, full, size, mut original) = {
             let state = self.state();
             let Some(slot) = state.slots.get(&want.page).filter(|s| s.serial == serial) else {
                 return Err(Error::cancelled());
@@ -925,7 +988,23 @@ impl<T: Clone + Send + Sync + 'static> Engine<T> {
                 .as_ref()
                 .map(|f| f.size)
                 .filter(|s| want.target.is_some_and(|t| near(*s, t)));
-            (missing, full, kept.or(want.target))
+            let size = kept.or(want.target);
+            // At native size the fitted and zoom layers can share one texture.
+            let original = if full {
+                layers
+                    .fitted
+                    .as_ref()
+                    .filter(|f| f.size == picture.size())
+                    .and_then(|f| f.bands.first())
+                    .filter(|b| b.from == 0 && b.to == picture.height())
+                    .map(|b| b.image.clone())
+            } else if size == Some(picture.size()) && missing.as_slice() == [(0, picture.height())]
+            {
+                layers.full.clone()
+            } else {
+                None
+            };
+            (missing, full, size, original)
         };
         // Bands of a new size replace those of the old one all together: a page half
         // changed would show a hole.
@@ -933,15 +1012,25 @@ impl<T: Clone + Send + Sync + 'static> Engine<T> {
         let mut left = missing.len();
         for (from, to) in missing {
             let Some(size) = size else { break };
-            let (inner, source) = (self.0.clone(), picture.clone());
-            let image = self
-                .0
-                .exec
-                .cpu(ctl, move || {
-                    let small = (inner.craft.resample)(&source, size.0, size.1, from..to)?;
-                    (inner.craft.finish)(&small)
-                })
-                .await?;
+            let native = size == picture.size() && (from, to) == (0, picture.height());
+            let image = if native && let Some(image) = original.take() {
+                image
+            } else {
+                let (inner, source) = (self.0.clone(), picture.clone());
+                self.0
+                    .exec
+                    .cpu(ctl, move || {
+                        if native {
+                            return (inner.craft.finish)(&source);
+                        }
+                        let small = (inner.craft.resample)(&source, size.0, size.1, from..to)?;
+                        (inner.craft.finish)(&small)
+                    })
+                    .await?
+            };
+            if full && native {
+                original = Some(image.clone());
+            }
             left -= 1;
             waiting.push(Band { from, to, image });
             self.publish(want.page, serial, |slot| {
@@ -966,12 +1055,15 @@ impl<T: Clone + Send + Sync + 'static> Engine<T> {
             });
         }
         if full {
-            let (inner, source) = (self.0.clone(), picture.clone());
-            let image = self
-                .0
-                .exec
-                .cpu(ctl, move || (inner.craft.finish)(&source))
-                .await?;
+            let image = if let Some(image) = original {
+                image
+            } else {
+                let (inner, source) = (self.0.clone(), picture.clone());
+                self.0
+                    .exec
+                    .cpu(ctl, move || (inner.craft.finish)(&source))
+                    .await?
+            };
             self.publish(want.page, serial, |slot| {
                 let layers = if better {
                     &mut slot.view.better
@@ -988,16 +1080,13 @@ impl<T: Clone + Send + Sync + 'static> Engine<T> {
 impl<T: Clone> Slot<T> {
     /// Nothing left to do for the present wish.
     fn complete(&self) -> bool {
-        let done = |layers: &Layers<T>| {
-            !layers.needs_full(&self.want) && layers.missing(&self.want).next().is_none()
-        };
         self.view.failed.is_some()
             || (self.view.size.is_some()
-                && done(&self.view.plain)
+                && self.view.plain.complete(&self.want)
                 && (self.want.factor.is_none()
                     || match self.view.enhanced {
                         Enhanced::Failed(_) => true,
-                        Enhanced::Ready(_) => done(&self.view.better),
+                        Enhanced::Ready(_) => self.view.better.complete(&self.want),
                         _ => false,
                     }))
     }
@@ -1253,6 +1342,78 @@ mod tests {
     }
 
     #[test]
+    fn zoom_shares_the_native_texture_and_releases_it_after_a_new_fit() {
+        let (mut engine, _, exec) = engine(0);
+        let uploads = Arc::new(AtomicUsize::new(0));
+        let count = uploads.clone();
+        Arc::get_mut(&mut engine.0).unwrap().craft.finish = Box::new(move |p| {
+            count.fetch_add(1, Ordering::Relaxed);
+            Ok(p.size())
+        });
+        let mut page = Want {
+            target: Some((100, 200)),
+            ..want(0, Priority::Visible)
+        };
+        engine.want(&[page]);
+        settle(&engine, &[page]);
+        page.full = true;
+        engine.want(&[page]);
+        settle(&engine, &[page]);
+        assert_eq!(uploads.load(Ordering::Relaxed), 1);
+        assert!(engine.view(page.page).unwrap().plain.full.is_some());
+        page.full = false;
+        page.target = Some((320, 640));
+        engine.want(&[page]);
+        settle(&engine, &[page]);
+        let layers = engine.view(page.page).unwrap().plain;
+        assert!(layers.full.is_none());
+        assert_eq!(drawn(&layers, (320, 640)), Some((320, 640)));
+        engine.clear();
+        assert_eq!(engine.memory().bytes, 0);
+        exec.shutdown(Duration::from_secs(1));
+    }
+
+    #[test]
+    fn turning_onto_a_prefetch_finishes_the_same_band_only_once() {
+        let (mut engine, disk, exec) = engine(0);
+        let built = Arc::new(AtomicUsize::new(0));
+        let (started, wait) = std::sync::mpsc::channel();
+        let resume = Arc::new(std::sync::Barrier::new(2));
+        let (count, gate) = (built.clone(), resume.clone());
+        Arc::get_mut(&mut engine.0).unwrap().craft.resample = Box::new(move |_, w, _, rows| {
+            if count.fetch_add(1, Ordering::Relaxed) < 2 {
+                started.send(()).unwrap();
+                gate.wait();
+            }
+            Picture::solid(w, rows.end - rows.start, [8, 8, 8, 255])
+        });
+        let mut page = Want {
+            target: Some((100, 8000)),
+            rows: Some((0, 1700)),
+            ..want(0, Priority::Adjacent)
+        };
+        engine.want(&[page]);
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        page.priority = Priority::Visible;
+        page.rows = Some((0, 3100));
+        engine.want(&[page]);
+        resume.wait();
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        // While the second band is in flight, drag to the end and back.
+        engine.want(&[Want {
+            rows: Some((6600, 8000)),
+            ..page
+        }]);
+        engine.want(&[page]);
+        resume.wait();
+        settle(&engine, &[page]);
+        assert!(engine.ready(page.page, page.target, page.rows));
+        assert_eq!(built.load(Ordering::Relaxed), 2);
+        assert_eq!(disk.reads.load(Ordering::Relaxed), 1);
+        exec.shutdown(Duration::from_secs(1));
+    }
+
+    #[test]
     fn tall_pages_come_in_bands() {
         assert!(bands((800, 6000), Some((2100, 2300))).eq([(0, 6000)]));
         assert!(
@@ -1357,6 +1518,40 @@ mod tests {
             Picture::solid(200, 400, [1, 1, 1, 255])
         }
     }
+    #[test]
+    fn the_visible_plain_bands_do_not_wait_for_enhancement() {
+        let (engine, disk, exec) = engine(0);
+        let delayed = Arc::new(Delayed::default());
+        engine.set_enhancer(Some(delayed.clone()));
+        let mut page = Want {
+            factor: Some(2),
+            target: Some((40, 5 * BAND)),
+            rows: Some((0, BAND)),
+            ..want(0, Priority::Visible)
+        };
+        let running = || {
+            exec.block_on(async {
+                tokio::time::timeout(Duration::from_secs(2), delayed.running.notified())
+                    .await
+                    .is_ok()
+            })
+        };
+        engine.want(&[page]);
+        assert!(running());
+        page.rows = Some((BAND, 3 * BAND));
+        engine.want(&[page]);
+        let resumed = running();
+        let visible = engine.ready(page.page, page.target, page.rows);
+        delayed.release.notify_one();
+        settle(&engine, &[page]);
+        assert!(
+            visible && resumed,
+            "the current bands were missing while the network worked"
+        );
+        assert_eq!(disk.reads.load(Ordering::Relaxed), 1);
+        exec.shutdown(Duration::from_secs(1));
+    }
+
     #[test]
     fn the_enhanced_page_stays_visible_during_new_bands_and_a_factor_change() {
         let (engine, _, exec) = engine(0);

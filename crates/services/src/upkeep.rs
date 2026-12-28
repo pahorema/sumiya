@@ -20,7 +20,27 @@ struct Job {
     quiet: bool,
     run: fn(App, Ctl) -> Work,
 }
+const BACKUPS: Job = Job {
+    name: "backups",
+    every: |app| (!app.is_away() && app.settings().backup.every_hours > 0).then_some(MINUTE * 10),
+    quiet: false,
+    run: |app, ctl| {
+        Box::pin(async move {
+            // Finish a copy even if the window disappears during the write.
+            app.backups()
+                .run_if_due(&ctl)
+                .await
+                .inspect_err(|e| {
+                    if !e.is_cancelled() {
+                        app.exec().emit(Event::Notice(Notice::from_error(e)));
+                    }
+                })
+                .map(drop)
+        })
+    },
+};
 const JOBS: &[Job] = &[
+    BACKUPS,
     Job {
         name: "updates",
         // Which titles are due is decided one by one: this is only how often to look.
@@ -54,7 +74,7 @@ const JOBS: &[Job] = &[
     },
     Job {
         name: "caches",
-        every: |_| Some(Duration::from_secs(20 * 60)),
+        every: |app| (!app.is_away()).then_some(MINUTE * 20),
         quiet: false,
         run: |app, ctl| Box::pin(async move { app.trim_caches(&ctl).await }),
     },
@@ -81,7 +101,7 @@ const JOBS: &[Job] = &[
     },
     Job {
         name: "history",
-        every: |_| Some(DAY),
+        every: |app| (!app.is_away()).then_some(DAY),
         quiet: false,
         run: |app, ctl| {
             Box::pin(async move {
@@ -245,63 +265,67 @@ impl App {
                     () = stop.cancelled() => return,
                     () = tokio::time::sleep(SETTLE) => {}
                 }
-                let mark = format!("job:{}", job.name);
-                let mut last = None;
-                while !stop.is_cancelled() {
-                    // Asked for before looking, so a change in between is not missed.
-                    let changed = app.0.changed.notified();
-                    let Some(every) = (job.every)(&app) else {
-                        tokio::select! {
-                            () = stop.cancelled() => return,
-                            () = changed => continue,
-                        }
-                    };
-                    let Some(when) = last else {
-                        last = Some(app.last_run(&mark).await);
-                        continue;
-                    };
-                    let mut wait = wait_until_due(Timestamp::now(), when, every);
-                    if wait.is_zero() && job.quiet {
-                        let idle = app
-                            .exec()
-                            .disk(&Ctl::new(Priority::Background), || {
-                                Ok(sumiya_platform::idle_time().is_some_and(|t| t >= MINUTE * 5))
-                            })
-                            .await;
-                        if !matches!(idle, Ok(true)) {
-                            wait = MINUTE * 2;
-                        } else if (job.every)(&app).is_none() {
-                            continue;
-                        }
-                    }
-                    if !wait.is_zero() {
-                        // Clocks change and computers sleep: never wait for long in one piece.
-                        tokio::select! {
-                            () = stop.cancelled() => return,
-                            () = changed => {}
-                            () = tokio::time::sleep(wait.min(HOUR)) => {}
-                        }
-                        continue;
-                    }
-                    let ctl = Ctl::new(Priority::Background).cancel_with(stop.child_token());
-                    let result = (job.run)(app.clone(), ctl.clone()).await;
-                    if ctl.cancel.is_cancelled() {
-                        continue;
-                    }
-                    match result {
-                        Ok(()) => tracing::debug!(job = job.name, "done"),
-                        Err(e) => tracing::warn!(job = job.name, "{e:#}"),
-                    }
-                    // Remember a failure too, even if the disk itself is full.
-                    // Otherwise the same job starts again in a tight loop.
-                    let now = Timestamp::now();
-                    last = Some(now);
-                    let (db, mark) = (app.database().clone(), mark.clone());
-                    if let Err(e) = app.exec().disk(&ctl, move || db.set(&mark, &now.0)).await {
-                        tracing::warn!(job = job.name, "saving last run: {e:#}");
-                    }
-                }
+                Self::maintain(&app, job, stop).await;
             });
+        }
+    }
+
+    async fn maintain(app: &Self, job: &Job, stop: sumiya_core::CancellationToken) {
+        let mark = format!("job:{}", job.name);
+        let mut last = None;
+        while !stop.is_cancelled() {
+            // Asked for before looking, so a change in between is not missed.
+            let changed = app.0.changed.notified();
+            let Some(every) = (job.every)(app) else {
+                tokio::select! {
+                    () = stop.cancelled() => return,
+                    () = changed => continue,
+                }
+            };
+            let Some(when) = last else {
+                last = Some(app.last_run(&mark).await);
+                continue;
+            };
+            let mut wait = wait_until_due(Timestamp::now(), when, every);
+            if wait.is_zero() && job.quiet {
+                let idle = app
+                    .exec()
+                    .disk(&Ctl::new(Priority::Background), || {
+                        Ok(sumiya_platform::idle_time().is_some_and(|t| t >= MINUTE * 5))
+                    })
+                    .await;
+                if !matches!(idle, Ok(true)) {
+                    wait = MINUTE * 2;
+                } else if (job.every)(app).is_none() {
+                    continue;
+                }
+            }
+            if !wait.is_zero() {
+                // Clocks change and computers sleep: never wait for long in one piece.
+                tokio::select! {
+                    () = stop.cancelled() => return,
+                    () = changed => {}
+                    () = tokio::time::sleep(wait.min(HOUR)) => {}
+                }
+                continue;
+            }
+            let ctl = Ctl::new(Priority::Background).cancel_with(stop.child_token());
+            let result = (job.run)(app.clone(), ctl.clone()).await;
+            if ctl.cancel.is_cancelled() {
+                continue;
+            }
+            match result {
+                Ok(()) => tracing::debug!(job = job.name, "done"),
+                Err(e) => tracing::warn!(job = job.name, "{e:#}"),
+            }
+            // Remember a failure too, even if the disk itself is full.
+            // Otherwise the same job starts again in a tight loop.
+            let now = Timestamp::now();
+            last = Some(now);
+            let (db, mark) = (app.database().clone(), mark.clone());
+            if let Err(e) = app.exec().disk(&ctl, move || db.set(&mark, &now.0)).await {
+                tracing::warn!(job = job.name, "saving last run: {e:#}");
+            }
         }
     }
     async fn last_run(&self, mark: &str) -> Timestamp {
@@ -322,10 +346,10 @@ impl App {
         self.exec().service("ahead", move |stop| async move {
             let bell = std::sync::Arc::new(tokio::sync::Notify::new());
             let ring = bell.clone();
-            let events = app
-                .exec()
-                .bus()
-                .subscribe(Some(std::sync::Arc::new(move || ring.notify_one())));
+            let events = app.exec().bus().subscribe_to(
+                Some(std::sync::Arc::new(move || ring.notify_one())),
+                |event| matches!(event, Event::Chapters(..)),
+            );
             loop {
                 tokio::select! {
                     () = stop.cancelled() => return,
@@ -397,6 +421,108 @@ mod tests {
             Duration::ZERO
         );
         assert_eq!(wait_until_due(Timestamp(100), Timestamp(100), DAY), DAY);
+    }
+
+    #[test]
+    fn automatic_backups_wait_for_the_window_and_keep_their_due_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::open_quietly(sumiya_core::Paths::single(dir.path())).unwrap();
+        app.change_settings_here(|s| s.backup.every_hours = 0);
+        assert!((BACKUPS.every)(&app).is_none());
+        app.change_settings_here(|s| s.backup.every_hours = 24);
+        app.set_away(true);
+        assert!(JOBS.iter().all(|job| (job.every)(&app).is_none()));
+        let stop = sumiya_core::CancellationToken::new();
+        app.exec().block_on(async {
+            let worker = App::maintain(&app, &BACKUPS, stop.clone());
+            tokio::pin!(worker);
+            // After settling, the only thing that can wake the suspended job is the return.
+            let (wake, mut called) = tokio::sync::mpsc::unbounded_channel();
+            struct Signal(tokio::sync::mpsc::UnboundedSender<()>);
+            impl std::task::Wake for Signal {
+                fn wake(self: std::sync::Arc<Self>) {
+                    self.0.send(()).unwrap();
+                }
+            }
+            let waker = std::task::Waker::from(std::sync::Arc::new(Signal(wake)));
+            assert!(
+                worker
+                    .as_mut()
+                    .poll(&mut std::task::Context::from_waker(&waker))
+                    .is_pending()
+            );
+            assert!(
+                app.backups()
+                    .automatic_state()
+                    .await
+                    .unwrap()
+                    .path
+                    .is_none()
+            );
+            app.set_away(false);
+            called.try_recv().expect("the waiting job was not woken");
+            tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(&mut worker, async {
+                    loop {
+                        if let Some(path) = app.backups().automatic_state().await.unwrap().path {
+                            assert!(path.is_file());
+                            stop.cancel();
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                });
+            })
+            .await
+            .unwrap();
+        });
+        app.shutdown();
+    }
+
+    #[test]
+    fn a_failed_automatic_backup_warns_once_and_retries_after_an_hour() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::open_quietly(sumiya_core::Paths::single(dir.path())).unwrap();
+        let blocked = dir.path().join("blocked");
+        std::fs::write(&blocked, []).unwrap();
+        app.change_settings_here(|s| {
+            s.backup.folder = Some(blocked.clone());
+            s.backup.every_hours = 24;
+        });
+        let notices = app.exec().bus().subscribe(None);
+        let run = || {
+            app.exec()
+                .block_on((BACKUPS.run)(app.clone(), Ctl::new(Priority::Background)))
+        };
+        assert!(run().is_err());
+        assert!(matches!(notices.drain().as_slice(), [Event::Notice(_)]));
+        std::fs::remove_file(blocked).unwrap();
+        let mut state = app
+            .exec()
+            .block_on(app.backups().automatic_state())
+            .unwrap();
+        let first = state.last.unwrap().0;
+        for minutes in [10, 30, 50] {
+            state.last = Some(Timestamp(first - minutes * 60));
+            app.database().set("backup/auto", &state).unwrap();
+            run().unwrap();
+            assert_eq!(
+                app.exec()
+                    .block_on(app.backups().automatic_state())
+                    .unwrap(),
+                state
+            );
+            assert!(notices.drain().is_empty());
+        }
+        state.last = Some(Timestamp(first - 3600));
+        app.database().set("backup/auto", &state).unwrap();
+        run().unwrap();
+        let next = app
+            .exec()
+            .block_on(app.backups().automatic_state())
+            .unwrap();
+        assert!(next.path.unwrap().is_file() && next.error.is_none());
+        app.shutdown();
     }
 
     #[test]

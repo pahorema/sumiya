@@ -219,6 +219,80 @@ extern "system" fn Java_com_sumiya_mangareader_Host_act<'local>(
     .resolve::<ThrowRuntimeExAndDefault>()
 }
 
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_sumiya_mangareader_Host_controllerConnected(
+    _: *mut std::ffi::c_void,
+    _: *mut std::ffi::c_void,
+    id: i32,
+    on: bool,
+) {
+    super::super::pad::connection(id, on);
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_sumiya_mangareader_Host_controllersReleased(
+    _: *mut std::ffi::c_void,
+    _: *mut std::ffi::c_void,
+) {
+    super::super::pad::release();
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_sumiya_mangareader_Host_controllerKey(
+    _: *mut std::ffi::c_void,
+    _: *mut std::ffi::c_void,
+    id: i32,
+    code: i32,
+    down: bool,
+) -> bool {
+    super::super::pad::key(id, code, down)
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_sumiya_mangareader_Host_controllerMoved(
+    _: *mut std::ffi::c_void,
+    _: *mut std::ffi::c_void,
+    id: i32,
+    x: f32,
+    xf: f32,
+    y: f32,
+    yf: f32,
+    rx: f32,
+    rxf: f32,
+    ry: f32,
+    ryf: f32,
+    l: f32,
+    lf: f32,
+    r: f32,
+    rf: f32,
+    hx: f32,
+    hxf: f32,
+    hy: f32,
+    hyf: f32,
+) -> bool {
+    super::super::pad::moved(
+        id,
+        [
+            [x, xf],
+            [y, yf],
+            [rx, rxf],
+            [ry, ryf],
+            [l, lf],
+            [r, rf],
+            [hx, hxf],
+            [hy, hyf],
+        ],
+    )
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_sumiya_mangareader_Host_closeForSwitch(
+    _: *mut std::ffi::c_void,
+    _: *mut std::ffi::c_void,
+) -> bool {
+    super::super::activity::close_for_switch()
+}
+
 /// `Host.attach`: the first call of the application, before it has a window.
 #[unsafe(no_mangle)]
 extern "system" fn Java_com_sumiya_mangareader_Host_attach<'local>(

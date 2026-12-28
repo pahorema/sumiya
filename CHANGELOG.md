@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.5.0
+
+Android does nearly everything the computer does, and answers the finger.
+
+Copies up to 0.4.0 cannot take this version by themselves: install it once by hand, over the old one. Library and settings stay.
+
+### Android
+- Scrolling follows the finger to the end. The heading slides away with the page instead of making it jump, pulling at the top gives one soft rebound, and a swipe no longer stops half
+  way on Home, titles, Updates and History. Scrolling over a slider no longer changes the setting.
+- Enhance pages, recognise text and translate balloons on the device. Install the parts you want in *Settings → Components*. Automatic enhancement says when it waits for power; you can still
+  enhance one page by hand, or allow it on battery.
+- Choose a folder of the phone or of a cloud drive for synchronisation, automatic backups and downloads. Saved chapters can be moved either way, and an interrupted move goes on.
+- Separate profiles, each with its own library, history and settings. Downloads go on when you switch back.
+- Read with a controller, and choose what its buttons do.
+- The menus of collections, downloads and sources offer what needed a mouse. Tap a chart to read its values. *More → Search titles and commands* finds everything.
+- Large text fits better, a search that fails says why and can be tried again, and a form keeps what you had written when you come back to it.
+- Home shows the first books sooner. Sumiya needs about half the memory there, gives more back when you leave, and does nothing while the page stands still.
+- Downloads of short chapters keep going when you lock the phone.
+- AVIF pages open on Android 10 and 11 as well.
+- A rare black screen at the start is gone.
+
+### Reading
+- Pages follow your finger and can be pulled back. A touch stops a moving strip without opening the controls, repeated flicks build speed, quick swipes all count, and you can turn the page from the edge
+  of a zoomed one.
+- Scrolling on into a chapter that is still loading no longer goes back to an earlier one, nor does dragging a strip with the mouse or a pen while the chapter before it arrives.
+- With gestures, Android’s Back works while you read in full screen, on Android 12 and later.
+
+### Backups and downloads
+- Profiles and computers that share a folder for automatic backups no longer delete each other’s copies.
+- One missing chapter, a cancelled one, or a folder that does not answer no longer stops the others. Downloads on a card you have lost can be forgotten without losing your progress.
+- “Mark as read” and “Download” on an old notification act only in the profile they belong to.
+
 ## 0.4.0
 
 A version about solidity: some two hundred faults mended, less work done for the same result, and an interface made for the phone.

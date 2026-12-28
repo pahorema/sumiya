@@ -32,6 +32,8 @@ struct Shared {
     name: &'static str,
     state: Mutex<State>,
     wake: Condvar,
+    #[cfg(test)]
+    reserved: tokio::sync::Notify,
     /// Most threads that work below [`Priority::Adjacent`] may take at once, so a page
     /// turn always finds a free one.
     relaxed_limit: usize,
@@ -90,6 +92,8 @@ impl Pool {
             name,
             state: Mutex::default(),
             wake: Condvar::new(),
+            #[cfg(test)]
+            reserved: tokio::sync::Notify::new(),
             relaxed_limit: if size > 2 {
                 size - size.div_ceil(4)
             } else {
@@ -229,8 +233,8 @@ impl Pool {
         });
         Gauge::JobsQueued.add(1);
         drop(state);
-        // A thread that may not take this job must not swallow the only wake-up.
-        self.shared.wake.notify_all();
+        // The limit on background jobs is shared: every idle worker is eligible alike.
+        self.shared.wake.notify_one();
         Ok(serial)
     }
 
@@ -342,6 +346,10 @@ fn work(shared: &Shared) {
                     state.relaxed += usize::from(easy);
                     break (job, easy);
                 }
+                #[cfg(test)]
+                if full && !state.jobs.is_empty() {
+                    shared.reserved.notify_one();
+                }
                 state = shared
                     .wake
                     .wait(state)
@@ -368,10 +376,7 @@ fn work(shared: &Shared) {
         let mut state = shared.state();
         state.running -= 1;
         state.relaxed -= usize::from(easy);
-        drop(state);
-        if easy {
-            shared.wake.notify_all();
-        }
+        // This worker looks again, including for any job the released slot now allows.
     }
 }
 
@@ -429,6 +434,33 @@ mod tests {
         let quick = pool.run(&ctl, || 7);
         let value = tokio::time::timeout(Duration::from_secs(5), quick).await;
         assert_eq!(value.unwrap().unwrap(), 7);
+        drop(hold);
+    }
+
+    #[tokio::test]
+    async fn a_promotion_wakes_the_reserved_worker_without_another_submission() {
+        let pool = Pool::new("test", 2).unwrap();
+        let (hold, gate) = mpsc::channel::<()>();
+        let (started, ready) = oneshot::channel();
+        pool.post(&Ctl::new(Priority::Background), move || {
+            started.send(()).unwrap();
+            let _ = gate.recv();
+        })
+        .unwrap();
+        ready.await.unwrap();
+        let page = Ctl::new(Priority::Prefetch);
+        let delivery = pool.run(&page, || 47);
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(delivery, async {
+                pool.shared.reserved.notified().await;
+                // The worker has left its scan and entered the wait.
+                drop(pool.shared.state());
+                page.urgency.raise(Priority::Visible);
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap(), 47);
         drop(hold);
     }
 

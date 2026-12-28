@@ -222,7 +222,7 @@ impl ExtensionsScreen {
                     label(s.name.clone(), body(13., 540.), c.ink)
                         .grow(1.)
                         .shrink()
-                        .truncate(),
+                        .wrap_anywhere(),
                 )
                 .child(label(language_name(&s.language), body(12.5, 460.), c.ink3).nowrap())
         });
@@ -475,7 +475,8 @@ impl ExtensionsScreen {
                 .label(format!("{}, {}", s.name, language_name(&s.language)))
                 .focusable(true)
                 .w_full()
-                .min_h((36. * frame().text).round())
+                .min_h((36. * frame().text).round().max(touch(0., 48.)))
+                .press(c.press)
                 .px(6.)
                 .gap(10.)
                 .center_y()
@@ -491,7 +492,7 @@ impl ExtensionsScreen {
                     )
                     .grow(1.)
                     .shrink()
-                    .truncate(),
+                    .wrap_anywhere(),
                 )
                 .child(label(language_name(&s.language), body(12.5, 460.), c.ink3).nowrap())
                 .child(icon(&icons::NEXT, 13.).color(c.ink3))

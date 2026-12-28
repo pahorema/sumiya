@@ -598,7 +598,11 @@ impl SourceScreen {
             self.kept.contains(&id),
             active.then_some(on),
         );
-        if active || frame().hover {
+        if active && frame().mobile {
+            face = face
+                .checked(on)
+                .child(tick_mark(on.then_some(true)).absolute(w - 23., 7.).inert());
+        } else if active || frame().hover {
             face = face.child(
                 tick(format!("found-{id}-tick"), t("select"), on, move |ui, _| {
                     screen(ui, |s, _| s.selection.toggle(id))
@@ -715,7 +719,7 @@ impl SourceScreen {
         }
         let Some(about) = &self.about else {
             return match &self.failed {
-                Some(e) => super::library::trouble(e, g, |ui, _| ui.start(Route::Sources)),
+                Some(e) => super::library::trouble(e, g, |ui, _| ui.go(Route::Sources)),
                 None => self.ghosts(ui, width, g),
             };
         };
@@ -826,25 +830,27 @@ impl SourceScreen {
         empty(t("empty-source"), t("empty-source-hint"), ways, false)
     }
 
+    fn sibling_name(about: &SourceInfo, sibling: &SourceInfo) -> String {
+        if sibling.name == about.name {
+            language_name(&sibling.language)
+        } else {
+            format!("{} · {}", sibling.name, language_name(&sibling.language))
+        }
+    }
+
     fn tools(&self, ui: &Ui) -> Vec<El> {
         let Some(about) = &self.about else {
             return Vec::new();
         };
         let mut out = Vec::new();
         let id = about.id;
-        if self.siblings.len() > 1 {
+        if !frame().phone() && self.siblings.len() > 1 {
             let names = self
                 .siblings
                 .iter()
-                .map(|s| {
-                    Cow::Owned(if s.name == about.name {
-                        language_name(&s.language)
-                    } else {
-                        format!("{} · {}", s.name, language_name(&s.language))
-                    })
-                })
+                .map(|s| Self::sibling_name(about, s).into())
                 .collect();
-            let ids: Vec<SourceId> = self.siblings.iter().map(|s| s.id).collect();
+            let ids: Vec<_> = self.siblings.iter().map(|s| s.id).collect();
             let now = ids.iter().position(|i| *i == id);
             let width = if room() < 700. { 130. } else { 180. };
             out.push(select(
@@ -881,41 +887,75 @@ impl SourceScreen {
                 );
             },
         ));
-        let (first, second, third) = (about.clone(), about.clone(), about.clone());
-        overlay::menu(
-            ui,
-            "source-more",
-            Align::End,
-            vec![
-                Item::new("source-refresh", t("refresh"), |ui, _| again(ui))
-                    .glyph(&icons::REFRESH)
-                    .hint("F5"),
-                Item::new(
-                    "source-preferences",
-                    t("sources-preferences"),
-                    move |ui, _| Preferences::open(ui, first.clone()),
-                )
-                .glyph(&icons::SETTINGS)
-                .enabled(about.configurable),
-                Item::new("source-check", t("sources-verify"), move |ui, _| {
-                    Check::open(ui, second.clone(), |ui, _| again(ui))
-                })
-                .glyph(&icons::GLOBE),
-                Item::new("source-test", t("sources-diagnose"), move |ui, _| {
-                    super::sources::diagnose(ui, third.clone())
-                })
-                .glyph(&icons::PULSE),
-                Item::rule(),
-                Item::new("source-select", t("source-select-many"), |ui, _| {
-                    screen(ui, |s, _| s.selection.mode = true)
-                })
-                .glyph(&icons::SELECT),
-            ],
-        );
+        if ui.window().overlays.is_open("source-more") {
+            overlay::menu(ui, "source-more", Align::End, self.more(about));
+        }
         out.push(tool("source-more", &icons::MORE, t("more"), |ui, _| {
-            ui.overlays().toggle("source-more")
+            if frame().phone() {
+                screen(ui, |s, ui| {
+                    if let Some(about) = &s.about {
+                        ui.overlays().context_menu(0., 0., s.more(about));
+                    }
+                });
+            } else {
+                ui.overlays().toggle("source-more")
+            }
         }));
         out
+    }
+
+    fn more(&self, about: &SourceInfo) -> Vec<Item> {
+        let (first, second, third) = (about.clone(), about.clone(), about.clone());
+        let mut items = vec![
+            Item::new("source-refresh", t("refresh"), |ui, _| again(ui))
+                .glyph(&icons::REFRESH)
+                .hint("F5"),
+            Item::new(
+                "source-preferences",
+                t("sources-preferences"),
+                move |ui, _| Preferences::open(ui, first.clone()),
+            )
+            .glyph(&icons::SETTINGS)
+            .enabled(about.configurable),
+            Item::new("source-check", t("sources-verify"), move |ui, _| {
+                Check::open(ui, second.clone(), |ui, _| again(ui))
+            })
+            .glyph(&icons::GLOBE),
+            Item::new("source-test", t("sources-diagnose"), move |ui, _| {
+                super::sources::diagnose(ui, third.clone())
+            })
+            .glyph(&icons::PULSE),
+            Item::rule(),
+            Item::new("source-select", t("source-select-many"), |ui, _| {
+                screen(ui, |s, _| s.selection.mode = true)
+            })
+            .glyph(&icons::SELECT),
+        ];
+        if frame().phone() && self.siblings.len() > 1 {
+            let current = about.id;
+            let choices = self
+                .siblings
+                .iter()
+                .map(|s| {
+                    let id = s.id;
+                    Item::new(
+                        format!("source-language-{id}"),
+                        Self::sibling_name(about, s),
+                        move |ui, _| {
+                            if id != current {
+                                ui.replace(Route::Source(id));
+                            }
+                        },
+                    )
+                    .checked(id == current)
+                })
+                .collect();
+            items.insert(
+                1,
+                Item::sub("source-language", t("language"), choices).glyph(&icons::GLOBE),
+            );
+        }
+        items
     }
     fn bar(&self) -> Vec<El> {
         if self.inactive.is_some() {
@@ -950,7 +990,8 @@ impl SourceScreen {
                     glyph: Some(&icons::SEARCH),
                     hint,
                     edit: &self.query,
-                },
+                }
+                .search(),
                 |ui: &mut Ui| ui.edit::<Self>(|s| &mut s.query),
                 |ui, _| {
                     // Emptying the field brings back what was there before the search.
@@ -1098,7 +1139,8 @@ impl SourceScreen {
                     glyph: Some(&icons::SEARCH),
                     hint: t("filter-search"),
                     edit: &form.search,
-                },
+                }
+                .search(),
                 |ui: &mut Ui| FORM(ui).map(|f| &mut f.search),
                 |_, _| {},
                 |_, _| {},
@@ -1185,25 +1227,50 @@ impl SourceScreen {
             .children(list)
     }
 
+    fn new_selection(&self) -> bool {
+        self.titles
+            .iter()
+            .any(|m| !m.favorite && self.selection.has(m.id))
+    }
+    fn add_selected(ui: &mut Ui, tx: &mut Tx, category: bool) {
+        let ids = ui.screen::<Self>().map(Self::chosen).unwrap_or_default();
+        screen(ui, |s, _| s.selection.clear());
+        if category {
+            act::change(ui, ids.clone(), Change::Kept(true));
+            assign::Assign::open(ui, tx, ids, assign::Kind::Category);
+        } else {
+            act::change(ui, ids, Change::Kept(true));
+        }
+    }
     fn bulk(&self, width: f32) -> El {
         let c = p();
         let n = self.selection.len();
-        let fresh = self
-            .titles
-            .iter()
-            .any(|m| !m.favorite && self.selection.has(m.id));
-        let add = |then: Option<fn(&mut Ui, &mut Tx, Vec<MangaId>)>| {
-            move |ui: &mut Ui, tx: &mut Tx| {
-                let ids = ui.screen::<Self>().map(Self::chosen).unwrap_or_default();
-                screen(ui, |s, _| s.selection.clear());
-                if let Some(then) = then {
-                    act::change(ui, ids.clone(), Change::Kept(true));
-                    then(ui, tx, ids);
-                } else {
-                    act::change(ui, ids, Change::Kept(true));
-                }
-            }
-        };
+        if frame().mobile {
+            return selection_bar(
+                n,
+                |ui| screen(ui, |s, _| s.selection.clear()),
+                |ui| screen(ui, |s, _| s.selection.all(s.titles.iter().map(|m| m.id))),
+                |ui, _| {
+                    let fresh = ui.screen::<Self>().is_some_and(Self::new_selection);
+                    ui.overlays().context_menu(
+                        0.,
+                        0.,
+                        vec![
+                            Item::new("bulk-add", t("library-add"), |ui, tx| {
+                                Self::add_selected(ui, tx, false)
+                            })
+                            .glyph(&icons::PLUS)
+                            .enabled(fresh),
+                            Item::new("bulk-add-to", t("source-add-to-category"), |ui, tx| {
+                                Self::add_selected(ui, tx, true)
+                            })
+                            .glyph(&icons::LIBRARY),
+                        ],
+                    );
+                },
+            );
+        }
+        let fresh = self.new_selection();
         let mut bar = row()
             .key("bulk")
             .role("toolbar")
@@ -1240,11 +1307,9 @@ impl SourceScreen {
                     .primary()
                     .glyph(&icons::PLUS)
                     .disabled(!fresh)
-                    .on(add(None)),
+                    .on(|ui, tx| Self::add_selected(ui, tx, false)),
             );
-        let assign = add(Some(|ui, tx, ids| {
-            assign::Assign::open(ui, tx, ids, assign::Kind::Category)
-        }));
+        let assign = |ui: &mut Ui, tx: &mut Tx| Self::add_selected(ui, tx, true);
         let title = t("source-add-to-category");
         bar = bar.child(if width > 620. * frame().text {
             button("bulk-add-to", title)
@@ -1346,7 +1411,7 @@ impl Screen for SourceScreen {
         if !self.titles.is_empty()
             && let Some(banner) = super::online::barrier_note(ui)
         {
-            main = main.child(el().w_full().px(g).pb(14.).child(banner));
+            main = main.child(under_heading(el().w_full().px(g).pb(14.).child(banner)));
         }
         main = main.child(self.body(ui, width, g));
         if self.selection.is_active() {
@@ -1395,14 +1460,22 @@ impl Screen for SourceScreen {
             _ => {}
         }
     }
+    fn takes_back(&self) -> bool {
+        self.panel || self.selection.is_active()
+    }
     fn key(&mut self, ui: &mut Ui, e: &KeyEvent, tx: &mut Tx) -> bool {
         if self.inactive.is_some() {
             return false;
         }
         let find = matches!(e.key, Key::Command('f')) && !e.mods.shift;
         if find || (!tx.text_focused() && matches!(&e.key, Key::Text(s) if s == "/")) {
-            tx.focus("source-search", true);
-            tx.select_all_text("source-search");
+            if self.panel && frame().mobile {
+                self.panel = false;
+                tx.focus_when_shown("source-search", true);
+            } else {
+                tx.focus("source-search", true);
+                tx.select_all_text("source-search");
+            }
             return true;
         }
         if tx.text_focused() {

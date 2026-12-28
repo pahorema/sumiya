@@ -24,6 +24,34 @@ private fun `a slow upgrade hands the page to the replacement window once`() {
     check(openings == 1 && shown == listOf("replacement"))
 }
 
+private fun `a switch waits for every export including queued copies and failures`() {
+    val start = WindowStart()
+    val queue = ArrayDeque<Runnable>()
+    val worker = java.util.concurrent.Executor(queue::addLast)
+    val progress = WindowStart.Handover("opening", "try again")
+    var written = 0
+    check(start.export(worker) { written++ })
+    check(start.export(worker) { throw IOException() })
+    check(!start.switch(progress) { error("two copies pending") })
+    queue.removeFirst().run()
+    check(written == 1 && !start.switch(progress) { error("one copy pending") })
+    check(runCatching { queue.removeFirst().run() }.exceptionOrNull() is IOException)
+    check(start.switch(progress) {})
+    check(!start.export(worker) { error("library already closed") })
+}
+
+private fun `a replacement window cannot enter closing services`() {
+    val start = WindowStart()
+    val progress = WindowStart.Handover("opening", "try again")
+    start.made(false) { start.prepared(true) }
+    start.requested()
+    check(start.switch(progress) {})
+    start.made(false) { error("opened twice") }
+    start.requested()
+    start.enter("replacement") { error("entered a closed library") }
+    check(!start.waiting && start.handover == progress)
+}
+
 private fun `opening the library can be tried again after freeing space`() {
     val start = WindowStart()
     var attempts = 0
@@ -90,6 +118,77 @@ private fun `a hung provider cannot take all the places of another`() {
     } finally {
         release.countDown()
     }
+}
+
+private fun `directory cleanup cannot erase a second writers files`() {
+    fun discard(failure: Exception, name: String?, empty: Boolean) =
+        DocumentIO.discardCreated(true, "Series", failure, { name }, { empty })
+    val changed = java.nio.file.FileAlreadyExistsException("Series")
+    check(!discard(TimeoutException(), "Series", true))
+    check(!discard(IOException(), null, true))
+    check(!discard(changed, "Series", true))
+    check(!discard(changed, "Series (1)", false))
+    check(discard(changed, "Series (1)", true))
+    check(!discard(changed, "Series (2)", true))
+}
+
+private fun `a late rename stays unconfirmed until the provider returns`() {
+    val waiting = CountDownLatch(1)
+    val returned = CountDownLatch(1)
+    val result = runCatching {
+        DocumentIO.publish("late", "tree", "old.cbz", 0, {}) {
+            waiting.await(5, TimeUnit.SECONDS)
+            returned.countDown()
+        }
+    }
+    try {
+        check(result.exceptionOrNull() is DocumentIO.Unconfirmed)
+        check(DocumentIO.pending("tree", "old.cbz"))
+        val second = runCatching { DocumentIO.publish("late", "tree", "old.cbz", 5, {}) {} }
+        check(second.exceptionOrNull() is DocumentIO.Unconfirmed)
+    } finally {
+        waiting.countDown()
+    }
+    check(returned.await(5, TimeUnit.SECONDS))
+}
+
+private fun `a profile switch leaves a stalled rename to recovery`() {
+    val started = CountDownLatch(1)
+    val stopped = CountDownLatch(1)
+    val finish = CountDownLatch(1)
+    try {
+        val result = runCatching {
+            DocumentIO.publish("slow", "tree", "book", 60, stopped::countDown, { started.count == 0L }) {
+                started.countDown()
+                finish.await(3, TimeUnit.SECONDS)
+            }
+        }
+        check(result.exceptionOrNull() is DocumentIO.Unconfirmed)
+        check(DocumentIO.pending("tree", "book"))
+        check(stopped.await(2, TimeUnit.SECONDS))
+    } finally {
+        finish.countDown()
+    }
+    val rejected = runCatching {
+        DocumentIO.publish("slow", "tree", "another", 60, {}, { true }) { error("already closing") }
+    }
+    check(rejected.exceptionOrNull() is DocumentIO.Unconfirmed && !DocumentIO.pending("tree", "another"))
+}
+
+private fun `cancellation between renames does not interrupt publication`() {
+    val stopped = CountDownLatch(1)
+    val files = mutableMapOf("chapter" to "old", "part" to "new")
+    DocumentIO.publish("drive", "folder", "chapter", 5, { error("unexpected timeout") }) {
+        files["previous"] = files.remove("chapter")!!
+        stopped.countDown()
+    }
+    check(runCatching {
+        DocumentIO.ask("drive", 5, {}, { stopped.count == 0L }) { "read" }
+    }.exceptionOrNull() is java.io.InterruptedIOException)
+    DocumentIO.publish("drive", "folder", "part", 5, { error("unexpected timeout") }) {
+        files["chapter"] = files.remove("part")!!
+    }
+    check(files == mapOf("chapter" to "new", "previous" to "old"))
 }
 
 private fun `a failed export never removes a previous backup`() {
@@ -215,11 +314,17 @@ fun main() {
     `a busy extension waits without making threads and keeps its original deadline`()
     `a fifth script and a new engine wait instead of failing`()
     `a slow upgrade hands the page to the replacement window once`()
+    `a switch waits for every export including queued copies and failures`()
+    `a replacement window cannot enter closing services`()
     `opening the library can be tried again after freeing space`()
     `a healthy transfer can outlive the silence limit`()
     `a frozen transfer still has time to resume after a clock jump`()
     `leaving a book interrupts its pending provider open`()
     `a hung provider cannot take all the places of another`()
+    `directory cleanup cannot erase a second writers files`()
+    `a late rename stays unconfirmed until the provider returns`()
+    `a profile switch leaves a stalled rename to recovery`()
+    `cancellation between renames does not interrupt publication`()
     `a failed export never removes a previous backup`()
     `a partial listing cannot hide a book and a failed listing is not empty`()
     `two device trees overlap only across a path boundary`()

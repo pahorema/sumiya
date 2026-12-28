@@ -46,6 +46,11 @@ pub fn for_webgpu(file: &[u8], halves: bool) -> Result<Option<Vec<u8>>> {
             change.version = version;
         }
     }
+    // A detector can have hundreds of megabytes of weights. Do not copy
+    // them into a new graph just to find that nothing needs changing.
+    if halves && !has_average(file)? {
+        return Ok(None);
+    }
     let mut out = Vec::with_capacity(file.len() * if halves { 1 } else { 2 } + 1024);
     for field in Fields(file) {
         match field? {
@@ -54,6 +59,33 @@ pub fn for_webgpu(file: &[u8], halves: bool) -> Result<Option<Vec<u8>>> {
         }
     }
     Ok(change.made.then_some(out))
+}
+
+fn standard_op(raw: &[u8]) -> Result<&[u8]> {
+    let (mut kind, mut standard) = (&b""[..], true);
+    for field in Fields(raw) {
+        match field? {
+            (4, Value::Bytes(name)) => kind = name,
+            (7, Value::Bytes(domain)) => standard = domain.is_empty() || domain == b"ai.onnx",
+            _ => {}
+        }
+    }
+    Ok(if standard { kind } else { b"" })
+}
+
+fn has_average(file: &[u8]) -> Result<bool> {
+    for field in Fields(file) {
+        if let (7, Value::Bytes(graph)) = field? {
+            for field in Fields(graph) {
+                if let (1, Value::Bytes(node)) = field?
+                    && standard_op(node)? == b"GlobalAveragePool"
+                {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
 }
 
 struct Change {
@@ -102,15 +134,8 @@ impl Change {
     }
 
     fn node(&mut self, raw: &[u8], depth: usize) -> Result<Vec<u8>> {
-        let (mut kind, mut standard) = (&b""[..], true);
-        for field in Fields(raw) {
-            match field? {
-                (4, Value::Bytes(name)) => kind = name,
-                (7, Value::Bytes(domain)) => standard = domain.is_empty() || domain == b"ai.onnx",
-                _ => {}
-            }
-        }
-        let average = standard && kind == b"GlobalAveragePool";
+        let kind = standard_op(raw)?;
+        let average = kind == b"GlobalAveragePool";
         if !average && !self.full {
             return Ok(raw.to_owned());
         }
@@ -126,8 +151,7 @@ impl Change {
                 }
                 (4, _) if average => put(&mut out, 4, b"ReduceMean"),
                 (5, Value::Bytes(attribute)) => {
-                    let attribute =
-                        self.attribute(attribute, standard && kind == b"Cast", depth)?;
+                    let attribute = self.attribute(attribute, kind == b"Cast", depth)?;
                     put(&mut out, 5, &attribute);
                 }
                 (field, value) => copy(&mut out, field, value),

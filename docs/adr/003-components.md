@@ -12,12 +12,12 @@ reader and a catalogue of optional parts: Java and the bridge for extensions, gr
   with Ed25519.
 - **Folders with a version.** A part is installed beside the previous one and activated by a file written last. An interruption leaves
   everything as it was.
-- **Updates of the application work the same way:** a signed manifest, only changed files are downloaded, the swap happens at the start,
+- **Updates of the application work the same way:** a signed list, the archive of the release, of which only the changed files are kept, the swap at the start,
   and a version that twice does not get as far as its window makes way for the previous one at the third start. No check without consent.
 - **The private key never enters the repository.** A build without `SUMIYA_PUBLIC_KEY` accepts neither signed packages nor updates.
 
 Every part says which system it is for. On Linux Java comes from Eclipse Temurin as it is: its reduced runtime is small enough, and there is
-nothing to pack ourselves. Each system has its own list of the files of an update.
+nothing to pack ourselves. An update has one list, with a part for each system.
 
 ## Consequences
 

@@ -97,6 +97,7 @@ fn window(args: &[OsString]) -> Result<()> {
         return Ok(());
     }
     let paths = sumiya_services::profile(root)?;
+    sumiya_platform::Launch::set_profile(&paths)?;
     let log = logs::init(&LogConfig {
         dir: paths.logs(),
         level: "info".to_owned(),

@@ -194,6 +194,101 @@ fn system_settings(ui: &mut Ui, tx: &mut Tx, page: SettingsPage) {
     }
 }
 
+#[cfg(target_os = "android")]
+pub fn remap_controller(ui: &mut Ui) {
+    use crate::overlay::{Dialog, form};
+    use sumiya_platform::activity::{
+        ControllerMap, DEFAULT_MAP, controller_map, set_controller_map,
+    };
+
+    struct Buttons(ControllerMap);
+    impl Dialog for Buttons {
+        fn view(&self, ui: &Ui, _: &mut Cx<Ui>) -> El {
+            let bindings = [
+                ("controller-a", "command-reader-next"),
+                ("controller-b", "close"),
+                ("controller-x", "command-reader-bookmark"),
+                ("controller-y", "command-reader-immersive"),
+                ("controller-left", "command-reader-previous"),
+                ("controller-right", "command-reader-next"),
+                ("controller-start", "command-reader-options"),
+                ("controller-select", "command-reader-pages"),
+                ("controller-l3", "command-reader-zoom-reset"),
+                ("controller-r3", "command-reader-guided"),
+                ("controller-up", "command-reader-up"),
+                ("controller-down", "command-reader-down"),
+                ("controller-west", "command-reader-left"),
+                ("controller-east", "command-reader-right"),
+            ];
+            // A and the right shoulder do the same thing by default.
+            const ACTIONS: [u8; 13] = [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13];
+            let choices = ACTIONS.map(|i| t(bindings[usize::from(i)].1));
+            let mut list = col().w_full().gap(8.);
+            for (i, (key, _)) in bindings.into_iter().enumerate() {
+                let current = bindings[usize::from(self.0[i])].1;
+                let picked = ACTIONS
+                    .iter()
+                    .position(|&id| bindings[usize::from(id)].1 == current);
+                let name = t(key);
+                list = list
+                    .child(
+                        label(name.clone(), body(14., 560.), p().ink)
+                            .w_full()
+                            .wrap()
+                            .pt(8.),
+                    )
+                    .child(
+                        select(
+                            ui,
+                            key,
+                            name,
+                            choices.to_vec(),
+                            picked,
+                            280.,
+                            move |ui, value| {
+                                if let Some(editor) = ui.overlays().dialog_mut::<Self>() {
+                                    editor.0[i] = ACTIONS[value];
+                                }
+                            },
+                        )
+                        .w_full(),
+                    );
+            }
+            list = list.child(button("controller-reset", t("reset")).on(|ui, _| {
+                if let Some(editor) = ui.overlays().dialog_mut::<Self>() {
+                    editor.0 = DEFAULT_MAP;
+                }
+            }));
+            let mapping = self.0;
+            let save = button("controller-save", t("save"))
+                .primary()
+                .on(move |ui, _| {
+                    let app = ui.app.clone();
+                    let exec = app.exec().clone();
+                    let work = async move {
+                        exec.disk(&Ctl::new(Priority::Visible), move || {
+                            app.database().set("controller", &mapping)?;
+                            set_controller_map(mapping)
+                        })
+                        .await
+                    };
+                    ui.act(work, |ui, (), _| {
+                        if ui.overlays().dialog::<Self>().is_some() {
+                            ui.overlays().close_dialog();
+                        }
+                    });
+                });
+            form(
+                "controller-buttons",
+                t("controller-buttons"),
+                list,
+                Some(save),
+            )
+        }
+    }
+    ui.overlays().show(Buttons(controller_map()));
+}
+
 // ── Energy ───────────────────────────────────────────────────────────────────────────
 pub fn power(ui: &Ui) -> El {
     let now = ui.app.conditions().power;
@@ -374,27 +469,29 @@ pub fn caches(s: &SettingsScreen) -> El {
         return block.child(skeleton());
     };
     let sum: u64 = list.iter().map(|x| x.bytes).sum();
-    let head = row()
-        .w_full()
-        .pt(16.)
-        .pb(16.)
-        .gap(14.)
-        .items_end()
-        .child(
-            col()
-                .grow(1.)
-                .gap(1.)
-                .child(label(bytes(sum), figures(30., 640.), c.ink).nowrap())
-                .child(label(t("settings-cache-now"), body(12.5, 450.), c.ink3)),
-        )
-        .child(
-            button("cache-clear-all", t("cache-clear-all"))
-                .glyph(&icons::TRASH)
-                .disabled(sum == 0)
-                .on(|ui, _| {
-                    empty_caches(ui, CacheKind::ALL.to_vec());
-                }),
-        );
+    let head = if frame().phone() {
+        col()
+    } else {
+        row().items_end()
+    }
+    .w_full()
+    .py(16.)
+    .gap(14.)
+    .child(
+        col()
+            .grow(1.)
+            .gap(1.)
+            .child(label(bytes(sum), figures(30., 640.), c.ink).nowrap())
+            .child(label(t("settings-cache-now"), body(12.5, 450.), c.ink3).wrap()),
+    )
+    .child(
+        button("cache-clear-all", t("cache-clear-all"))
+            .glyph(&icons::TRASH)
+            .disabled(sum == 0)
+            .on(|ui, _| {
+                empty_caches(ui, CacheKind::ALL.to_vec());
+            }),
+    );
     let mut block = block.child(head);
     for x in list {
         let kind = x.kind;

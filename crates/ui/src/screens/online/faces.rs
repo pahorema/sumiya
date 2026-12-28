@@ -146,18 +146,6 @@ fn frame_of(key: String, w: f32, spoken: String) -> El {
         .press_scale(0.985)
 }
 
-/// How far a row is, and how much of it can be seen.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Slide {
-    at: f32,
-    max: f32,
-    view: f32,
-}
-impl Slide {
-    fn ends(self) -> (bool, bool) {
-        (self.at > 1., self.at < self.max - 1.)
-    }
-}
 #[derive(Default)]
 pub struct Slides(HashMap<String, Slide>);
 /// A screen with rows that slide sideways.
@@ -201,7 +189,6 @@ pub fn strip<S: HasSlides>(
             .child(arrow("back", &icons::PREV, "previous", -1., back))
             .child(arrow("on", &icons::NEXT, "next", 1., on));
     }
-    let own = key.clone();
     col()
         .key(format!("section-{key}"))
         .w_full()
@@ -214,43 +201,17 @@ pub fn strip<S: HasSlides>(
                 .child(section(title, Some(end)))
                 .children(note),
         )
-        .child(
-            row()
-                .key(key)
-                .w_full()
-                .scroll_x()
-                .scroll_mouse_drag(true)
-                .scroll_margin(g)
-                .on_scroll_offset_state(move |ui: &mut Ui, at, tx| {
-                    if frame().mobile {
-                        tx.live_only();
-                        return;
-                    }
-                    let now = Slide {
-                        at: at.offset[0],
-                        max: at.max[0],
-                        view: at.viewport[0],
-                    };
-                    let changed = ui.with::<S, _>(|s, _| {
-                        let before = s.slides().0.insert(own.clone(), now).unwrap_or_default();
-                        before.ends() != now.ends() || (before.max > 1.) != (now.max > 1.)
-                    });
-                    // Only the arrows depend on it, and only at the ends.
-                    if changed != Some(true) {
-                        tx.live_only();
-                    }
-                })
-                .child(
-                    row()
-                        .px(g)
-                        .pb(4.)
-                        .pt(2.)
-                        .gap(dense(22., 18., 14.))
-                        .items_start()
-                        .focus_group()
-                        .children(tiles),
-                ),
-        )
+        .child(cover_rail(key, tiles, g, |ui, key, now| {
+            ui.with::<S, _>(|s, _| {
+                let slides = &mut s.slides().0;
+                if let Some(before) = slides.get_mut(key) {
+                    Some(std::mem::replace(before, now))
+                } else {
+                    slides.insert(key.to_owned(), now)
+                }
+            })
+            .flatten()
+        }))
 }
 /// Blank covers in place of a row that is on its way.
 pub fn ghost_strip(

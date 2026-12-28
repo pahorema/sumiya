@@ -263,17 +263,19 @@ pub fn chart(chart: &Chart<'_>) -> El {
     let thick = (band * 0.66).clamp(2., 34.);
     for (i, mark) in chart.marks.iter().enumerate() {
         let (left, right) = (crisp(band * i as f32), crisp(band * (i + 1) as f32));
-        let mut slot = el()
-            .key(format!("mark-{i}"))
-            .role("img")
-            .label(mark.spoken())
-            .help(mark.name.clone())
-            .help_above()
-            .focusable(true)
-            .size(right - left, plot.1)
-            .hover_group();
-        if !mark.detail.is_empty() {
-            slot = slot.help_row(mark.detail.clone());
+        let mut slot = el().size(right - left, plot.1);
+        if !frame().mobile {
+            slot = slot
+                .key(format!("mark-{i}"))
+                .role("img")
+                .label(mark.spoken())
+                .help(mark.name.clone())
+                .help_above()
+                .focusable(true)
+                .hover_group();
+            if !mark.detail.is_empty() {
+                slot = slot.help_row(mark.detail.clone());
+            }
         }
         let top = at(mark.value);
         let tall = plot.1 - top;
@@ -460,6 +462,9 @@ pub fn heat(
     let least = ((34. * frame().text) / step).ceil() as usize;
     let all: Vec<Day> = days.iter().map(|d| d.day).collect();
     for (week, month) in month_marks(&all, least) {
+        if frame().mobile && (weeks - week) as f32 * step < 28. * frame().text {
+            continue;
+        }
         face = face.child(
             label(sumiya_i18n::month_short(month), figures(12., 450.), c.ink3)
                 .nowrap()
@@ -490,25 +495,28 @@ pub fn heat(
         .size(step * weeks as f32 - gap, step * 7. - gap)
         .directional_focus();
     for (i, d) in days.iter().enumerate() {
-        let (day, press) = (d.day, press.clone());
-        grid = grid.child(
-            if d.day == today {
-                ringed(d.level, (cell, cell))
-            } else {
-                patch(d.level, (cell, cell))
-            }
-            .key(format!("day-{}", d.day.0))
-            .role("button")
-            .label(format!("{}, {}", d.name, d.detail))
-            .help(d.name.clone())
-            .help_row(d.detail.clone())
-            .help_above()
-            .focusable(true)
-            .absolute(step * (i / 7) as f32, step * (i % 7) as f32)
-            .hover_border(c.ink)
-            .cursor(Cursor::Pointer)
-            .on_press(move |ui: &mut crate::Ui| press(ui, day)),
-        );
+        let day = d.day;
+        let mut square = if day == today {
+            ringed(d.level, (cell, cell))
+        } else {
+            patch(d.level, (cell, cell))
+        }
+        .absolute(step * (i / 7) as f32, step * (i % 7) as f32);
+        if !frame().mobile {
+            let press = press.clone();
+            square = square
+                .key(format!("day-{}", day.0))
+                .role("button")
+                .label(format!("{}, {}", d.name, d.detail))
+                .help(d.name.clone())
+                .help_row(d.detail.clone())
+                .help_above()
+                .focusable(true)
+                .hover_border(c.ink)
+                .cursor(Cursor::Pointer)
+                .on_press(move |ui: &mut crate::Ui| press(ui, day));
+        }
+        grid = grid.child(square);
     }
     face.child(grid)
 }
@@ -521,6 +529,23 @@ pub fn heat_legend(less: impl Into<Cow<'static, str>>, more: impl Into<Cow<'stat
         line = line.child(patch(level, (11., 11.)));
     }
     line.child(label(more, body(11.5, 450.), c.ink3).nowrap().ml(3.))
+}
+
+pub fn hour(day: usize, hour: usize, value: u64) -> (String, String) {
+    let name = sumiya_i18n::t_args(
+        "statistics-hour-of",
+        &[
+            ("weekday", &sumiya_i18n::weekday_name(day as u32)),
+            ("from", &hour.to_string()),
+            ("to", &(hour + 1).to_string()),
+        ],
+    );
+    let detail = if value == 0 {
+        sumiya_i18n::t("statistics-nothing").into_owned()
+    } else {
+        sumiya_i18n::duration(value)
+    };
+    (name, detail)
 }
 
 /// Hours of the day across, days of the week down.
@@ -573,35 +598,25 @@ pub fn hours(key: &str, title: String, seconds: &[[u64; 24]; 7], width: f32) -> 
         .size((wide + gap) * 24. - gap, (tall + gap) * 7. - gap)
         .directional_focus();
     for (i, value) in flat.iter().enumerate() {
-        let (day, hour) = (i / 24, i % 24);
-        let name = sumiya_i18n::t_args(
-            "statistics-hour-of",
-            &[
-                ("weekday", &sumiya_i18n::weekday_name(day as u32)),
-                ("from", &hour.to_string()),
-                ("to", &(hour + 1).to_string()),
-            ],
-        );
-        let detail = if *value == 0 {
-            sumiya_i18n::t("statistics-nothing").into_owned()
+        let (day, at) = (i / 24, i % 24);
+        let mut square = if Some(i) == best {
+            spot((wide, tall))
         } else {
-            sumiya_i18n::duration(*value)
-        };
-        grid = grid.child(
-            if Some(i) == best {
-                spot((wide, tall))
-            } else {
-                patch(shades[i], (wide, tall))
-            }
-            .key(format!("hour-{i}"))
-            .role("img")
-            .label(format!("{name}, {detail}"))
-            .help(name)
-            .help_row(detail)
-            .help_above()
-            .focusable(true)
-            .absolute((wide + gap) * hour as f32, (tall + gap) * day as f32),
-        );
+            patch(shades[i], (wide, tall))
+        }
+        .absolute((wide + gap) * at as f32, (tall + gap) * day as f32);
+        if !frame().mobile {
+            let (name, detail) = hour(day, at, *value);
+            square = square
+                .key(format!("hour-{i}"))
+                .role("img")
+                .label(format!("{name}, {detail}"))
+                .help(name)
+                .help_row(detail)
+                .help_above()
+                .focusable(true);
+        }
+        grid = grid.child(square);
     }
     face.child(grid)
 }
@@ -694,6 +709,8 @@ pub fn part(part: Part, most: f64, first: bool) -> El {
     if let Some(press) = part.press {
         line = line
             .role("link")
+            .min_h(touch(0., 48.))
+            .press(c.press)
             .focusable(true)
             .radius(3.)
             .cursor(Cursor::Pointer)

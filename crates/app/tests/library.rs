@@ -188,7 +188,11 @@ fn the_landscape_rail_has_the_phone_destinations_and_opens_more() {
     assert!(!rail.has("nav-settings") && !rail.has("nav-sources"));
     let scene = stage.render(
         "library",
-        json!([tap(1.2, "nav-more"), tap(1.8, "nav-settings")]),
+        json!([
+            tap(1.2, "nav-more"),
+            {"t": 1.8, "type": "wheel", "x": 700, "y": 300, "dy": -900},
+            tap(2.4, "nav-settings")
+        ]),
         "915x412",
         true,
     );
@@ -640,4 +644,311 @@ fn marked_pages_are_listed_by_title() {
     assert!(titles.iter().all(|t| scene.says(t)));
     let scene = stage.play("marks", json!([tap(1.2, "marks-kind-2")]));
     assert_eq!(scene.labels("mark-").len(), 1);
+}
+
+#[test]
+fn phone_controls_run_commands_from_more_without_exposing_private_history() {
+    let stage = Stage::new();
+    let recent = stage.library(|l| l.continue_reading(1).unwrap()[0].0.title.clone());
+    let scene = stage.phone(
+        "settings",
+        json!([
+            tap(1., "nav-more"),
+            tap(1.6, "more-palette"),
+            typed(2.2, "Turn incognito"),
+            key(2.8, "Enter"),
+            {"t": 3.4, "type": "key", "name": "k", "cmd": true}
+        ]),
+    );
+    assert!(stage.library(|l| l.database().settings().unwrap().privacy.incognito));
+    assert!(scene.has("palette-input") && scene.says("Open a folder"));
+    assert!(!scene.says(&recent) && !scene.says("New window"));
+}
+
+#[test]
+fn phone_controls_can_change_a_hardware_shortcut_and_use_it() {
+    let stage = Stage::new();
+    let scene = stage.phone(
+        "settings",
+        json!([
+            key(1., "F1"),
+            tap(1.6, "shortcuts-filter"),
+            typed(2., "Go to library"),
+            tap(2.6, "library-0"),
+            key(3.2, "F9"),
+            key(3.8, "F9"),
+        ]),
+    );
+    assert!(scene.has("shelf-search") && !scene.has("shortcuts-filter"));
+    let shortcuts = stage.library(|l| l.database().settings().unwrap().shortcuts);
+    assert_eq!(shortcuts.0["library"], ["F9"]);
+}
+
+#[test]
+fn phone_controls_reset_the_icon_but_keep_computer_only_preferences() {
+    let stage = Stage::new();
+    stage.library(|l| {
+        let mut settings = l.database().settings().unwrap();
+        settings.windows.jump_list = !sumiya_core::Settings::default().windows.jump_list;
+        settings.windows.taskbar_progress =
+            !sumiya_core::Settings::default().windows.taskbar_progress;
+        l.database().save_settings(&settings).unwrap();
+    });
+    stage.phone(
+        "settings/general",
+        json!([tap(1., "settings-reset-all"), tap(1.7, "confirm")]),
+    );
+    let now = stage.library(|l| l.database().settings().unwrap().windows);
+    let usual = sumiya_core::Settings::default().windows;
+    assert_eq!(now.jump_list, usual.jump_list);
+    assert_ne!(now.taskbar_progress, usual.taskbar_progress);
+}
+
+#[test]
+fn phone_controls_return_to_a_form_after_a_shortcut() {
+    let stage = Stage::new();
+    let scene = stage.phone(
+        "settings/tracking",
+        json!([
+            tap(1., "anilist-open"),
+            tap(1.6, "client-anilist"),
+            typed(2., "12345"),
+            key(2.4, "Enter"),
+            {"t": 3., "type": "key", "name": "j", "cmd": true},
+            tap(3.8, "go-back")
+        ]),
+    );
+    assert!(scene.has("client-anilist-clear") && scene.has("secret-anilist"));
+}
+
+#[test]
+fn phone_controls_keep_an_unfinished_filename_when_returning_from_history() {
+    let stage = Stage::new();
+    let scene = stage.phone(
+        "settings/downloads",
+        json!([
+            tap(1., "set-downloads-name-pattern-clear"),
+            typed(1.5, "Collection/"),
+            {"t": 2.2, "type": "key", "name": "h", "cmd": true},
+            tap(3., "go-back"),
+        ]),
+    );
+    assert!(scene.says("Collection/") && scene.says("It needs at least"));
+    let saved = stage.library(|l| l.database().settings().unwrap().downloads.name_pattern);
+    assert_ne!(saved, "Collection/");
+}
+
+#[test]
+fn phone_controls_keep_past_queries_out_of_private_suggestions() {
+    let stage = Stage::new();
+    stage.library(|l| {
+        l.record_search("Private garden").unwrap();
+        let mut settings = l.database().settings().unwrap();
+        settings.privacy.incognito = true;
+        l.database().save_settings(&settings).unwrap();
+    });
+    let scene = stage.phone(
+        "search",
+        json!([tap(1., "search-field-main"), typed(1.6, "Private"),]),
+    );
+    assert!(!scene.says("Private garden") && !scene.has("recent-titles"));
+}
+
+#[test]
+fn phone_controls_edit_a_draggable_collection_and_advance_to_its_description() {
+    let stage = Stage::new();
+    let first = stage.library(|l| l.collections().unwrap()[0].id);
+    let more = format!("collection-{first}-more");
+    let scene = stage.render(
+        "collections",
+        json!([
+            tap(1., &more),
+            tap(1.6, "edit"),
+            tap(2.2, "collection-name-clear"),
+            typed(2.6, "Clear skies"),
+            key(3., "Enter"),
+            typed(3.4, "Fresh ideas"),
+            key(4., "Enter"),
+        ]),
+        "360x640",
+        true,
+    );
+    assert!(!scene.has("collection-editor") && scene.says("Clear skies"));
+    stage.library(|l| {
+        let saved = l
+            .collections()
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id == first)
+            .unwrap();
+        assert_eq!(saved.name, "Clear skies");
+        assert_eq!(saved.description, "Fresh ideas");
+    });
+}
+
+#[test]
+fn phone_controls_can_select_a_queued_chapter_and_remove_it() {
+    let stage = Stage::new();
+    let chapter = stage.library(|l| {
+        let title = l
+            .summaries(&Default::default())
+            .unwrap()
+            .into_iter()
+            .find(|m| m.counts.total > 0)
+            .unwrap();
+        let chapter = l.chapters(title.id).unwrap()[0].id;
+        l.database()
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO download(chapter,state) VALUES(?,'paused')",
+                    [chapter.0],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        chapter
+    });
+    let scene = stage.phone(
+        "downloads",
+        json!([
+            tap(1.2, &format!("job-{chapter}-more")),
+            tap(1.8, "jobs-select"),
+            tap(2.4, "bulk-more"),
+            tap(3., "jobs-cancel"),
+        ]),
+    );
+    assert!(!scene.has(&format!("job-{chapter}")) && !scene.has("bulk"));
+    assert!(stage.library(|l| {
+        l.database()
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT NOT EXISTS(SELECT 1 FROM download WHERE chapter=?)",
+                    [chapter.0],
+                    |row| row.get::<_, bool>(0),
+                )?)
+            })
+            .unwrap()
+    }));
+}
+
+#[test]
+fn phone_controls_show_each_day_without_having_to_hit_one_calendar_pixel() {
+    let stage = Stage::new();
+    let scene = stage.phone(
+        "statistics",
+        json!([
+            {"t": 1.5, "type": "wheel", "key": "statistics-scroll", "dy": -700},
+            tap(2.5, "statistics-calendar-details")
+        ]),
+    );
+    assert!(scene.has("figures"));
+    assert!(scene.top("figure-1") - scene.top("figure-0") >= 48.);
+    assert_ne!(scene.label("figure-1"), scene.label("figure-0"));
+}
+
+#[test]
+fn phone_controls_keep_daily_actions_beside_long_dates() {
+    let stage = Stage::new();
+    stage.library(|l| {
+        let mut settings = l.database().settings().unwrap();
+        settings.appearance.text_scale = 160;
+        l.database().save_settings(&settings).unwrap();
+    });
+    let scene = stage.render("history", json!([]), "360x640", true);
+    let daily = scene.0.iter().filter(|e| {
+        e["key"]
+            .as_str()
+            .is_some_and(|k| k.starts_with("day-clear-"))
+    });
+    assert!(daily.clone().count() > 1);
+    for action in daily {
+        let rect = &action["rect"];
+        assert!(
+            rect[0].as_f64().unwrap() + rect[2].as_f64().unwrap() <= 360.,
+            "{rect}"
+        );
+    }
+}
+
+#[test]
+fn phone_controls_show_the_whole_backup_destination() {
+    let stage = Stage::new();
+    let folder = "ReadingArchiveForEveryMemberOfTheFamilyOnTheSharedDrive";
+    stage.library(|l| {
+        let mut settings = l.database().settings().unwrap();
+        settings.appearance.text_scale = 160;
+        settings.backup.folder = Some(stage.dir.path().join(folder));
+        l.database().save_settings(&settings).unwrap();
+    });
+    let scene = stage.phone("settings/backup", json!([]));
+    let path = scene
+        .0
+        .iter()
+        .find(|e| e["text"].as_str().is_some_and(|s| s.ends_with(folder)))
+        .unwrap();
+    assert!(path["textSize"][0].as_f64().unwrap() <= path["rect"][2].as_f64().unwrap() + 1.);
+    assert!(path["textSize"][1].as_f64().unwrap() <= path["rect"][3].as_f64().unwrap() + 1.);
+}
+
+#[test]
+fn phone_controls_leave_room_for_large_category_tab_names() {
+    let stage = Stage::new();
+    stage.library(|l| {
+        let mut settings = l.database().settings().unwrap();
+        settings.appearance.text_scale = 160;
+        l.database().save_settings(&settings).unwrap();
+    });
+    let scene = stage.render(
+        "collections",
+        json!([tap(1., "collections-tab-1")]),
+        "360x640",
+        true,
+    );
+    for key in [
+        "collections-tab-0",
+        "collections-tab-1",
+        "collections-tab-2",
+    ] {
+        let radio = scene.find(key).unwrap();
+        let name = scene
+            .0
+            .iter()
+            .find(|e| e["role"] == "text" && e["text"] == radio["label"])
+            .unwrap();
+        let ink = name["textSize"][0].as_f64().unwrap();
+        assert!(
+            ink <= name["rect"][2].as_f64().unwrap() + 1.,
+            "{key}: {name}"
+        );
+        let rect = &radio["rect"];
+        assert!(rect[0].as_f64().unwrap() + rect[2].as_f64().unwrap() <= 360.);
+    }
+}
+
+#[test]
+fn phone_controls_keep_the_period_and_its_navigation_visible_at_large_type() {
+    let stage = Stage::new();
+    stage.library(|l| {
+        let mut settings = l.database().settings().unwrap();
+        settings.appearance.text_scale = 160;
+        settings.language = "it".into();
+        l.database().save_settings(&settings).unwrap();
+    });
+    for (size, width) in [("360x640", 360.), ("915x412", 915.), ("800x1280", 800.)] {
+        let scene = stage.render("statistics", json!([]), size, true);
+        let total = scene.find("statistics-total-time").unwrap();
+        let bounds = total["rect"].as_array().unwrap();
+        let text = &total["textSize"];
+        assert!(text[0].as_f64().unwrap() <= bounds[2].as_f64().unwrap() + 1.);
+        assert!(
+            text[1].as_f64().unwrap() <= total["textStyle"]["lineHeight"].as_f64().unwrap() + 1.
+        );
+        for key in ["statistics-range", "statistics-previous", "statistics-next"] {
+            let rect = &scene.find(key).unwrap()["rect"];
+            assert!(
+                rect[0].as_f64().unwrap() + rect[2].as_f64().unwrap() <= width,
+                "{key}: {rect}"
+            );
+        }
+    }
 }

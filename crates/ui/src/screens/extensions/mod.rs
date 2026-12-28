@@ -100,7 +100,7 @@ pub fn show(ui: &mut Ui, package: PackageName) {
         return;
     }
     *PRESET.lock().unwrap_or_else(PoisonError::into_inner) = Some(package);
-    ui.start(Route::Extensions);
+    ui.go(Route::Extensions);
 }
 fn screen(ui: &mut Ui, f: impl FnOnce(&mut ExtensionsScreen, &mut Ui)) {
     ui.with::<ExtensionsScreen, _>(f);
@@ -605,7 +605,8 @@ impl ExtensionsScreen {
                     glyph: Some(&icons::SEARCH),
                     hint: t("extensions-search"),
                     edit: &self.search,
-                },
+                }
+                .search(),
                 |ui: &mut Ui| ui.edit::<Self>(|s| &mut s.search),
                 |ui, _| screen(ui, |s, ui| s.narrow(ui)),
                 |_, _| {},
@@ -965,8 +966,12 @@ impl Screen for ExtensionsScreen {
         if self.tab != Tab::Repositories
             && (find || (!tx.text_focused() && matches!(&e.key, Key::Text(s) if s == "/")))
         {
-            tx.focus("extensions-search", true);
-            tx.select_all_text("extensions-search");
+            if frame().mobile && self.open.take().is_some() {
+                tx.focus_when_shown("extensions-search", true);
+            } else {
+                tx.focus("extensions-search", true);
+                tx.select_all_text("extensions-search");
+            }
             return true;
         }
         if e.key == Key::Escape {

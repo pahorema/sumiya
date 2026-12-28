@@ -17,6 +17,7 @@ impl Parts {
     pub fn load(&mut self, ui: &Ui, ctx: &Ctx) {
         let (app, page) = (ui.app.clone(), ctx.page);
         let work = async move {
+            app.wait_for_graphics().await?;
             let ctl = Ctl::new(Priority::Visible);
             let parts = app.components().clone();
             let list = app.exec().disk(&ctl, move || Ok(parts.status())).await?;
@@ -132,7 +133,23 @@ pub(super) fn install_label(download: u64) -> Cow<'static, str> {
     }
 }
 
-fn part(s: &SettingsScreen, ui: &Ui, x: &PartStatus) -> El {
+/// On Android every dependency has one choice and all are direct: the
+/// translation parts list both the engine and recognition.
+pub(super) fn download(part: &PartStatus, all: &[PartStatus]) -> u64 {
+    if !cfg!(target_os = "android") {
+        return part.download;
+    }
+    part.download
+        + all
+            .iter()
+            .filter(|p| {
+                p.state == PartState::Missing && part.depends.iter().any(|d| d.contains(&p.id))
+            })
+            .map(|p| p.download)
+            .sum::<u64>()
+}
+
+fn part(s: &SettingsScreen, ui: &Ui, x: &PartStatus, list: &[PartStatus]) -> El {
     let c = p();
     let id = &x.id;
     let name = t(&x.title).into_owned();
@@ -197,7 +214,8 @@ fn part(s: &SettingsScreen, ui: &Ui, x: &PartStatus) -> El {
         }
         if matches!(x.state, PartState::Missing | PartState::Outdated) {
             let wanted = id.clone();
-            let face = button(format!("{id}-install"), install_label(x.download))
+            let size = download(x, list);
+            let face = button(format!("{id}-install"), install_label(size))
                 .glyph(&icons::DOWNLOAD)
                 .disabled(s.parts.checking.as_deref() == Some(id.as_str()));
             let face = if x.recommended { face.primary() } else { face };
@@ -259,11 +277,20 @@ pub fn link(key: String, text: String, address: String) -> El {
         .role("link")
         .label(text.clone())
         .focusable(true)
+        .min_h(touch(0., 48.))
+        .min_w(touch(0., 48.))
+        .shrink()
+        .press(c.press)
         .gap(5.)
         .center_y()
         .cursor(Cursor::Pointer)
         .hover_group()
-        .child(label(text, body(12., 500.), c.ink2).truncate())
+        .child(
+            label(text, body(12., 500.), c.ink2)
+                .shrink()
+                .min_w(0.)
+                .wrap(),
+        )
         .child(
             icon(&icons::OPEN, 11.)
                 .color(c.ink3)
@@ -292,7 +319,7 @@ pub fn view(s: &SettingsScreen, ui: &Ui) -> El {
     let Some(list) = &s.parts.list else {
         return block.child(skeleton());
     };
-    block = block.children(list.iter().map(|x| part(s, ui, x)));
+    block = block.children(list.iter().map(|x| part(s, ui, x, list)));
     if s.parts.leftovers > 0 {
         block = block.child(super::line(
             "component-leftovers",

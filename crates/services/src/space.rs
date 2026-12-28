@@ -208,7 +208,9 @@ impl App {
                             });
                         }
                     }
-                    Err(e) if e.is_cancelled() => return Err(e),
+                    Err(e) if e.is_cancelled() || e.message_key() == "error-download-place" => {
+                        return Err(e);
+                    }
                     // Removed while the others were being looked at.
                     Err(e) => tracing::warn!(chapter = chapter.0, "checking: {e:#}"),
                 }
@@ -279,9 +281,15 @@ impl App {
     pub async fn move_saved(&self, previous: Option<std::path::PathBuf>) -> Result<MoveReport> {
         let app = self.clone();
         self.run_task(TaskKind::Move, |ctl, step| async move {
-            app.downloads()
+            let moved = app
+                .downloads()
                 .relocate(&Target::All, previous, &ctl, Some(step))
-                .await
+                .await;
+            #[cfg(target_os = "android")]
+            if let Err(e) = app.release_unused(None).await {
+                tracing::warn!("checking old download folders: {e:#}");
+            }
+            moved
         })
         .await
     }

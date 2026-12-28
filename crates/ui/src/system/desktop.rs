@@ -50,6 +50,14 @@ pub fn ask_folder(
 ) {
     tx.open_folder(options, answer(then));
 }
+pub fn ask_writable_folder(
+    ui: &mut Ui,
+    tx: &mut Tx,
+    options: FileDialogOptions,
+    then: impl FnOnce(&mut Ui, PathBuf, &mut Tx) + Send + 'static,
+) {
+    ask_folder(ui, tx, options, then);
+}
 /// Ask where a file goes. Whoever writes it says so to [`saved`].
 pub fn ask_save(
     _: &mut Ui,
@@ -71,6 +79,13 @@ pub fn ask_save_folder(
 /// What was asked for is written. `then` hears where it ended up.
 pub fn saved(ui: &mut Ui, path: PathBuf, then: impl FnOnce(&mut Ui, PathBuf) + Send + 'static) {
     then(ui, path);
+}
+
+pub fn switch_profile(ui: &mut Ui, id: String) {
+    let app = ui.app.clone();
+    ui.act(async move { app.choose_profile(id).await }, |_, (), tx| {
+        tx.relaunch()
+    });
 }
 
 /// Start the version that was downloaded.

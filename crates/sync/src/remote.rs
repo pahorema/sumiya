@@ -4,8 +4,7 @@ use percent_encoding::percent_decode_str;
 use reqwest::{Method, StatusCode, Url, header};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs,
-    io::{Read, Write},
+    io::Read,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -73,6 +72,12 @@ impl Target {
         if !lower.starts_with("http://") && !lower.starts_with("https://") {
             let path = PathBuf::from(raw);
             ensure!(path.is_absolute(), Invalid, "the folder needs a full path");
+            #[cfg(target_os = "android")]
+            ensure!(
+                sumiya_files::documents(&path).is_some(),
+                Invalid,
+                "choose a folder"
+            );
             return Ok(Self::Folder(path));
         }
         let mut url = Url::parse(raw).map_err(|e| Error::from_cause(ErrorKind::Invalid, e))?;
@@ -99,24 +104,33 @@ impl Target {
     }
 }
 
-pub(crate) struct Folder(PathBuf);
+#[derive(Clone)]
+pub(crate) struct Folder {
+    root: PathBuf,
+    _grant: Option<std::sync::Arc<sumiya_files::Grant>>,
+}
 impl Folder {
-    pub fn open(target: &Path) -> Result<Self> {
-        // A drive that is not plugged in must not be mistaken for an empty one.
-        if !target.is_dir() {
-            return Err(Error::new(
-                ErrorKind::NotFound,
-                format!("{} is not there", target.display()),
-            )
-            .key("error-sync-folder")
-            .arg("path", target.display()));
-        }
-        let dir = target.join(FOLDER);
-        fs::create_dir_all(&dir)?;
-        Ok(Self(dir.canonicalize()?))
+    pub fn open(target: &Path, device: &str) -> Result<Self> {
+        let ready = || -> std::io::Result<_> {
+            let grant = sumiya_files::hold(target).map(std::sync::Arc::new);
+            if let Some(provider) = sumiya_files::documents(target) {
+                provider.writable(target)?;
+            }
+            let dir = sumiya_files::create_folders(target, &target.join(FOLDER))?;
+            sumiya_files::recover(&dir.join(format!("{device}.head")))?;
+            Ok(Self {
+                root: dir,
+                _grant: grant,
+            })
+        };
+        ready().map_err(|e| {
+            Error::from(e)
+                .key("error-sync-folder")
+                .arg("path", sumiya_files::shown(target).display())
+        })
     }
     fn read(&self, name: &str) -> Result<Option<Vec<u8>>> {
-        let file = match fs::File::open(self.0.join(checked(name)?)) {
+        let file = match sumiya_files::open_fresh(&self.root.join(checked(name)?)) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
@@ -133,33 +147,31 @@ impl Folder {
         Ok(())
     }
     fn write(&self, name: &str, data: &[u8], expect: &Expect) -> Result<()> {
-        let path = self.0.join(checked(name)?);
-        let mut temp = tempfile::Builder::new()
-            .prefix(".part-")
-            .tempfile_in(&self.0)?;
-        temp.write_all(data)?;
-        temp.as_file().sync_all()?;
+        let path = self.root.join(checked(name)?);
+        let temp = sumiya_files::Pending::bytes(&path, data)?;
         match expect {
-            Expect::Absent => {
-                temp.persist_noclobber(path).map_err(|e| {
-                    if e.error.kind() == std::io::ErrorKind::AlreadyExists {
-                        conflict(name)
-                    } else {
-                        e.error.into()
-                    }
-                })?;
-            }
+            Expect::Absent => temp.create(),
             Expect::Tag(tag) => {
                 self.matches(name, tag)?;
-                temp.persist(path).map_err(|e| e.error)?;
+                temp.replace()
             }
         }
-        Ok(())
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                conflict(name)
+            } else {
+                e.into()
+            }
+        })
     }
 }
 /// Folders are quick, but may sit on a network drive.
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
-    tokio::task::spawn_blocking(f)
+async fn blocking<T: Send + 'static>(
+    ctl: &Ctl,
+    f: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let cancel = ctl.cancel.clone();
+    tokio::task::spawn_blocking(move || Ctl::in_job(cancel, f))
         .await
         .or_kind(ErrorKind::Internal, "file access")?
 }
@@ -167,30 +179,14 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'sta
 impl Remote for Folder {
     async fn list(&self, ctl: &Ctl) -> Result<Vec<Entry>> {
         ctl.check()?;
-        let dir = self.0.clone();
-        blocking(move || {
+        let dir = self.root.clone();
+        blocking(ctl, move || {
             let mut out = Vec::new();
-            for item in fs::read_dir(dir)? {
-                let item = item?;
-                let Some(name) = item.file_name().to_str().map(str::to_owned) else {
-                    continue;
-                };
-                if checked(&name).is_err() {
-                    continue;
-                }
-                let meta = match item.metadata() {
-                    // Another device may already have folded this log into a snapshot.
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                    other => other?,
-                };
-                if meta.is_file() {
-                    let time = meta
-                        .modified()?
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default();
+            for sumiya_files::Entry { name, meta } in sumiya_files::files(&dir)? {
+                if checked(&name).is_ok() {
                     out.push(Entry {
                         name,
-                        tag: format!("{}-{}", meta.len(), time.as_nanos()),
+                        tag: format!("{}-{}", meta.size, meta.modified),
                     });
                 }
             }
@@ -200,8 +196,8 @@ impl Remote for Folder {
     }
     async fn get(&self, name: &str, ctl: &Ctl) -> Result<Option<(Vec<u8>, String)>> {
         ctl.check()?;
-        let (me, name) = (Self(self.0.clone()), name.to_owned());
-        blocking(move || {
+        let (me, name) = (self.clone(), name.to_owned());
+        blocking(ctl, move || {
             Ok(me.read(&name)?.map(|raw| {
                 let tag = digest(&raw);
                 (raw, tag)
@@ -211,21 +207,21 @@ impl Remote for Folder {
     }
     async fn put(&self, name: &str, data: Vec<u8>, expect: Expect, ctl: &Ctl) -> Result<()> {
         ctl.check()?;
-        let (me, name) = (Self(self.0.clone()), name.to_owned());
-        blocking(move || me.write(&name, &data, &expect)).await
+        let (me, name) = (self.clone(), name.to_owned());
+        blocking(ctl, move || me.write(&name, &data, &expect)).await
     }
     async fn delete(&self, name: &str, tag: Option<&str>, ctl: &Ctl) -> Result<()> {
         ctl.check()?;
         let (me, name, tag) = (
-            Self(self.0.clone()),
+            self.clone(),
             checked(name)?.to_owned(),
             tag.map(str::to_owned),
         );
-        blocking(move || {
+        blocking(ctl, move || {
             if let Some(tag) = tag {
                 me.matches(&name, &tag)?;
             }
-            match fs::remove_file(me.0.join(name)) {
+            match sumiya_files::remove_file(&me.root.join(name)) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
                 _ => Ok(()),
             }

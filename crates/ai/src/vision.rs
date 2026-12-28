@@ -30,7 +30,11 @@ pub async fn open(
             .map(|(name, n)| ((*name).to_owned(), *n))
             .collect(),
         provider: GENERAL,
+        min_free: 0,
     };
+    if cfg!(target_os = "android") {
+        return Network::open(engine, file, &options, ctl).await;
+    }
     if engine.available()?.contains(&GENERAL) {
         match Network::open(engine, file, &options, ctl).await {
             Ok(network) => return Ok(network),

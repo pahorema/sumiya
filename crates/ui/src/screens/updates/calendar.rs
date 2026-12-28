@@ -226,7 +226,8 @@ impl Calendar {
                 .child(turn("calendar-previous", &icons::PREV, "previous", -1))
                 .child(turn("calendar-next", &icons::NEXT, "next", 1)),
             label(self.heading(), display(18., 600.), c.ink)
-                .nowrap()
+                .shrink()
+                .wrap()
                 .live_region(rune::LiveRegion::Polite),
             button("calendar-today", t("history-today"))
                 .quiet()
@@ -285,7 +286,17 @@ impl Calendar {
         let month = self.at.civil().1;
         let text = frame().text;
         let head = (26. * text).round();
-        let cell = (width / 7.).floor();
+        let g = if frame().phone() {
+            g.min(((room() - 7. * 48.) / 2.).max(0.))
+        } else {
+            g
+        };
+        let cell = (if frame().phone() {
+            room() - 2. * g
+        } else {
+            width
+        } / 7.)
+            .floor();
         // The whole month fits the window when there is room for two titles a day.
         let above = BAR + 200.;
         let tall = ((frame().h - above - head) / weeks as f32)
@@ -293,11 +304,12 @@ impl Calendar {
             .max(if cell < 110. { 74. } else { 104. });
         let mut names = row().w_full().h(head).center_y().a11y_hidden();
         for day in 0..7 {
-            names = names.child(row().w(cell).pl(8.).child(label(
-                weekday_short(day),
-                figures(13., 520.),
-                c.ink3,
-            )));
+            names = names.child(
+                row()
+                    .w(cell)
+                    .pl(if cell < 60. { 3. } else { 8. })
+                    .child(label(weekday_short(day), figures(13., 520.), c.ink3)),
+            );
         }
         let mut grid = col()
             .key("month")
@@ -369,7 +381,7 @@ impl Calendar {
             .role("gridcell")
             .label(spoken)
             .size(w, h)
-            .px(6.)
+            .px(if w < 60. { 3. } else { 6. })
             .pt(5.)
             .gap(4.)
             .clip_rounded(0.)
@@ -480,6 +492,7 @@ impl Calendar {
             .focusable(true)
             .cursor(Cursor::Pointer)
             .hover(c.hover)
+            .press(c.press)
             .on_press(move |ui: &mut Ui| show_day(ui, day))
     }
 
@@ -702,9 +715,13 @@ impl Dialog for DayDialog {
                 of(ui, i).map_or_else(el, |e| line(ui, &e, format!("entry-{}-{i}", day.0)))
             },
         );
+        let title = feed::capital(&sumiya_i18n::weekday_date(day));
+        if frame().mobile {
+            return crate::overlay::form("calendar-day", title.into(), list, None);
+        }
         dialog(
             "calendar-day",
-            feed::capital(&sumiya_i18n::weekday_date(day)),
+            title,
             600.,
             scrolling(
                 col()

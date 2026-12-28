@@ -115,16 +115,16 @@ impl Downloads {
             return Ok(0);
         }
         let upscale = (self.0.settings)().upscaling.downloads;
-        let count = self
-            .disk(&settled(), move |i| {
-                i.db.write(|tx| queue::insert(tx, &chapters, Place::Bottom, upscale, false))
-            })
-            .await?;
-        if count > 0 {
-            self.0.exec.emit(sumiya_core::Event::Queue);
-            self.nudge();
-        }
-        Ok(count)
+        self.disk(&settled(), move |i| {
+            let count =
+                i.db.write(|tx| queue::insert(tx, &chapters, Place::Bottom, upscale, false))?;
+            if count > 0 {
+                i.exec.emit(sumiya_core::Event::Queue);
+                i.wake.notify_one();
+            }
+            Ok(count)
+        })
+        .await
     }
 
     /// Shorthand for "download now".

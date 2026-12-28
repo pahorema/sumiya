@@ -110,6 +110,7 @@ impl Stage {
         let size = spread.size;
         let before = self.camera.framing();
         let (area_before, stretched) = (self.camera.view(), self.camera.is_stretched());
+        let was = self.camera.at();
         self.camera.set_view(area);
         // Reading starts at the top, on the side of the first page.
         let side = if rtl { f64::MAX } else { 0. };
@@ -117,7 +118,6 @@ impl Stage {
             Keep::Place => {
                 // The middle of what is looked at stays in the middle, and an edge that was
                 // in sight stays in sight.
-                let was = self.camera.at();
                 let ends = self.sheet.size;
                 let at = std::array::from_fn(|i| {
                     if was[i] <= 0.5 {
@@ -168,8 +168,19 @@ impl Stage {
     pub fn lay_flow(&mut self, sections: Vec<Section>, measures: Measures, to: Option<f64>) {
         let area = self.room.area;
         let line = area[1] * LINE;
-        let zoom_kept = self.camera.is_stretched();
-        let mark: Option<Mark> = self.flow.as_ref().and_then(|f| f.mark_at(self.line()));
+        let place = self.flow.as_ref().and_then(|flow| {
+            let at = self.line();
+            let mut mark = flow.mark_at(at)?;
+            // A waiting end card can become a much shorter separator. Preserve
+            // the last page's position, not a fraction of the temporary card.
+            let extra = if matches!(mark.part, Part::End(_)) {
+                mark.fraction = 0.;
+                at - flow.offset_of(mark)?
+            } else {
+                0.
+            };
+            Some((mark, extra))
+        });
         let was = self.camera.at();
         match &mut self.flow {
             Some(flow) => {
@@ -180,13 +191,18 @@ impl Stage {
         let Some(flow) = &self.flow else { return };
         let size = [measures.width, flow.height()];
         self.camera.set_view(area);
-        match (to, mark.and_then(|m| flow.offset_of(m))) {
+        match (
+            to,
+            place.and_then(|(m, extra)| Some(flow.offset_of(m)? + extra)),
+        ) {
             (Some(y), _) => self.camera.show(size, [(size[0] - area[0]) / 2., y]),
-            (None, Some(y)) if zoom_kept => {
-                self.camera.settle();
-                self.camera.shift(size, was, [was[0], y - line]);
+            (None, Some(y)) => {
+                if self.camera.is_stretched() {
+                    self.camera.settle();
+                }
+                self.camera
+                    .shift(size, self.camera.at(), [was[0], y - line]);
             }
-            (None, Some(y)) => self.camera.shift(size, was, [was[0], y - line]),
             (None, None) => self.camera.show(size, [(size[0] - area[0]) / 2., 0.]),
         }
         self.look();
@@ -427,6 +443,44 @@ mod tests {
             assert!((now.1 - before.1).abs() < 0.002, "{now:?} {before:?}");
         }
     }
+    #[test]
+    fn the_next_chapter_replaces_the_wait_card_without_a_second_motion() {
+        let mut s = stage(900., 540., 1.);
+        let first = Section {
+            chapter: ChapterId(1),
+            sizes: vec![Some((900, 2000))],
+        };
+        let next = Section {
+            chapter: ChapterId(2),
+            sizes: vec![Some((900, 2400))],
+        };
+        let m = Measures {
+            width: 900.,
+            gap: 0.,
+            between: 100.,
+            end: 460.,
+        };
+        s.lay_flow(vec![first.clone()], m, Some(1980.));
+        let last = s.camera.corner()[1] + 2000.;
+        s.lay_flow(vec![first, next], m, None);
+        assert_eq!(s.camera.corner()[1] + 2000., last);
+        assert!(!s.camera.is_moving());
+        assert!(s.camera.room(1, true) >= 2400.);
+    }
+
+    #[test]
+    fn resizing_at_the_bottom_keeps_the_edge_of_a_refitted_page() {
+        let mut s = stage(400., 800., 1.);
+        let page = |size| Spread {
+            size,
+            ..Spread::default()
+        };
+        s.lay_spread(page([400., 2000.]), Keep::End, false);
+        s.room = Room::new(700., 1100., 1., 46., 46.);
+        s.lay_spread(page([700., 3500.]), Keep::Place, false);
+        assert_eq!(s.camera.room(1, true), 0.);
+    }
+
     #[test]
     fn zoom_on_a_strip_settles_without_a_jump() {
         let sizes = [Some((800, 3000)); 20];

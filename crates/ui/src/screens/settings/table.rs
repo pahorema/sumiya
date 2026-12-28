@@ -134,7 +134,17 @@ fn tongue(ui: &Ui, id: &'static str, now: &str, set: fn(&mut AiSettings, String)
 /// Fonts that suit balloons and come with the system, or are easily had; empty lets each
 /// script have its own.
 fn font(ui: &Ui) -> El {
-    #[cfg(not(windows))]
+    #[cfg(target_os = "android")]
+    const FONTS: [&str; 7] = [
+        "",
+        "Roboto",
+        "Noto Serif",
+        "Noto Sans CJK JP",
+        "Noto Sans CJK SC",
+        "Noto Sans CJK TC",
+        "Noto Sans CJK KR",
+    ];
+    #[cfg(not(any(windows, target_os = "android")))]
     const FONTS: [&str; 6] = [
         "",
         "Comic Neue",
@@ -174,7 +184,11 @@ fn font(ui: &Ui) -> El {
         title("ai.font"),
         names,
         current,
-        210.,
+        if frame().phone() {
+            room() - 2. * gutter(super::MAX)
+        } else {
+            210. * touch(1., frame().text)
+        },
         move |ui, i| {
             let chosen = list[i].clone();
             ui.change(|s| s.ai.font = chosen);
@@ -214,7 +228,11 @@ fn limit(
         title(id),
         names,
         current,
-        210.,
+        if frame().phone() {
+            room() - 2. * gutter(super::MAX)
+        } else {
+            210. * touch(1., frame().text)
+        },
         move |ui, i| {
             let v = values[i];
             ui.change(|s| set(s, v));
@@ -235,33 +253,18 @@ fn or_variable(name: &str, control: El) -> El {
 
 const SIZES: [u32; 9] = [128, 256, 512, 1024, 2048, 4096, 8192, 16_384, 32_768];
 
-/// What needs windows, a pointer, a pad, a way out, or folders to write in.
-const DESKTOP_ROWS: [&str; 17] = [
-    "reader.lens_zoom",
-    "reader.lens_size",
+/// Windows settings have their own section. These belong to shared sections.
+const DESKTOP_ROWS: [&str; 8] = [
     "appearance.mica",
     "appearance.sidebar_collapsed",
     "appearance.hover_preview",
-    "reader.wheel",
-    "reader.scroll_speed",
-    "reader.zoom_at_pointer",
-    "reader.controller",
     "reader.immersive",
     "downloads.as_cbz",
     "privacy.clear_cache_on_exit",
     "privacy.discord",
     "privacy.discord_title",
-    "windows.close",
-    "windows.taskbar_progress",
-    "windows.jump_list",
 ];
-const DESKTOP_PARTS: [Own; 5] = [
-    Own::BackupFolder,
-    Own::CacheFolder,
-    Own::DownloadFolder,
-    Own::NamePattern,
-    Own::Discord,
-];
+const DESKTOP_PARTS: [Own; 2] = [Own::CacheFolder, Own::Discord];
 /// What a section shows, in order.
 pub fn parts(section: &str) -> Vec<Part> {
     let all = everything(section);
@@ -292,11 +295,15 @@ pub fn parts(section: &str) -> Vec<Part> {
 }
 fn everything(section: &str) -> Vec<Part> {
     match section {
-        "general" => vec![
-            Part::Own(Own::Language),
-            flag!(library.start_home),
-            Part::Own(Own::ResetAll),
-        ],
+        "general" => {
+            let mut list = vec![Part::Own(Own::Language), flag!(library.start_home)];
+            if is_mobile() {
+                // Recent titles are shortcuts on the app icon, not part of a taskbar.
+                list.push(flag!(windows.jump_list));
+            }
+            list.push(Part::Own(Own::ResetAll));
+            list
+        }
         "appearance" => vec![
             Part::Own(Own::Themes),
             Part::Own(Own::Accents),
@@ -426,7 +433,23 @@ fn everything(section: &str) -> Vec<Part> {
                 |s, v| s.reader.inertia = v,
             )),
             flag!(reader.zoom_at_pointer),
-            flag!(reader.controller),
+            row!(reader.controller, |ui| {
+                let on = ui.settings().reader.controller;
+                let control = flag("reader.controller", on, |s, enabled| {
+                    s.reader.controller = enabled
+                });
+                #[cfg(target_os = "android")]
+                let control = row()
+                    .gaps(6., 8.)
+                    .center_y()
+                    .flex_wrap()
+                    .child(
+                        button("controller-buttons", t("controller-buttons"))
+                            .on(|ui, _| super::system::remap_controller(ui)),
+                    )
+                    .child(control);
+                control
+            }),
             Part::Title("settings-on-page"),
             flag!(reader.immersive),
             flag!(reader.show_page),
@@ -559,6 +582,9 @@ fn everything(section: &str) -> Vec<Part> {
                     }
                 ]
                 .into_iter()
+                .filter(|x| !is_mobile()
+                    || matches!(x, Provider::Auto | Provider::Webgpu)
+                    || *x == ui.settings().upscaling.provider)
                 .map(|x| (
                     x,
                     if x == Provider::Auto {
@@ -574,7 +600,11 @@ fn everything(section: &str) -> Vec<Part> {
             row!(upscaling.tile, |ui| amounts(
                 ui,
                 "upscaling.tile",
-                &[0, 256, 384, 512, 768, 1024],
+                if is_mobile() {
+                    &[0, 160, 192, 256]
+                } else {
+                    &[0, 256, 384, 512, 768, 1024]
+                },
                 ui.settings().upscaling.tile,
                 or_auto,
                 |s, v| {

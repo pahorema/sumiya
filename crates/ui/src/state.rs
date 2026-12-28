@@ -185,12 +185,12 @@ pub struct Window {
     pub tabs: Vec<Tab>,
     pub active: usize,
     pub overlays: Overlays,
-    /// The mobile heading steps aside on a long scroll, until the reader scrolls back.
-    pub header_hidden: bool,
-    pub scroll_peak: f32,
+    pub(crate) heading: crate::kit::Heading,
     pub(crate) sign_in: Option<SignIn>,
     /// The display is being kept on for this window.
     awake: bool,
+    /// The reader has a wake pending for the clock or battery.
+    reader_clock: bool,
     /// The bars of the system are away.
     bare: bool,
     /// Files are being dragged over the window.
@@ -368,10 +368,10 @@ impl Ui {
                 tabs: Vec::new(),
                 active: 0,
                 overlays: Overlays::default(),
-                header_hidden: false,
-                scroll_peak: 0.,
+                heading: Default::default(),
                 sign_in: None,
                 awake: false,
+                reader_clock: false,
                 bare: false,
                 dropping: false,
                 focused: true,
@@ -601,8 +601,7 @@ impl Ui {
     }
     fn leaving(&mut self) {
         let window = self.window_mut();
-        window.header_hidden = false;
-        window.scroll_peak = 0.;
+        window.heading.reset();
         window.overlays.dismiss_all();
         self.hide_current();
     }
@@ -733,7 +732,7 @@ impl Ui {
             ..self.application_desk()
         }
     }
-    /// For work outside the windows, such as the taskbar.
+    /// For work outside the windows, such as the taskbar. No view reads the result.
     pub(crate) fn application_desk(&self) -> Desk {
         Desk {
             window: None,
@@ -814,48 +813,66 @@ impl Ui {
     /// Runs at the start of every frame.
     pub fn poll(&mut self, tx: &mut Tx) -> bool {
         self.enter(tx.window_key());
-        let mut dirty = false;
         let events = self.events.drain();
-        if !events.is_empty() {
-            dirty = true;
-            self.dispatch(&events);
-        }
+        let mut dirty = !events.is_empty() && self.dispatch(&events);
         // Answers can pile up while the window is busy; leave some for the next frame
         // rather than miss this one.
         let start = Instant::now();
-        while start.elapsed() < Duration::from_millis(3) {
+        loop {
+            if start.elapsed() >= Duration::from_millis(3) {
+                tx.wake_after(Duration::ZERO);
+                break;
+            }
             let reply = if let Some(reply) = self.window_mut().pending.pop_front() {
+                dirty = true;
                 reply
             } else {
                 let Ok((target, reply)) = self.replies.1.try_recv() else {
                     break;
                 };
-                if let Some(key) = target
-                    && !Arc::ptr_eq(&key, &self.window().key)
-                {
-                    if let Some(window) = self.windows.get_mut(key.as_ref())
-                        && Arc::ptr_eq(&window.key, &key)
-                    {
-                        // Returning a change wakes the other windows sharing this state.
-                        window.pending.push_back(reply);
-                        dirty = true;
+                if let Some(key) = target {
+                    if !Arc::ptr_eq(&key, &self.window().key) {
+                        if let Some(window) = self.windows.get_mut(key.as_ref())
+                            && Arc::ptr_eq(&window.key, &key)
+                        {
+                            // Returning a change wakes the other windows sharing this state.
+                            window.pending.push_back(reply);
+                            dirty = true;
+                        }
+                        continue;
                     }
-                    continue;
+                    dirty = true;
                 }
                 reply
             };
             reply(self, tx);
             self.enter(tx.window_key());
-            dirty = true;
         }
-        if dirty {
-            tx.request_poll();
+        // Android polls the inbox while stopped. Only visible screens need ticks.
+        let visible = tx.window_visible();
+        if visible {
+            dirty |= self.covers.poll(self.windows.len() > 1);
+            dirty |= self.overlays().tick(tx);
+            dirty |= self
+                .with_current(|screen, ui| screen.tick(ui, tx))
+                .unwrap_or(false);
         }
-        dirty |= self.covers.poll(self.windows.len() > 1);
-        dirty |= self.overlays().tick(tx);
-        dirty |= self
-            .with_current(|screen, ui| screen.tick(ui, tx))
-            .unwrap_or(false);
+        let clock = visible
+            && self
+                .screen::<crate::reader::Reader>()
+                .is_some_and(|reader| reader.wants_clock(self));
+        if clock != self.window().reader_clock {
+            self.window_mut().reader_clock = clock;
+            if !clock {
+                crate::reader::cancel_clock(tx);
+                if !visible && let Some(reader) = self.screen_mut::<crate::reader::Reader>() {
+                    reader.reset_clock();
+                }
+            }
+        }
+        if !visible {
+            return dirty;
+        }
         let screen = self.page().screen.as_deref();
         let awake = screen.is_some_and(|s| s.keeps_awake(self));
         let bare = screen.is_some_and(|s| s.is_bare(self));
@@ -878,13 +895,16 @@ impl Ui {
         }
         dirty
     }
-    fn dispatch(&mut self, events: &[Event]) {
+    fn dispatch(&mut self, events: &[Event]) -> bool {
+        let mut dirty = false;
         for event in events {
             match event {
                 Event::Settings | Event::Library => self.refresh_settings(),
                 Event::Notice(notice) => self.overlays().notice(notice),
                 Event::LibraryUpdate { done, total, .. } => {
                     self.updating = (done < total).then_some((*done, *total));
+                    let frame = crate::theme::frame();
+                    dirty |= !frame.phone() && !frame.landscape();
                 }
                 Event::Manga(ids) => self.covers.refresh(ids),
                 _ => {}
@@ -897,12 +917,43 @@ impl Ui {
             self.picture_epoch += 1;
         }
         self.online = online;
+        // Installing extensions, or what they run on, shows how far it is on all of these.
+        let installs = |route: &Route| {
+            matches!(
+                route,
+                Route::Discover
+                    | Route::Search(_)
+                    | Route::Sources
+                    | Route::Source(_)
+                    | Route::Extensions
+            )
+        };
+        // Keep progress current in history too. Only a page on show needs a commit.
+        let interested = |route: &Route| {
+            events.iter().any(|event| match event {
+                Event::Download(d) => {
+                    matches!(route, Route::Downloads) || *route == Route::Manga(d.manga)
+                }
+                Event::Queue => {
+                    matches!(route, Route::Downloads | Route::Updates | Route::Manga(_))
+                }
+                Event::LibraryUpdate { .. } => matches!(route, Route::Updates),
+                Event::Scan { .. } => matches!(route, Route::Settings(_)),
+                Event::Component { .. } => matches!(route, Route::Settings(_)) || installs(route),
+                Event::Task => {
+                    matches!(route, Route::Downloads | Route::Settings(_)) || installs(route)
+                }
+                _ => true,
+            })
+        };
         let previous = self.window().key.clone();
-        let keys: Vec<_> = self
-            .windows
-            .values()
-            .flat_map(|w| w.pages().map(move |p| (w.key.clone(), p.key)))
-            .collect();
+        let mut keys = Vec::new();
+        for window in self.windows.values() {
+            for page in window.pages().filter(|p| interested(&p.route)) {
+                dirty |= window.open && window.tabs[window.active].page.key == page.key;
+                keys.push((window.key.clone(), page.key));
+            }
+        }
         for (window, key) in keys {
             self.enter(Some(&window));
             self.with_screen(key, |screen, ui| {
@@ -912,6 +963,7 @@ impl Ui {
             });
         }
         self.enter(Some(&previous));
+        dirty
     }
 }
 
@@ -981,6 +1033,90 @@ mod tests {
             let actual = sumiya_renderer::Textures::stats().budget;
             rune::ImageCache::set_gpu_budget(original);
             assert_eq!(actual, expected);
+        });
+    }
+
+    #[test]
+    fn download_progress_rebuilds_only_a_queue_or_the_matching_title() {
+        use sumiya_core::{DownloadProgress, DownloadState};
+
+        crate::test_window(Route::Settings(None), |window| {
+            let ui = &mut window.state;
+            let progress = [Event::Download(DownloadProgress {
+                manga: MangaId(7),
+                chapter: ChapterId(12),
+                state: DownloadState::Active,
+                completed: 3,
+                pages: Some(11),
+                bytes: 42,
+                bytes_per_second: 2,
+                seconds_left: None,
+            })];
+            assert!(!ui.dispatch(&progress));
+            ui.go(Route::Downloads);
+            assert!(ui.dispatch(&progress));
+            ui.go(Route::Manga(MangaId(8)));
+            assert!(!ui.dispatch(&progress));
+            ui.go(Route::Manga(MangaId(7)));
+            assert!(ui.dispatch(&progress));
+            ui.go(Route::Library);
+            assert!(!ui.dispatch(&progress));
+            ui.add_window("queue", Route::Downloads);
+            assert!(ui.dispatch(&progress));
+            assert_eq!(ui.route(), &Route::Library);
+        });
+    }
+
+    #[test]
+    fn an_install_moves_on_every_page_that_shows_it() {
+        crate::test_window(Route::Settings(None), |window| {
+            let ui = &mut window.state;
+            let part = Event::Component {
+                id: "jre".to_owned(),
+                phase: sumiya_core::ComponentPhase::Verifying,
+            };
+            for route in [
+                Route::Discover,
+                Route::Search(String::new()),
+                Route::Sources,
+                Route::Source(sumiya_core::SourceId(1)),
+                Route::Extensions,
+            ] {
+                ui.go(route);
+                assert!(ui.dispatch(&[Event::Task]), "{:?}", ui.route());
+                assert!(ui.dispatch(std::slice::from_ref(&part)), "{:?}", ui.route());
+            }
+            ui.go(Route::Library);
+            assert!(!ui.dispatch(&[Event::Task, part]));
+        });
+    }
+
+    #[test]
+    fn a_taskbar_reply_does_not_invalidate_the_page() {
+        crate::test_window(Route::Settings(None), |window| {
+            let ui = &mut window.state;
+            ui.poll(&mut Tx::default());
+            let (done, delivered) = mpsc::channel();
+            ui.application_desk()
+                .put(move |_, _| done.send(()).unwrap());
+            assert!(!ui.poll(&mut Tx::default()));
+            assert!(delivered.try_recv().is_ok());
+        });
+    }
+
+    #[test]
+    fn hidden_poll_delivers_messages_without_ticking_the_screen() {
+        crate::test_window(Route::Settings(None), |window| {
+            window.set_live_visible(false);
+            window.state.desk().put(|ui, _| {
+                ui.overlays().toast(sumiya_core::NoticeLevel::Info, "Saved");
+            });
+            assert!(window.poll_hidden());
+            assert!(window.wake_deadline().is_none());
+            window.set_live_visible(true);
+            window.frame(0.);
+            assert!(window.find("toast-1").is_some());
+            assert!(window.wake_deadline().is_some());
         });
     }
 

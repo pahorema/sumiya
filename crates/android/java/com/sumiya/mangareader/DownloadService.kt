@@ -9,7 +9,6 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.Uri
 import android.os.PowerManager
-import android.os.SystemClock
 import android.util.Log
 
 /** The queue belongs to the process, not the task. Leave onTaskRemoved to Service:
@@ -20,22 +19,14 @@ class DownloadService : Service() {
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Sumiya:downloads")
             .apply { setReferenceCounted(false) }
     }
-    private var renew = 0L
     private var pending = 0
 
     /** The queue reports even a stalled chapter every two seconds. If it stops reporting,
      * the lock must expire by itself. A network or battery hold releases it at once. */
     private fun awake(working: Boolean) {
-        if (!working) {
-            if (renew != 0L && lock.isHeld) lock.release()
-            renew = 0
-        } else {
-            val now = SystemClock.elapsedRealtime()
-            if (now >= renew || !lock.isHeld) {
-                lock.acquire(120_000L)
-                renew = now + 60_000L
-            }
-        }
+        // The last report before a retry must cover the entire wait.
+        if (working) lock.acquire(120_000L)
+        else if (lock.isHeld) lock.release()
     }
 
     override fun onBind(intent: Intent?) = null

@@ -66,21 +66,11 @@ fn changed(mut keys: Vec<String>, at: usize, chord: String) -> Vec<String> {
     }
     keys
 }
-fn chords<'a>(ui: &'a Ui, one: &Command) -> impl Iterator<Item = &'a str> {
-    let own = ui.settings().shortcuts.0.get(one.id);
-    own.into_iter().flatten().map(String::as_str).chain(
-        own.is_none()
-            .then_some(one.keys)
-            .into_iter()
-            .flatten()
-            .copied(),
-    )
-}
 /// In the reader, the first reader command using a chord takes precedence.
 fn reader_keys(ui: &Ui) -> HashMap<&str, &'static str> {
     let mut keys = HashMap::new();
-    for one in reader::COMMANDS {
-        for chord in chords(ui, one) {
+    for one in reader::COMMANDS.iter().filter(|c| c.supported()) {
+        for chord in one.chords(ui) {
             keys.entry(chord).or_insert(one.id);
         }
     }
@@ -132,6 +122,9 @@ impl Keys {
         self.wait = None;
         self.clash = None;
     }
+    pub fn editing(&self) -> bool {
+        self.wait.is_some() || self.clash.is_some()
+    }
     /// Hear a key while waiting for one. True when it was meant for this.
     pub fn record(&mut self, ui: &mut Ui, e: &KeyEvent) -> bool {
         let Some(place) = self.wait else { return false };
@@ -152,7 +145,7 @@ impl Keys {
         };
         let other = side
             .iter()
-            .find(|c| c.id != place.id && chords(ui, c).any(|k| k == chord));
+            .find(|c| c.id != place.id && c.supported() && c.chords(ui).any(|k| k == chord));
         match other {
             Some(other) => {
                 self.clash = Some(Clash {
@@ -171,7 +164,7 @@ impl Keys {
 }
 fn listen(ui: &mut Ui, tx: &mut Tx, place: Place) {
     screen(ui, |s, _| (s.keys.wait, s.keys.clash) = (Some(place), None));
-    tx.focus_when_shown("shortcut-listening", false);
+    tx.focus_when_shown_and_reveal("shortcut-listening", false);
 }
 fn take_over(ui: &mut Ui) {
     let mut clash = None;
@@ -218,6 +211,7 @@ fn command(
     reader: Option<&HashMap<&str, &'static str>>,
 ) -> El {
     let c = p();
+    let mobile = frame().mobile;
     let id = one.id;
     let own = ui.settings().shortcuts.0.get(id);
     let name = title(id);
@@ -228,6 +222,9 @@ fn command(
         .flex_wrap()
         .justify_end()
         .shrink();
+    if mobile {
+        sets = sets.w_full();
+    }
     let last = Place {
         id,
         at: own.map_or(one.keys.len(), Vec::len),
@@ -242,12 +239,16 @@ fn command(
                     .role("button")
                     .label(t("shortcuts-press"))
                     .focusable(true)
-                    .h((32. * frame().text).round())
+                    .min_h((32. * frame().text).round().max(touch(0., 48.)))
                     .px(12.)
                     .center_y()
                     .radius(4.)
                     .border(1.5, c.accent_ink)
-                    .child(label(t("shortcuts-press"), body(12.5, 560.), c.accent_ink).nowrap())
+                    .child(
+                        label(t("shortcuts-press"), body(12.5, 560.), c.accent_ink)
+                            .wrap()
+                            .shrink(),
+                    )
                     // Before Tab, Space or Return do what they do elsewhere.
                     .on_key_preview(|ui: &mut Ui, e, _| {
                         let mut used = false;
@@ -274,18 +275,26 @@ fn command(
                 .hover(c.hover)
                 .hover_group()
                 .cursor(Cursor::Pointer)
-                .child(chord_view(chord))
+                .press(c.press)
+                .child(if mobile {
+                    label(caps(chord).join(" + "), figures(13., 560.), c.ink)
+                        .shrink()
+                        .wrap()
+                } else {
+                    chord_view(chord)
+                })
                 .child(
                     row()
                         .key(format!("{id}-{at}-remove"))
                         .role("button")
                         .label(t("shortcuts-remove"))
                         .help(t("shortcuts-remove"))
-                        .size(20., 20.)
+                        .size(touch(20., 48.), touch(20., 48.))
+                        .press(c.press)
                         .center()
                         .radius(3.)
                         .hover(c.press)
-                        .group_opacity(0.35, 1.)
+                        .group_opacity(touch(0.35, 1.), 1.)
                         .child(icon(&icons::CLOSE, 11.).color(c.ink3))
                         .on_press(move |ui: &mut Ui| {
                             let mut keys = commands::keys(ui, id);
@@ -313,14 +322,17 @@ fn command(
                 .grow(1.)
                 .shrink()
                 .wrap(),
-        )
-        .child(sets)
-        .child(tool(
-            format!("{id}-add"),
-            &icons::PLUS,
-            t("shortcuts-add"),
-            move |ui, tx| listen(ui, tx, last),
-        ));
+        );
+    let mut sets = Some(sets);
+    if !mobile {
+        head = head.children(sets.take());
+    }
+    head = head.child(tool(
+        format!("{id}-add"),
+        &icons::PLUS,
+        t("shortcuts-add"),
+        move |ui, tx| listen(ui, tx, last),
+    ));
     // The place stays, so that the keys above and below keep in line.
     let room = !ui.settings().shortcuts.0.is_empty();
     head = head.children(room.then(|| {
@@ -343,7 +355,8 @@ fn command(
         .key(format!("command-{id}"))
         .w_full()
         .border_sides([0., 0., 1., 0.], c.line)
-        .child(head);
+        .child(head)
+        .children(sets.map(|sets| sets.pb(8.)));
     if let Some(clash) = s.keys.clash.as_ref().filter(|x| x.place.id == id) {
         block = block.child(
             row()
@@ -374,7 +387,7 @@ fn command(
     }
     // While reading, a general command gives way to one of the reader with the same keys.
     if let Some(reader) = reader {
-        for chord in chords(ui, one) {
+        for chord in one.chords(ui) {
             if let Some(first) = reader.get(chord) {
                 let text = t_args(
                     "shortcuts-shared",
@@ -406,22 +419,25 @@ pub fn view(s: &SettingsScreen, ui: &Ui) -> El {
             .gaps(8., 8.)
             .center_y()
             .flex_wrap()
-            .child(row().grow(1.).min_w(250.).child(field(
-                Field {
-                    key: "shortcuts-filter",
-                    glyph: Some(&icons::SEARCH),
-                    hint: t("shortcuts-filter"),
-                    edit: &s.keys.filter,
-                },
-                |ui: &mut Ui| ui.edit::<SettingsScreen>(|s| &mut s.keys.filter),
-                |_, _| {},
-                |_, _| {},
-            )))
+            .child(
+                row().grow(1.).min_w(250.).child(field(
+                    Field {
+                        key: "shortcuts-filter",
+                        glyph: Some(&icons::SEARCH),
+                        hint: t("shortcuts-filter"),
+                        edit: &s.keys.filter,
+                    }
+                    .search(),
+                    |ui: &mut Ui| ui.edit::<SettingsScreen>(|s| &mut s.keys.filter),
+                    |_, _| {},
+                    |_, _| {},
+                )),
+            )
             .child(
                 button("shortcuts-print", t("shortcuts-print"))
                     .quiet()
                     .glyph(&icons::OPEN)
-                    .on(|ui, _| print(ui)),
+                    .on(print),
             )
             .child(
                 button("shortcuts-reset-all", t("shortcuts-reset-all"))
@@ -452,12 +468,13 @@ pub fn view(s: &SettingsScreen, ui: &Ui) -> El {
     ] {
         let list: Vec<El> = table
             .iter()
+            .filter(|x| x.supported())
             .filter(|x| {
                 if words.is_empty() {
                     return true;
                 }
                 let mut keys = String::new();
-                for chord in chords(ui, x) {
+                for chord in x.chords(ui) {
                     keys.push_str(chord);
                     keys.push('\n');
                     keys.push_str(&caps(chord).join(" "));
@@ -503,7 +520,7 @@ fn paper(ui: &Ui) -> String {
         ("shortcuts-reader", reader::COMMANDS),
     ] {
         out += &format!("<section><h2>{}</h2>", escape(&t(head)));
-        for one in table {
+        for one in table.iter().filter(|c| c.supported()) {
             let keys = commands::keys(ui, one.id);
             if keys.is_empty() {
                 continue;
@@ -529,8 +546,29 @@ fn paper(ui: &Ui) -> String {
     out + "</body></html>"
 }
 /// Shows the overview in the browser, which knows about printers and paper.
-fn print(ui: &mut Ui) {
+fn print(ui: &mut Ui, tx: &mut Tx) {
     let (app, text) = (ui.app.clone(), paper(ui));
+    if is_mobile() {
+        let mut options = crate::files::options("shortcuts-print");
+        options.file_name = Some("sumiya-shortcuts.html".into());
+        crate::system::ask_save(
+            ui,
+            tx,
+            options.filter("HTML", &["html"]),
+            move |ui, path, _| {
+                let place = path.clone();
+                ui.act(
+                    async move { app.save_text(path, text).await },
+                    move |ui, (), _| {
+                        crate::system::saved(ui, place, |ui, _| {
+                            ui.overlays().toast(NoticeLevel::Success, t("saved"))
+                        });
+                    },
+                );
+            },
+        );
+        return;
+    }
     let folder = app.paths().temp();
     let path = folder.join("sumiya-shortcuts.html");
     let file = path.clone();

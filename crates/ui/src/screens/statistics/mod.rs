@@ -17,6 +17,7 @@ use crate::{
 };
 use period::{Grain, Kind, Period, Point};
 use rune::{Key, KeyEvent};
+use std::rc::Rc;
 use story::Story;
 use sumiya_core::{CancellationToken, Day, Error, Event, MangaId, NoticeLevel};
 use sumiya_i18n::{duration, language_name, number, t, t_args};
@@ -92,6 +93,115 @@ fn told(seconds: u64, chapters: u32, pages: u64) -> String {
     }
     parts.join(", ")
 }
+/// On a phone a whole chart opens the values that a pointer can inspect one by one.
+enum Values {
+    Course(Vec<Mark>),
+    Days(Vec<HeatDay>),
+    Hours,
+}
+
+struct Figures {
+    title: &'static str,
+    values: Rc<Values>,
+}
+
+impl Figures {
+    fn show(title: &'static str, chart: El, values: Values) -> El {
+        if !frame().mobile {
+            return chart;
+        }
+        let values = Rc::new(values);
+        let open = move |ui: &mut Ui, _: &mut Tx| {
+            ui.overlays().show(Self {
+                title,
+                values: values.clone(),
+            });
+        };
+        col()
+            .w_full()
+            .gap(4.)
+            .child(chart.a11y_hidden().on_press(open.clone()))
+            .child(
+                button(format!("{title}-details"), t("details"))
+                    .glyph(&icons::LIST)
+                    .quiet()
+                    .on(open)
+                    .label(format!("{}: {}", t(title), t("details"))),
+            )
+    }
+
+    fn line(&self, ui: &Ui, index: usize) -> El {
+        let c = p();
+        let (name, detail, day) = match &*self.values {
+            Values::Course(marks) => {
+                let mark = &marks[index];
+                (mark.name.clone(), mark.detail.clone(), None)
+            }
+            Values::Days(days) => {
+                let item = &days[days.len() - 1 - index];
+                (item.name.clone(), item.detail.clone(), Some(item.day))
+            }
+            Values::Hours => {
+                let Some(data) = ui
+                    .screen::<StatisticsScreen>()
+                    .and_then(|s| s.data.as_ref())
+                else {
+                    return el();
+                };
+                let (day, hour) = (index / 24, index % 24);
+                let (name, detail) = chart::hour(day, hour, data.hours[day][hour]);
+                (name, detail, None)
+            }
+        };
+        let row = col()
+            .w_full()
+            .gap(3.)
+            .py(8.)
+            .role("listitem")
+            .label(format!("{name}, {detail}"))
+            .border_sides([0., 0., 1., 0.], c.line)
+            .child(label(name, body(14., 580.), c.ink).w_full().wrap())
+            .child(label(detail, body(12.5, 460.), c.ink2).w_full().wrap());
+        if let Some(day) = day {
+            row.role("button").focusable(true).press(c.press).on_press(
+                move |ui: &mut Ui, tx: &mut Tx| {
+                    ui.overlays().close_dialog();
+                    screen(ui, |s, ui| {
+                        s.place.forget();
+                        s.set(ui, Period::custom(day, day));
+                    });
+                    tx.scroll_to_instant("statistics-scroll", 0., 0.);
+                },
+            )
+        } else {
+            row
+        }
+    }
+}
+
+impl overlay::Dialog for Figures {
+    fn view(&self, _: &Ui, _: &mut Cx<Ui>) -> El {
+        let count = match &*self.values {
+            Values::Course(marks) => marks.len(),
+            Values::Days(days) => days.len(),
+            Values::Hours => 7 * 24,
+        };
+        let list = rows(
+            count,
+            (68. * frame().text).max(56.),
+            self.title,
+            |_, i| format!("figure-{i}"),
+            |ui, i| {
+                ui.window()
+                    .overlays
+                    .dialog::<Self>()
+                    .map_or_else(el, |d| d.line(ui, i))
+            },
+        );
+        overlay::form("figures", t(self.title), list.role("list"), None)
+    }
+}
+
 /// A heading, a hairline, and what stands under them.
 fn block(title: &str, note: Option<String>, tail: Option<El>, width: f32, content: El) -> El {
     let c = p();
@@ -104,18 +214,17 @@ fn block(title: &str, note: Option<String>, tail: Option<El>, width: f32, conten
             label(t(title), display(18., 620.), c.ink)
                 .role("heading")
                 .level(2)
-                .nowrap(),
-        );
-    if let Some(note) = note {
-        head = head.child(
-            label(note, body(12.5, 450.), c.ink3)
-                .truncate()
                 .shrink()
-                .mt(3.),
+                .wrap(),
         );
+    if frame().mobile {
+        head = head.flex_wrap();
+    }
+    if let Some(note) = note {
+        head = head.child(label(note, body(12.5, 450.), c.ink3).wrap().shrink().mt(3.));
     }
     head = head.child(el().grow(1.).min_w(0.));
-    head = if frame().phone() {
+    head = if frame().mobile {
         col().w_full().gap(8.).child(head).children(tail)
     } else {
         head.children(tail)
@@ -205,24 +314,28 @@ impl StatisticsScreen {
             }),
         };
         let width = room() - 2. * gutter(MAX);
-        let mut bar = vec![if frame().phone() && width < 350. * frame().text {
+        let segment = if narrow { 86. } else { 112. };
+        let needed = if frame().phone() {
+            350.
+        } else {
+            segment * kinds.len() as f32 + 4.
+        };
+        let mut bar = vec![if frame().mobile && width < needed * frame().text {
             select(
                 ui,
                 "statistics-range",
                 t("nav-statistics"),
                 kinds,
                 current,
-                width,
+                if frame().phone() {
+                    width
+                } else {
+                    width.min(244.)
+                },
                 pick,
             )
         } else {
-            segmented(
-                "statistics-range",
-                &kinds,
-                current,
-                if narrow { 86. } else { 112. },
-                pick,
-            )
+            segmented("statistics-range", &kinds, current, segment, pick)
         }];
         if self.period.kind != Kind::All {
             let first = self.data.as_ref().and_then(|d| d.first);
@@ -253,7 +366,8 @@ impl StatisticsScreen {
             );
             bar.push(
                 label(self.period.title(), display(18., 600.), c.ink)
-                    .nowrap()
+                    .shrink()
+                    .wrap()
                     .live_region(rune::LiveRegion::Polite),
             );
         }
@@ -358,15 +472,21 @@ impl StatisticsScreen {
                     c.ink3,
                 ));
             }
+            let time = duration(now.seconds);
+            let mut size: f32 = if width < 560. { 46. } else { 62. };
+            if frame().mobile {
+                let measured = rune::text::measure(&time, &[], figures(size, 640.), None).0;
+                if measured > width {
+                    size = (size * (width - 1.) / measured).floor();
+                }
+            }
             col()
                 .gap(2.)
                 .child(
-                    label(
-                        duration(now.seconds),
-                        figures(if width < 560. { 46. } else { 62. }, 640.),
-                        c.ink,
-                    )
-                    .nowrap(),
+                    label(time, figures(size, 640.), c.ink)
+                        .key("statistics-total-time")
+                        .w_full()
+                        .wrap(),
                 )
                 .child(under.flex_wrap())
         };
@@ -432,9 +552,11 @@ impl StatisticsScreen {
         for (i, (value, name, change)) in facts.into_iter().enumerate() {
             let first = i % cols == 0;
             let mut figure = row()
-                .gap(7.)
+                .w_full()
+                .gaps(3., 7.)
+                .flex_wrap()
                 .items_baseline()
-                .child(label(value, figures(25., 620.), c.ink).nowrap());
+                .child(label(value, figures(25., 620.), c.ink).shrink().wrap());
             if let Some(change) = change {
                 figure = figure.child(
                     label(change, figures(13., 520.), c.ink3)
@@ -516,7 +638,7 @@ impl StatisticsScreen {
             Scale::new(most, 4)
         };
         let names: Vec<_> = Measure::ALL.iter().map(|m| t(m.key())).collect();
-        let mut tail = if frame().phone() {
+        let mut tail = if frame().mobile {
             col().w_full().gap(8.)
         } else {
             row().gaps(6., 8.).center_y().flex_wrap().justify_end()
@@ -560,6 +682,7 @@ impl StatisticsScreen {
         } else {
             quiet_note("statistics-none-here").h(height)
         };
+        let content = Figures::show("statistics-over-time", content, Values::Course(marks));
         block("statistics-over-time", None, Some(tail), width, content)
     }
     fn calendar(&self, data: &Dashboard, width: f32) -> El {
@@ -586,12 +709,13 @@ impl StatisticsScreen {
                 screen(ui, |s, ui| s.set(ui, Period::custom(day, day)));
             },
         );
+        let calendar = Figures::show("statistics-calendar", calendar, Values::Days(days));
         let run = |value: u32, name: &str, detail: Option<String>, glyph: Option<&'static Icon>| {
             let mut figure = row().gap(7.).center_y();
             if let Some(glyph) = glyph {
                 figure = figure.child(icon(glyph, 19.).color(c.accent_ink));
             }
-            let mut words = col().gap(1.).child(
+            let mut words = col().max_w(width).gap(1.).child(
                 figure.child(
                     label(
                         t_args("days-count", &[("count", &value.to_string())]),
@@ -601,8 +725,8 @@ impl StatisticsScreen {
                     .nowrap(),
                 ),
             );
-            words = words.child(label(t(name), body(12.5, 450.), c.ink3).nowrap());
-            words.children(detail.map(|d| label(d, body(12., 450.), c.ink3).nowrap()))
+            words = words.child(label(t(name), body(12.5, 450.), c.ink3).wrap());
+            words.children(detail.map(|d| label(d, body(12., 450.), c.ink3).wrap()))
         };
         let longest = streak
             .longest_from
@@ -650,11 +774,15 @@ impl StatisticsScreen {
             note,
             None,
             width,
-            chart::hours(
-                "statistics-hours",
-                t("statistics-by-hour").into_owned(),
-                &data.hours,
-                width,
+            Figures::show(
+                "statistics-by-hour",
+                chart::hours(
+                    "statistics-hours",
+                    t("statistics-by-hour").into_owned(),
+                    &data.hours,
+                    width,
+                ),
+                Values::Hours,
             ),
         )
     }
@@ -974,7 +1102,11 @@ impl StatisticsScreen {
                 .gap(9.)
                 .center_y()
                 .child(icon(&icons::SHIELD, 15.).color(p().ink3))
-                .child(label(t("statistics-local"), body(12.5, 450.), p().ink3)),
+                .child(
+                    label(t("statistics-local"), body(12.5, 450.), p().ink3)
+                        .shrink()
+                        .wrap(),
+                ),
         )
     }
 }
@@ -1022,7 +1154,7 @@ fn small_line(key: String, id: Option<MangaId>, title: &str, detail: String, val
         .role("listitem")
         .label(format!("{title}, {detail}, {value}"))
         .w_full()
-        .min_h((44. * frame().text).round())
+        .min_h((44. * frame().text).round().max(touch(0., 48.)))
         .gap(12.)
         .center_y()
         .border_sides([0., 0., 1., 0.], c.line)
@@ -1224,6 +1356,9 @@ impl Screen for StatisticsScreen {
     }
     fn hidden(&mut self, _: &mut Ui) {
         self.story = None;
+    }
+    fn takes_back(&self) -> bool {
+        self.story.is_some()
     }
     fn key(&mut self, ui: &mut Ui, e: &KeyEvent, tx: &mut Tx) -> bool {
         if let Some(story) = &mut self.story {

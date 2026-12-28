@@ -85,6 +85,8 @@ pub struct NetworkOptions {
     /// are all known open faster the second time and run faster.
     pub dimensions: Vec<(String, i64)>,
     pub provider: Provider,
+    /// Minimum free bytes when opening, including when a discarded session reopens.
+    pub min_free: u64,
 }
 
 /// An ONNX file ready to run. The session may be closed when the memory is needed and
@@ -103,6 +105,7 @@ impl Network {
         options: &NetworkOptions,
         ctl: &Ctl,
     ) -> Result<Self> {
+        engine.check_temperature()?;
         engine.prepare(ctl).await?;
         let path = file.to_owned();
         let (sha, signature) = engine
@@ -145,6 +148,7 @@ impl Network {
                 provider,
                 dimensions: options.dimensions.clone(),
                 shapes: shapes.clone(),
+                min_free: options.min_free,
             };
             let opened = if options.provider == Provider::Auto {
                 engine.checked_session(&spec, &name, 0, ctl).await

@@ -67,7 +67,7 @@ pub struct Frame {
     /// Height of the places at the bottom of the window, on a phone.
     pub nav: f32,
     pub back: bool,
-    pub header_hidden: bool,
+    pub keyboard: bool,
     /// What must stay free under messages.
     pub low: f32,
 }
@@ -113,7 +113,7 @@ pub fn touch(pointer: f32, finger: f32) -> f32 {
 
 thread_local! {
     static PALETTE: Cell<Option<Palette>> = const { Cell::new(None) };
-    static FRAME: Cell<Frame> = const { Cell::new(Frame { w: 1280., h: 820., scale: 1., trailing: 0., motion: true, hover: true, text: 1., density: 1, sidebar: 212., mobile: false, safe: [0.; 4], whole: [0., 0., 1280., 820.], nav: 0., back: false, header_hidden: false, low: 0. }) };
+    static FRAME: Cell<Frame> = const { Cell::new(Frame { w: 1280., h: 820., scale: 1., trailing: 0., motion: true, hover: true, text: 1., density: 1, sidebar: 212., mobile: false, safe: [0.; 4], whole: [0., 0., 1280., 820.], nav: 0., back: false, keyboard: false, low: 0. }) };
     /// Whether the system is dark, and its accent, for settings that show other themes.
     static SYSTEM: Cell<(bool, Option<u32>)> = const { Cell::new((true, None)) };
     static LAYER: RefCell<Vec<El>> = const { RefCell::new(Vec::new()) };
@@ -456,9 +456,12 @@ pub fn set(ui: &Ui, cx: &mut Cx<Ui>, reading: bool) {
         whole: [-left, -top, window.0, window.1],
         nav,
         back: mobile && ui.can_go(false) && !crate::shell::primary(ui.route()),
-        header_hidden: mobile && ui.window().header_hidden && keyboard <= 0.,
+        keyboard: keyboard > 0.,
         low: if reading { safe[2] } else { nav },
     });
+    if mobile {
+        ui.window().heading.bind();
+    }
     cx.titlebar_height(if mobile {
         0.
     } else if reading {
@@ -524,6 +527,19 @@ pub fn p() -> Palette {
 }
 pub fn frame() -> Frame {
     FRAME.get()
+}
+/// Virtual rows are built after the screen has returned, in the same frame.
+#[cfg(test)]
+pub(crate) fn phone_frame(ui: &Ui, cx: &mut Cx<Ui>) {
+    set(ui, cx, false);
+    let f = frame();
+    FRAME.set(Frame {
+        mobile: true,
+        hover: false,
+        sidebar: if f.w < PHONE { 0. } else { 80. },
+        ..f
+    });
+    ui.window().heading.bind();
 }
 #[cfg(test)]
 pub(crate) fn on_phone(safe: [f32; 4], draw: impl FnOnce() -> El) -> El {

@@ -1,7 +1,7 @@
 //! Going from one place to another, and changing how the book is shown.
 use super::{
     Aim, Goal, Panel, Reader,
-    camera::Xy,
+    camera::{Camera, Xy},
     nav,
     nav::{Leaf, Spot, Step},
     spread::{self, Placed},
@@ -28,16 +28,43 @@ pub struct Turn {
     pub kind: PageTransition,
     /// Which way the new page comes from: across, or down.
     pub from: Xy,
-    /// What was on screen, and where its corner was.
-    pub pages: Vec<(Placed, View<PageTexture>)>,
+    /// What was on screen and where its corner was. None is the end card.
+    pub pages: Option<Vec<(Placed, View<PageTexture>)>>,
     pub corner: Xy,
     pub scale: f64,
     /// Where a finger had already moved it.
     pub start: f64,
+    /// Until release the current sheet is the one that would slide back into place.
+    pub held: bool,
     pub spent: f64,
     pub coming: Live<[f32; 2]>,
     pub leaving: Live<[f32; 2]>,
     pub fading: Live<f32>,
+}
+
+impl Turn {
+    fn new(
+        kind: PageTransition,
+        from: Xy,
+        pages: Option<Vec<(Placed, View<PageTexture>)>>,
+        camera: &Camera,
+        start: f64,
+        held: bool,
+    ) -> Self {
+        Self {
+            kind,
+            from,
+            pages,
+            corner: camera.corner(),
+            scale: camera.scale(),
+            start,
+            held,
+            spent: 0.,
+            coming: Live::new([0.; 2]),
+            leaving: Live::new([0.; 2]),
+            fading: Live::new(1.),
+        }
+    }
 }
 
 impl Reader {
@@ -51,6 +78,7 @@ impl Reader {
             chapter,
             aim,
             since: self.clock,
+            turns: 0,
         });
         self.stale = true;
         if let Some(advance) = &mut self.advance {
@@ -216,9 +244,42 @@ impl Reader {
 
     /// Show the goal if its pages are here. Returns whether anything changed on screen.
     pub(super) fn arrive(&mut self, ui: &mut Ui, tx: &mut Tx) -> bool {
-        let Some(goal) = self.goal else { return false };
+        let Some(mut goal) = self.goal else {
+            return false;
+        };
         if self.laid_for.get().area[0] <= 1. {
             return false;
+        }
+        if goal.turns != 0
+            && let Some(book) = self.books.get(&goal.chapter)
+        {
+            // A burst may reach the edge of this chapter or turn back to the
+            // one still on screen, never run through a third book unseen.
+            let turns = std::mem::take(&mut goal.turns);
+            if !self.prefs.guided
+                && !book.open.preferences.guided
+                && let Some((Leaf::Unit(at), ..)) = self.resolve(goal)
+            {
+                let to = i64::from(at) + i64::from(turns);
+                let last = book.plan.len().saturating_sub(1);
+                let back = if to < 0 {
+                    book.open.previous.as_ref()
+                } else if to > i64::from(last) {
+                    book.open.next.as_ref()
+                } else {
+                    None
+                };
+                if self.prefs.continuous && back.is_some_and(|c| c.id == self.chapter) {
+                    self.goal = None;
+                    self.turn = None;
+                    self.stale = true;
+                    return true;
+                } else if let Some(unit) = book.plan.get(to.clamp(0, i64::from(last)) as u32) {
+                    goal.aim = Aim::Unit { unit, end: false };
+                }
+            }
+            self.goal = Some(goal);
+            self.stale = true;
         }
         if self.broken.contains_key(&goal.chapter) {
             // The chapter cannot be opened: that is what there is to show.
@@ -297,7 +358,7 @@ impl Reader {
     /// Everything is here: change what is on screen, in one go.
     fn land(&mut self, ui: &mut Ui, tx: &mut Tx, goal: Goal, destination: (Leaf, Keep, Spot)) {
         let chapter = goal.chapter;
-        let first = self.stage.borrow().sheet.pages.is_empty();
+        let first = self.leaf != Leaf::End && self.stage.borrow().sheet.pages.is_empty();
         let from = (self.chapter, self.leaf);
         let (leaf, keep, spot) = if chapter != from.0 {
             self.leave_chapter(chapter);
@@ -316,16 +377,18 @@ impl Reader {
         if let (true, Leaf::Unit(a), Leaf::Unit(b)) = (chapter == from.0, from.1, leaf) {
             self.movement.turned(self.clock, i64::from(a), i64::from(b));
         }
-        // A page pushed by a finger goes on the way it was pushed.
-        let style = if self.swiped_from > 0. {
-            PageTransition::Slide
-        } else {
-            self.prefs.transition
-        };
-        let near = !first && !self.is_strip() && (chapter, leaf) != from;
-        self.turn = None;
+        let style = self.prefs.transition;
+        let near = !first
+            && !self.is_strip()
+            && (chapter, leaf) != from
+            && (from.1 != Leaf::End || chapter == from.0);
+        let start = self
+            .turn
+            .take()
+            .filter(|turn| turn.held)
+            .map_or(0., |turn| 1. - turn.start);
         if near && style != PageTransition::None && crate::kit::frame().motion {
-            self.start_turn(style, forward, self.swiped_from);
+            self.start_turn(style, forward, start);
         }
         self.leaf = leaf;
         let zoom = if self.prefs.guided {
@@ -377,8 +440,11 @@ impl Reader {
         }
         drop(stage);
         self.settle = None;
-        self.hand.release();
-        self.pushed.set([0.; 2]);
+        // A previous turn can land while the next swipe is already under way.
+        self.hand.peek = None;
+        if !self.hand.touching() {
+            self.hand.cancel_drag();
+        }
         // Not whether the sheet was empty: it can be laid out before its pages are here.
         if self.announced != Some(chapter) {
             self.entered(ui);
@@ -401,6 +467,98 @@ impl Reader {
         }
     }
     // ── The page that leaves ─────────────────────────────────────────────────────────
+    /// Hold a slide at the finger. Releasing short lets it run back to this page.
+    pub(super) fn slide(&mut self, axis: usize, moved: f64) -> bool {
+        if self.prefs.transition != PageTransition::Slide
+            || !crate::kit::frame().motion
+            || self.prefs.guided
+            || self.compare.is_some()
+            || self.goal.is_some()
+        {
+            return false;
+        }
+        let side = moved.signum();
+        let start = 1. - (moved.abs() / self.laid_for.get().area[axis]).min(1.);
+        if let Some(turn) = &mut self.turn
+            && turn.held
+            && turn.from[axis] == side
+        {
+            turn.start = start;
+            self.move_turn();
+            return false;
+        }
+        let removed = self.turn.take().is_some();
+        let forward = (moved < 0.) != (axis == 0 && self.prefs.rtl);
+        let Some(book) = self.book() else {
+            return removed;
+        };
+        let mut from = [0.; 2];
+        from[axis] = side;
+        let (chapter, unit) = match nav::step(&book.plan, self.leaf, forward, self.sides()) {
+            Step::Leaf(Leaf::Unit(at)) => (self.chapter, book.plan.get(at)),
+            Step::Chapter(id) => {
+                let Some(book) = self.books.get(&id) else {
+                    return removed;
+                };
+                (
+                    id,
+                    book.plan.get(if forward {
+                        0
+                    } else {
+                        book.plan.len().saturating_sub(1)
+                    }),
+                )
+            }
+            Step::Leaf(Leaf::End) => {
+                self.turn = Some(Turn::new(
+                    PageTransition::Slide,
+                    from,
+                    None,
+                    &self.stage.get_mut().camera,
+                    start,
+                    true,
+                ));
+                self.move_turn();
+                return true;
+            }
+            Step::Stop => return removed,
+        };
+        let Some(unit) = unit else { return removed };
+        let book = &self.books[&chapter];
+        let stage = self.stage.borrow();
+        let spread = spread::compose(
+            chapter,
+            unit,
+            |p| book.size(p),
+            self.frame(&stage, stage.camera.zoom()),
+        );
+        let mut camera = stage.camera.clone();
+        camera.show(
+            spread.size,
+            [if self.prefs.rtl { spread.size[0] } else { 0. }, 0.],
+        );
+        let Some(pages) = spread
+            .pages
+            .into_iter()
+            .map(|p| {
+                let view = self.engine.view(p.page)?;
+                (!view.plain.is_empty()).then_some((p, view))
+            })
+            .collect::<Option<Vec<_>>>()
+        else {
+            return removed;
+        };
+        self.turn = Some(Turn::new(
+            PageTransition::Slide,
+            from,
+            Some(pages),
+            &camera,
+            start,
+            true,
+        ));
+        self.move_turn();
+        true
+    }
     fn start_turn(&mut self, kind: PageTransition, forward: bool, start: f64) {
         let stage = self.stage.borrow();
         let vertical = self.prefs.layout == Mode::Vertical;
@@ -410,29 +568,19 @@ impl Reader {
         } else {
             -1.
         };
-        let pages = stage
-            .sheet
-            .pages
-            .iter()
-            .filter_map(|p| Some((*p, self.engine.view(p.page)?)))
-            .collect();
-        let turn = Turn {
-            kind,
-            from: if vertical { [0., side] } else { [side, 0.] },
-            pages,
-            corner: stage.camera.corner(),
-            scale: stage.camera.scale(),
-            start,
-            spent: 0.,
-            coming: Live::new([0.; 2]),
-            leaving: Live::new([0.; 2]),
-            fading: Live::new(1.),
-        };
-        drop(stage);
-        self.turn = Some(turn);
+        let pages = (self.leaf != Leaf::End).then(|| {
+            stage
+                .sheet
+                .pages
+                .iter()
+                .filter_map(|p| Some((*p, self.engine.view(p.page)?)))
+                .collect()
+        });
+        let from = if vertical { [0., side] } else { [side, 0.] };
+        self.turn = Some(Turn::new(kind, from, pages, &stage.camera, start, false));
         self.move_turn();
     }
-    fn move_turn(&mut self) {
+    fn move_turn(&self) {
         let Some(turn) = &self.turn else { return };
         let area = self.laid_for.get().area;
         let scale = self.laid_for.get().scale;
@@ -458,7 +606,10 @@ impl Reader {
         let Some(turn) = &mut self.turn else {
             return false;
         };
-        turn.spent += dt.min(0.05);
+        if turn.held {
+            return false;
+        }
+        turn.spent += dt.min(if turn.spent == 0. { 1. / 120. } else { 0.05 });
         let done = turn.spent >= TURN;
         self.move_turn();
         if done {
@@ -477,9 +628,28 @@ impl Reader {
         }
         false
     }
+    /// Only individual finger gestures accumulate while a chapter is opening.
+    pub(super) fn finger_turn(&mut self, ui: &mut Ui, tx: &mut Tx, forward: bool) {
+        if self.noted.is_some()
+            && self.book().is_some()
+            && !self.is_strip()
+            && !self.prefs.guided
+            && self.compare.is_none()
+            && let Some(goal) = &mut self.goal
+            && !self.books.contains_key(&goal.chapter)
+        {
+            goal.turns = goal.turns.saturating_add(if forward { 1 } else { -1 });
+            return;
+        }
+        self.turn_page(ui, tx, forward);
+    }
+
     /// The next page, the next panel, or the next part of a strip.
     pub(super) fn turn_page(&mut self, ui: &mut Ui, tx: &mut Tx, forward: bool) {
         self.touch();
+        if self.noted.is_none() || self.prefs.guided && self.goal.is_some() {
+            return;
+        }
         if self.turn_comparison(forward) {
             return;
         }
@@ -500,16 +670,28 @@ impl Reader {
             Some((_, None)) => return,
             None => (self.chapter, self.leaf),
         };
-        let Some(book) = self.books.get(&chapter) else {
-            return;
-        };
+        if let Some((chapter, aim)) = self.beside(chapter, leaf, forward, end) {
+            self.go(ui, tx, chapter, aim);
+        } else if !forward && tx.by_keys() {
+            ui.overlays().toast(NoticeLevel::Info, t("reader-first"));
+        }
+    }
+
+    fn beside(
+        &self,
+        chapter: ChapterId,
+        leaf: Leaf,
+        forward: bool,
+        end: bool,
+    ) -> Option<(ChapterId, Aim)> {
+        let book = self.books.get(&chapter)?;
         let sides = nav::Sides {
             next: book.open.next.as_ref().map(|c| c.id),
             previous: book.open.previous.as_ref().map(|c| c.id),
             continuous: self.prefs.continuous,
         };
         match nav::step(&book.plan, leaf, forward, sides) {
-            Step::Leaf(Leaf::End) => self.go(ui, tx, chapter, Aim::End),
+            Step::Leaf(Leaf::End) => Some((chapter, Aim::End)),
             Step::Leaf(Leaf::Unit(at)) => {
                 let unit = book.plan.units()[at as usize];
                 // Going back, enter a pair or a newly split page from its last side.
@@ -518,15 +700,13 @@ impl Reader {
                 } else {
                     unit
                 };
-                self.go(
-                    ui,
-                    tx,
+                Some((
                     chapter,
                     Aim::Unit {
                         unit,
                         end: end && !forward,
                     },
-                );
+                ))
             }
             Step::Chapter(id) => {
                 let aim = if forward {
@@ -534,13 +714,9 @@ impl Reader {
                 } else {
                     Aim::Last { end }
                 };
-                self.go(ui, tx, id, aim);
+                Some((id, aim))
             }
-            // Said to a key or a button; a wheel that goes on turning needs no answer.
-            Step::Stop if !forward && tx.by_keys() => {
-                ui.overlays().toast(NoticeLevel::Info, t("reader-first"))
-            }
-            Step::Stop => {}
+            Step::Stop => None,
         }
     }
     /// A whole window of the page, and then the next page.
@@ -654,9 +830,9 @@ impl Reader {
         self.zoomed(tx);
     }
     pub(super) fn zoomed(&mut self, tx: &mut Tx) {
-        self.settle = Some(self.clock + super::SETTLE);
+        self.stale |= self.settle.is_none();
+        self.settle = Some(self.clock.max(tx.clock()) + super::SETTLE);
         self.moving = true;
-        self.stale = true;
         self.wake(tx);
     }
 
@@ -746,6 +922,7 @@ impl Reader {
                 offset: spot.offset,
             },
             since: self.clock,
+            turns: 0,
         };
         let Some((leaf, keep, spot)) = self.resolve(goal) else {
             return;

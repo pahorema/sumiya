@@ -163,7 +163,7 @@ impl Reader {
             ("image", &icons::ADJUST, t("reader-tab-image")),
             ("hands", &icons::DRAG, t("reader-tab-hands")),
         ];
-        if !frame().mobile && self.engine.enhances() {
+        if self.engine.enhances() {
             tabs.push(("better", &icons::SPARK, t("reader-tab-better")));
         }
         const TABS: [Tab; 4] = [Tab::Page, Tab::Image, Tab::Hands, Tab::Better];
@@ -576,6 +576,7 @@ impl Reader {
         col()
             .w_full()
             .pt(8.)
+            // A mouse beside a phone is rare: Settings has these for it.
             .children((!frame().mobile).then(|| {
                 line(
                     t("set-reader-wheel"),
@@ -703,37 +704,33 @@ impl Reader {
                 s.show_battery,
                 |s, on| s.show_battery = on,
             ))
-            .children((!frame().mobile).then(|| head(t("reader-lens"))))
-            .children((!frame().mobile).then(|| {
-                bar(
-                    "lens-zoom",
-                    "set-reader-lens-zoom",
-                    s.lens_zoom,
-                    format!("{:.2}×", s.lens_zoom),
-                    Range {
-                        min: 1.25,
-                        max: 8.,
-                        step: 0.25,
-                        neutral: 2.5,
-                    },
-                    |s, v| s.lens_zoom = v,
-                )
-            }))
-            .children((!frame().mobile).then(|| {
-                bar(
-                    "lens-size",
-                    "set-reader-lens-size",
-                    f32::from(s.lens_size),
-                    s.lens_size.to_string(),
-                    Range {
-                        min: 120.,
-                        max: 640.,
-                        step: 20.,
-                        neutral: 260.,
-                    },
-                    |s, v| s.lens_size = v as u16,
-                )
-            }))
+            .child(head(t("reader-lens")))
+            .child(bar(
+                "lens-zoom",
+                "set-reader-lens-zoom",
+                s.lens_zoom,
+                format!("{:.2}×", s.lens_zoom),
+                Range {
+                    min: 1.25,
+                    max: 8.,
+                    step: 0.25,
+                    neutral: 2.5,
+                },
+                |s, v| s.lens_zoom = v,
+            ))
+            .child(bar(
+                "lens-size",
+                "set-reader-lens-size",
+                f32::from(s.lens_size),
+                s.lens_size.to_string(),
+                Range {
+                    min: 120.,
+                    max: 640.,
+                    step: 20.,
+                    neutral: 260.,
+                },
+                |s, v| s.lens_size = v as u16,
+            ))
             .child(head(t("reader-advance")))
             .child(bar(
                 "advance-seconds",
@@ -799,7 +796,10 @@ impl Reader {
             .pages_on_screen()
             .map(|(page, _)| sumiya_core::PageId::new(self.chapter, page));
         let view = page.and_then(|p| self.engine.view(p));
-        let state = match view.map(|v| v.enhanced).unwrap_or_default() {
+        let enhanced = view.map(|v| v.enhanced).unwrap_or_default();
+        let show_button =
+            frame().mobile && matches!(enhanced, Enhanced::None | Enhanced::Failed(_));
+        let state = match enhanced {
             Enhanced::None => t("reader-state-original").into_owned(),
             Enhanced::Working(done) => t_args(
                 "reader-state-working",
@@ -838,15 +838,22 @@ impl Reader {
                         .wrap(),
                     ),
             )
-            .child(line(
-                t("upscaling-original"),
-                switch(
-                    "original",
+            .children(ui.enhancement_note())
+            .child(if show_button {
+                button("enhance-page", t("upscaling-enhance"))
+                    .glyph(&icons::SPARK)
+                    .on(|ui, _| act(ui, |r, _| r.toggle_original()))
+            } else {
+                line(
                     t("upscaling-original"),
-                    self.original,
-                    |ui, _| act(ui, |r, _| r.toggle_original()),
-                ),
-            ))
+                    switch(
+                        "original",
+                        t("upscaling-original"),
+                        self.original,
+                        |ui, _| act(ui, |r, _| r.toggle_original()),
+                    ),
+                )
+            })
             .child(line(
                 t("upscaling-compare"),
                 segmented_icons(

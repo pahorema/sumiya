@@ -166,7 +166,8 @@ impl Card {
             .map(|r| {
                 let brief = r.entry.clone();
                 line(format!("relation-{}", brief.id))
-                    .min_h((42. * frame().text).round())
+                    .min_h((42. * frame().text).round().max(touch(0., 48.)))
+                    .press(c.press)
                     .role("button")
                     .label(format!("{}, {}", brief.titles.best(), relation(r.kind)))
                     .focusable(true)
@@ -204,7 +205,7 @@ impl Dialog for Card {
             .and_then(|s| s.art.get(self.brief.cover.as_deref()?, art_h));
         let all = names(&self.brief, self.entry.as_ref());
         let title = all.first().cloned().unwrap_or_default();
-        let head = row()
+        let head = (if frame().phone() { col() } else { row() })
             .w_full()
             .gap(if narrow { 14. } else { 22. })
             .items_start()
@@ -286,6 +287,9 @@ impl Dialog for Card {
                         }
                     }),
             );
+        }
+        if frame().mobile {
+            return crate::overlay::form("entry", title.into(), content.children(foot), None);
         }
         foot.push(button("dismiss", t("close")).quiet().on(|ui, _| {
             ui.dismiss();

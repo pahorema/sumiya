@@ -68,6 +68,16 @@ impl App {
         if !self.set_away(true) {
             return;
         }
+        let db = self.database().clone();
+        if let Err(e) = self
+            .exec()
+            .disk_pool()
+            .post(&Ctl::new(Priority::Background), move || {
+                db.release_readers()
+            })
+        {
+            tracing::warn!("releasing database readers: {e:#}");
+        }
         if !self.download_service() {
             let app = self.clone();
             self.exec().vital(async move {

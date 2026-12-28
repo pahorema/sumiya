@@ -10,6 +10,7 @@ sumiya-core.workspace = true
 sumiya-database.workspace = true
 sumiya-diagnostics.workspace = true
 sumiya-exec.workspace = true
+sumiya-files.workspace = true
 sumiya-reader.workspace = true
 async-trait.workspace = true
 fs4 = { version = "=1.1.1", default-features = false, features = ["sync"] }

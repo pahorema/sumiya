@@ -3,7 +3,7 @@ use super::compare::Rendition;
 use super::{
     Reader, act,
     camera::Xy,
-    gesture::{Meant, Roll, Zone, swiped, zone},
+    gesture::{Meant, Roll, Zone, chained, swiped, zone},
 };
 use crate::{Ui, kit::*};
 use rune::{
@@ -21,8 +21,12 @@ const PEEK: f64 = 2.5;
 /// What the hand is doing.
 #[derive(Default)]
 pub struct Hand {
-    /// Where the window was when the drag began.
+    /// Last pointer travel in pixels. The camera may move when a chapter joins.
     grabbed: Option<Xy>,
+    panned: bool,
+    finger: bool,
+    /// Time and remaining speed in points per second when the finger stopped a coast.
+    caught: Option<(f64, Xy)>,
     moved: bool,
     /// How far a finger has pushed the page along the turning axis, in pixels.
     pub swipe: Option<f64>,
@@ -30,6 +34,8 @@ pub struct Hand {
     pub(super) peek: Option<f64>,
     /// When a click in the middle stops waiting for a second click.
     click: Option<f64>,
+    /// A touch can complete a double tap only before the bars answered the first tap.
+    second: bool,
     /// The pointer over the pages, in pixels of the area.
     pub pointer: Option<Xy>,
 }
@@ -40,11 +46,17 @@ impl Hand {
     pub fn dragging(&self) -> bool {
         self.moved && self.grabbed.is_some()
     }
-    /// Another page is here: what the hand held is gone.
-    pub fn release(&mut self) {
-        self.grabbed = None;
-        self.swipe = None;
-        self.peek = None;
+    pub fn touching(&self) -> bool {
+        self.finger && self.grabbed.is_some()
+    }
+    /// A resize invalidates drag coordinates, not a click or a held zoom.
+    pub fn cancel_drag(&mut self) {
+        if self.moved {
+            self.grabbed = None;
+            self.swipe = None;
+            self.caught = None;
+            self.moved = false;
+        }
     }
 }
 
@@ -96,6 +108,7 @@ pub fn surface(r: &Reader) -> El {
         .label(label)
         .absolute(0., room.points(room.corner[1]))
         .size(room.points(room.area[0]), room.points(room.area[1]))
+        .motion(rune::Spring::NONE)
         .cursor(cursor)
         .pointer_buttons([PointerButton::Middle])
         .on_drag(|ui: &mut Ui, d: &mut Drag, tx| act(ui, |r, ui| r.dragged(ui, tx, d)))
@@ -154,6 +167,21 @@ impl Reader {
             }
             return;
         }
+        if d.touch() && self.lens.on {
+            if d.phase == Phase::Down {
+                self.touch();
+                self.hand.click = None;
+                self.stage.get_mut().camera.stop();
+                tx.instant();
+            } else {
+                tx.live_only();
+            }
+            if d.phase == Phase::Up {
+                self.hand.pointer = None;
+            }
+            self.lens_follow();
+            return;
+        }
         if let Some(compare) = &mut self.compare
             && compare.dragged(d, self.laid_for.get())
         {
@@ -161,35 +189,52 @@ impl Reader {
             return;
         }
         let scale = self.laid_for.get().scale;
-        let far = d.dx.hypot(d.dy) > if d.touch() { SLOP * 2. } else { SLOP };
         match d.phase {
             Phase::Down => {
                 self.touch();
                 let camera = &mut self.stage.get_mut().camera;
+                self.hand.caught = if d.touch() {
+                    self.hand.second = self.hand.click.take().is_some();
+                    camera.coasting().map(|v| (d.time(), v.map(|s| s / scale)))
+                } else {
+                    None
+                };
                 if !camera.is_drifting() {
                     camera.stop();
                 }
-                self.hand.grabbed = Some(camera.at());
+                self.hand.finger = d.touch();
+                self.hand.grabbed = Some([0.; 2]);
                 self.hand.moved = false;
+                self.hand.panned = false;
                 tx.live_only();
             }
             Phase::Move => {
-                if !self.hand.moved && !far {
-                    return tx.live_only();
-                }
-                let first = !std::mem::replace(&mut self.hand.moved, true);
                 let Some(from) = self.hand.grabbed else {
                     return tx.live_only();
                 };
-                let by = [f64::from(d.dx) * scale, f64::from(d.dy) * scale];
-                if !d.touch() || !self.push_page(by, first) {
+                let slop = if d.touch() { SLOP * 2. } else { SLOP };
+                let distance = d.dx.hypot(d.dy);
+                if !self.hand.moved && distance <= slop {
+                    return tx.live_only();
+                }
+                let first = !std::mem::replace(&mut self.hand.moved, true);
+                let travel = self.px(d.dx, d.dy);
+                self.hand.grabbed = Some(travel);
+                let mut by = std::array::from_fn(|i| travel[i] - from[i]);
+                let redraw = if d.touch() {
+                    if first {
+                        by = travel.map(|v| v * (1. - f64::from(slop) / f64::from(distance)));
+                    }
+                    self.pull(tx, by, travel, first)
+                } else {
                     let stage = self.stage.get_mut();
-                    stage.camera.jump([from[0] - by[0], from[1] - by[1]]);
+                    stage.camera.pan(by.map(|v| -v));
+                    stage.hold = None;
                     self.moving = true;
                     self.wake(tx);
-                }
-                if first {
-                    // The cursor closes its hand.
+                    first
+                };
+                if redraw {
                     tx.instant();
                 } else {
                     tx.live_only();
@@ -198,70 +243,100 @@ impl Reader {
             Phase::Up => self.dropped(ui, tx, d, at),
         }
     }
-    /// A vertical swipe turns only if it began at the edge, never at the end of a pan.
-    pub(super) fn push_page(&mut self, by: Xy, first: bool) -> bool {
+    /// Turn only if the drag began at the edge, never at the end of a pan.
+    fn pull(&mut self, tx: &mut Tx, mut by: Xy, travel: Xy, first: bool) -> bool {
         let axis = usize::from(self.prefs.layout == Mode::Vertical);
+        let mut redraw = false;
         let camera = &self.stage.get_mut().camera;
-        if self.hand.swipe.is_none()
-            && (self.prefs.layout == Mode::Strip
-                || by[axis].abs() <= by[1 - axis].abs()
-                || if axis == 1 {
-                    !first || camera.room(1, by[1] < 0.) >= 1.
-                } else {
-                    camera.overflows(0)
-                })
+        // A little transverse travel is not a pan if there is nothing to scroll.
+        let sideways = travel[axis].abs() > travel[1 - axis].abs();
+        if self.hand.swipe.is_some()
+            || !self.hand.panned
+                && self.prefs.layout != Mode::Strip
+                && (first || !camera.overflows(1 - axis))
+                && sideways
         {
-            return false;
+            let moved = match self.hand.swipe {
+                Some(previous) => previous + by[axis],
+                None if first => by[axis],
+                None => travel[axis],
+            };
+            if !camera.overflows(axis) || camera.room(axis, moved < 0.) < 1. {
+                self.hand.swipe = Some(moved);
+                return self.slide(axis, moved);
+            }
+            // Pulling the sheet back through the edge resumes panning.
+            self.hand.swipe = None;
+            redraw = self.turn.take().is_some();
+            by[axis] = moved;
         }
-        self.hand.swipe = Some(by[axis]);
-        let mut shift = [0.; 2];
-        shift[axis] = self.laid_for.get().points(by[axis].round());
-        self.pushed.set(shift);
-        true
+        let stage = self.stage.get_mut();
+        let before = stage.camera.at();
+        stage.camera.pan(by.map(|v| -v));
+        if before != stage.camera.at() {
+            self.hand.panned = true;
+            stage.hold = None;
+            self.moving = true;
+            self.wake(tx);
+        }
+        redraw
     }
     fn dropped(&mut self, ui: &mut Ui, tx: &mut Tx, d: &Drag, at: Xy) {
-        let scale = self.laid_for.get().scale;
-        let grabbed = self.hand.grabbed.take();
-        let speed = d.velocity().map(|v| f64::from(v) * scale);
+        if self.hand.grabbed.take().is_none() {
+            return tx.live_only();
+        }
+        let room = self.laid_for.get();
+        let caught = self.hand.caught.take();
+        let dragged = std::mem::take(&mut self.hand.moved);
+        // Rune fits the last 60 ms of positions against their hardware timestamps.
+        let speed = d.velocity().map(f64::from);
         if let Some(moved) = self.hand.swipe.take() {
             let axis = usize::from(self.prefs.layout == Mode::Vertical);
-            let span = self.laid_for.get().area[axis];
-            match swiped(moved, speed[axis], span).filter(|_| !d.cancelled()) {
-                Some(next) => {
-                    self.swiped_from = moved.abs() / span.max(1.);
-                    self.turn_page(ui, tx, next != (axis == 0 && self.prefs.rtl));
-                    self.swiped_from = 0.;
-                }
-                None => tx.live_only(),
-            }
-            // The turn takes over from the finger; without one the page falls back.
-            self.pushed.set([0.; 2]);
-            return;
-        }
-        if std::mem::take(&mut self.hand.moved) {
-            if grabbed.is_some() && !d.cancelled() {
-                let inertia = if frame().motion {
-                    f64::from(ui.settings().reader.inertia)
-                } else {
-                    0.
-                };
-                self.stage
-                    .get_mut()
-                    .camera
-                    .fling([-speed[0], -speed[1]], inertia);
-                self.moving = true;
+            let next = swiped(
+                moved / room.scale,
+                speed[axis],
+                room.area[axis] / room.scale,
+            );
+            if let Some(next) = next.filter(|_| !d.cancelled()) {
+                self.finger_turn(ui, tx, next != (axis == 0 && self.prefs.rtl));
+            } else if let Some(turn) = &mut self.turn
+                && turn.held
+            {
+                turn.held = false;
                 self.wake(tx);
+                tx.live_only();
+            } else {
+                tx.live_only();
             }
-            return;
-        }
-        if !d.cancelled() {
-            self.clicked(ui, tx, at, d.clicks);
+        } else if dragged {
+            if !d.cancelled() && frame().motion {
+                let speed = chained(speed.map(|v| -v), caught, d.time());
+                self.stage.get_mut().camera.fling(
+                    speed.map(|v| v * room.scale),
+                    f64::from(ui.settings().reader.inertia),
+                );
+            }
+            self.moving = true;
+            self.wake(tx);
+            if d.touch() {
+                tx.live_only();
+            }
+        } else if caught.is_none() && !d.cancelled() {
+            let clicks = if d.touch() && !self.hand.second {
+                1
+            } else {
+                d.clicks
+            };
+            self.clicked(ui, tx, at, clicks, d.touch());
+        } else {
+            tx.live_only();
         }
     }
-    fn clicked(&mut self, ui: &mut Ui, tx: &mut Tx, at: Xy, clicks: u32) {
+    fn clicked(&mut self, ui: &mut Ui, tx: &mut Tx, at: Xy, clicks: u32, finger: bool) {
         let area = self.laid_for.get().area;
         let vertical = self.prefs.layout == Mode::Vertical || self.is_strip();
         match zone(at, area, self.prefs.zones, vertical, self.prefs.rtl) {
+            Zone::Turn(forward) if finger => self.finger_turn(ui, tx, forward),
             Zone::Turn(forward) => self.turn_page(ui, tx, forward),
             Zone::Middle if clicks >= 2 => {
                 self.hand.click = None;
@@ -273,7 +348,7 @@ impl Reader {
             Zone::Middle => {
                 // One click shows the bars, unless it is the first of two.
                 let wait = tx.double_click_interval().min(0.3);
-                self.hand.click = Some(self.clock + wait);
+                self.hand.click = Some(self.clock.max(tx.clock()) + wait);
                 tx.wake_after(std::time::Duration::from_secs_f64(wait));
                 tx.live_only();
             }
@@ -428,6 +503,10 @@ impl Reader {
             && compare.zoomed(f64::from(1. + e.delta))
         {
             self.stale = true;
+            return true;
+        }
+        if e.delta == 0. {
+            tx.live_only();
             return true;
         }
         self.guided.leave_frame();

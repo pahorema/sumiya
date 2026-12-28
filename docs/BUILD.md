@@ -64,29 +64,42 @@ windows the frame of the desktop in place of their own.
 
 ## Publishing a version
 
-`cargo xtask key` makes the signing key once. Keep `.secrets/release.key` and a spare copy safe: it authorises updates for every installed copy.
-Never put it in the repository or give it to the workflow. The signing commands also accept `SUMIYA_SIGNING_KEY`.
+A tag publishes. *Release* (`.github/workflows/release.yml`) builds every archive and the APK, signs them and makes the GitHub release, which appears only when all of it is there.
 
-1. Change the [version number](DEVELOPMENT.md#a-new-version) and commit on `main`.
-2. Run *Release archives* on that commit with the **public** key. It builds the Windows and Linux archives with `dist --public-key`.
-   The Linux builds use Ubuntu 22.04: they run on that glibc or a newer one.
-3. Put the archives, checksums and manifests from the workflow in `dist/`. Check each archive against its SHA-256 in the **run summary on GitHub**
-   for that commit, not a file in the download. Run `cargo xtask verify ARCHIVE` on the system each archive is for.
-4. Where the private key is, sign each **small** archive. Replace `DIGEST` with that archive’s SHA-256 from the run summary.
-   The commands add files side by side in `dist/update`:
+1. Change the [version number](DEVELOPMENT.md#a-new-version), commit on `main` and push.
+2. Tag that commit. The first line is the title; what follows is shown to those who are offered the update, and opens the text of the release:
    ```sh
-   cargo xtask sign dist/Sumiya-0.4.0-win-x64.zip --sha256 DIGEST --notes notes.txt --previous previous/update.json
-   cargo xtask sign dist/Sumiya-0.4.0-linux-x64.tar.gz --sha256 DIGEST --notes notes.txt --previous previous/update-linux-x64.json
-   cargo xtask sign dist/Sumiya-0.4.0-linux-aarch64.tar.gz --sha256 DIGEST --notes notes.txt --previous previous/update-linux-aarch64.json
+   git tag -a v0.5.0 -F notes.txt && git push origin v0.5.0
    ```
-5. Build the APK and its update with `cargo xtask android --notes notes.txt --previous previous/update-android-arm64.json`.
-   Android also needs its [own tools and package key](../ANDROID.md#building).
-6. Make one GitHub release with the archives, APK, `SHA256SUMS*.txt`, `manifest*.json` and **all the files** in `dist/update`.
+3. If a job fails nothing has been published. Correct it, then move the tag, or run the failed jobs again if the fault was outside.
 
-`--previous` takes the last release’s `update*.json` for that system, with its `.sig` beside it. Without it, updates leave obsolete files in place.
+Started by hand, the workflow builds the archives of any commit and stops there.
 
-For one computer, `cargo xtask dist --full --notes notes.txt --previous previous/update.json` builds and signs in one go. On Linux use the matching
-previous manifest. This command empties `dist/update` for a native build, so run it before signing other archives or building the APK.
+### The keys
+
+| Key | Signs | On GitHub, in the environment `release` |
+| --- | --- | --- |
+| `.secrets/release.key`, made once by `cargo xtask key` | updates, checked by every installed copy | `SUMIYA_SIGNING_KEY` |
+| `.secrets/android.p12` with `android.pass` | the APK, checked by Android | `ANDROID_KEYSTORE` in base64, `ANDROID_STORE_PASS` |
+
+Whoever has the first can send an update to every installed copy; whoever loses either can send none any more. Keep the files outside of the repository with a spare copy: GitHub does not give a secret back.
+The environment hands them only to tags `v*`, which only an administrator can make. They reach one job, `publish`, which builds nothing while they are there and never runs what it signs; those that compile
+have the public key alone. Do not add steps, actions or caches to that job.
+
+### On one computer
+
+Without the workflow, `cargo xtask dist --full --notes notes.txt --previous previous/update.json` builds and signs in one go, and `cargo xtask android` with the same options does it for the
+APK, with its [own tools](../ANDROID.md#building). An archive built elsewhere with `--public-key` is signed with `cargo xtask sign`, a package with `cargo xtask sign-android`, both with the SHA-256 it had where it was built.
+Each adds its system to `dist/update.json`; the package comes last, because it also writes `dist/SHA256SUMS.txt`.
+
+`--previous` takes `update.json` of the last release, with its `.sig` beside it. Without it, updates leave obsolete files in place.
+
+### Where updates come from
+
+A release has the archives, the APK, one `SHA256SUMS.txt` and one signed `update.json`, for every system. Installed copies read `update.json` of the **latest** release, download the small archive it names for their system and take
+out of it only the files that changed. Copies up to 0.4.0 looked for each file by itself: they need one update by hand.
+
+### Java and the bridge
 
 When Java or the bridge changes in `catalogue.json`, publish the components **before the application**:
 

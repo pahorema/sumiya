@@ -17,6 +17,7 @@ pub struct Presets {
     kind: ContentKind,
     pub(super) stale: bool,
     loading: bool,
+    failed: Option<sumiya_core::Error>,
 }
 impl Default for Presets {
     fn default() -> Self {
@@ -26,6 +27,7 @@ impl Default for Presets {
             kind: ContentKind::Manga,
             stale: false,
             loading: false,
+            failed: None,
         }
     }
 }
@@ -47,6 +49,7 @@ impl Presets {
         }
         self.stale = false;
         self.loading = true;
+        self.failed = None;
         let (app, page) = (ui.app.clone(), ctx.page);
         let work = async move {
             Ok((
@@ -58,7 +61,7 @@ impl Presets {
             &ctx.scope,
             work,
             move |ui, result: sumiya_core::Result<_>, _| {
-                ui.with_page::<SettingsScreen, _>(page, |s, ui| {
+                ui.with_page::<SettingsScreen, _>(page, |s, _| {
                     let presets = &mut s.presets;
                     presets.loading = false;
                     if presets.stale {
@@ -68,7 +71,7 @@ impl Presets {
                         Ok((all, general)) => (presets.all, presets.general) = (all, general),
                         Err(e) => {
                             presets.all.clear();
-                            ui.report(&e);
+                            presets.failed = Some(e);
                         }
                     }
                 });
@@ -219,6 +222,16 @@ pub fn view(s: &SettingsScreen, ui: &Ui, width: f32) -> El {
     let c = p();
     let state = &s.presets;
     let mut block = col().w_full();
+    if let Some(e) = &state.failed {
+        return block.child(note(
+            "presets-failed",
+            &icons::WARNING,
+            sumiya_i18n::error(e),
+            Some(button("presets-retry", t("retry")).on(|ui, _| {
+                screen(ui, |s, ui| s.presets.load(ui, &s.ctx));
+            })),
+        ));
+    }
     let Some((kind, x, changed)) = state.now() else {
         return block.child(skeleton());
     };
@@ -487,6 +500,25 @@ mod tests {
             .into_iter()
             .find(|(kind, _, own)| *kind == ContentKind::Manga && *own)
             .map(|(_, prefs, _)| prefs)
+    }
+
+    #[test]
+    fn a_bad_preset_leads_to_retry_not_permanent_loading() {
+        crate::test_window(Route::Settings(None), |window| {
+            let app = window.state.app.clone();
+            app.database().set("presets", &"not a set").unwrap();
+            window.state.go(Route::Settings(Some("reader")));
+            until(window, "preset error", |w| {
+                w.find("presets-retry").is_some()
+            });
+            app.database().forget("presets").unwrap();
+            window.click("presets-retry");
+            until(window, "presets", |w| displayed(&w.state).is_some());
+            assert_eq!(
+                displayed(&window.state),
+                Some(&Preferences::preset(ContentKind::Manga))
+            );
+        });
     }
 
     #[test]

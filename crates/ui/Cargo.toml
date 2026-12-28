@@ -25,14 +25,9 @@ sumiya-reader.workspace = true
 sumiya-renderer.workspace = true
 sumiya-services.workspace = true
 sumiya-tracking.workspace = true
-rune = { workspace = true, features = ["accessibility", "animated-icons", "app-drag", "cpu-boot", "css-grid", "desktop-shell", "embedded-fonts", "icons", "layer-effects", "native-file-dialog", "png", "retained-paint", "text-edit", "text-selection", "tt-hinting", "virtual-list", "wgsl-compiler"] }
+rune = { workspace = true, features = ["accessibility", "animated-icons", "app-drag", "cpu-boot", "css-grid", "desktop-shell", "dx12-backend", "embedded-fonts", "icons", "kde-blur", "layer-effects", "native-file-dialog", "partial-damage", "png", "retained-paint", "text-edit", "text-selection", "tt-hinting", "virtual-list", "wgsl-compiler"] }
 rune-kit-core.workspace = true
 tracing.workspace = true
-
-# On Android a frame is drawn whole: after a list in a popover has been scrolled, Rune's
-# copy of the last frame no longer follows and every page keeps pieces of the one before.
-[target.'cfg(not(target_os = "android"))'.dependencies]
-rune = { workspace = true, features = ["partial-damage"] }
 
 [dev-dependencies]
 async-trait.workspace = true

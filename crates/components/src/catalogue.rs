@@ -97,9 +97,10 @@ pub struct Take {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Needs {
-    /// A graphics card that can run networks: with DirectX 12 on Windows, with Vulkan on
-    /// Linux.
+    /// A graphics card that can run networks: DirectX 12 on Windows, Vulkan elsewhere.
     pub gpu: bool,
+    /// The weights cannot be expanded to full precision.
+    pub halves: bool,
     pub nvidia: bool,
     /// Oldest NVIDIA driver, such as `580.88`.
     pub driver: Option<String>,
@@ -119,6 +120,7 @@ pub struct Licence {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Hardware {
     pub gpu: bool,
+    pub halves: bool,
     pub nvidia: bool,
     pub driver: Option<(u32, u32)>,
     pub compute: Option<(u32, u32)>,
@@ -139,6 +141,8 @@ impl Needs {
             Some("component-needs-nvidia")
         } else if self.gpu && !hardware.gpu {
             Some("component-needs-gpu")
+        } else if self.halves && !hardware.halves {
+            Some("error-gpu-precision")
         } else if below(&self.compute, hardware.compute) {
             Some("component-needs-compute")
         } else if below(&self.driver, hardware.driver) {
@@ -160,10 +164,21 @@ impl Catalogue {
     pub fn parse(text: &str) -> Result<Self> {
         Self::parse_for(text, PLATFORM)
     }
-    fn parse_for(text: &str, platform: &str) -> Result<Self> {
+    pub(crate) fn parse_for(text: &str, platform: &str) -> Result<Self> {
         let mut all: Self = serde_json::from_str(text)?;
         all.parts
             .retain(|p| p.platform.as_deref().is_none_or(|p| p == platform));
+        // Unlike the desktop builds, Android has only one engine. Installing
+        // page models by themselves must bring it along too.
+        if platform == "android-arm64" && all.part("webgpu").is_some() {
+            for part in all
+                .parts
+                .iter_mut()
+                .filter(|p| p.id.starts_with("models-") && p.depends.is_empty())
+            {
+                part.depends.push(vec!["webgpu".into()]);
+            }
+        }
         all.settle();
         all.check()?;
         Ok(all)
@@ -286,23 +301,22 @@ mod tests {
     /// For every system, whichever one this runs on.
     #[test]
     fn the_built_in_catalogue_is_sound() {
-        for platform in ["win-x64", "linux-x64", "linux-aarch64"] {
+        let platforms = ["win-x64", "linux-x64", "linux-aarch64", "android-arm64"];
+        for platform in platforms {
             sound(platform);
         }
         let networks: Vec<Part> = serde_json::from_str::<Catalogue>(BUILT_IN).unwrap().parts;
         let known = |p: &Part| {
             let platform = p.platform.as_deref();
-            platform.is_none_or(|p| ["win-x64", "linux-x64", "linux-aarch64"].contains(&p))
+            platform.is_none_or(|p| platforms.contains(&p))
         };
         assert!(networks.iter().all(known));
     }
     /// Nothing is offered that could not work, and nothing keeps the program from starting.
     #[test]
     fn a_system_without_parts_has_a_catalogue_all_the_same() {
-        for platform in ["android-arm64", "other"] {
-            let all = Catalogue::parse_for(BUILT_IN, platform).unwrap();
-            assert!(all.parts.is_empty(), "{platform}: {:?}", all.parts[0].id);
-        }
+        let all = Catalogue::parse_for(BUILT_IN, "other").unwrap();
+        assert!(all.parts.is_empty());
     }
     fn sound(platform: &str) {
         let all = Catalogue::parse_for(BUILT_IN, platform).unwrap();
@@ -319,8 +333,13 @@ mod tests {
         } else {
             "webgpu"
         };
-        for id in ["java", "suwayomi", "bridge", card, "tensorrt-rtx", "cuda"] {
-            assert!(all.part(id).is_some(), "{id} for {platform}");
+        assert!(all.part(card).is_some(), "{card} for {platform}");
+        for id in ["java", "suwayomi", "bridge", "tensorrt-rtx", "cuda"] {
+            assert_eq!(
+                all.part(id).is_some(),
+                platform != "android-arm64",
+                "{id} for {platform}"
+            );
         }
         // The networks may not be sold, so they never travel with the application.
         for part in all.parts.iter().filter(|p| p.id.starts_with("models-")) {
@@ -332,13 +351,49 @@ mod tests {
         assert_eq!(count, 22);
     }
     #[test]
+    fn android_finds_the_runtime_without_a_separate_provider() {
+        use crate::{Components, Fetcher, Trust};
+        use sumiya_core::Paths;
+        let catalogue = Catalogue::parse_for(BUILT_IN, "android-arm64").unwrap();
+        assert!(catalogue.part("webgpu").unwrap().depends.is_empty());
+        for model in ["models-manga", "models-illustration"] {
+            assert_eq!(catalogue.part(model).unwrap().depends, [["webgpu"]]);
+        }
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("runtime");
+        let library = folder.join("webgpu/libonnxruntime.so");
+        std::fs::create_dir_all(library.parent().unwrap()).unwrap();
+        let components = Components::with(
+            sumiya_exec::Exec::new(Default::default()).unwrap(),
+            &Paths::single(root.path()),
+            vec![folder],
+            Trust::default(),
+            catalogue,
+            Fetcher::new().unwrap(),
+        )
+        .unwrap();
+        assert!(components.ort().is_none());
+        std::fs::write(&library, []).unwrap();
+        assert!(components.ort().is_none());
+        std::fs::write(&library, b"\x7fELF").unwrap();
+        let file = std::fs::File::open(&library).unwrap();
+        assert!(components.ort().is_none());
+        let mut mode = file.metadata().unwrap().permissions();
+        mode.set_readonly(true);
+        file.set_permissions(mode).unwrap();
+        drop(file);
+        let ort = components.ort().unwrap();
+        assert_eq!(ort.ort_dll, Some(library));
+        assert!(ort.webgpu_dir.is_none());
+    }
+    #[test]
     fn mistakes_in_a_catalogue_are_found() {
-        let good = Catalogue::built_in().unwrap();
+        let good = Catalogue::parse_for(BUILT_IN, "linux-x64").unwrap();
         let broken = |change: fn(&mut Part)| {
             let mut copy = good.clone();
             change(&mut copy.parts[1]);
             let text = serde_json::to_string(&copy).unwrap();
-            assert!(Catalogue::parse(&text).is_err());
+            assert!(Catalogue::parse_for(&text, "linux-x64").is_err());
         };
         broken(|p| p.id = "../up".into());
         broken(|p| p.id = "java".into());
@@ -348,10 +403,11 @@ mod tests {
     }
     #[test]
     fn hardware_requirements() {
-        let all = Catalogue::built_in().unwrap();
+        let all = Catalogue::parse_for(BUILT_IN, "linux-aarch64").unwrap();
         let rtx = &all.part("tensorrt-rtx").unwrap().needs;
         let mut card = Hardware {
             gpu: true,
+            halves: true,
             nvidia: true,
             driver: Some((621, 47)),
             compute: Some((12, 0)),
@@ -363,8 +419,19 @@ mod tests {
         assert_eq!(rtx.unmet(&card), Some("component-needs-compute"));
         card.nvidia = false;
         assert_eq!(rtx.unmet(&card), Some("component-needs-nvidia"));
-        assert_eq!(all.part("onnxruntime").unwrap().needs.gpu, !cfg!(windows));
+        assert!(all.part("onnxruntime").unwrap().needs.gpu);
+        let windows = Catalogue::parse_for(BUILT_IN, "win-x64").unwrap();
+        assert!(!windows.part("onnxruntime").unwrap().needs.gpu);
         assert_eq!(all.part("models-manga").unwrap().needs.unmet(&card), None);
         assert!(Needs::default().unmet(&Hardware::default()).is_none());
+        let translation = Needs {
+            gpu: true,
+            halves: true,
+            ..Default::default()
+        };
+        assert_eq!(translation.unmet(&card), None);
+        card.halves = false;
+        assert_eq!(translation.unmet(&card), Some("error-gpu-precision"));
+        assert_eq!(all.part("models-manga").unwrap().needs.unmet(&card), None);
     }
 }

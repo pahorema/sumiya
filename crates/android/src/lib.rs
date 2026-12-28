@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 use sumiya_core::Result;
 use sumiya_diagnostics::{LogConfig, LogGuard, logs};
 use sumiya_platform::{Launch, Request, activity};
-use sumiya_services::App;
+use sumiya_services::{App, Profiles};
 use sumiya_ui::Start;
 
 /// The number Android compares: 1.2.3 is 10203. Without a higher one an update is refused.
@@ -76,7 +76,8 @@ fn prepare() -> bool {
 
 fn open() -> Result<App> {
     sumiya_i18n::set_system_languages(activity::languages());
-    let paths = sumiya_services::profile(sumiya_services::locate()?)?;
+    let base = sumiya_services::locate()?;
+    let paths = sumiya_services::profile(base.clone())?;
     static LOG: OnceLock<LogGuard> = OnceLock::new();
     if LOG.get().is_none() {
         let _ = LOG.set(logs::init(&LogConfig {
@@ -85,7 +86,28 @@ fn open() -> Result<App> {
             name: "sumiya",
         })?);
     }
-    let app = App::open(paths)?;
+    let app = match activity::next_profile()? {
+        Some(id) => match Profiles::new(base).open_selected(&id, App::open_quietly) {
+            Ok(app) => app,
+            Err(e) => {
+                tracing::warn!("switching profiles: {e:#}");
+                let previous = App::open_quietly(paths)?;
+                sumiya_platform::alert(&sumiya_i18n::t("profile-switch-failed"));
+                previous
+            }
+        },
+        None => App::open_quietly(paths)?,
+    };
+    Launch::set_profile(app.paths())?;
+    if let Err(e) = app
+        .database()
+        .get("controller")
+        .and_then(|buttons| buttons.map_or(Ok(()), activity::set_controller_map))
+    {
+        tracing::warn!("controller buttons: {e:#}");
+    }
+    activity::on_switch(close);
+    app.start();
     let diagnostics = &app.settings().diagnostics;
     logs::set_level(&diagnostics.level);
     logs::set_keep_days(diagnostics.keep_days);
@@ -97,8 +119,36 @@ fn open() -> Result<App> {
     Ok(app)
 }
 
+/// On Host's services worker, after any earlier notification actions and before
+/// the handover window is allowed to start another process.
+fn close() -> bool {
+    let Some(app) = OPEN.get() else { return false };
+    let saved = app.library().flush_progress();
+    let stopped = app.shutdown();
+    let downloads = activity::end_downloads();
+    let clear = sumiya_platform::Toaster::new(sumiya_platform::APP_ID)
+        .and_then(|toaster| toaster.remove_all());
+    let shortcuts = sumiya_platform::clear_recent();
+    let card = app.leave_card();
+    let mut clean = stopped && card;
+    for result in [saved, downloads, clear, shortcuts] {
+        if let Err(e) = result {
+            tracing::error!("closing profile: {e:#}");
+            clean = false;
+        }
+    }
+    clean
+}
+
 /// Runs on the thread of the activity each time a window is made, and returns at once.
 fn start() {
+    // A link may have opened another activity during shutdown. Its splash is
+    // the handover text; nobody may use the old pools again.
+    match activity::switching() {
+        Ok(false) => {}
+        Ok(true) => return,
+        Err(e) => return sumiya_platform::alert(&e.to_string()),
+    }
     // Rune installs the window in a thread-local host. Never wait here for a migration.
     let Some(app) = OPEN.get() else {
         if let Err(e) = activity::wait_for_services() {
@@ -123,6 +173,10 @@ fn act(link: &str) -> bool {
     let Some(app) = OPEN.get() else {
         return false;
     };
+    if !Launch::belongs_here(link) {
+        activity::profile_mismatch(&sumiya_i18n::t("profile-other"));
+        return false;
+    }
     let result = match Launch::from_link(link) {
         Some(Launch::Save(ids)) => app.exec().block_on(app.download_from_notice(ids)),
         Some(Launch::MarkRead(ids)) => app.exec().block_on(app.mark_read(ids, true)),

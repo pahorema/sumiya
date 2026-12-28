@@ -160,59 +160,105 @@ impl Dialog for Packages {
     fn view(&self, _: &Ui, _: &mut Cx<Ui>) -> El {
         let c = p();
         let words = super::needles(&self.filter.text);
-        let mut list = col().w_full().role("list").label(t("about-packages"));
-        let mut any = false;
-        for [name, version, licence, address] in
-            packages().filter(|x| super::found(&words, &[x[0], x[2]]))
-        {
-            any = true;
-            list = list.child(
-                row()
-                    .key(format!("package-{name}-{version}"))
-                    .role("link")
-                    .label(format!("{name} {version}, {licence}"))
-                    .focusable(true)
-                    .w_full()
-                    .py(5.)
-                    .px(6.)
-                    .gap(10.)
-                    .center_y()
-                    .radius(3.)
-                    .hover(c.hover)
-                    .cursor(Cursor::Pointer)
-                    .child(label(name, body(13., 540.), c.ink).truncate().shrink())
-                    .child(label(version, figures(12.5, 480.), c.ink3).nowrap())
-                    .child(el().grow(1.))
-                    .child(label(licence, body(12., 480.), c.ink2).truncate().shrink())
-                    .on_press(move |_: &mut Ui, tx: &mut Tx| {
-                        if let Err(e) = tx.open_url(address) {
-                            tracing::warn!("opening the browser: {e:?}");
-                        }
-                    }),
+        let found: std::rc::Rc<[_]> = packages()
+            .filter(|x| super::found(&words, &[x[0], x[2]]))
+            .collect();
+        let names = found.clone();
+        let list = if found.is_empty() {
+            label(t("empty-search"), body(13.5, 480.), c.ink3).py(16.)
+        } else {
+            rows(
+                found.len(),
+                touch(28., 60.),
+                &self.filter.text,
+                move |_, i| format!("package-{}-{}", names[i][0], names[i][1]),
+                move |_, i| {
+                    let [name, version, licence, address] = found[i];
+                    let mut line = row()
+                        .key(format!("package-{name}-{version}"))
+                        .min_h(touch(0., 48.))
+                        .press(c.press)
+                        .role("link")
+                        .label(format!("{name} {version}, {licence}"))
+                        .focusable(true)
+                        .w_full()
+                        .py(5.)
+                        .px(6.)
+                        .gap(10.)
+                        .center_y()
+                        .radius(3.)
+                        .hover(c.hover)
+                        .cursor(Cursor::Pointer)
+                        .on_press(move |_: &mut Ui, tx: &mut Tx| {
+                            if let Err(e) = tx.open_url(address) {
+                                tracing::warn!("opening the browser: {e:?}");
+                            }
+                        });
+                    if frame().mobile {
+                        line = line.child(
+                            col()
+                                .w_full()
+                                .gap(4.)
+                                .child(
+                                    label(format!("{name} {version}"), body(13., 540.), c.ink)
+                                        .w_full()
+                                        .wrap_anywhere(),
+                                )
+                                .child(
+                                    label(licence, body(12., 480.), c.ink2)
+                                        .w_full()
+                                        .wrap_anywhere(),
+                                ),
+                        );
+                    } else {
+                        line = line
+                            .child(label(name, body(13., 540.), c.ink).truncate().shrink())
+                            .child(label(version, figures(12.5, 480.), c.ink3).nowrap())
+                            .child(el().grow(1.))
+                            .child(label(licence, body(12., 480.), c.ink2).truncate().shrink());
+                    }
+                    line
+                },
+            )
+            .role("list")
+            .label(t("about-packages"))
+        };
+        let filter = row().w_full().child(field(
+            Field {
+                key: "packages-filter",
+                glyph: Some(&icons::SEARCH),
+                hint: t("about-packages-search"),
+                edit: &self.filter,
+            }
+            .search(),
+            |ui: &mut Ui| ui.overlays().dialog_mut::<Self>().map(|d| &mut d.filter),
+            |_, tx| {
+                tx.scroll_to_instant(
+                    if frame().mobile {
+                        "packages-scroll"
+                    } else {
+                        "packages-list"
+                    },
+                    0.,
+                    0.,
+                )
+            },
+            |_, _| {},
+        ));
+        let content = col().w_full().gap(12.).child(filter);
+        if frame().mobile {
+            return crate::overlay::form(
+                "packages",
+                t("about-packages"),
+                content.child(list),
+                None,
             );
-        }
-        if !any {
-            list = list.child(label(t("empty-search"), body(13.5, 480.), c.ink3).py(16.));
         }
         dialog(
             "packages",
             t("about-packages"),
             640.,
-            col()
-                .w_full()
-                .gap(12.)
-                .child(row().w_full().child(field(
-                    Field {
-                        key: "packages-filter",
-                        glyph: Some(&icons::SEARCH),
-                        hint: t("about-packages-search"),
-                        edit: &self.filter,
-                    },
-                    |ui: &mut Ui| ui.overlays().dialog_mut::<Self>().map(|d| &mut d.filter),
-                    |_, _| {},
-                    |_, _| {},
-                )))
-                .child(dialog_scroll("packages-list", list)),
+            content.child(dialog_scroll("packages-list", list)),
             vec![button("dismiss", t("close")).primary().on(|ui, _| {
                 ui.dismiss();
             })],

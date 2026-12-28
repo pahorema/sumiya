@@ -1,5 +1,5 @@
 //! AVIF and HEIC through `libheif`, which most distributions have or can install.
-use super::super::{ImageFormat, color::Samples, color::converter, probe::admit};
+use super::super::{ImageHead, color::Samples, color::converter, probe::admit};
 use moxcms::ColorProfile;
 use sumiya_core::{Error, ErrorKind, Picture, Result};
 use sumiya_platform::heif::{self, Failure};
@@ -7,7 +7,7 @@ use sumiya_platform::heif::{self, Failure};
 /// Decode, always at full size: the caller makes it smaller.
 pub(crate) fn decode(
     bytes: &[u8],
-    format: ImageFormat,
+    head: &ImageHead,
     _: Option<u32>,
     max_pixels: u64,
 ) -> Result<Picture> {
@@ -33,7 +33,7 @@ pub(crate) fn decode(
         };
         Error::new(kind, detail)
             .key(key)
-            .arg("format", format.name())
+            .arg("format", head.format.name())
     })?;
     admit(still.width, still.height, max_pixels)?;
     let profile = still

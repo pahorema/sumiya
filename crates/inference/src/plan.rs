@@ -1,7 +1,7 @@
 //! Which provider and which tile size make a page ready soonest.
 use crate::{
     Engine,
-    models::{Model, official_models},
+    models::{Arch, Model, official_models},
     profiles::GpuProfile,
     tiles::{Axis, Margins},
     upscale::TileNetwork,
@@ -83,11 +83,30 @@ pub(crate) fn open_ms(
     }
 }
 
-pub(crate) fn sizes(model: &Model, wanted: u32) -> Vec<u32> {
-    match (model.tile, wanted) {
-        (Some(only), _) => vec![only],
-        (None, 0) => model.tiles().to_vec(),
-        (None, wanted) => vec![wanted.clamp(160, 1024).next_multiple_of(16)],
+/// WebGPU guarantees a 128 MiB binding. A 4× convolution with 64 channels
+/// reaches it at 256 pixels in half precision and 181 in full precision.
+pub(crate) fn phone_sizes(model: &Model, halves: bool) -> &'static [u32] {
+    match (model.arch, model.factor, halves) {
+        (_, 4, false) => &[160],
+        (Arch::FdatXl, _, _) | (_, _, false) => &[160, 192],
+        _ => &[160, 192, 256],
+    }
+}
+
+fn sizes(model: &Model, wanted: u32, phone: Option<bool>) -> Vec<u32> {
+    if let Some(only) = model.tile {
+        return vec![only];
+    }
+    let (automatic, largest) = if let Some(halves) = phone {
+        let choices = phone_sizes(model, halves);
+        (choices, choices[choices.len() - 1])
+    } else {
+        (model.tiles(), 1024)
+    };
+    if wanted == 0 {
+        automatic.to_vec()
+    } else {
+        vec![wanted.clamp(160, largest).next_multiple_of(16)]
     }
 }
 
@@ -105,7 +124,8 @@ pub(crate) fn choose(
     let model = &network.model;
     let measured = engine.profiles().all();
     let margins = model.margins();
-    let sizes = sizes(model, wanted);
+    let phone = cfg!(target_os = "android").then(|| engine.loader().gpu.halves());
+    let sizes = sizes(model, wanted, phone);
     let smallest = sizes.iter().copied().min();
     let run = |provider: Provider, side: u32| {
         let count = tiles(size, side, margins);
@@ -181,6 +201,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn phone_tiles_fit_a_webgpu_binding_even_with_a_desktop_override() {
+        let model = official_models()
+            .iter()
+            .find(|m| m.arch == Arch::Esrgan && m.factor == 4)
+            .unwrap();
+        for halves in [true, false] {
+            for wanted in [0, 192, 256, 1024] {
+                let sizes = sizes(model, wanted, Some(halves));
+                assert!(!sizes.is_empty());
+                for side in sizes {
+                    assert!(side > 2 * model.margins().border as u32 && side.is_multiple_of(16));
+                    assert!((side * 4).pow(2) * 64 * if halves { 2 } else { 4 } <= 128 << 20);
+                }
+            }
+        }
+        assert_eq!(sizes(model, 512, None), [512]);
+        assert!(sizes(model, 0, Some(true)).len() > 1);
+    }
     #[test]
     fn estimates_learn_from_measurements() {
         let all = official_models();

@@ -21,7 +21,9 @@ pub use names::{NameParts, clean_component, expand};
 pub use progress::{Hold, QueueProgress, Totals};
 pub use queue::{Control, Pick, Place, Target};
 pub use scheduler::PageProcessor;
-pub use storage::{ChapterHealth, MoveReport, SourceSpace, SpaceUsage, Step, TitleSpace};
+pub use storage::{
+    ChapterHealth, MoveReport, SourceSpace, SpaceUsage, Step, TitleSpace, Unavailable,
+};
 
 use std::{
     collections::HashMap,
@@ -48,6 +50,13 @@ struct Pauses {
     readers: CancellationToken,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Policy {
+    #[default]
+    Unchecked,
+    Checked(Option<Hold>),
+}
+
 pub(crate) struct Inner {
     exec: Exec,
     db: Database,
@@ -66,10 +75,13 @@ pub(crate) struct Inner {
     processor: Mutex<Option<Arc<dyn PageProcessor>>>,
     /// What the caller asked for, and what is in force.
     asked: Mutex<Pauses>,
-    hold: Mutex<Option<Hold>>,
+    hold: Mutex<Policy>,
+    /// Some providers answer queries even while uploads fail.
+    blocked: Mutex<Option<(std::path::PathBuf, Instant)>>,
     forced: AtomicBool,
     started: AtomicBool,
     wake: Notify,
+    retired: Notify,
 }
 
 /// Cheap to clone; every clone is the same service.
@@ -105,10 +117,18 @@ impl Downloads {
             processor: Mutex::default(),
             asked: Mutex::default(),
             hold: Mutex::default(),
+            blocked: Mutex::default(),
             forced: AtomicBool::new(false),
             started: AtomicBool::new(false),
             wake: Notify::new(),
+            retired: Notify::new(),
         }))
+    }
+
+    /// A chapter left a destination which is no longer selected. The last one there
+    /// may have been keeping the permission alive.
+    pub async fn retired_folder(&self) {
+        self.0.retired.notified().await;
     }
 
     pub(crate) async fn disk<T: Send + 'static>(

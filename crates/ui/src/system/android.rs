@@ -134,6 +134,14 @@ pub fn ask_folder(
 ) {
     pick(ui, Pick::Folder, then);
 }
+pub fn ask_writable_folder(
+    ui: &mut Ui,
+    _: &mut Tx,
+    _: FileDialogOptions,
+    then: impl FnOnce(&mut Ui, PathBuf, &mut Tx) + Send + 'static,
+) {
+    pick(ui, Pick::WritableFolder, then);
+}
 
 fn outgoing(
     ui: &mut Ui,
@@ -201,6 +209,19 @@ pub fn saved(ui: &mut Ui, path: PathBuf, then: impl FnOnce(&mut Ui, PathBuf) + S
     }
 }
 
+/// The handover window waits for shutdown without holding up either UI thread.
+pub fn switch_profile(ui: &mut Ui, id: String) {
+    if let Err(e) = activity::switch_profile(
+        &id,
+        &sumiya_i18n::t("profile-switching"),
+        &sumiya_i18n::t("profile-switch-refused"),
+    ) {
+        ui.report(&e);
+    } else {
+        ui.put_away();
+    }
+}
+
 /// The system asks whether to install it, and starts nothing by itself.
 pub fn apply_update(ui: &mut Ui, _: &mut Tx) {
     let app = ui.app.clone();
@@ -235,7 +256,10 @@ fn place(ui: &Ui) -> Vec<u8> {
         Route::Settings(section) => Launch::Settings(section.map(str::to_owned)),
         _ => return Vec::new(),
     };
-    launch.link().unwrap_or_default().into_bytes()
+    launch
+        .link()
+        .map(|link| Launch::qualify(&link).into_bytes())
+        .unwrap_or_default()
 }
 fn go_back_to(ui: &mut Ui, place: &[u8]) {
     let launch = std::str::from_utf8(place).ok().and_then(Launch::from_link);
@@ -264,6 +288,11 @@ pub fn window(window: App<Ui>) -> App<Ui> {
         .on_open_url(|ui: &mut Ui, link, tx| {
             if let Some(launch) = Launch::from_link(link) {
                 ui.launch(launch, tx, false);
+            } else if Launch::for_another_profile(link) {
+                ui.overlays().toast(
+                    sumiya_core::NoticeLevel::Info,
+                    sumiya_i18n::t("profile-other"),
+                );
             }
         })
         .on_visibility(|ui: &mut Ui, shown, _| {

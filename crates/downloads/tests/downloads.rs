@@ -266,6 +266,453 @@ fn chapters(ids: &[i64]) -> Vec<ChapterId> {
     ids.iter().map(|n| ChapterId(*n)).collect()
 }
 
+#[path = "../../files/tests/common/mod.rs"]
+mod documents;
+
+fn drive() -> std::sync::MutexGuard<'static, Arc<Mutex<documents::Drive>>> {
+    static DRIVE: std::sync::LazyLock<Mutex<Arc<Mutex<documents::Drive>>>> =
+        std::sync::LazyLock::new(|| Mutex::new(documents::provide()));
+    let drive = DRIVE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut empty = documents::Drive::default();
+    empty.items.insert(documents::ROOT.into(), None);
+    *drive.lock().unwrap() = empty;
+    drive
+}
+
+#[test]
+fn an_archive_too_large_for_the_remaining_space_does_not_block_smaller_chapters() {
+    let drive = drive();
+    let w = World::new();
+    w.set(|s| {
+        s.downloads.folder = Some(documents::ROOT.into());
+        s.downloads.workers = 1;
+    });
+    // The compressed first page alone exceeds the space above the reserve.
+    let mut random = image::RgbImage::new(192, 192);
+    let mut seed = 43_u32;
+    for byte in random.as_mut() {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        *byte = (seed >> 24) as u8;
+    }
+    let id = ChapterId(1);
+    std::fs::create_dir_all(w.paths.chapter(id)).unwrap();
+    random
+        .save_with_format(w.paths.page(id, 0), image::ImageFormat::Png)
+        .unwrap();
+    w.sql("UPDATE chapter SET pages=1 WHERE id=1");
+    drive.lock().unwrap().free = Some((512 << 20) + (32 << 10));
+    w.downloads.start();
+    w.run(async {
+        w.downloads.now(chapters(&[1, 5]), false).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), w.until(5, DownloadState::Done))
+            .await
+            .unwrap();
+        let jobs = w.downloads.list().await.unwrap();
+        let failed = jobs.iter().find(|row| row.chapter == id).unwrap();
+        assert_eq!(failed.state, DownloadState::Failed);
+        assert!(
+            failed
+                .error
+                .as_deref()
+                .unwrap()
+                .starts_with("error-download-space\n")
+        );
+        assert_eq!(failed.attempts, 1);
+        assert!(w.paths.page(id, 0).is_file());
+        assert_eq!(w.downloads.progress().await.unwrap().hold, None);
+    });
+}
+
+#[test]
+fn an_old_upload_failure_does_not_block_the_new_download_folder() {
+    let drive = drive();
+    let w = World::new();
+    w.set(|s| {
+        s.downloads.folder = Some(documents::ROOT.into());
+        s.downloads.name_pattern = "{chapter}".into();
+        s.downloads.workers = 1;
+    });
+    let next = PathBuf::from("/documents/next/Other");
+    drive.lock().unwrap().items.insert(next.clone(), None);
+    let folder = next.clone();
+    let settings = w.settings.clone();
+    let state = Arc::clone(&drive);
+    drive.lock().unwrap().on_create = Some(Box::new(move || {
+        settings.lock().unwrap().downloads.folder = Some(folder);
+        state.lock().unwrap().away_root = Some(documents::ROOT.into());
+    }));
+    w.downloads.start();
+    w.run(async {
+        w.downloads.now(chapters(&[1, 5]), false).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), w.until(5, DownloadState::Done))
+            .await
+            .unwrap();
+        assert!(
+            w.downloads
+                .chapter_place(ChapterId(5))
+                .await
+                .unwrap()
+                .starts_with(next)
+        );
+        assert_eq!(w.downloads.progress().await.unwrap().hold, None);
+    });
+}
+
+#[test]
+fn cancelling_an_upload_does_not_hold_the_next_chapter() {
+    let drive = drive();
+    let w = World::new();
+    w.set(|s| {
+        s.downloads.folder = Some(documents::ROOT.into());
+        s.downloads.name_pattern = "{chapter}".into();
+        s.downloads.workers = 2;
+        s.downloads.per_source = 2;
+    });
+    let started = Arc::new(tokio::sync::Notify::new());
+    let signal = started.clone();
+    let (release, blocked) = std::sync::mpsc::channel();
+    drive.lock().unwrap().on_create = Some(Box::new(move || {
+        signal.notify_one();
+        blocked.recv_timeout(Duration::from_secs(3)).unwrap();
+    }));
+    w.downloads.start();
+    w.run(async {
+        w.downloads.now(chapters(&[5]), false).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), started.notified())
+            .await
+            .unwrap();
+        let next = Arc::new(tokio::sync::Notify::new());
+        let uploading = next.clone();
+        let (go, waiting) = std::sync::mpsc::channel();
+        drive.lock().unwrap().on_open = Some(Box::new(move || {
+            uploading.notify_one();
+            waiting.recv_timeout(Duration::from_secs(6)).unwrap();
+        }));
+        w.downloads.now(chapters(&[1]), false).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), next.notified())
+            .await
+            .unwrap();
+        w.downloads
+            .control(Target::Chapters(chapters(&[5])), Control::Pause)
+            .await
+            .unwrap();
+        release.send(()).unwrap();
+        // Another job can be claimed only after the cancelled upload has settled.
+        w.downloads.now(chapters(&[2]), false).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while w.state(2).await != Some(DownloadState::Done) {
+                assert_ne!(
+                    w.downloads.progress().await.unwrap().hold,
+                    Some(Hold::Folder)
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        go.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), w.until(1, DownloadState::Done))
+            .await
+            .unwrap();
+        assert_eq!(w.state(5).await, Some(DownloadState::Paused));
+        assert!(w.downloads.progress().await.unwrap().hold.is_none());
+        assert_eq!(w.site.sent("a1"), (0..10).collect::<Vec<_>>());
+    });
+}
+
+#[test]
+fn a_lost_source_does_not_stop_a_move_from_other_sources() {
+    let drive = drive();
+    let w = World::new();
+    w.set(|s| s.downloads.folder = Some(documents::ROOT.into()));
+    w.downloads.start();
+    w.run(async {
+        w.downloads.now(chapters(&[1, 2, 3]), false).await.unwrap();
+        for n in 1..=3 {
+            w.until(n, DownloadState::Done).await;
+        }
+        w.sql("UPDATE chapter SET location='/documents/lost/Card/book.cbz' WHERE id=2");
+        drive.lock().unwrap().away_root = Some("/documents/lost/Card".into());
+        w.set(|s| s.downloads.folder = None);
+        let moved = w
+            .downloads
+            .relocate(&Target::Chapters(chapters(&[1, 2, 3])), None, &ctl(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            (moved.moved, moved.failed.len(), moved.failed[0].0),
+            (2, 1, ChapterId(2))
+        );
+        assert!(w.chapter(2).0 && w.chapter(2).2.is_some());
+        assert!(w.files(1) > 0 && w.files(3) > 0);
+        w.sql("UPDATE chapter SET progress=3 WHERE id=2");
+        let (bytes, deleted, away) = w.downloads.delete_available(chapters(&[2])).await.unwrap();
+        assert_eq!((bytes, deleted, away.len()), (0, 0, 1));
+        assert!(w.chapter(2).0);
+        let missing = PathBuf::from(w.chapter(2).2.unwrap());
+        drive
+            .lock()
+            .unwrap()
+            .items
+            .insert(missing.clone(), Some(b"still there".to_vec()));
+        assert_eq!(w.downloads.forget_unavailable(away).await.unwrap(), 1);
+        assert!(!w.chapter(2).0 && w.chapter(2).2.is_none());
+        assert_eq!(
+            drive.lock().unwrap().items[&missing].as_deref(),
+            Some(b"still there".as_slice())
+        );
+        let progress =
+            w.db.read(|db| {
+                Ok(
+                    db.query_row("SELECT progress FROM chapter WHERE id=2", [], |r| {
+                        r.get::<_, i64>(0)
+                    })?,
+                )
+            })
+            .unwrap();
+        assert_eq!(progress, 3);
+    });
+}
+
+#[test]
+fn documents_wait_when_away_and_keep_whole_chapters_across_moves() {
+    let drive = drive();
+    let w = World::new();
+    let root = PathBuf::from(documents::ROOT);
+    let chapter = ChapterId(5);
+    w.set(|s| s.downloads.folder = Some(root.clone()));
+    drive.lock().unwrap().absent = true;
+    w.downloads.start();
+    w.run(async {
+        w.downloads.now(vec![chapter], false).await.unwrap();
+        let downloads = &w.downloads;
+        let wait_for = |hold| async move {
+            while downloads.progress().await.unwrap().hold != Some(hold) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        wait_for(Hold::Folder).await;
+        {
+            let mut provider = drive.lock().unwrap();
+            provider.absent = false;
+            provider.free = Some(1024);
+        }
+        w.downloads.nudge();
+        wait_for(Hold::Space).await;
+        assert_eq!(w.site.requests.load(Ordering::SeqCst), 0);
+        {
+            let mut provider = drive.lock().unwrap();
+            provider.free = None;
+            provider.slow = true;
+        }
+        w.downloads.nudge();
+        w.until(5, DownloadState::Done).await;
+        let outside = w.downloads.chapter_place(chapter).await.unwrap();
+        assert!(outside.starts_with(&root) && outside.extension().unwrap() == "cbz");
+        let PageData::Bytes(page) = w.downloads.page(chapter, 1, &ctl()).await.unwrap() else {
+            panic!()
+        };
+        assert_eq!(page, picture("b1", 1));
+        let opened = drive.lock().unwrap().opens;
+        let PageData::Bytes(page) = w.downloads.page(chapter, 2, &ctl()).await.unwrap() else {
+            panic!()
+        };
+        assert_eq!(page, picture("b1", 2));
+        assert_eq!(drive.lock().unwrap().opens, opened);
+        drive.lock().unwrap().absent = true;
+        assert_eq!(
+            w.downloads
+                .verify(chapter, &ctl())
+                .await
+                .unwrap_err()
+                .message_key(),
+            "error-download-place"
+        );
+        assert!(w.downloads.delete(&[chapter]).await.is_err());
+        assert!(w.chapter(5).0);
+        drive.lock().unwrap().absent = false;
+        w.set(|s| s.downloads.folder = None);
+        // Losing a NORMAL-mode WAL commit after unlinking the archive leaves no book.
+        w.sql(
+            "CREATE TEMP TRIGGER durable_move BEFORE UPDATE OF location ON chapter
+            WHEN old.location IS NOT NULL AND new.location IS NULL
+            AND (SELECT synchronous FROM pragma_synchronous)<2
+            BEGIN SELECT raise(ABORT, 'unsafe move'); END",
+        );
+        let back = w
+            .downloads
+            .relocate(&Target::All, Some(root.clone()), &ctl(), None)
+            .await
+            .unwrap();
+        assert_eq!(back.moved, 1);
+        assert!(!sumiya_files::exists(&outside).unwrap());
+        assert_eq!(
+            std::fs::read(w.paths.page(chapter, 1)).unwrap(),
+            picture("b1", 1)
+        );
+        w.set(|s| s.downloads.folder = Some(root.clone()));
+        drive.lock().unwrap().truncate = true;
+        let failed = w
+            .downloads
+            .relocate(&Target::All, None, &ctl(), None)
+            .await
+            .unwrap();
+        assert_eq!(failed.failed[0].0, chapter);
+        assert!(w.chapter(5).2.is_none());
+        assert_eq!(w.files(5), 3);
+        drive.lock().unwrap().truncate = false;
+        let interrupted = ctl();
+        let cancel = interrupted.cancel.clone();
+        drive.lock().unwrap().on_rename = Some(Box::new(move || cancel.cancel()));
+        assert_eq!(
+            w.downloads
+                .relocate(&Target::All, None, &interrupted, None)
+                .await
+                .unwrap()
+                .moved,
+            1
+        );
+        assert_eq!(w.files(5), 0);
+        assert!(
+            w.downloads
+                .verify(chapter, &ctl())
+                .await
+                .unwrap()
+                .is_sound()
+        );
+        let provider = sumiya_files::documents(&outside).unwrap();
+        w.sql("DROP TRIGGER durable_move");
+        // Kill or disconnect during the two renames. A check, not just startup,
+        // must be able to put the chapter back.
+        w.db.set("downloads/repair/5", &outside).unwrap();
+        let pending = sumiya_files::Pending::bytes(&outside, b"replacement").unwrap();
+        drive.lock().unwrap().interrupted = true;
+        assert!(pending.replace().is_err());
+        drive.lock().unwrap().absent = false;
+        drive.lock().unwrap().interrupted = false;
+        assert!(provider.meta(&outside).is_err());
+        assert!(
+            w.downloads
+                .verify(chapter, &ctl())
+                .await
+                .unwrap()
+                .is_sound()
+        );
+        // A provider can finish after the timeout, even after a first recovery pass.
+        drive.lock().unwrap().delay_rename = true;
+        assert!(w.downloads.delete(&[chapter]).await.is_err());
+        w.downloads.reconcile().await.unwrap();
+        let (source, staged) = drive.lock().unwrap().pending.take().unwrap();
+        provider.rename(&source, &staged).unwrap();
+        assert!(
+            w.downloads
+                .verify(chapter, &ctl())
+                .await
+                .unwrap()
+                .is_sound()
+        );
+        assert!(sumiya_files::exists(&outside).unwrap());
+        assert!(!sumiya_files::exists(&staged).unwrap());
+        w.set(|s| s.downloads.folder = None);
+        w.downloads.delete(&[chapter]).await.unwrap();
+        assert!(!sumiya_files::exists(&outside).unwrap());
+        tokio::time::timeout(Duration::from_secs(1), w.downloads.retired_folder())
+            .await
+            .unwrap();
+        w.downloads.now(chapters(&[1, 2]), false).await.unwrap();
+        w.until(1, DownloadState::Done).await;
+        w.until(2, DownloadState::Done).await;
+        w.set(|s| s.downloads.folder = Some(root.clone()));
+        let moving = ctl();
+        let stop = moving.cancel.clone();
+        let after_first = Arc::new(move |done, _| {
+            if done == 1 {
+                stop.cancel();
+            }
+        });
+        let result = w
+            .downloads
+            .relocate(&Target::All, None, &moving, Some(after_first))
+            .await;
+        assert!(result.unwrap_err().is_cancelled());
+        let left = [w.chapter(1).2, w.chapter(2).2];
+        assert_eq!(left.iter().flatten().count(), 1);
+        assert_eq!(w.downloads.remaining_move().await.unwrap().0, 1);
+        let resumed = w
+            .downloads
+            .relocate(&Target::All, None, &ctl(), None)
+            .await
+            .unwrap();
+        assert_eq!((resumed.skipped, resumed.moved), (1, 1));
+        assert_eq!(w.downloads.remaining_move().await.unwrap(), (0, 0));
+        for id in chapters(&[1, 2]) {
+            assert!(w.downloads.verify(id, &ctl()).await.unwrap().is_sound());
+        }
+        // Ten chapters, with just the middle book removed through the file manager.
+        w.sql(
+            "INSERT INTO chapter(id,manga,url,title,position,pages,offline,location)
+            SELECT 50+value, 1, 'extra'||value, 'Extra '||value, 50+value, 10, 1,
+            '/documents/b8ec/Drive/Extra '||value||'.cbz' FROM json_each('[1,2,3,4,5,6,7,8,9,10]')",
+        );
+        let copy = w.downloads.chapter_place(ChapterId(1)).await.unwrap();
+        {
+            let mut d = drive.lock().unwrap();
+            let bytes = d.items[&copy].clone();
+            for n in 1..=10 {
+                if n != 5 {
+                    d.items
+                        .insert(root.join(format!("Extra {n}.cbz")), bytes.clone());
+                }
+            }
+        }
+        w.set(|s| s.downloads.folder = None);
+        let ids = (51..=60).map(ChapterId).collect();
+        let report = w
+            .downloads
+            .relocate(&Target::Chapters(ids), Some(root.clone()), &ctl(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            (report.moved, report.failed.len(), report.failed[0].0),
+            (9, 1, ChapterId(55))
+        );
+        assert_eq!(
+            w.downloads
+                .verify(ChapterId(55), &ctl())
+                .await
+                .unwrap()
+                .missing,
+            (0..10).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            w.downloads
+                .page(ChapterId(55), 0, &ctl())
+                .await
+                .unwrap_err()
+                .message_key(),
+            "error-book-missing"
+        );
+        w.downloads.delete(&[ChapterId(55)]).await.unwrap();
+        assert!(!w.chapter(55).0 && w.chapter(55).2.is_none());
+        // An upload timeout on an available drive consumes an attempt. A missing
+        // drive instead pauses the queue, as at the beginning of this test.
+        w.set(|s| s.downloads.folder = Some(root.clone()));
+        drive.lock().unwrap().delay_rename = true;
+        w.downloads.now(chapters(&[3]), false).await.unwrap();
+        loop {
+            let jobs = w.downloads.list().await.unwrap();
+            let job = jobs.iter().find(|job| job.chapter == ChapterId(3)).unwrap();
+            if job.attempts > 0 || w.downloads.progress().await.unwrap().hold.is_some() {
+                assert_eq!((job.state, job.attempts), (DownloadState::Queued, 1));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+}
+
 #[test]
 fn a_chapter_from_queue_to_disk() {
     let w = World::new();
@@ -836,6 +1283,33 @@ fn a_move_stays_successful_when_the_old_copy_cannot_be_removed() {
             .unwrap()
             .is_sound()
     );
+}
+
+#[test]
+fn one_obstructed_series_does_not_stop_a_desktop_move() {
+    let w = World::new();
+    w.downloads.start();
+    w.run(async {
+        w.downloads.now(chapters(&[1, 5]), false).await.unwrap();
+        w.until(1, DownloadState::Done).await;
+        w.until(5, DownloadState::Done).await;
+        let folder = w.dir.path().join("library");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("Alfa꞉ uno"), b"mine").unwrap();
+        w.set(|s| {
+            s.downloads.folder = Some(folder.clone());
+            s.downloads.name_pattern = "{title}/{chapter}".into();
+            s.downloads.as_cbz = true;
+        });
+        let report = w
+            .downloads
+            .relocate(&Target::Chapters(chapters(&[1, 5])), None, &ctl(), None)
+            .await
+            .unwrap();
+        assert_eq!((report.failed[0].0, report.moved), (ChapterId(1), 1));
+        assert!(w.chapter(1).2.is_none() && w.chapter(5).2.is_some());
+        assert_eq!(std::fs::read(folder.join("Alfa꞉ uno")).unwrap(), b"mine");
+    });
 }
 
 #[test]

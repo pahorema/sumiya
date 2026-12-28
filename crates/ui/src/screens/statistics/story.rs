@@ -1214,7 +1214,7 @@ impl Story {
     // ── On screen ────────────────────────────────────────────────────────────────────
     pub fn view(&self, ui: &Ui, cx: &mut Cx<Ui>) -> El {
         let f = frame();
-        let bar = crate::reader::top();
+        let bar = touch(crate::reader::top(), f.safe[0] + 56.);
         let Some(review) = &self.review else {
             let c = p();
             return el()
@@ -1244,7 +1244,7 @@ impl Story {
         };
         let k = inks(card);
         cx.caption_color(k.ink);
-        let area = Area::new(f.w, f.h - f.safe[2], bar + 26.);
+        let area = Area::new(f.w, f.h - f.safe[2], bar + touch(26., 48.));
         let face = draw(ui, review, card, area)
             .key(format!("card-{}", self.at))
             .role("img")
@@ -1301,6 +1301,47 @@ impl Story {
     /// Where one is among the cards.
     fn ticks(&self, k: Inks, top: f32) -> El {
         let f = frame();
+        if f.mobile {
+            let count = self.deck.len();
+            return row()
+                .key("story-position")
+                .role("slider")
+                .label(t("story-cards"))
+                .range_value((self.at + 1) as f64, 1., count as f64)
+                .range_step(1.)
+                .focusable(true)
+                .absolute(24. + f.safe[3], top)
+                .size(f.w - 48. - f.safe[1] - f.safe[3], 48.)
+                .gap(6.)
+                .center_y()
+                .children((0..count).map(|i| {
+                    el().grow(1.)
+                        .h(if i == self.at { 4. } else { 2. })
+                        .radius(1.)
+                        .fill(if i <= self.at {
+                            k.ink
+                        } else {
+                            k.ink.alpha(0.28)
+                        })
+                }))
+                .on_press(move |ui: &mut Ui, tx: &mut Tx| {
+                    if let Some(at) = tx.press_point() {
+                        let to = ((at.x / at.w * count as f32) as usize).min(count - 1);
+                        screen(ui, |s, _| {
+                            if let Some(story) = &mut s.story {
+                                story.go(to);
+                            }
+                        });
+                    }
+                })
+                .on_step(|ui: &mut Ui, by, _| {
+                    screen(ui, |s, _| {
+                        if let Some(story) = &mut s.story {
+                            story.step(by as isize);
+                        }
+                    })
+                });
+        }
         let mut line = row()
             .absolute(24., top + 2.)
             .size(f.w - 48., 16.)
@@ -1377,7 +1418,7 @@ impl Story {
                 .glyph(&icons::PAGE_STRIP),
             ],
         );
-        let height = touch(34., 44.);
+        let height = touch(34., 48.);
         row()
             .key("story-save")
             .role("button")
@@ -1385,7 +1426,8 @@ impl Story {
             .has_popup(rune::HasPopup::Menu)
             .focusable(true)
             .no_window_drag()
-            .absolute(14. + height + 8., 8. + frame().safe[0])
+            .absolute(frame().safe[3] + 14. + height + 8., 8. + frame().safe[0])
+            .press(k.ink.alpha(0.18))
             .h(height)
             .px(12.)
             .gap(8.)
@@ -1457,8 +1499,9 @@ fn leave(ink: Color) -> El {
         .help(t("close"))
         .focusable(true)
         .no_window_drag()
-        .absolute(14., 8. + frame().safe[0])
-        .size(touch(34., 44.), touch(34., 44.))
+        .absolute(14. + frame().safe[3], 8. + frame().safe[0])
+        .size(touch(34., 48.), touch(34., 48.))
+        .press(ink.alpha(0.18))
         .center()
         .radius(4.)
         .hover(ink.alpha(0.12))

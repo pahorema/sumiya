@@ -59,6 +59,9 @@ fn refresh(ui: &mut Ui) {
     };
     let request = palette.begin();
     let text = palette.field.text.trim().to_owned();
+    if text.is_empty() && ui.settings().privacy.incognito {
+        return;
+    }
     let app = ui.app.clone();
     ui.work(
         &request.clone(),
@@ -97,7 +100,7 @@ impl Palette {
         let words: Vec<&str> = needle.split_whitespace().collect();
         let mut hits: Vec<Hit<'_>> = Vec::new();
         let commands = commands::all()
-            .filter(|c| (c.when)(ui) && c.id != "palette")
+            .filter(|c| c.id != "palette" && c.supported() && (c.when)(ui))
             .filter(|c| {
                 if words.is_empty() {
                     return true;
@@ -106,12 +109,20 @@ impl Palette {
                 words.iter().all(|w| name.contains(w))
             })
             .map(Hit::Command);
-        if words.is_empty() {
-            hits.extend(self.titles.iter().take(5).map(Hit::Title));
-            hits.extend(commands.take(12));
+        let titles = if !words.is_empty() {
+            self.titles.len()
+        } else if ui.settings().privacy.incognito {
+            0
         } else {
-            hits.extend(self.titles.iter().map(Hit::Title));
+            5
+        };
+        hits.extend(self.titles.iter().take(titles).map(Hit::Title));
+        if frame().mobile {
+            hits.extend(commands);
+        } else {
             hits.extend(commands.take(12));
+        }
+        if !words.is_empty() {
             hits.push(Hit::Search);
         }
         hits
@@ -123,6 +134,8 @@ impl Palette {
         let width = (f.w - 32.).min(620.);
         let hits = self.hits(ui);
         let chosen = self.selected(&hits);
+        let field_height = (40. * f.text).round().max(touch(0., 48.));
+        let line_height = (24. * f.text).round();
         let mut list = col().role("listbox").label(t("command-palette")).w_full();
         for (i, hit) in hits.iter().enumerate() {
             let on = i == chosen;
@@ -131,7 +144,8 @@ impl Palette {
                 .role("option")
                 .checked(on)
                 .w_full()
-                .min_h((42. * f.text).round().max(42.))
+                .min_h((42. * f.text).round().max(touch(42., 48.)))
+                .press(c.press)
                 .px(10.)
                 .gap(12.)
                 .center_y()
@@ -141,11 +155,7 @@ impl Palette {
                 .cursor(Cursor::Pointer);
             line = match hit {
                 Hit::Command(command) => {
-                    let keys = commands::keys(ui, command.id)
-                        .into_iter()
-                        .next()
-                        .filter(|_| !f.mobile)
-                        .unwrap_or_default();
+                    let keys = command.chords(ui).next().filter(|_| !f.mobile);
                     line.label(name(command))
                         .child(
                             el().size(28., 20.)
@@ -158,7 +168,9 @@ impl Palette {
                                 .shrink()
                                 .truncate(),
                         )
-                        .child(label(keys, body(12., 500.), c.ink3).nowrap())
+                        .children(
+                            keys.map(|key| label(key.to_owned(), body(12., 500.), c.ink3).nowrap()),
+                        )
                 }
                 Hit::Title(m) => line
                     .label(m.title.clone())
@@ -224,13 +236,13 @@ impl Palette {
                     .child(
                         row()
                             .w_full()
-                            .h((46. * f.text).round())
+                            .h((46. * f.text).round().max(touch(0., 48.)))
                             .px(10.)
                             .gap(12.)
                             .center_y()
                             .child(icon(&icons::SEARCH, 18.).color(c.accent_ink))
                             .child(
-                                text_input(&self.field, body(16., 480.).lh((24. * f.text).round()))
+                                text_input(&self.field, body(16., 480.).lh(line_height))
                                     .key("palette-input")
                                     .label(t("command-palette"))
                                     .placeholder(t("palette-hint"), c.ink3)
@@ -238,10 +250,13 @@ impl Palette {
                                     .caret(c.accent_ink, c.accent_soft)
                                     .no_focus_ring()
                                     .single_line()
+                                    .input_mode(rune::InputMode::Search)
+                                    .enter_key_hint(rune::EnterKeyHint::Go)
+                                    .autocorrect(false)
                                     .grow(1.)
                                     .shrink()
-                                    .h((40. * f.text).round())
-                                    .py((8. * f.text).round())
+                                    .h(field_height)
+                                    .py((field_height - line_height) / 2.)
                                     .on_edit_opt(|ui: &mut Ui| {
                                         ui.overlays().palette.as_mut().map(|p| &mut p.field)
                                     })

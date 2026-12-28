@@ -482,7 +482,12 @@ impl SyncService {
         self.disk(move |i| i.db.set(STATE, &state)).await
     }
 
-    async fn connect(&self, settings: &Settings, ctl: &Ctl) -> Result<(Box<dyn Remote>, String)> {
+    async fn connect(
+        &self,
+        settings: &Settings,
+        device: &str,
+        ctl: &Ctl,
+    ) -> Result<(Box<dyn Remote>, String)> {
         let raw = settings
             .backup
             .sync_target
@@ -490,7 +495,15 @@ impl SyncService {
             .filter(|t| !t.trim().is_empty())
             .or_kind(ErrorKind::Invalid, "no place to synchronise with")?;
         let remote: Box<dyn Remote> = match Target::parse(&raw)? {
-            Target::Folder(path) => Box::new(self.disk(move |_| Folder::open(&path)).await?),
+            Target::Folder(path) => {
+                let device = device.to_owned();
+                Box::new(
+                    self.0
+                        .exec
+                        .disk(ctl, move || Folder::open(&path, &device))
+                        .await?,
+                )
+            }
             Target::WebDav(url) => {
                 ensure!(!settings.network.offline, Offline, "offline mode is on");
                 let login = self
@@ -647,7 +660,7 @@ impl SyncService {
             Invalid,
             "this device is in use"
         );
-        let (remote, target) = self.connect(&settings, ctl).await?;
+        let (remote, target) = self.connect(&settings, &state.device, ctl).await?;
         let (key, mark) = self.unlock(remote.as_ref(), ctl).await?;
         let key = key.as_ref();
         // Recognise our last publication before resetting the export cursor.

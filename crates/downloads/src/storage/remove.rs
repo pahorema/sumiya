@@ -77,36 +77,61 @@ impl Removal {
         let parent = path
             .parent()
             .or_kind(ErrorKind::Invalid, "chapter has no parent")?;
-        let present = match path.symlink_metadata() {
-            Ok(meta) => {
+        let provider = sumiya_files::documents(path);
+        let present = if let Some(provider) = provider {
+            provider
+                .writable(parent)
+                .map_err(|e| super::unreachable_place(path, &e.into()))?;
+            if super::document_exists(path)? {
                 ensure!(
-                    if matches!(row.spot, Spot::Archive(_)) {
-                        meta.is_file()
-                    } else {
-                        meta.is_dir()
-                    },
+                    matches!(row.spot, Spot::Archive(_)),
                     Conflict,
                     "chapter changed type"
                 );
-                // A recent save wins over an older visit, even after clearing the queue.
-                if let Some(limit) = before
-                    && meta
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                        .is_none_or(|age| age.as_secs() as i64 > limit)
-                {
-                    return Ok(None);
+                if let Some(limit) = before {
+                    let modified = provider.meta(path)?.modified;
+                    if modified <= 0 || modified / 1000 > limit {
+                        return Ok(None);
+                    }
                 }
                 true
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if before.is_some() {
-                    return Ok(None);
-                }
+            } else if before.is_some() {
+                return Ok(None);
+            } else {
                 false
             }
-            Err(e) => return Err(e.into()),
+        } else {
+            match path.symlink_metadata() {
+                Ok(meta) => {
+                    ensure!(
+                        if matches!(row.spot, Spot::Archive(_)) {
+                            meta.is_file()
+                        } else {
+                            meta.is_dir()
+                        },
+                        Conflict,
+                        "chapter changed type"
+                    );
+                    // A recent save wins over an older visit, even after clearing the queue.
+                    if let Some(limit) = before
+                        && meta
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                            .is_none_or(|age| age.as_secs() as i64 > limit)
+                    {
+                        return Ok(None);
+                    }
+                    true
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if before.is_some() {
+                        return Ok(None);
+                    }
+                    false
+                }
+                Err(e) => return Err(e.into()),
+            }
         };
         if let Some(path) = row.spot.location() {
             i.shelf.close(path);
@@ -117,7 +142,10 @@ impl Removal {
                 tempfile::Builder::new()
                     .prefix(".sumiya-")
                     .suffix(".deleting")
-                    .tempdir_in(parent.canonicalize()?)
+                    .tempdir_in(match provider {
+                        Some(provider) => provider.scratch()?,
+                        None => parent.canonicalize()?,
+                    })
             })
             .transpose()?;
         let pending = Self {
@@ -131,7 +159,7 @@ impl Removal {
             committed: false,
         };
         let receipt = serde_json::to_string(&pending)?;
-        i.db.write(|tx| {
+        i.db.write_durable(|tx| {
             let saved = tx.execute(
                 "INSERT OR IGNORE INTO setting(key,value) SELECT ?1,?2 FROM chapter
                  WHERE id=?3 AND offline=?4 AND location IS ?5 AND pages IS ?6",
@@ -151,7 +179,19 @@ impl Removal {
             );
             Ok(())
         })?;
-        if let Some(stage) = stage {
+        if let Some(provider) = provider.filter(|_| present) {
+            let book = parent.join(&pending.directory);
+            if let Err(e) = provider.rename(path, &book) {
+                if e.kind() == std::io::ErrorKind::TimedOut {
+                    if !provider.pending(path)? && sumiya_files::exists(&book)? {
+                        pending.finish(i, None)?;
+                    }
+                } else if sumiya_files::exists(path)? {
+                    i.db.forget(&key(chapter))?;
+                }
+                return Err(e.into());
+            }
+        } else if let Some(stage) = stage {
             let dir = stage.keep();
             let original = dir.with_file_name(path.file_name().unwrap());
             if let Err(e) = fs::rename(original, dir.join("book")) {
@@ -174,7 +214,7 @@ impl Removal {
             // A stale working copy must not become the pages of the online chapter.
             remove_pages(&i.paths.chapter(self.chapter))?;
         }
-        let bytes = i.db.write(|tx| {
+        let bytes = i.db.write_durable(|tx| {
             if let Some((sql, before)) = eligible && !tx.prepare_cached(sql)?
                 .query_row(params![before, id], |r| r.get::<_, bool>(0))? {
                 return Ok(None);
@@ -199,6 +239,36 @@ impl Removal {
     fn finish(&self, i: &Inner, root: Option<&Path>) -> Result<()> {
         if !self.directory.is_empty() {
             let original = self.original(i);
+            ensure!(
+                self.directory.starts_with(".sumiya-")
+                    && self.directory.ends_with(".deleting")
+                    && !self.directory.contains(['/', '\\']),
+                Invalid,
+                "invalid staging directory"
+            );
+            if let Some(provider) = sumiya_files::documents(&original) {
+                let staged = original.with_file_name(&self.directory);
+                provider.writable(
+                    original
+                        .parent()
+                        .or_kind(ErrorKind::Invalid, "missing parent")?,
+                )?;
+                if provider.pending(&original)? || provider.pending(&staged)? {
+                    return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+                }
+                if self.committed {
+                    gone(provider.remove_file(&staged))?;
+                } else if sumiya_files::exists(&staged)? {
+                    provider.rename(&staged, &original)?;
+                } else {
+                    ensure!(
+                        sumiya_files::exists(&original)?,
+                        Storage,
+                        "chapter disk unavailable"
+                    );
+                }
+                return i.db.forget(&key(self.chapter));
+            }
             let parent = original
                 .parent()
                 .or_kind(ErrorKind::Invalid, "missing parent")?
@@ -207,13 +277,6 @@ impl Removal {
                 original
                     .file_name()
                     .or_kind(ErrorKind::Invalid, "missing chapter name")?,
-            );
-            ensure!(
-                self.directory.starts_with(".sumiya-")
-                    && self.directory.ends_with(".deleting")
-                    && !self.directory.contains(['/', '\\']),
-                Invalid,
-                "invalid staging directory"
             );
             let dir = parent.join(&self.directory);
             let book = dir.join("book");
@@ -265,6 +328,22 @@ impl Removal {
     }
 }
 
+pub(super) fn recover_chapter(i: &Inner, chapter: ChapterId) -> Result<()> {
+    let key = key(chapter);
+    if i.db.get::<Removal>(&key)?.is_some() {
+        let recovery = lock(i, "recover-removals")?;
+        let guard = lock(i, "removals")?;
+        for file in [&recovery, &guard] {
+            file.try_lock()
+                .map_err(|e| Error::new(ErrorKind::Busy, e.to_string()))?;
+        }
+        if let Some(item) = i.db.get::<Removal>(&key)? {
+            item.finish(i, (i.settings)().downloads.folder.as_deref())?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn recover(i: &Inner, external: bool) -> Result<()> {
     let recovery = lock(i, "recover-removals")?;
     let guard = lock(i, "removals")?;
@@ -300,16 +379,83 @@ pub(super) fn recover(i: &Inner, external: bool) -> Result<()> {
     Ok(())
 }
 
+/// A confirmation refers to the precise copy that was out of reach, not a later download.
+pub struct Unavailable {
+    chapter: ChapterId,
+    manga: MangaId,
+    path: PathBuf,
+}
+
 impl Downloads {
+    /// Delete accessible copies. Leave the others untouched until the reader decides.
+    pub async fn delete_available(
+        &self,
+        chapters: Vec<ChapterId>,
+    ) -> Result<(u64, u32, Vec<Unavailable>)> {
+        self.stop_jobs(&chapters);
+        let me = self.clone();
+        self.disk(&crate::fetch::settled(), move |_| {
+            let mut away = Vec::new();
+            let (bytes, deleted) = me.remove_chapters(chapters, None, Some(&mut away))?;
+            Ok((bytes, deleted, away))
+        })
+        .await
+    }
+
+    /// The reader has confirmed that the files themselves should be left alone.
+    pub async fn forget_unavailable(&self, away: Vec<Unavailable>) -> Result<u32> {
+        let me = self.clone();
+        self.disk(&crate::fetch::settled(), move |i| {
+            let recovery = lock(i, "recover-removals")?;
+            let removals = lock(i, "removals")?;
+            for file in [&recovery, &removals] {
+                file.try_lock().map_err(|e| Error::new(ErrorKind::Busy, e.to_string()))?;
+            }
+            let mut touched = Vec::new();
+            i.db.write_durable(|tx| {
+                for item in &away {
+                    let id = item.chapter.0;
+                    if tx.prepare_cached(
+                        "UPDATE chapter SET offline=0,bytes=0,location=NULL WHERE id=? AND manga=? AND offline AND location=?"
+                    )?.execute(params![id, item.manga.0, item.path.to_str()])? == 0 {
+                        continue;
+                    }
+                    tx.prepare_cached("DELETE FROM download WHERE chapter=?")?.execute([id])?;
+                    tx.prepare_cached("DELETE FROM setting WHERE key IN ('downloads/removing/'||?1, 'downloads/repair/'||?1)")?.execute([id])?;
+                    forget_cache(tx, item.chapter)?;
+                    touched.push((item.manga, item.chapter));
+                }
+                Ok(())
+            })?;
+            if !touched.is_empty() {
+                for item in away { i.shelf.close(&item.path); }
+                me.changed(&touched);
+                i.exec.emit(Event::Queue);
+                i.retired.notify_one();
+            }
+            Ok(touched.len() as u32)
+        }).await
+    }
+
     pub(super) fn remove_chapters(
         &self,
         chapters: Vec<ChapterId>,
         before: Option<i64>,
+        mut ask: Option<&mut Vec<Unavailable>>,
     ) -> Result<(u64, u32)> {
         if chapters.is_empty() {
             return Ok((0, 0));
         }
         let i = &self.0;
+        if sumiya_files::documents(Path::new(sumiya_files::DOCUMENTS)).is_some()
+            && i.db.read(|db| {
+                Ok(db
+                    .prepare_cached("SELECT 1 FROM setting WHERE key GLOB 'downloads/removing/*'")?
+                    .exists([])?)
+            })?
+        {
+            recover(i, true)?;
+        }
         let guard = lock(i, "removals")?;
         guard
             .try_lock_shared()
@@ -319,6 +465,8 @@ impl Downloads {
         let eligible = before
             .map(|_| format!("SELECT EXISTS(SELECT 1 FROM chapter c WHERE c.id=?2 AND {OLD})"));
         let mut freed = 0;
+        let mut retired = false;
+        let mut availability = std::collections::HashMap::<PathBuf, bool>::new();
         let mut touched: Vec<(MangaId, ChapterId)> = Vec::new();
         let mut first = None;
         for chapter in chapters {
@@ -333,6 +481,30 @@ impl Downloads {
                     Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
                     Err(e) => return Err(e),
                 };
+                let _grant = row.spot.location().and_then(sumiya_files::hold);
+                if let Some(path) = row
+                    .spot
+                    .location()
+                    .filter(|p| sumiya_files::documents(p).is_some())
+                {
+                    if let Some(list) = ask.as_deref_mut()
+                        && let Some(tree) = sumiya_files::tree(path)
+                        && let Some(provider) = sumiya_files::documents(tree)
+                    {
+                        let available = availability
+                            .entry(tree.to_owned())
+                            .or_insert_with(|| provider.writable(tree).is_ok());
+                        if !*available {
+                            list.push(Unavailable {
+                                chapter,
+                                manga: row.manga,
+                                path: path.to_owned(),
+                            });
+                            return Ok(());
+                        }
+                    }
+                    super::recover_repair(i, chapter, path)?;
+                }
                 let Some(mut item) = Removal::stage(i, chapter, &row, before)? else {
                     return Ok(());
                 };
@@ -340,6 +512,12 @@ impl Downloads {
                 let cleanup = item.finish(i, root);
                 if let Some(bytes) = result? {
                     freed += bytes;
+                    if let Some(path) = row.spot.location()
+                        && sumiya_files::documents(path).is_some()
+                        && root.is_none_or(|root| !path.starts_with(root))
+                    {
+                        retired = true;
+                    }
                     touched.push((row.manga, chapter));
                 }
                 cleanup
@@ -347,6 +525,9 @@ impl Downloads {
             if let Err(e) = result {
                 first.get_or_insert(e);
             }
+        }
+        if retired {
+            i.retired.notify_one();
         }
         if !touched.is_empty() {
             self.changed(&touched);
