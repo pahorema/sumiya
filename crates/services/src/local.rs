@@ -682,7 +682,8 @@ impl App {
 
 pub(crate) type Turn = tokio::sync::Mutex<()>;
 
-#[cfg(test)]
+// Paths of documents are not whole ones on Windows, which has no documents.
+#[cfg(all(test, unix))]
 #[path = "../../files/tests/common/mod.rs"]
 mod test_documents;
 
@@ -1211,6 +1212,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn equal_document_names_keep_the_known_books_progress_when_forgetting_missing_files() {
         let drive = super::test_documents::provide();

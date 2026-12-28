@@ -376,12 +376,10 @@ mod tests {
         std::fs::write(&library, []).unwrap();
         assert!(components.ort().is_none());
         std::fs::write(&library, b"\x7fELF").unwrap();
-        let file = std::fs::File::open(&library).unwrap();
         assert!(components.ort().is_none());
-        let mut mode = file.metadata().unwrap().permissions();
+        let mut mode = library.metadata().unwrap().permissions();
         mode.set_readonly(true);
-        file.set_permissions(mode).unwrap();
-        drop(file);
+        std::fs::set_permissions(&library, mode).unwrap();
         let ort = components.ort().unwrap();
         assert_eq!(ort.ort_dll, Some(library));
         assert!(ort.webgpu_dir.is_none());

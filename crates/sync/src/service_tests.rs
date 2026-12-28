@@ -67,9 +67,12 @@ fn names(folder: &Path) -> Vec<String> {
     out
 }
 
+// Paths of documents are not whole ones on Windows, which has no documents.
+#[cfg(unix)]
 #[path = "../../files/tests/common/mod.rs"]
 mod documents;
 
+#[cfg(unix)]
 #[test]
 fn sync_and_backup_with_a_document_provider_without_sizes_or_dates() {
     use crate::Backups;
