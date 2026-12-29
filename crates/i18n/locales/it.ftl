@@ -1398,6 +1398,16 @@ space-more = { $count ->
     [one] e un altro
    *[other] e altri { NUMBER($count) }
 }
+space-compress = Comprimi i capitoli scaricati
+space-compress-hint = Riscrive le pagine in { $format }, qualità { $quality }. Quelle che guadagnerebbero poco restano come sono.
+space-compress-choose = Scegli prima un formato delle pagine nelle impostazioni
+space-compress-start = Comprimi
+space-compressing = Compressione dei capitoli
+space-compressed = { $count ->
+    [0] Nessun capitolo da comprimere
+    [one] 1 capitolo compresso, { $size } liberati
+   *[other] { NUMBER($count) } capitoli compressi, { $size } liberati
+}
 space-read = Capitoli già letti
 space-read-none = Nessun capitolo letto da eliminare
 space-read-kept = { $count ->
@@ -1609,6 +1619,12 @@ upscaling-prepared = { $count ->
 auto-mode-off = Mai
 auto-mode-needed = Quando la pagina viene ingrandita
 auto-mode-always = Sempre
+page-format-original = Come le manda il sito
+page-format-jpeg = JPEG
+page-format-webp = WebP
+page-format-avif = AVIF
+page-format-jxl = JPEG XL
+page-format-png = PNG
 noise-off = Spenta
 noise-detect = Quando serve
 noise-on = Sempre
@@ -2235,6 +2251,18 @@ set-downloads-as-cbz = Salva come CBZ
 set-downloads-as-cbz-hint = Ogni capitolo diventa un file leggibile da altri programmi
 set-downloads-name-pattern = Nome dei file
 set-downloads-name-pattern-hint = Puoi usare { "{source} {title} {volume} {number} {chapter} {group}" }
+set-downloads-format = Formato delle pagine
+set-downloads-format-hint = Comprime le pagine dei nuovi download. Quelle che guadagnerebbero poco restano come sono. Per i capitoli che hai già vai in Download → Spazio.
+set-downloads-jpeg-quality = Qualità JPEG
+set-downloads-jpeg-quality-hint = Valori più bassi occupano meno spazio
+set-downloads-webp-quality = Qualità WebP
+set-downloads-webp-quality-hint = Valori più bassi occupano meno spazio. A 100 non si perde nulla.
+set-downloads-avif-quality = Qualità AVIF
+set-downloads-avif-quality-hint = Valori più bassi occupano meno spazio. 65 rende come 80 in WebP.
+set-downloads-jxl-quality = Qualità JPEG XL
+set-downloads-jxl-quality-hint = Valori più bassi occupano meno spazio. A 100 non si perde nulla.
+set-downloads-export-format = Formato degli export migliorati
+set-downloads-export-format-hint = Per le pagine in bianco e nero, sempre senza perdita. JPEG XL è il più leggero, ma pochi programmi lo aprono. Le pagine a colori restano JPEG.
 schedule-from = Dalle
 schedule-to = Alle
 
@@ -2892,6 +2920,8 @@ dialog-move-downloads-body = { $count ->
    *[other] { NUMBER($count) } capitoli, { $size }. Se dici di no restano dove sono e si leggono lo stesso.
 }
 dialog-move-downloads-yes = Sposta
+dialog-compress = Comprimere i capitoli già scaricati?
+dialog-compress-body = Copie in { $format }, qualità { $quality }, prendono il posto delle pagine del sito. Per riavere quelle dovrai scaricarle di nuovo.
 dialog-clear-searches = Cancellare le ricerche recenti?
 dialog-clear-recent = Cancellare i file recenti?
 dialog-forget-missing = { $count ->

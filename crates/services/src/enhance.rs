@@ -16,8 +16,8 @@ use std::{
 use sumiya_cache::DiskCache;
 use sumiya_components::{Hardware, OrtParts};
 use sumiya_core::{
-    CancellationToken, ChapterId, ContentHash, Ctl, Error, ErrorKind, Event, PageId, Picture,
-    Priority, Result, Timestamp, ensure,
+    CancellationToken, ChapterId, ContentHash, Ctl, Error, ErrorKind, Event, ExportFormat, PageId,
+    Picture, Priority, Result, Timestamp, ensure,
 };
 use sumiya_downloads::{PageData, PageProcessor, PageSupplier};
 use sumiya_inference::{
@@ -25,6 +25,7 @@ use sumiya_inference::{
     OrtRuntime, OutputLimit, Overrides, Timing, Updates, UpscaleRequest, Upscaled, Upscaler,
     driver_number, official_models,
 };
+use sumiya_reader::ImageFormat;
 
 /// Work goes on this long after the page let go of it: a strip that moves asks again.
 const LINGER: Duration = Duration::from_millis(700);
@@ -847,9 +848,16 @@ impl App {
             .await
     }
     async fn remember_prepared(&self, chapter: ChapterId) -> Result<()> {
+        self.note_prepared(chapter, Some(recipe(self))).await
+    }
+    /// The pages of this chapter are other pixels now.
+    pub(crate) async fn forget_prepared(&self, chapter: ChapterId) -> Result<()> {
+        self.note_prepared(chapter, None).await
+    }
+    async fn note_prepared(&self, chapter: ChapterId, recipe: Option<String>) -> Result<()> {
         let mut list = self.prepared().await?;
         list.retain(|(c, _)| *c != chapter);
-        list.push((chapter, recipe(self)));
+        list.extend(recipe.map(|recipe| (chapter, recipe)));
         let extra = list.len().saturating_sub(REMEMBERED);
         list.drain(..extra);
         let db = self.database().clone();
@@ -918,13 +926,22 @@ impl App {
                 })
                 .await;
         }
+        let format = match self.settings().downloads.export_format {
+            ExportFormat::Png => ImageFormat::Png,
+            ExportFormat::Webp => ImageFormat::Webp,
+            ExportFormat::Jxl => ImageFormat::Jxl,
+        };
         let whole = self.whole(made, ctl).await?;
         self.exec()
             .cpu(ctl, move || {
-                if whole.is_gray() || !whole.is_opaque() {
-                    crate::reading::png(&whole)
-                } else {
-                    crate::reading::jpeg(&whole)
+                // Colours without loss would take three times as much.
+                if !whole.is_gray() && whole.is_opaque() {
+                    return crate::reading::jpeg(&whole);
+                }
+                match sumiya_reader::encode(&whole, format, 100) {
+                    // Too tall for WebP.
+                    Err(e) if e.kind() == ErrorKind::Unsupported => crate::reading::png(&whole),
+                    written => written,
                 }
             })
             .await

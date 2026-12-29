@@ -17,6 +17,8 @@ pub enum TaskKind {
     /// Every page of the saved chapters is looked at.
     Verify,
     Repair,
+    /// Saved pages are written again in a smaller format.
+    Compress,
     /// The list of a tracker comes into the library.
     TrackerImport,
     /// The database is checked or made smaller.

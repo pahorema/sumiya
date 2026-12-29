@@ -33,7 +33,7 @@ flowchart TB
 | `database` | SQLite in WAL mode, schema 11, migrations with a copy made first, sealed secrets |
 | `cache` | bounded memory and disk caches, budgets worked out from the machine |
 | `files` | the reader's own files, wherever the system lets them be: paths, or documents of Android |
-| `reader` | archives, pictures, page layout, scanning and watching folders, writing CBZ |
+| `reader` | archives, reading and writing pictures, page layout, scanning and watching folders, writing CBZ |
 | `renderer` | resampling, textures, the shader for colour adjustments |
 | `library` | titles, chapters, collections, search, history, statistics, local books, updates |
 | `metadata` | the same work in different sources, AniList's public catalogue |

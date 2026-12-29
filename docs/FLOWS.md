@@ -294,10 +294,15 @@ check and agrees; the cookies go to that extension only, and the request is made
 1. `Downloads::enqueue` writes the queue; `Event::Queue`.
 2. The scheduler (`downloads/src/scheduler.rs`) takes chapters within the limits: in all, for each source, speed. It holds while offline, on battery, on a metered line or out of hours, as the settings say.
 3. For each chapter: page list, then pages through the gateway. Every picture is checked before it counts. Pages already read online are not downloaded again.
-4. `PageProcessor` enhances them if asked and available. Failure does not prevent saving the originals. `storage::publish` moves the chapter into place and closes the queue row in one transaction, as a folder or a CBZ.
+4. With a format in the settings, `Downloads::compress` writes the pages again before anything else looks at them (`reader/src/image/encode.rs`). A page is replaced only if it loses at least 15% of its bytes, or 60% if it already is in that format, and what
+   takes its place opens; animations, pages cut short and, for JPEG, transparent ones stay as they came.
+   `PageProcessor` enhances them if asked and available. Failure does not prevent saving the chapter. `storage::publish` moves it into place and closes the queue row in one transaction, as a folder or a CBZ.
 5. Five consecutive failures without progress end a download. Waits grow from five seconds to half an hour. A site asking for a longer wait or a manual check holds its other queued chapters too. Stopping keeps the pages that arrived.
 
-A page read online takes the same road through `Downloads::page` and stays in a cache with a limit. Checking, repairing, moving and exporting are tasks (`run_task` in `services/src/tasks.rs`), one of each kind at a time, that can be stopped.
+`App::compress_saved` does the same to chapters saved earlier, one at a time: `Downloads::compress_saved` prepares the new pages apart and `replace_pages`, which repairs use too, puts them in the profile, the folder or
+the CBZ once all are ready. Enhanced pages of an export are written by `export_bytes` (`services/src/enhance.rs`): black and white without loss in the format chosen for exports, colour as JPEG.
+
+A page read online takes the same road through `Downloads::page` and stays in a cache with a limit. Checking, repairing, compressing, moving and exporting are tasks (`run_task` in `services/src/tasks.rs`), one of each kind at a time, that can be stopped.
 
 ## Data
 

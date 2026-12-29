@@ -6,6 +6,13 @@
 - Enhanced black-and-white pages have even greys again. Since 0.3.3 they showed blotches around outlines and speed lines, on every system and card. Pages enhanced in the meantime are made again when
   you open them; chapters you exported enhanced have to be exported again.
 
+### Downloads
+- New downloads can take less space: choose JPEG, WebP, AVIF or JPEG XL in *Settings → Downloads*, each with its own quality. Pages that would gain little stay as the site sends them, and so does everything
+  if you change nothing. WebP and JPEG XL at 100 lose nothing.
+- Chapters you already have can be compressed too, all together or title by title, in *Downloads → Space*. Sumiya asks first: the pages from the site are replaced.
+- In exports with enhanced pages, those in black and white take a third of the space, with the same pixels. In *Settings → Downloads* you can choose WebP or JPEG XL for them, smaller still and always without loss.
+- AVIF pages open also on computers without a codec for them.
+
 ## 0.5.0
 
 Android does nearly everything the computer does, and answers the finger.

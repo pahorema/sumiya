@@ -1,6 +1,6 @@
 //! Decoding every format, straight and odd.
 mod common;
-use common::*;
+use common::{encode, *};
 use image::{DynamicImage, ImageFormat as F, Rgba, RgbaImage};
 use sumiya_core::{CancellationToken, ErrorKind, Picture};
 use sumiya_reader::*;

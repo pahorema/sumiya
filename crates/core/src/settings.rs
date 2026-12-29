@@ -78,6 +78,27 @@ coded! {
     }
 }
 
+coded! {
+    /// How the pages of new downloads are kept.
+    PageFormat {
+        /// The very bytes the site sends.
+        #[default] Original = 0,
+        Jpeg = 1,
+        Webp = 2,
+        Avif = 3,
+        Jxl = 4,
+    }
+}
+coded! {
+    /// How enhanced pages in black and white are written in an export, always without loss.
+    /// Those in colour are JPEG.
+    ExportFormat {
+        #[default] Png = 0,
+        Webp = 1,
+        Jxl = 2,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -312,6 +333,28 @@ pub struct DownloadSettings {
     pub as_cbz: bool,
     /// Placeholders: {source} {title} {volume} {number} {chapter} {group}.
     pub name_pattern: String,
+    pub format: PageFormat,
+    /// Each format has a scale of its own, from [`Self::LOWEST_QUALITY`] to 100.
+    pub jpeg_quality: u8,
+    pub webp_quality: u8,
+    pub avif_quality: u8,
+    pub jxl_quality: u8,
+    pub export_format: ExportFormat,
+}
+impl DownloadSettings {
+    /// Below this text falls apart in every format.
+    pub const LOWEST_QUALITY: u8 = 30;
+
+    /// The one that goes with the chosen format.
+    pub fn quality(&self) -> u8 {
+        match self.format {
+            PageFormat::Original => 100,
+            PageFormat::Jpeg => self.jpeg_quality,
+            PageFormat::Webp => self.webp_quality,
+            PageFormat::Avif => self.avif_quality,
+            PageFormat::Jxl => self.jxl_quality,
+        }
+    }
 }
 impl Default for DownloadSettings {
     fn default() -> Self {
@@ -326,6 +369,13 @@ impl Default for DownloadSettings {
             folder: None,
             as_cbz: false,
             name_pattern: "{title}/{chapter}".to_owned(),
+            // Pages of manga look about the same with these four numbers.
+            format: PageFormat::Original,
+            jpeg_quality: 85,
+            webp_quality: 80,
+            avif_quality: 65,
+            jxl_quality: 90,
+            export_format: ExportFormat::Png,
         }
     }
 }
@@ -634,6 +684,14 @@ impl Settings {
         d.workers = d.workers.clamp(1, 8);
         d.per_source = d.per_source.clamp(1, 4);
         d.keep_ahead = d.keep_ahead.min(50);
+        for quality in [
+            &mut d.jpeg_quality,
+            &mut d.webp_quality,
+            &mut d.avif_quality,
+            &mut d.jxl_quality,
+        ] {
+            *quality = (*quality).clamp(DownloadSettings::LOWEST_QUALITY, 100);
+        }
         if !d.name_pattern.contains("{chapter}") && !d.name_pattern.contains("{number}") {
             d.name_pattern = DownloadSettings::default().name_pattern;
         }

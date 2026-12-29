@@ -613,6 +613,10 @@ impl Downloads {
             let limit = run.min(batch_size(rate, average));
             self.obtain(chapter, first, limit, ctl).await?;
         };
+        // Before the enhancement, whose results belong to the pixels of the saved page.
+        if saved.is_none() {
+            self.compress(chapter, pages, ctl).await?;
+        }
         // Enhancement only warms the cache. It must not cost us a complete chapter.
         let processor = claim
             .upscale

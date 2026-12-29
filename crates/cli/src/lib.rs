@@ -184,6 +184,10 @@ pub(crate) enum Command {
     },
     /// Look at every saved page.
     Verify,
+    /// Write saved pages again in the format of the settings. All chapters if none is given.
+    Compress {
+        chapter: Vec<i64>,
+    },
 
     // ── Data ──
     Backup {

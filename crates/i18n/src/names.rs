@@ -193,6 +193,18 @@ names! {
         Needed => "auto-mode-needed",
         Always => "auto-mode-always",
     }
+    PageFormat {
+        Original => "page-format-original",
+        Jpeg => "page-format-jpeg",
+        Webp => "page-format-webp",
+        Avif => "page-format-avif",
+        Jxl => "page-format-jxl",
+    }
+    ExportFormat {
+        Png => "page-format-png",
+        Webp => "page-format-webp",
+        Jxl => "page-format-jxl",
+    }
     Noise {
         Off => "noise-off",
         Detect => "noise-detect",

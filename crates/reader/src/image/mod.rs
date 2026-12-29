@@ -1,6 +1,8 @@
-//! Pictures: telling what they are, decoding them, making them small, trimming them.
+//! Pictures: telling what they are, decoding them, making them small, trimming them, writing
+//! them again.
 mod color;
 mod decode;
+mod encode;
 mod format;
 mod margins;
 mod probe;
@@ -8,6 +10,7 @@ mod scale;
 mod system;
 
 pub use decode::{DecodeOptions, decode, decode_scaled};
+pub use encode::encode;
 pub(crate) use format::extension;
 pub use format::{ImageFormat, is_page_name};
 pub use margins::{Margins, Rows, margins, rows, trimmed};

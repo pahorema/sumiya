@@ -39,7 +39,7 @@ pub use enhance::{EnhancementPause, Enlarged};
 pub use local::FolderScan;
 pub use pictures::Backdrop;
 pub use report::LogLine;
-pub use space::{CacheKind, CacheUse, Damaged, Finished, SavedCheck};
+pub use space::{CacheKind, CacheUse, Compressed, Damaged, Finished, SavedCheck};
 pub use status::Status;
 pub use sumiya_ai::Language;
 pub use sumiya_components::{PartState, PartStatus};

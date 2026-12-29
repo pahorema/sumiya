@@ -1,5 +1,5 @@
-//! The room saved chapters take, and what can be done about it: check them, take them
-//! somewhere else, make files of them, let the read ones go.
+//! The room saved chapters take, and what can be done about it: check them, make them
+//! smaller, take them somewhere else, make files of them, let the read ones go.
 use super::{DownloadsScreen, delete, feed, reveal_chapter, screen};
 use crate::{
     Route, Ui,
@@ -9,9 +9,9 @@ use crate::{
     system,
 };
 use std::path::{Path, PathBuf};
-use sumiya_core::{ChapterId, Error, MangaId, NoticeLevel};
+use sumiya_core::{ChapterId, Error, MangaId, NoticeLevel, PageFormat};
 use sumiya_downloads::{Export, SpaceUsage, Target, TitleSpace};
-use sumiya_i18n::{bytes, message, number, t, t_args};
+use sumiya_i18n::{Named, bytes, message, number, t, t_args};
 use sumiya_services::{CacheKind, Damaged, Finished, SavedCheck, TaskKind};
 
 /// Titles listed before one asks for all of them.
@@ -257,7 +257,10 @@ impl Space {
         let any = self.usage.as_ref().is_some_and(|u| u.chapters > 0);
         let mut block = col().w_full().child(group(t("space-care")));
         if any {
-            block = block.child(self.verify(ui));
+            block = block
+                .child(self.verify(ui))
+                .child(rule())
+                .child(smaller(ui));
             let done = &self.finished;
             let mut note = if done.chapters.is_empty() {
                 t("space-read-none").into_owned()
@@ -417,6 +420,7 @@ fn changing_space(ui: &Ui) -> bool {
     [
         TaskKind::Move,
         TaskKind::Repair,
+        TaskKind::Compress,
         TaskKind::Export,
         TaskKind::Enhance,
     ]
@@ -546,6 +550,79 @@ fn repair(ui: &mut Ui, list: Vec<Damaged>) {
     );
 }
 
+/// The format and the quality new downloads get, for a sentence. None if they stay as they come.
+fn chosen(ui: &Ui) -> Option<[(&'static str, String); 2]> {
+    let d = &ui.settings().downloads;
+    (d.format != PageFormat::Original).then(|| {
+        [
+            ("format", d.format.name().into_owned()),
+            ("quality", number(d.quality().into())),
+        ]
+    })
+}
+fn smaller(ui: &Ui) -> El {
+    if let Some(task) = ui.app.task(TaskKind::Compress) {
+        return working_on("compress", t("space-compressing"), task, TaskKind::Compress);
+    }
+    match chosen(ui) {
+        Some(args) => option(
+            t("space-compress"),
+            t_args(
+                "space-compress-hint",
+                &args.each_ref().map(|(k, v)| (*k, v.as_str())),
+            ),
+            button("space-compress", t("space-compress-start"))
+                .on(|ui, _| compress(ui, Target::All)),
+        ),
+        None => option(
+            t("space-compress"),
+            t("space-compress-choose"),
+            button("space-compress-choose", t("nav-settings"))
+                .quiet()
+                .on(|ui, _| ui.go(Route::Settings(Some("downloads")))),
+        ),
+    }
+}
+/// The pages that came from the site go away, so it asks first.
+fn compress(ui: &mut Ui, target: Target) {
+    let Some(args) = chosen(ui) else { return };
+    ui.confirm(Question::new(
+        t("dialog-compress"),
+        t_args(
+            "dialog-compress-body",
+            &args.each_ref().map(|(k, v)| (*k, v.as_str())),
+        ),
+        t("space-compress-start"),
+        move |ui, _| {
+            let app = ui.app.clone();
+            ui.act(
+                async move { app.compress_saved(target).await },
+                |ui, done, _| {
+                    let text = t_args(
+                        "space-compressed",
+                        &[
+                            ("count", &done.chapters.to_string()),
+                            ("size", &bytes(done.freed)),
+                        ],
+                    );
+                    match done.failed.first() {
+                        None => ui.overlays().toast(NoticeLevel::Success, text),
+                        Some((_, e)) => {
+                            let more = t_args(
+                                "space-move-failed",
+                                &[("count", &done.failed.len().to_string())],
+                            );
+                            let text = format!("{text}. {more} {}", sumiya_i18n::error(e));
+                            ui.overlays().toast(NoticeLevel::Error, text);
+                        }
+                    }
+                    screen(ui, |s, _| s.space.stale = true);
+                },
+            );
+        },
+    ));
+}
+
 /// What can be done with the saved chapters of one title.
 fn menu(ui: &mut Ui, tx: &mut Tx, id: MangaId) {
     use crate::overlay::Item;
@@ -581,6 +658,15 @@ fn menu(ui: &mut Ui, tx: &mut Tx, id: MangaId) {
             with(|ui, id| check(ui, Target::Title(id))),
         )
         .glyph(&icons::CHECK_ALL),
+    ]);
+    if chosen(ui).is_some() {
+        items.push(Item::new(
+            "space-compress-title",
+            t("space-compress-start"),
+            with(|ui, id| compress(ui, Target::Title(id))),
+        ));
+    }
+    items.extend([
         Item::new(
             "space-cbz",
             t("chapter-export"),

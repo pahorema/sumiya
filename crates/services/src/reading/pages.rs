@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use sumiya_core::{ChapterId, Context, Ctl, ErrorKind, MangaId, PageId, Picture, Priority, Result};
+use sumiya_core::{ChapterId, Ctl, MangaId, PageId, Picture, Priority, Result};
 use sumiya_reader::{Bytes, ImageFormat, MAX_PAGE_BYTES};
 
 /// A failed encoder or full disk must not truncate the file being replaced.
@@ -146,30 +146,10 @@ impl App {
 }
 
 pub(crate) fn png(picture: &Picture) -> Result<Vec<u8>> {
-    use image::{ExtendedColorType, ImageEncoder};
-    let (w, h) = picture.size();
-    let mut out = Vec::new();
-    image::codecs::png::PngEncoder::new(&mut out)
-        .write_image(picture.pixels(), w, h, ExtendedColorType::Rgba8)
-        .or_kind(ErrorKind::Internal, "encoding a page")?;
-    Ok(out)
+    sumiya_reader::encode(picture, ImageFormat::Png, 100)
 }
 pub(crate) fn jpeg(picture: &Picture) -> Result<Vec<u8>> {
-    use image::{ExtendedColorType, ImageEncoder};
-    let (w, h) = picture.size();
-    // JPEG has no transparency: what shows through is paper.
-    let over =
-        |v: u8, a: u8| ((u32::from(v) * u32::from(a) + 255 * (255 - u32::from(a))) / 255) as u8;
-    let rgb: Vec<u8> = picture
-        .quads()
-        .iter()
-        .flat_map(|p| [0, 1, 2].map(|i| over(p[i], p[3])))
-        .collect();
-    let mut out = Vec::new();
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 95)
-        .write_image(&rgb, w, h, ExtendedColorType::Rgb8)
-        .or_kind(ErrorKind::Internal, "encoding a page")?;
-    Ok(out)
+    sumiya_reader::encode(picture, ImageFormat::Jpeg, 95)
 }
 
 #[cfg(test)]
@@ -212,7 +192,7 @@ mod tests {
                 .run(bench.app.decode_file(path, &ctl))
                 .unwrap_err()
                 .kind(),
-            ErrorKind::Invalid
+            sumiya_core::ErrorKind::Invalid
         );
     }
 

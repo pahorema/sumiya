@@ -874,7 +874,8 @@ impl ChapterHealth {
         self.pages > 0 && self.missing.is_empty() && self.damaged.is_empty()
     }
 }
-fn examine(i: &Inner, chapter: ChapterId, ctl: &Ctl) -> Result<(ChapterHealth, Placed)> {
+/// Where a saved chapter is, once whatever was interrupted there is over.
+pub(crate) fn saved_place(i: &Inner, chapter: ChapterId) -> Result<Placed> {
     let row = i.db.read(|db| placed(db, &i.paths, chapter))?;
     ensure!(
         !row.source.is_local(),
@@ -883,6 +884,10 @@ fn examine(i: &Inner, chapter: ChapterId, ctl: &Ctl) -> Result<(ChapterHealth, P
     );
     ensure!(row.offline, NotFound, "chapter {chapter} is not saved");
     recover_chapter(i, chapter, &row.spot)?;
+    Ok(row)
+}
+fn examine(i: &Inner, chapter: ChapterId, ctl: &Ctl) -> Result<(ChapterHealth, Placed)> {
+    let row = saved_place(i, chapter)?;
     let mut health = ChapterHealth {
         pages: row.pages.unwrap_or(0),
         ..ChapterHealth::default()
@@ -953,7 +958,9 @@ fn mend_folder(
         let raw = read_page(&page_file(stage, n))?;
         let ext = check::complete(&raw, n)?.extension();
         let file = page_file(temp.path(), n);
-        fs::write(&file, &raw)?;
+        let mut copy = fs::File::create(&file)?;
+        copy.write_all(&raw)?;
+        copy.sync_all()?;
         bytes += raw.len() as u64;
         let target = match &old {
             Some(path)
@@ -1244,14 +1251,7 @@ impl Downloads {
         wanted.sort_unstable();
         // Keep even damaged originals until all replacements are here. A failed
         // request or an old working copy must never change what will be read.
-        let stage = self
-            .disk(ctl, |i| {
-                fs::create_dir_all(i.paths.temp())?;
-                Ok(tempfile::Builder::new()
-                    .prefix("pages-")
-                    .tempdir_in(i.paths.temp().canonicalize()?)?)
-            })
-            .await?;
+        let stage = self.stage(ctl).await?;
         let fetched: Result<()> = async {
             for run in wanted.chunk_by(|a, b| b - a == 1) {
                 for part in run.chunks(8) {
@@ -1269,10 +1269,38 @@ impl Downloads {
             Ok(())
         }
         .await;
-        let inner = ctl.clone();
+        self.replace_pages(chapter, row, pages, wanted, stage, fetched, ctl)
+            .await?;
+        Ok(health)
+    }
+
+    /// A folder for the pages that will replace those of a saved chapter.
+    pub(crate) async fn stage(&self, ctl: &Ctl) -> Result<tempfile::TempDir> {
+        self.disk(ctl, |i| {
+            fs::create_dir_all(i.paths.temp())?;
+            Ok(tempfile::Builder::new()
+                .prefix("pages-")
+                .tempdir_in(i.paths.temp().canonicalize()?)?)
+        })
+        .await
+    }
+
+    /// Put the `wanted` pages waiting in `stage` where the saved chapter is, unless something
+    /// went wrong while they were prepared.
+    pub(crate) async fn replace_pages(
+        &self,
+        chapter: ChapterId,
+        row: Placed,
+        pages: u32,
+        wanted: Vec<u32>,
+        stage: tempfile::TempDir,
+        ready: Result<()>,
+        ctl: &Ctl,
+    ) -> Result<()> {
+        let (manga, inner) = (row.manga, ctl.clone());
         // Clean up the temporary files on a disk worker even on failure.
         self.disk(&settled(), move |i| {
-            fetched?;
+            ready?;
             inner.check()?;
             let _grant = row.spot.location().and_then(sumiya_files::hold);
             let bytes = Ctl::in_job(inner.cancel.clone(), || {
@@ -1291,8 +1319,8 @@ impl Downloads {
             })
         })
         .await?;
-        self.0.exec.emit(Event::Chapters(row.manga, vec![chapter]));
-        Ok(health)
+        self.0.exec.emit(Event::Chapters(manga, vec![chapter]));
+        Ok(())
     }
 
     /// Forget saved chapters and take their files away. Reading progress stays.

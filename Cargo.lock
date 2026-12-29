@@ -1714,20 +1714,34 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "heifer"
-version = "1.11.0"
+version = "1.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7c11ad4cfb73732c8b300b0bbca7c71d8183237c0f498d48f465532a53adc578"
+checksum = "245b3988994964e620e7fad76db4c62babb4d0fcab56228e2860f958157219db"
 dependencies = [
  "heifer-av1-dec",
+ "heifer-av1-enc",
  "heifer-core",
+ "heifer-hevc-dec",
+ "heifer-hevc-enc",
  "heifer-isobmff",
+ "heifer-webp-dec",
+ "heifer-webp-enc",
 ]
 
 [[package]]
 name = "heifer-av1-dec"
-version = "1.10.0"
+version = "1.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e6f19059bdd48324c63106267ed821d236c7c7d0414b852a7095d31978336760"
+checksum = "9a49bd81d688dbe52a1bdf6d9782c8d6acac058b46fbefb1dbf71fecb7603732"
+
+[[package]]
+name = "heifer-av1-enc"
+version = "1.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4a5cdb7728e5ccbee42140c75d2e3bd54dc830ff55a90986cd3a2d98561603d"
+dependencies = [
+ "heifer-av1-dec",
+]
 
 [[package]]
 name = "heifer-core"
@@ -1736,10 +1750,44 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "69f566f7f2ffc36fd7b038bcef0eccbec2a1175aad786059c39c25ef67244bba"
 
 [[package]]
+name = "heifer-hevc-dec"
+version = "1.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d6448f7c2cd2a7753c34ad2607877676e6271ec4a9fc20ef05ffed6ac95701ca"
+
+[[package]]
+name = "heifer-hevc-enc"
+version = "1.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b9565c55c02c0373feeb827d0af037148882d4e8933b2c60d0cbdb4a691dd77b"
+dependencies = [
+ "heifer-hevc-dec",
+]
+
+[[package]]
 name = "heifer-isobmff"
 version = "1.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2740bc52818f80ac96d600fda537464079201bad0d18bacb58458dee868d9bae"
+
+[[package]]
+name = "heifer-webp-dec"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "604cc191b1be0e3b7317ea6bbff302b971b166fc80342a285fe46ccce596a4cb"
+dependencies = [
+ "heifer-core",
+]
+
+[[package]]
+name = "heifer-webp-enc"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7038a606e696d0353290b3051df4530c76341db32cbcc7a4ed7213944dd6377c"
+dependencies = [
+ "heifer-core",
+ "heifer-webp-dec",
+]
 
 [[package]]
 name = "hmac"
@@ -2153,6 +2201,15 @@ dependencies = [
  "gobject-sys",
  "libc",
  "system-deps 9.0.1",
+]
+
+[[package]]
+name = "jixel"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "180225e1db9c53edf30fa50dc380a3a63430a7c995686ee46622f40567ccad70"
+dependencies = [
+ "msssim-lite",
 ]
 
 [[package]]
@@ -2656,6 +2713,12 @@ dependencies = [
  "num-traits",
  "pxfm",
 ]
+
+[[package]]
+name = "msssim-lite"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8d263eaaf8ffe950431edabf34ca3fdf9739f72c026b7fe5f6fb16ba75329d25"
 
 [[package]]
 name = "native-tls"
@@ -5351,6 +5414,7 @@ dependencies = [
  "flate2",
  "heifer",
  "image",
+ "jixel",
  "jxl-oxide",
  "moxcms",
  "notify",

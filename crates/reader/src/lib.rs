@@ -22,8 +22,8 @@ pub use book::{
 pub use bytes::Bytes;
 pub use cbz::{WrittenBook, write_cbz};
 pub use image::{
-    DecodeOptions, ImageFormat, ImageHead, Margins, Rows, decode, decode_scaled, is_page_name,
-    margins, probe, rows, shrink, thumbnail_size, trimmed,
+    DecodeOptions, ImageFormat, ImageHead, Margins, Rows, decode, decode_scaled, encode,
+    is_page_name, margins, probe, rows, shrink, thumbnail_size, trimmed,
 };
 pub use info::{ComicInfo, MangaFlag, PageInfo};
 pub use limits::{MAX_ENTRIES, MAX_HEIGHT, MAX_PAGE_BYTES, MAX_PAGES, MAX_PIXELS, MAX_WIDTH};

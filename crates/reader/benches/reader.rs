@@ -2,7 +2,7 @@
 //! archive again for every page, and made covers from the whole picture.
 #[path = "../tests/common/mod.rs"]
 mod common;
-use common::*;
+use common::{encode, *};
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use std::{
     fs::File,

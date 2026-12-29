@@ -31,7 +31,7 @@ sha2 = "=0.11.3"
 reqwest = { version = "=0.13.5", default-features = false, features = ["stream"] }
 tokio = { version = "=1.55.0", features = ["net","rt-multi-thread", "macros", "process", "signal", "time", "fs", "sync", "io-util"] }
 image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
-heifer = { version = "=1.11.0", default-features = false, features = ["avif"] }
+heifer = { version = "=1.12.0", default-features = false, features = ["avif-encoder", "webp-encoder"] }
 zip = { version = "=9.10.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 tracing = "=0.1.45"
 proptest = "=1.12.0"
@@ -91,7 +91,10 @@ debug = 0
 [profile.dev.package]
 fast_image_resize = { opt-level = 3 }
 half = { opt-level = 3 }
+heifer-av1-enc = { opt-level = 3 }
+heifer-webp-enc = { opt-level = 3 }
 image = { opt-level = 3 }
+jixel = { opt-level = 3 }
 png = { opt-level = 3 }
 # Every picture handed to the interface is hashed and scaled here.
 rune-core = { opt-level = 2 }

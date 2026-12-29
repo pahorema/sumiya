@@ -2,7 +2,8 @@
 use super::{controls::*, graphics, look, own::Own};
 use crate::{Ui, kit::*, screens::feed};
 use sumiya_core::{
-    AiSettings, AutoMode, GroupBy, LibraryView, Noise, Profile, Provider, Settings, SortKey, Theme,
+    AiSettings, AutoMode, DownloadSettings, GroupBy, LibraryView, Noise, PageFormat, Profile,
+    Provider, Settings, SortKey, Theme,
 };
 use sumiya_i18n::{Named, bytes, language_name, number, t, t_args};
 use sumiya_services::Language;
@@ -111,6 +112,19 @@ fn times(v: f32) -> String {
 }
 fn percent_of(v: f32) -> String {
     sumiya_i18n::percent(v)
+}
+/// How much a format of saved pages may lose. `usual` is where the slider rests.
+fn quality(id: &str, now: u8, usual: u8, set: fn(&mut Settings, f32)) -> El {
+    let range = Range {
+        min: DownloadSettings::LOWEST_QUALITY.into(),
+        max: 100.,
+        step: 5.,
+        neutral: usual.into(),
+    };
+    slide(id, now.into(), range, |v| plain(v as u32), set)
+}
+fn saved_as(ui: &Ui, format: PageFormat) -> bool {
+    ui.settings().downloads.format == format
 }
 fn seconds(n: u32) -> String {
     t_args("duration-seconds", &[("count", &plain(n))])
@@ -655,6 +669,48 @@ fn everything(section: &str) -> Vec<Part> {
                 .folder
                 .is_some()),
             Part::Own(Own::NamePattern),
+            choice!(downloads.format),
+            row!(
+                downloads.jpeg_quality,
+                |ui| quality(
+                    "downloads.jpeg_quality",
+                    ui.settings().downloads.jpeg_quality,
+                    DownloadSettings::default().jpeg_quality,
+                    |s, v| s.downloads.jpeg_quality = v as u8,
+                ),
+                |ui| saved_as(ui, PageFormat::Jpeg)
+            ),
+            row!(
+                downloads.webp_quality,
+                |ui| quality(
+                    "downloads.webp_quality",
+                    ui.settings().downloads.webp_quality,
+                    DownloadSettings::default().webp_quality,
+                    |s, v| s.downloads.webp_quality = v as u8,
+                ),
+                |ui| saved_as(ui, PageFormat::Webp)
+            ),
+            row!(
+                downloads.avif_quality,
+                |ui| quality(
+                    "downloads.avif_quality",
+                    ui.settings().downloads.avif_quality,
+                    DownloadSettings::default().avif_quality,
+                    |s, v| s.downloads.avif_quality = v as u8,
+                ),
+                |ui| saved_as(ui, PageFormat::Avif)
+            ),
+            row!(
+                downloads.jxl_quality,
+                |ui| quality(
+                    "downloads.jxl_quality",
+                    ui.settings().downloads.jxl_quality,
+                    DownloadSettings::default().jxl_quality,
+                    |s, v| s.downloads.jxl_quality = v as u8,
+                ),
+                |ui| saved_as(ui, PageFormat::Jxl)
+            ),
+            choice!(downloads.export_format, |ui| ui.app.can_enhance()),
             Part::Title("settings-by-itself"),
             flag!(downloads.new_chapters),
             row!(downloads.keep_ahead, |ui| amounts(

@@ -22,7 +22,8 @@ Tests: `sumiya-i18n`.
 
 1. `core/src/settings.rs`: field, `Default`, range in `Settings::checked`. Enums that are saved use `coded!`, and their numbers never change.
 2. The code that obeys it.
-3. `ui/src/screens/settings/table.rs`: a row in `everything` with `flag!`, `choice!` or `row!`. Search and reset follow by themselves. `DESKTOP_ROWS` if it means nothing on a phone.
+3. `ui/src/screens/settings/table.rs`: a row in `everything` with `flag!`, `choice!` or `row!`. Search and reset follow by themselves. `DESKTOP_ROWS` if it means nothing on a phone. A last argument
+   hides the row while it has no effect.
 4. `set-<section>-<field>` and the same with `-hint`, in both languages; the names of a new enum in `i18n/src/names.rs`.
 5. Something to do at the moment it changes: `App::change_settings` for services, `settings_applied` for the interface.
 6. A new section that should travel between computers: `PORTABLE` in `sync/src/tables.rs`.

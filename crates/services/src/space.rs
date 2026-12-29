@@ -50,6 +50,14 @@ pub struct SavedCheck {
     pub checked: u32,
     pub damaged: Vec<Damaged>,
 }
+/// What came of writing saved chapters again in a smaller format.
+#[derive(Clone, Debug, Default)]
+pub struct Compressed {
+    /// Those with at least a page made smaller.
+    pub chapters: u32,
+    pub freed: u64,
+    pub failed: Vec<(ChapterId, sumiya_core::Error)>,
+}
 /// Saved chapters that were read to the end.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Finished {
@@ -243,6 +251,38 @@ impl App {
         })
         .await
     }
+    /// Write the saved pages again in the format of the settings.
+    pub async fn compress_saved(&self, target: Target) -> Result<Compressed> {
+        let app = self.clone();
+        self.run_task(TaskKind::Compress, |ctl, step| async move {
+            let list = app.saved(target).await?;
+            let mut out = Compressed::default();
+            let total = list.len() as u32;
+            // The first chapter alone can take seconds, more on a phone.
+            step(0, total);
+            for (n, (chapter, ..)) in list.into_iter().enumerate() {
+                ctl.check()?;
+                match app.downloads().compress_saved(chapter, &ctl).await {
+                    Ok(0) => {}
+                    Ok(freed) => {
+                        out.chapters += 1;
+                        out.freed += freed;
+                        app.forget_prepared(chapter).await?;
+                    }
+                    Err(e) if e.is_cancelled() || e.message_key() == "error-download-place" => {
+                        return Err(e);
+                    }
+                    Err(e) => {
+                        tracing::warn!(chapter = chapter.0, "compressing: {e:#}");
+                        out.failed.push((chapter, e));
+                    }
+                }
+                step(n as u32 + 1, total);
+            }
+            Ok(out)
+        })
+        .await
+    }
     /// Saved chapters nobody needs any more. Bookmarks and marked pages keep theirs.
     pub async fn finished_saved(&self) -> Result<Finished> {
         self.query(|library| {
@@ -414,6 +454,37 @@ mod tests {
         b.app.change_settings(|s| s.cache.ram_mib = Some(256));
         b.app.update_ram(8 << 30, 80 << 20);
         assert_eq!(b.app.budgets().ram, 256 << 20);
+    }
+
+    #[test]
+    fn compressed_chapters_are_prepared_again() {
+        const PREPARED: &str = "enhance:prepared";
+        let b = Bench::new(1);
+        let chapters = b.app.library().chapters(b.titles[0]).unwrap();
+        let (large, small) = (chapters[0].id, chapters[1].id);
+        save(&b, large, 2);
+        save(&b, small, 1);
+        let mut seed = 7u32;
+        image::GrayImage::from_fn(200, 300, |x, _| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            image::Luma([(x / 2) as u8 + (seed >> 29) as u8])
+        })
+        .save_with_format(b.app.paths().page(large, 0), image::ImageFormat::Png)
+        .unwrap();
+        let before = [large, small].map(|c| (c, "as they were".to_owned()));
+        b.app.database().set(PREPARED, &before).unwrap();
+        // Nothing is written again until a format is chosen.
+        assert_eq!(
+            b.run(b.app.compress_saved(Target::All)).unwrap().chapters,
+            0
+        );
+        // JPEG has nothing to give to a page of a few dozen bytes.
+        b.app
+            .change_settings(|s| s.downloads.format = sumiya_core::PageFormat::Jpeg);
+        let done = b.run(b.app.compress_saved(Target::All)).unwrap();
+        assert!(done.chapters == 1 && done.freed > 0 && done.failed.is_empty());
+        let left: Vec<(ChapterId, String)> = b.app.database().get(PREPARED).unwrap().unwrap();
+        assert_eq!(left, before[1..]);
     }
 
     #[test]

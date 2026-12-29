@@ -317,6 +317,21 @@ pub async fn run(app: &App, command: Command) -> Result<Answer> {
                 json!({ "pages": made.pages, "bytes": made.bytes }),
             ))
         }
+        Command::Compress { chapter } => {
+            let target = if chapter.is_empty() {
+                Target::All
+            } else {
+                Target::Chapters(chapter.into_iter().map(ChapterId).collect())
+            };
+            let done = app.compress_saved(target).await?;
+            Ok(Answer::Json(json!({
+                "chapters": done.chapters,
+                "freed": done.freed,
+                "failed": done.failed.iter().map(|(chapter, e)| json!({
+                    "chapter": chapter, "error": e.to_string(),
+                })).collect::<Vec<_>>(),
+            })))
+        }
         Command::Verify => {
             let check = app.check_saved(Target::All).await?;
             Ok(Answer::Json(json!({

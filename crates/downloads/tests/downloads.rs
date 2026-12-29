@@ -1782,6 +1782,152 @@ fn enhancement_follows_the_download() {
     assert_eq!(count.0.load(Ordering::SeqCst), 3);
 }
 
+/// A page worth making smaller: soft shapes with some grain, as a PNG.
+fn grainy(page: u32) -> Vec<u8> {
+    let mut seed = page + 7;
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::GrayImage::from_fn(200, 300, |x, y| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let wave = ((x as f32 * 0.05).sin() + (y as f32 * 0.04).cos()) * 50. + 128.;
+        image::Luma([wave as u8 + (seed >> 29) as u8])
+    })
+    .write_to(&mut out, image::ImageFormat::Png)
+    .unwrap();
+    out.into_inner()
+}
+
+#[test]
+fn pages_are_saved_in_the_chosen_format() {
+    use sumiya_core::PageFormat;
+    use sumiya_reader::{DecodeOptions, ImageFormat, decode};
+    for (format, kind, outside) in [
+        (PageFormat::Jpeg, ImageFormat::Jpeg, false),
+        (PageFormat::Webp, ImageFormat::Webp, true),
+        (PageFormat::Avif, ImageFormat::Avif, true),
+        (PageFormat::Jxl, ImageFormat::Jxl, false),
+        (PageFormat::Original, ImageFormat::Png, false),
+    ] {
+        let w = World::new();
+        let folder = w.dir.path().join("books");
+        w.set(|s| {
+            s.downloads.format = format;
+            s.downloads.as_cbz = true;
+            s.downloads.folder = outside.then(|| folder.clone());
+        });
+        // Two pages are here from reading, the third comes from the site.
+        let dir = w.paths.chapter(ChapterId(5));
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in 0..2 {
+            std::fs::write(dir.join(format!("{n}.img")), grainy(n)).unwrap();
+        }
+        w.sql("UPDATE chapter SET pages=3 WHERE id=5;");
+        w.downloads.start();
+        w.run(async {
+            w.downloads.now(chapters(&[5]), false).await.unwrap();
+            w.until(5, DownloadState::Done).await;
+            let mut sum = 0;
+            for n in 0..3 {
+                let page = w.downloads.page(ChapterId(5), n, &ctl()).await.unwrap();
+                let raw = match page {
+                    PageData::File(path) => std::fs::read(path).unwrap(),
+                    PageData::Bytes(raw) => raw.to_vec(),
+                };
+                sum += raw.len();
+                let (sent, size) = if n < 2 {
+                    assert_eq!(ImageFormat::sniff(&raw), Some(kind));
+                    (grainy(n), (200, 300))
+                } else {
+                    (picture("b1", n), (40, 60))
+                };
+                assert!(raw.len() <= sent.len());
+                assert!(raw == sent || format != PageFormat::Original);
+                let shown = decode(&raw, &DecodeOptions::default()).unwrap();
+                assert_eq!(shown.size(), size, "{format:?}");
+            }
+            assert_eq!(w.site.sent("b1"), [2]);
+            let (offline, bytes, location, _) = w.chapter(5);
+            assert!(offline && location.is_some() == outside);
+            assert!(outside || bytes as usize == sum);
+            let health = w.downloads.verify(ChapterId(5), &ctl()).await.unwrap();
+            assert!(health.is_sound(), "{format:?}");
+        });
+    }
+}
+
+#[test]
+fn saved_chapters_are_compressed_where_they_are() {
+    use sumiya_core::PageFormat;
+    use sumiya_reader::{DecodeOptions, ImageFormat, decode};
+    let id = ChapterId(5);
+    for (outside, as_cbz) in [(false, false), (true, false), (true, true)] {
+        let w = World::new();
+        let folder = w.dir.path().join("books");
+        w.set(|s| {
+            s.downloads.as_cbz = as_cbz;
+            s.downloads.folder = outside.then(|| folder.clone());
+        });
+        let dir = w.paths.chapter(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in 0..3 {
+            std::fs::write(dir.join(format!("{n}.img")), grainy(n)).unwrap();
+        }
+        w.sql("UPDATE chapter SET pages=3 WHERE id=5;");
+        w.downloads.start();
+        w.run(async {
+            let page = async |n| match w.downloads.page(id, n, &ctl()).await.unwrap() {
+                PageData::File(path) => std::fs::read(path).unwrap(),
+                PageData::Bytes(raw) => raw.to_vec(),
+            };
+            w.downloads.now(chapters(&[5]), false).await.unwrap();
+            w.until(5, DownloadState::Done).await;
+            let before = w.chapter(5);
+            assert_eq!(w.downloads.compress_saved(id, &ctl()).await.unwrap(), 0);
+            w.set(|s| s.downloads.format = PageFormat::Webp);
+
+            // Stopped, or without one of its pages, the chapter stays as it was.
+            let stopped = ctl();
+            stopped.cancel.cancel();
+            let error = w.downloads.compress_saved(id, &stopped).await.unwrap_err();
+            assert!(error.is_cancelled());
+            if !outside {
+                let away = w.dir.path().join("away");
+                std::fs::rename(dir.join("1.img"), &away).unwrap();
+                assert!(w.downloads.compress_saved(id, &ctl()).await.is_err());
+                std::fs::rename(&away, dir.join("1.img")).unwrap();
+            }
+            for n in 0..3 {
+                assert!(page(n).await == grainy(n));
+            }
+            assert_eq!(w.chapter(5), before);
+
+            let freed = w.downloads.compress_saved(id, &ctl()).await.unwrap();
+            let after = w.chapter(5);
+            assert!(freed > 0 && after.1 < before.1);
+            assert!(as_cbz || (before.1 - after.1) as u64 == freed);
+            assert_eq!((after.0, &after.2, after.3), (true, &before.2, Some(3)));
+            for n in 0..3 {
+                let raw = page(n).await;
+                assert_eq!(ImageFormat::sniff(&raw), Some(ImageFormat::Webp));
+                let shown = decode(&raw, &DecodeOptions::default()).unwrap();
+                assert_eq!(shown.size(), (200, 300));
+            }
+            assert!(w.downloads.verify(id, &ctl()).await.unwrap().is_sound());
+            // Three pages and their description, without the old ones beside them.
+            if outside && !as_cbz {
+                let place = PathBuf::from(after.2.unwrap());
+                assert_eq!(std::fs::read_dir(place).unwrap().count(), 4);
+            }
+            assert_eq!(w.downloads.compress_saved(id, &ctl()).await.unwrap(), 0);
+        });
+        assert!(
+            std::fs::read_dir(w.paths.temp())
+                .unwrap()
+                .flatten()
+                .all(|e| { !e.file_name().to_string_lossy().starts_with("pages-") })
+        );
+    }
+}
+
 #[test]
 fn leftovers_are_counted_or_removed() {
     let w = World::new();

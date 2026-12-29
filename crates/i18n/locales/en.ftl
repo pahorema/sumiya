@@ -1388,6 +1388,16 @@ space-more = { $count ->
     [one] and one more
    *[other] and { NUMBER($count) } more
 }
+space-compress = Compress downloaded chapters
+space-compress-hint = Writes the pages again as { $format }, quality { $quality }. Those that would gain little stay as they are.
+space-compress-choose = Choose a page format in the settings first
+space-compress-start = Compress
+space-compressing = Compressing the chapters
+space-compressed = { $count ->
+    [0] No chapter to compress
+    [one] 1 chapter compressed, { $size } freed
+   *[other] { NUMBER($count) } chapters compressed, { $size } freed
+}
 space-read = Chapters already read
 space-read-none = No read chapter to delete
 space-read-kept = { $count ->
@@ -1599,6 +1609,12 @@ upscaling-prepared = { $count ->
 auto-mode-off = Never
 auto-mode-needed = When the page is enlarged
 auto-mode-always = Always
+page-format-original = As the site sends them
+page-format-jpeg = JPEG
+page-format-webp = WebP
+page-format-avif = AVIF
+page-format-jxl = JPEG XL
+page-format-png = PNG
 noise-off = Off
 noise-detect = When needed
 noise-on = Always
@@ -2225,6 +2241,18 @@ set-downloads-as-cbz = Save as CBZ
 set-downloads-as-cbz-hint = Each chapter becomes a file other programs can read
 set-downloads-name-pattern = File names
 set-downloads-name-pattern-hint = You can use { "{source} {title} {volume} {number} {chapter} {group}" }
+set-downloads-format = Page format
+set-downloads-format-hint = Compresses the pages of new downloads. Those that would gain little stay as they are. For the chapters you have, see Downloads → Space.
+set-downloads-jpeg-quality = JPEG quality
+set-downloads-jpeg-quality-hint = Lower values take less space
+set-downloads-webp-quality = WebP quality
+set-downloads-webp-quality-hint = Lower values take less space. At 100 nothing is lost.
+set-downloads-avif-quality = AVIF quality
+set-downloads-avif-quality-hint = Lower values take less space. 65 looks like 80 in WebP.
+set-downloads-jxl-quality = JPEG XL quality
+set-downloads-jxl-quality-hint = Lower values take less space. At 100 nothing is lost.
+set-downloads-export-format = Format of enhanced exports
+set-downloads-export-format-hint = For black-and-white pages, always without loss. JPEG XL is the smallest, but few programs open it. Colour pages stay JPEG.
 schedule-from = From
 schedule-to = To
 
@@ -2879,6 +2907,8 @@ dialog-move-downloads-body = { $count ->
    *[other] { NUMBER($count) } chapters, { $size }. If you say no they stay where they are and can still be read.
 }
 dialog-move-downloads-yes = Move
+dialog-compress = Compress the chapters already downloaded?
+dialog-compress-body = Copies in { $format }, quality { $quality }, take the place of the pages from the site. To have those back you will have to download them again.
 dialog-clear-searches = Clear recent searches?
 dialog-clear-recent = Clear recent files?
 dialog-forget-missing = { $count ->

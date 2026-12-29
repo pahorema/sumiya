@@ -34,6 +34,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn saved_pages_open_without_a_codec() {
+        let shades = (0..161 * 243u32).flat_map(|i| {
+            let v = (i % 161 + i / 161 / 2) as u8;
+            [v, v, v, 255]
+        });
+        let page = Picture::inspect(161, 243, shades.collect::<Vec<_>>()).unwrap();
+        let raw = crate::encode(&page, crate::ImageFormat::Avif, 65).unwrap();
+        let back = decode(&raw, page.size(), 1 << 20).unwrap();
+        assert!(back.is_gray() && back.size() == page.size());
+        for at in [(3, 5), (80, 120), (160, 242)] {
+            let (a, b) = (page.pixel(at.0, at.1)[0], back.pixel(at.0, at.1)[0]);
+            assert!(a.abs_diff(b) < 12, "{at:?}: {a} {b}");
+        }
+    }
+
+    #[test]
     fn avif_colour_and_limits_cover_the_coded_frame_too() {
         let gradient = include_bytes!("../../../tests/fixtures/tiny.avif");
         let page = decode(gradient, (16, 16), 256).unwrap();

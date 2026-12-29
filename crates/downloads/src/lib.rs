@@ -7,6 +7,7 @@
 
 mod auto;
 mod check;
+mod compress;
 mod export;
 mod fetch;
 mod names;
