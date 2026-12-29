@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.1
+
+### Reading
+- Enhanced black-and-white pages have even greys again. Since 0.3.3 they showed blotches around outlines and speed lines, on every system and card. Pages enhanced in the meantime are made again when
+  you open them; chapters you exported enhanced have to be exported again.
+
 ## 0.5.0
 
 Android does nearly everything the computer does, and answers the finger.

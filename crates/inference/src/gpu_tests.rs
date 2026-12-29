@@ -130,14 +130,7 @@ impl Bench {
             margins,
             factor,
         );
-        let mut canvas = Canvas::new(
-            picture.clone(),
-            plan.clone(),
-            gray,
-            false,
-            usize::MAX / 2,
-            network.model.arch,
-        );
+        let mut canvas = Canvas::new(picture.clone(), plan.clone(), gray, false, usize::MAX / 2);
         let engine = self.upscaler.engine();
         self.exec.block_on(async {
             engine.prepare(&ctl).await?;
@@ -317,23 +310,6 @@ fn every_official_network_runs() {
         bench.exec.block_on(engine.release(&ctl)).unwrap();
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
-}
-
-#[test]
-#[ignore = "needs a GPU, the runtime and the official networks"]
-fn flat_greys_stay_flat_with_the_official_manga_networks() {
-    let bench = setup();
-    for part in ["2x_MangaJaNai_1200p", "4x_MangaJaNai_1600p"] {
-        let net = bench.network(model(part));
-        let source = Picture::solid(201, 49, [128, 128, 128, 255]).unwrap();
-        let enlarged = bench
-            .tiled(&net, &source, 192, net.model.margins(), true)
-            .unwrap();
-        assert!(
-            enlarged.quads().iter().all(|p| *p == [128, 128, 128, 255]),
-            "{part}"
-        );
-    }
 }
 
 /// What a card without 16-bit arithmetic gets on WebGPU. The picture is the same, except

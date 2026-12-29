@@ -3,7 +3,7 @@
 //! Tiles may come back in any order. Where two overlap, their results fade into each
 //! other over a few pixels; the first to arrive is shown whole until the other one
 //! does, so every pixel handed out is a finished one or about to become slightly better.
-use crate::{analysis::luma_of, models::Arch};
+use crate::analysis::luma_of;
 use half::f16;
 use std::{
     ops::Range,
@@ -423,7 +423,6 @@ pub(crate) struct Canvas {
     /// The network saw lightness only; colours come from the page itself.
     tinted: bool,
     gray: bool,
-    preserve_paper: bool,
     width: usize,
     done: Vec<bool>,
     finished: usize,
@@ -433,14 +432,7 @@ pub(crate) struct Canvas {
 impl Canvas {
     /// `source` is what the network sees; its transparency is enlarged separately.
     /// `band` is the largest number of rows held in one piece.
-    pub fn new(
-        source: Picture,
-        plan: Plan,
-        gray: bool,
-        tinted: bool,
-        band: usize,
-        arch: Arch,
-    ) -> Self {
+    pub fn new(source: Picture, plan: Plan, gray: bool, tinted: bool, band: usize) -> Self {
         let width = plan.columns.length * plan.factor;
         let height = plan.rows.length * plan.factor;
         let mut bands: Vec<Band> = (0..height)
@@ -465,7 +457,6 @@ impl Canvas {
             finished: 0,
             tinted: gray && tinted,
             gray: gray && !tinted,
-            preserve_paper: arch == Arch::Esrgan && gray && !tinted && source.is_opaque(),
             source,
             plan,
             width,
@@ -535,9 +526,6 @@ impl Canvas {
         let mut tint = (self.tinted).then(|| Tint::new(&self.source, across.clone(), k));
         let mut alpha =
             (!self.source.is_opaque()).then(|| Alpha::new(&self.source, across.clone(), k));
-        let paper = self
-            .preserve_paper
-            .then(|| Paper::new(&self.source, &across, &down, k));
         let calm = calm_x.start - across.start..calm_x.end - across.start;
 
         for y in down.clone() {
@@ -546,9 +534,6 @@ impl Canvas {
             output.colors([row, row + step, row + 2 * step], &mut bytes);
             if channels == 3 && (self.gray || self.tinted) {
                 level(&mut bytes);
-            }
-            if let Some(paper) = &paper {
-                paper.restore(&self.source, across.start, y, k, &mut bytes);
             }
             if let Some(tint) = &mut tint {
                 tint.add(&self.source, y, &mut bytes);
@@ -681,75 +666,6 @@ fn row_of(bands: &mut [Band], width: usize, y: usize) -> &mut [[u8; 4]] {
     // A copy is only made if somebody still holds an earlier version of this band.
     let raw = Arc::make_mut(pixels);
     raw[from..from + width * 4].as_chunks_mut::<4>().0
-}
-
-/// MangaJaNai can invent a dotted screen on flat grey, out of phase across tiles.
-/// Protect only the centres of uniform 3×3 patches, then interpolate that mask
-/// at output pixel centres. This leaves real lines, dots and ramps to the network.
-struct Paper {
-    mask: Vec<u8>,
-    width: usize,
-    top: usize,
-}
-impl Paper {
-    fn new(source: &Picture, across: &Range<usize>, down: &Range<usize>, k: usize) -> Self {
-        // One mask sample beyond every edge, including internal tile boundaries.
-        let width = across.len() / k + 2;
-        let height = down.len() / k + 2;
-        let top = down.start / k;
-        let w = source.width() as usize;
-        let h = source.height() as usize;
-        let mut mask = Vec::with_capacity(width * height);
-        let pixels = source.quads();
-        for row in 0..height {
-            let y = (top + row).saturating_sub(1).min(h - 1);
-            for col in 0..width {
-                let x = (across.start / k + col).saturating_sub(1).min(w - 1);
-                let shade = pixels[y * w + x];
-                let flat = (y.saturating_sub(1)..=(y + 1).min(h - 1)).all(|r| {
-                    let line = &pixels[r * w..][x.saturating_sub(1)..=(x + 1).min(w - 1)];
-                    line.iter().all(|p| *p == shade)
-                });
-                mask.push(u8::from(flat));
-            }
-        }
-        Self { mask, width, top }
-    }
-
-    fn restore(&self, source: &Picture, left: usize, y: usize, k: usize, dst: &mut [[u8; 4]]) {
-        // Twice the factor represents the half-pixel offsets exactly.
-        let span = (2 * k) as u16;
-        let full = span * span;
-        let at = (y / k - self.top + usize::from(y % k >= k / 2)) * self.width;
-        let v = ((2 * (y % k) + 1 + k) % (2 * k)) as u16;
-        let column = |x: usize| {
-            u16::from(self.mask[at + x]) * (span - v)
-                + u16::from(self.mask[at + self.width + x]) * v
-        };
-        let row = &source.quads()[y / k * source.width() as usize + left / k..];
-        let (mut a, mut b) = (column(0), column(1));
-        for (i, (group, pixel)) in dst.chunks_exact_mut(k).zip(row).enumerate() {
-            let c = column(i + 2);
-            if a | b | c != 0 {
-                let tone = luma_of(pixel) as u8;
-                if a == span && b == span && c == span {
-                    group.fill([tone, tone, tone, 255]);
-                } else {
-                    for (j, p) in group.iter_mut().enumerate() {
-                        let (lo, hi) = if j < k / 2 { (a, b) } else { (b, c) };
-                        let u = ((2 * j + 1 + k) % (2 * k)) as u16;
-                        let weight = lo * (span - u) + hi * u;
-                        let value = (u16::from(p[0]) * (full - weight)
-                            + u16::from(tone) * weight
-                            + full / 2)
-                            / full;
-                        *p = [value as u8, value as u8, value as u8, 255];
-                    }
-                }
-            }
-            (a, b) = (b, c);
-        }
-    }
 }
 
 /// Make the three channels equal: networks for gray pages differ by a hair among them.
@@ -979,7 +895,7 @@ mod tests {
         band: usize,
     ) -> Vec<Picture> {
         let plan = Plan::new(page.width(), page.height(), side, MARGINS, k);
-        let mut canvas = Canvas::new(page.clone(), plan.clone(), false, false, band, Arch::Span);
+        let mut canvas = Canvas::new(page.clone(), plan.clone(), false, false, band);
         let mut bands = Vec::new();
         let mut waiting: Vec<usize> = (0..plan.count()).collect();
         for step in order.iter().copied().chain(0..plan.count()) {
@@ -1054,50 +970,6 @@ mod tests {
     }
 
     #[test]
-    fn flat_paper_survives_seams_without_replacing_ink_or_dots() {
-        let mut pixels = vec![[128, 128, 128, 255]; 128 * 128];
-        for y in 0..128 {
-            pixels[y * 128 + 32] = [0, 0, 0, 255];
-            for x in 96..128 {
-                if (x + y) % 2 == 0 {
-                    pixels[y * 128 + x] = [126, 126, 126, 255];
-                }
-            }
-        }
-        let source = Picture::inspect(128, 128, pixels.as_flattened()).unwrap();
-        for k in [2, 4] {
-            let plan = Plan::new(
-                128,
-                128,
-                96,
-                Margins {
-                    border: 16,
-                    edge: 16,
-                },
-                k,
-            );
-            let mut canvas = Canvas::new(source.clone(), plan, true, false, 512, Arch::Esrgan);
-            let mut result = Vec::new();
-            for tile in [3, 0, 2, 1] {
-                let output = Samples::Full(vec![1.; (96 * k).pow(2)]);
-                result.extend(canvas.merge(tile, &output, 1).unwrap());
-            }
-            let page = &result[0].1;
-            for x in [0, 12, 48, 63, 64, 65, 80] {
-                for y in 0..page.height() {
-                    assert_eq!(page.pixel(x * k as u32, y)[0], 128);
-                }
-            }
-            for x in [32, 99, 100, 127] {
-                assert_eq!(page.pixel(x * k as u32, 0)[0], 255);
-            }
-            // Both sides of the actual stroke retain the network's antialiasing.
-            assert_eq!(page.pixel(32 * k as u32 - 1, 0)[0], 255);
-            assert_eq!(page.pixel(33 * k as u32, 0)[0], 255);
-        }
-    }
-
-    #[test]
     fn four_way_seams_fade_even_when_diagonals_arrive_first() {
         let source = Picture::solid(128, 128, [0, 0, 0, 255]).unwrap();
         let margins = Margins {
@@ -1105,7 +977,7 @@ mod tests {
             edge: 16,
         };
         let plan = Plan::new(128, 128, 96, margins, 4);
-        let mut canvas = Canvas::new(source, plan, true, false, 512, Arch::Custom);
+        let mut canvas = Canvas::new(source, plan, true, false, 512);
         let values = [0u8, 64, 128, 255];
         let mut bands = Vec::new();
         for tile in [3, 0, 2, 1] {
@@ -1179,8 +1051,7 @@ mod tests {
         let source = page(411, 19, false);
         let enlarged = |side| {
             let plan = Plan::new(source.width(), source.height(), side, MARGINS, 2);
-            let mut canvas =
-                Canvas::new(source.clone(), plan.clone(), true, true, 999, Arch::Esrgan);
+            let mut canvas = Canvas::new(source.clone(), plan.clone(), true, true, 999);
             let mut input = Samples::new(true, side * side);
             let mut bands = Vec::new();
             for tile in (0..plan.count()).rev() {
@@ -1223,8 +1094,7 @@ mod tests {
         let mut input = Samples::new(true, 3 * 192 * 192);
         pack(&page, &plan, 0, 3, true, &mut input).unwrap();
         for (tinted, expected) in [(true, [230, 214, 180, 255]), (false, [215, 215, 215, 255])] {
-            let mut canvas =
-                Canvas::new(page.clone(), plan.clone(), true, tinted, 999, Arch::Esrgan);
+            let mut canvas = Canvas::new(page.clone(), plan.clone(), true, tinted, 999);
             let out = canvas
                 .merge(0, &repeat(&input, 192, 2), 3)
                 .unwrap()
@@ -1251,7 +1121,7 @@ mod tests {
     fn invalid_numbers_are_refused() {
         let page = page(50, 50, true);
         let plan = Plan::new(50, 50, 192, MARGINS, 2);
-        let mut canvas = Canvas::new(page, plan, false, false, 999, Arch::Span);
+        let mut canvas = Canvas::new(page, plan, false, false, 999);
         let mut out = vec![f16::from_f32(0.5); 3 * 384 * 384];
         out[7777] = f16::NAN;
         assert!(canvas.merge(0, &Samples::Half(out), 3).is_err());

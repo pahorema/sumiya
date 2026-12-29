@@ -69,7 +69,7 @@ A tag publishes. *Release* (`.github/workflows/release.yml`) builds every archiv
 1. Change the [version number](DEVELOPMENT.md#a-new-version), commit on `main` and push.
 2. Tag that commit. The first line is the title; what follows is shown to those who are offered the update, and opens the text of the release:
    ```sh
-   git tag -a v0.5.0 -F notes.txt && git push origin v0.5.0
+   git tag -a v0.5.1 -F notes.txt && git push origin v0.5.1
    ```
 3. If a job fails nothing has been published. Correct it, then move the tag, or run the failed jobs again if the fault was outside.
 

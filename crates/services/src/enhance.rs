@@ -241,7 +241,7 @@ fn recipe(app: &App) -> String {
     let s = &app.settings().upscaling;
     let model = |m: &Option<String>| m.clone().unwrap_or_default();
     format!(
-        "4/{}/{:?}/{:?}/{}/{}",
+        "5/{}/{:?}/{:?}/{}/{}",
         s.download_factor,
         s.profile,
         s.noise,

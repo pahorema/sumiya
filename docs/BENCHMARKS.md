@@ -48,20 +48,17 @@ Sequential p95 on the new build ranged from 3.245 to 4.646 ms; even this short e
 ### Vulkan and WebGPU
 
 `cargo run --profile bench -p sumiya-inference --example page -- gray.png factor=2 tile=256 provider=webgpu rounds=3`.
-The image was one frame of FFmpeg's `testsrc=s=479x479:r=1,format=gray`, chosen to exercise a tile-rounding boundary and flat greys.
+The image was one frame of FFmpeg's `testsrc=s=479x479:r=1,format=gray`, chosen to exercise a tile-rounding boundary.
 Use separate `data=...` directories. This is a case where **both** tile counts change; a page that still needs the same grid will not see that gain.
 
 | MangaJaNai 1200p, 2× | Before | After |
 | --- | ---: | ---: |
 | Tiles | 16 | 9 |
 | Median with the network open, ms | 2,623 | 1,467 |
-| Mean absolute difference from a single 640-pixel tile, out of 255 | 6.67 | 0.77 |
 | Reported memory of the 256-pixel session, MiB | 320 | 324 |
 
-The single-tile reference uses the corresponding processing of flat areas. In a solid 70 × 70 patch of the output at (265, 520),
-pixels ranged from 0 to 252 before, and were all 105 afterwards. This does not imply identical results: the largest individual difference
-from the single-tile reference was still 203 on this synthetic chart. In `tiles_match_the_whole_picture` (a different drawing with real dots
-and fine lines), 0.0064% of MangaJaNai 1600p values differed by over four levels, with a maximum of eight.
+In `tiles_match_the_whole_picture` (a different drawing with real dots and fine lines), 0.0064% of MangaJaNai 1600p values differed by
+over four levels from a single tile, with a maximum of eight.
 
 `text_of_every_language` gave the same character error rates to the displayed precision on all nine drawn samples. The worst was 2.5%.
 This is not a measurement of hand-lettered Korean. `translation_into_the_same_balloons` completed six language pairs. The median time for

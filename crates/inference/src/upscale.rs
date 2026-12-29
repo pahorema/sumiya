@@ -914,11 +914,11 @@ impl Upscaler {
             opaque: request.picture.is_opaque(),
         };
         let (band, to_disk) = shape(layout.width, layout.height);
-        let (picture, sheet, arch) = (request.picture.clone(), plan.clone(), model.arch);
+        let (picture, sheet) = (request.picture.clone(), plan.clone());
         let (source, canvas) = exec
             .cpu(ctl, move || {
                 let source = bleed(&picture)?;
-                let canvas = Canvas::new(source.clone(), sheet, gray, tinted, band, arch);
+                let canvas = Canvas::new(source.clone(), sheet, gray, tinted, band);
                 Ok((source, Arc::new(Mutex::new(canvas))))
             })
             .await?;
@@ -1206,11 +1206,8 @@ pub(crate) fn ms(d: Duration) -> f64 {
 /// less than anyone can see.
 fn result_key(request: &UpscaleRequest, choice: &ModelChoice) -> ContentHash {
     ContentHash::of_parts([
-        if choice.model.arch == crate::Arch::Esrgan {
-            b"upscaled-4".as_slice()
-        } else {
-            b"upscaled-3".as_slice()
-        },
+        // Results of MangaJaNai under `upscaled-4` have flat patches among their dots.
+        b"upscaled-3".as_slice(),
         request.content.bytes(),
         choice.model.sha.bytes(),
         &[choice.model.factor, u8::from(choice.gray)],
@@ -1750,7 +1747,7 @@ mod tests {
             },
             2,
         );
-        let mut canvas = Canvas::new(source, plan, true, false, 16, crate::Arch::Custom);
+        let mut canvas = Canvas::new(source, plan, true, false, 16);
         let output = Samples::new(false, 192 * 192);
         for tile in 0..canvas.tiles() {
             canvas.merge(tile, &output, 1).unwrap();

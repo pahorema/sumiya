@@ -1,6 +1,11 @@
-# Status of Sumiya 0.5.0
+# Status of Sumiya 0.5.1
 
-## 0.5.0
+## 0.5.1
+
+- **Linux ARM64:** Arch Linux, Apple M5 Pro, WebGPU. Five black-and-white pages enhanced with MangaJaNai 1600p; the two compared with a build from before 0.3.3 have the same pixels.
+- **Not tried:** the same pages on Windows with TensorRT-RTX, CUDA and DirectML, and on Android. The part that changed is the same on every system.
+
+## Earlier checks: 0.5.0
 
 - **Linux ARM64:** Arch Linux, Apple M5 Pro. The whole test suite, and the journeys through the interface on the computer and on the phone.
 - **Android:** an emulator with Android 17, 120 Hz, drawn by the card of a computer. Scrolling and turning pages film by film, profiles switched with the process ended at each step, controllers made up by software,
