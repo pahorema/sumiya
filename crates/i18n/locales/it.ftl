@@ -2262,7 +2262,7 @@ set-downloads-avif-quality-hint = Valori più bassi occupano meno spazio. 65 ren
 set-downloads-jxl-quality = Qualità JPEG XL
 set-downloads-jxl-quality-hint = Valori più bassi occupano meno spazio. A 100 non si perde nulla.
 set-downloads-export-format = Formato degli export migliorati
-set-downloads-export-format-hint = Per le pagine in bianco e nero, sempre senza perdita. JPEG XL è il più leggero, ma pochi programmi lo aprono. Le pagine a colori restano JPEG.
+set-downloads-export-format-hint = Le pagine in bianco e nero non perdono nulla. Quelle a colori perdono poco: con JPEG XL sono JPEG XL a 95, altrimenti JPEG. JPEG XL è il più leggero, ma pochi programmi lo aprono.
 schedule-from = Dalle
 schedule-to = Alle
 

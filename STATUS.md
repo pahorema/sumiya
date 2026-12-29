@@ -5,7 +5,8 @@
 - **Linux ARM64:** Arch Linux, Apple M5 Pro, WebGPU. Five black-and-white pages enhanced with MangaJaNai 1600p; the two compared with a build from before 0.3.3 have the same pixels.
 - **Page formats:** on the same computer, a chapter of 21 pages saved in each format. `avifdec`, `djxl` and FFmpeg open the files. At the usual qualities 12.3 MB of PNG become 3.7 as AVIF, 5.5 as WebP, 5.9 as
   JPEG XL and 8.2 as JPEG. The same chapter, saved before, was compressed in 3 seconds as AVIF and in about 1 or less in the others; a second time nothing changed.
-- **Enhanced exports:** ten pages written with PNG, WebP and JPEG XL. The six in black and white have the same pixels in all three.
+- **Enhanced exports:** ten pages written with PNG, WebP and JPEG XL. The six in black and white have the same pixels in all three. On seven pages in colour JPEG XL at 95 took 36% less than JPEG at 95, with a higher SSIMULACRA2
+  score on each.
 - **Not tried:** the same pages on Windows with TensorRT-RTX, CUDA and DirectML, and on Android. The part that changed is the same on every system. Saving in another format on a phone, where AVIF takes longest.
 
 ## Earlier checks: 0.5.0

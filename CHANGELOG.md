@@ -11,6 +11,7 @@
   if you change nothing. WebP and JPEG XL at 100 lose nothing.
 - Chapters you already have can be compressed too, all together or title by title, in *Downloads → Space*. Sumiya asks first: the pages from the site are replaced.
 - In exports with enhanced pages, those in black and white take a third of the space, with the same pixels. In *Settings → Downloads* you can choose WebP or JPEG XL for them, smaller still and always without loss.
+  With JPEG XL the pages in colour are JPEG XL too: a third smaller than the JPEG they were, and closer to the original.
 - AVIF pages open also on computers without a codec for them.
 
 ## 0.5.0

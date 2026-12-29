@@ -300,7 +300,7 @@ check and agrees; the cookies go to that extension only, and the request is made
 5. Five consecutive failures without progress end a download. Waits grow from five seconds to half an hour. A site asking for a longer wait or a manual check holds its other queued chapters too. Stopping keeps the pages that arrived.
 
 `App::compress_saved` does the same to chapters saved earlier, one at a time: `Downloads::compress_saved` prepares the new pages apart and `replace_pages`, which repairs use too, puts them in the profile, the folder or
-the CBZ once all are ready. Enhanced pages of an export are written by `export_bytes` (`services/src/enhance.rs`): black and white without loss in the format chosen for exports, colour as JPEG.
+the CBZ once all are ready. Enhanced pages of an export are written by `export_bytes` (`services/src/enhance.rs`): black and white without loss in the format chosen for exports, colour as JPEG XL at 95 if that is the choice and as JPEG at 95 otherwise.
 
 A page read online takes the same road through `Downloads::page` and stays in a cache with a limit. Checking, repairing, compressing, moving and exporting are tasks (`run_task` in `services/src/tasks.rs`), one of each kind at a time, that can be stopped.
 

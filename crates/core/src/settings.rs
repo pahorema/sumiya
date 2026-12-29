@@ -91,7 +91,7 @@ coded! {
 }
 coded! {
     /// How enhanced pages in black and white are written in an export, always without loss.
-    /// Those in colour are JPEG.
+    /// Those in colour lose a little: they are JPEG XL next to JPEG XL, JPEG otherwise.
     ExportFormat {
         #[default] Png = 0,
         Webp = 1,

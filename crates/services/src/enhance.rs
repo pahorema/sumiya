@@ -926,19 +926,21 @@ impl App {
                 })
                 .await;
         }
-        let format = match self.settings().downloads.export_format {
-            ExportFormat::Png => ImageFormat::Png,
-            ExportFormat::Webp => ImageFormat::Webp,
-            ExportFormat::Jxl => ImageFormat::Jxl,
-        };
+        let chosen = self.settings().downloads.export_format;
         let whole = self.whole(made, ctl).await?;
         self.exec()
             .cpu(ctl, move || {
-                // Colours without loss would take three times as much.
-                if !whole.is_gray() && whole.is_opaque() {
-                    return crate::reading::jpeg(&whole);
-                }
-                match sumiya_reader::encode(&whole, format, 100) {
+                // Colours without loss would take three times as much. JPEG XL at 95 is
+                // smaller than JPEG at 95, and closer to the page.
+                let colour = !whole.is_gray() && whole.is_opaque();
+                let (format, quality) = match (chosen, colour) {
+                    (ExportFormat::Jxl, true) => (ImageFormat::Jxl, 95),
+                    (ExportFormat::Jxl, false) => (ImageFormat::Jxl, 100),
+                    (ExportFormat::Webp, false) => (ImageFormat::Webp, 100),
+                    (_, true) => return crate::reading::jpeg(&whole),
+                    (ExportFormat::Png, false) => return crate::reading::png(&whole),
+                };
+                match sumiya_reader::encode(&whole, format, quality) {
                     // Too tall for WebP.
                     Err(e) if e.kind() == ErrorKind::Unsupported => crate::reading::png(&whole),
                     written => written,
