@@ -2252,7 +2252,7 @@ set-downloads-avif-quality-hint = Lower values take less space. 65 looks like 80
 set-downloads-jxl-quality = JPEG XL quality
 set-downloads-jxl-quality-hint = Lower values take less space. At 100 nothing is lost.
 set-downloads-export-format = Format of enhanced exports
-set-downloads-export-format-hint = Black-and-white pages lose nothing. Those in colour lose a little: with JPEG XL they are JPEG XL at 95, otherwise JPEG. JPEG XL is the smallest, but few programs open it.
+set-downloads-export-format-hint = For all pages. PNG loses nothing but takes the most. WebP and JPEG XL lose nothing in black and white, and very little in colour. JPEG XL is the best, but few programs open it.
 schedule-from = From
 schedule-to = To
 

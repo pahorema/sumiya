@@ -148,7 +148,7 @@ impl App {
 pub(crate) fn png(picture: &Picture) -> Result<Vec<u8>> {
     sumiya_reader::encode(picture, ImageFormat::Png, 100)
 }
-pub(crate) fn jpeg(picture: &Picture) -> Result<Vec<u8>> {
+fn jpeg(picture: &Picture) -> Result<Vec<u8>> {
     sumiya_reader::encode(picture, ImageFormat::Jpeg, 95)
 }
 

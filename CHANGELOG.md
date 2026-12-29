@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.2
+
+### Downloads
+- Exports with enhanced pages are all in the format you choose in *Settings → Downloads*, pages in colour included: before, those were JPEG next to PNG and WebP. As PNG they now lose nothing and take more;
+  as WebP they are smaller than they were. Black-and-white pages still lose nothing in any format.
+
 ## 0.5.1
 
 ### Reading

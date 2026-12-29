@@ -1,6 +1,12 @@
-# Status of Sumiya 0.5.1
+# Status of Sumiya 0.5.2
 
-## 0.5.1
+## 0.5.2
+
+- **Enhanced exports:** on Linux ARM64, seven pages written with PNG, WebP and JPEG XL, all in the chosen format. Those in black and white have the same pixels in all three. On seven pages in colour, next to JPEG
+  at 95 (1,987 KB, SSIMULACRA2 88.6), JPEG XL at 95 took 1,265 KB with 90.3 and WebP at 95 1,167 KB with 86.4.
+- **Not tried:** the same as for 0.5.1.
+
+## Earlier checks: 0.5.1
 
 - **Linux ARM64:** Arch Linux, Apple M5 Pro, WebGPU. Five black-and-white pages enhanced with MangaJaNai 1600p; the two compared with a build from before 0.3.3 have the same pixels.
 - **Page formats:** on the same computer, a chapter of 21 pages saved in each format. `avifdec`, `djxl` and FFmpeg open the files. At the usual qualities 12.3 MB of PNG become 3.7 as AVIF, 5.5 as WebP, 5.9 as

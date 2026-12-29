@@ -5048,7 +5048,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "sumiya"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "image",
  "serde_json",
@@ -5070,7 +5070,7 @@ dependencies = [
 
 [[package]]
 name = "sumiya-ai"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "fast_image_resize",
  "fontdb",
@@ -5098,7 +5098,7 @@ dependencies = [
 
 [[package]]
 name = "sumiya-android"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "rune",
  "sumiya-core",
@@ -5112,7 +5112,7 @@ dependencies = [
 
 [[package]]
 name = "sumiya-cache"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "proptest",
  "serde",
@@ -5125,7 +5125,7 @@ dependencies = [
 
 [[package]]
 name = "sumiya-cli"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "clap",
  "serde",
@@ -5142,7 +5142,7 @@ dependencies = [
 
 [[package]]
 name = "sumiya-components"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "base64",
  "ed25519-dalek",
@@ -5168,7 +5168,7 @@ dependencies = [
 
 [[package]]
 name = "sumiya-core"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "async-trait",
  "proptest",
@@ -5182,7 +5182,7 @@ dependencies = [
 
 [[package]]
 name = "sumiya-database"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "rusqlite",
  "serde",
@@ -5195,7 +5195,7 @@ dependencies = [
 
 [[package]]
 name = "sumiya-diagnostics"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "proptest",
  "serde",
@@ -5208,7 +5208,7 @@ dependencies = [
 
 [[package]]
 name = "sumiya-downloads"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "async-trait",
  "fs4",
@@ -5231,7 +5231,7 @@ dependencies = [
 
 [[package]]
 name = "sumiya-exec"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "serde",
  "sumiya-core",
@@ -5243,7 +5243,7 @@ dependencies = [
 
 [[package]]
 name = "sumiya-extensions"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "async-trait",
  "ext-repo",
@@ -5264,7 +5264,7 @@ dependencies = [
 
 [[package]]
 name = "sumiya-files"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "sha2",
  "sumiya-core",
@@ -5273,7 +5273,7 @@ dependencies = [
 
 [[package]]
 name = "sumiya-i18n"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "fluent-syntax",
  "proptest",
@@ -5289,7 +5289,7 @@ dependencies = [
 
 [[package]]
 name = "sumiya-inference"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "flate2",
  "futures-util",
@@ -5315,7 +5315,7 @@ dependencies = [
 
 [[package]]
 name = "sumiya-jvm"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "jni 0.22.5",
  "landlock",
@@ -5337,7 +5337,7 @@ dependencies = [
 
 [[package]]
 name = "sumiya-library"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "async-trait",
  "criterion",
@@ -5359,7 +5359,7 @@ dependencies = [
 
 [[package]]
 name = "sumiya-metadata"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -5379,7 +5379,7 @@ dependencies = [
 
 [[package]]
 name = "sumiya-platform"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "ash",
  "chacha20poly1305",
@@ -5407,7 +5407,7 @@ dependencies = [
 
 [[package]]
 name = "sumiya-reader"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "bytes",
  "criterion",
@@ -5443,7 +5443,7 @@ dependencies = [
 
 [[package]]
 name = "sumiya-renderer"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "criterion",
  "fast_image_resize",
@@ -5455,7 +5455,7 @@ dependencies = [
 
 [[package]]
 name = "sumiya-services"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -5490,7 +5490,7 @@ dependencies = [
 
 [[package]]
 name = "sumiya-sync"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "argon2",
  "async-trait",
@@ -5520,7 +5520,7 @@ dependencies = [
 
 [[package]]
 name = "sumiya-thumbnails"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "image",
  "sumiya-core",
@@ -5535,7 +5535,7 @@ dependencies = [
 
 [[package]]
 name = "sumiya-tracking"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "async-trait",
  "base64",
@@ -5555,7 +5555,7 @@ dependencies = [
 
 [[package]]
 name = "sumiya-ui"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "async-trait",
  "image",
@@ -5585,7 +5585,7 @@ dependencies = [
 
 [[package]]
 name = "sumiya-webview"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "gtk",
  "rfd",
@@ -7005,7 +7005,7 @@ checksum = "acf4d1bc32aa46eec18caa634ec3cf4c05bfa151f12b93b510b15190f69a1ca8"
 
 [[package]]
 name = "xtask"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "clap",
  "flate2",
