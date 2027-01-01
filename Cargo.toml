@@ -24,20 +24,20 @@ missing_const_for_thread_local = "allow"
 [workspace.dependencies]
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
-thiserror = "=2.0.21"
+thiserror = "=2.0.27"
 sha2 = "=0.11.3"
 # Each crate adds the encryption for its system: that of Windows, or one of its own on
 # Linux, where every distribution has another version of OpenSSL.
 reqwest = { version = "=0.13.5", default-features = false, features = ["stream"] }
-tokio = { version = "=1.55.0", features = ["net","rt-multi-thread", "macros", "process", "signal", "time", "fs", "sync", "io-util"] }
+tokio = { version = "=1.55.1", features = ["net","rt-multi-thread", "macros", "process", "signal", "time", "fs", "sync", "io-util"] }
 image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 heifer = { version = "=1.12.0", default-features = false, features = ["avif-encoder", "webp-encoder"] }
-zip = { version = "=9.10.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zip = { version = "=9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 tracing = "=0.1.45"
 proptest = "=1.12.0"
 tempfile = "=3.27.0"
 criterion = "=0.8.2"
-async-trait = "=0.1.92"
+async-trait = "=0.1.95"
 futures-util = { version = "=0.3.34", default-features = false, features = ["std", "async-await"] }
 tokio-util = { version = "=0.7.20", features = ["rt"] }
 unicode-normalization = "=0.1.26"
@@ -52,7 +52,7 @@ time = { version = "=0.3.55", features = ["local-offset"] }
 rune = { git = "https://github.com/anomalyco/rune", rev = "b78a8852b1348eb025400c1cc30b784f3bc2955b", default-features = false }
 rune-kit-core = { git = "https://github.com/anomalyco/rune", rev = "b78a8852b1348eb025400c1cc30b784f3bc2955b", default-features = false }
 rune-dbus = { git = "https://github.com/anomalyco/rune", rev = "b78a8852b1348eb025400c1cc30b784f3bc2955b" }
-rustix = "=1.1.6"
+rustix = "=1.1.7"
 ort = { version = "=2.0.0-rc.15", default-features = false }
 
 sumiya-ai = { path = "crates/ai" }

@@ -7,7 +7,7 @@ description = "Development runtime, packages and checks of Sumiya"
 
 [dependencies]
 clap.workspace = true
-flate2 = "=1.1.11"
+flate2 = "=1.2.0"
 serde.workspace = true
 serde_json.workspace = true
 sumiya-ai.workspace = true
