@@ -11,7 +11,7 @@ sumiya-database.workspace = true
 sumiya-diagnostics.workspace = true
 sumiya-exec.workspace = true
 prost = "=0.14.6"
-flate2 = "=1.1.11"
+flate2 = "=1.2.0"
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true

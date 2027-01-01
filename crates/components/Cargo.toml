@@ -10,7 +10,7 @@ sumiya-core.workspace = true
 sumiya-exec.workspace = true
 base64 = "=0.23.1"
 ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast"] }
-flate2 = "=1.1.11"
+flate2 = "=1.2.0"
 fs4 = { version = "=1.1.1", default-features = false, features = ["sync"] }
 getrandom = "=0.4.4"
 lzma-rust2 = "=0.26.1"
